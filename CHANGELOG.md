@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixes
+- Await the managed local database connection's accepted work and shutdown after
+  workers and API requests drain, before the Tokio runtime exits. Retain the
+  original shutdown deadline and report incomplete database close as failure.
+
 ## [0.9.2] - 2026-11-26
 
 - Native archives include the patched reblessive, RMCP and rusqlite sources,

@@ -223,31 +223,53 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         .await
     });
 
-    tokio::select! {
+    let completed_api = tokio::select! {
         result = &mut api_task => {
-            result.context("Meerkat Recall API task panicked")??;
-            Ok(())
+            Some(result.context("Meerkat Recall API task panicked").and_then(std::convert::identity))
         }
         signal = signals.wait() => {
             signal?;
             info!("Shutdown requested; withdrawing readiness and draining runtime");
-            runtime.begin_shutdown().await;
-            let drain = async {
-                let workers = runtime.shutdown().await;
-                let _ = shutdown_tx.send(true);
-                workers?;
-                (&mut api_task).await.context("Meerkat Recall API task panicked")??;
-                runtime.persist_shutdown_snapshot().await?;
-                Ok::<(), anyhow::Error>(())
-            };
-            match tokio::time::timeout(std::time::Duration::from_secs(args.shutdown_timeout_seconds), drain).await {
-                Ok(result) => result,
-                Err(_) => {
-                    let _ = shutdown_tx.send(true);
-                    api_task.abort();
-                    anyhow::bail!("shutdown deadline expired; clean drain and persistence were not established")
-                }
+            None
+        }
+    };
+
+    let drain = async {
+        runtime.begin_shutdown().await;
+        let workers = runtime.shutdown().await;
+        let _ = shutdown_tx.send(true);
+        workers?;
+        let api = match completed_api {
+            Some(result) => result,
+            None => (&mut api_task)
+                .await
+                .context("Meerkat Recall API task panicked")
+                .and_then(std::convert::identity),
+        };
+        // The API has stopped and workers have drained. Await the native local
+        // database owner while Tokio is still alive, including on API failure.
+        let storage = runtime
+            .finish_shutdown(args.shutdown_timeout_seconds * 1_000)
+            .await;
+        if let Err(api_error) = api {
+            if let Err(close_error) = storage {
+                error!(%close_error, "storage shutdown also failed after API failure");
             }
+            return Err(api_error);
+        }
+        storage
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(args.shutdown_timeout_seconds),
+        drain,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = shutdown_tx.send(true);
+            api_task.abort();
+            anyhow::bail!("shutdown deadline expired; clean drain, persistence and local database close were not established")
         }
     }
 }

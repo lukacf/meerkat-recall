@@ -1263,6 +1263,27 @@ impl RuntimeManager {
             .context("persist shutdown snapshot")
     }
 
+    /// Persist configured shutdown state and finish the managed storage owner.
+    /// Call only after workers and admitted API requests have drained.
+    ///
+    /// # Errors
+    /// Returns incomplete worker drain, snapshot, local close or deadline errors.
+    pub async fn finish_shutdown(&self, timeout_ms: u64) -> Result<()> {
+        anyhow::ensure!(
+            (1..=300_000).contains(&timeout_ms),
+            "managed close deadline is outside 1..=300000 ms"
+        );
+        self.persist_shutdown_snapshot().await?;
+        let storage = self.inner.read().await.storage.clone();
+        match storage {
+            Some(storage) => storage
+                .close_owned_command_connection(timeout_ms)
+                .await
+                .context("finish managed local database close"),
+            None => Ok(()),
+        }
+    }
+
     /// Stops admission and drains the managed workers.
     ///
     /// # Errors
@@ -3837,6 +3858,10 @@ timeout_secs = 30
         );
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_shutdown_tests.rs"]
+mod shutdown_tests;
 
 #[cfg(test)]
 mod startup_order_tests {

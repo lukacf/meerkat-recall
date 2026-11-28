@@ -743,6 +743,12 @@ listener owner explicitly starts workers after binding. Schema application belon
 to explicit initialization/migration. Shutdown marks readiness false and refuses
 new writes before waiting for workers; a timed-out worker drain cannot authorize
 a shutdown snapshot. Effective runtime configuration owns the load/save path.
+After the API's admitted requests drain and the configured snapshot is saved,
+the managed owner explicitly closes its native local SurrealDB connection and
+waits for accepted database work, maintenance tasks and datastore shutdown before
+returning through Tokio. The same sequence runs if the API exits first. All
+phases share the original shutdown deadline; local-close failure cannot produce
+a successful shutdown. Remote database servers retain their own lifecycle.
 
 HTTP and MCP support a signed `spaces` ceiling with an explicit route or
 `X-Space-Id` selection. An absent ceiling preserves legacy `space_id` semantics;

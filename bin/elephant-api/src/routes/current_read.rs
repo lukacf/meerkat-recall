@@ -40,16 +40,28 @@ pub fn authorized(
 ///
 /// Returns a service-unavailable error if current source support cannot be
 /// loaded or rechecked, or if the required storage is unavailable.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "Retain guard, repository and runtime owners through the original response or state transition scope"
-)]
 pub async fn filter<T: CurrentRead + HasSecurity>(
     storage: Option<&StorageClient>,
     authz: &AuthzState,
     principal: &Principal,
     records: Vec<T>,
     scope: &str,
+) -> ReadResult<Vec<T>> {
+    filter_up_to(storage, authz, principal, records, scope, usize::MAX).await
+}
+
+/// Return up to `limit` authorized, currently supported rows in candidate order.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain guard, repository and runtime owners through the original response or state transition scope"
+)]
+pub(super) async fn filter_up_to<T: CurrentRead + HasSecurity>(
+    storage: Option<&StorageClient>,
+    authz: &AuthzState,
+    principal: &Principal,
+    records: Vec<T>,
+    scope: &str,
+    limit: usize,
 ) -> ReadResult<Vec<T>> {
     if let Some(storage) = storage {
         let reader = ReadEligibility::new(storage.clone());
@@ -59,8 +71,11 @@ pub async fn filter<T: CurrentRead + HasSecurity>(
                 Json(ApiError::internal("Current source support unavailable")),
             )
         };
-        let mut visible = Vec::with_capacity(records.len());
+        let mut visible = Vec::with_capacity(records.len().min(limit));
         for record in records {
+            if visible.len() == limit {
+                break;
+            }
             let root = record.read_base().clone();
             let root_allowed = authz
                 .authorize_record_read(principal, &record, scope)
@@ -117,6 +132,7 @@ pub async fn filter<T: CurrentRead + HasSecurity>(
                         .authorize_record_read(principal, record, scope)
                         .is_ok()
                 })
+                .take(limit)
                 .collect());
         }
     }

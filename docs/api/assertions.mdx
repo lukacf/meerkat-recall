@@ -43,6 +43,12 @@ it counts all authorized matches before the page offset is applied. Continue
 with the returned `cursor` unchanged and the same filters while `has_more` is
 `true`.
 
+<ParamField body="include_total" type="boolean" default="true">
+  Set to `false` to omit `total` from the response. For searches without a text
+  query, the server can stop once it finds one more authorized match beyond
+  the page. Ranked text searches still consider all matches to determine order.
+</ParamField>
+
 <ParamField body="query" type="string">
   Text query over subject, predicate, object text, and object literal.
 </ParamField>

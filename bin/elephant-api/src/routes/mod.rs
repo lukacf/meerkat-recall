@@ -27,6 +27,29 @@ pub mod timeline;
 pub mod truth_slots;
 pub mod work_items;
 
+// Directory callers can stop after an authorized lookahead. Existing search
+// clients continue to receive an exact authorized total by default.
+#[derive(serde::Deserialize)]
+struct SearchPageRequest<T> {
+    #[serde(flatten)]
+    filters: T,
+    #[serde(default = "include_search_total")]
+    include_total: bool,
+}
+
+const fn include_search_total() -> bool {
+    true
+}
+
+#[derive(serde::Serialize)]
+struct SearchPage<T> {
+    results: Vec<T>,
+    cursor: Option<String>,
+    has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<usize>,
+}
+
 pub use assertions::assertion_routes;
 pub use docs::doc_routes;
 pub use entities::entity_routes;

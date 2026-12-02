@@ -1781,6 +1781,13 @@ fn normalize_assets(
     Ok(())
 }
 
+/// The document an accepted source revision stages, before its publication
+/// identity is assigned: what a caller must be authorized for when it re-admits
+/// that revision.
+pub fn document_template(source: &Source) -> StorageResult<Option<Doc>> {
+    document_projection(source)
+}
+
 fn document_projection(source: &Source) -> StorageResult<Option<Doc>> {
     source
         .manual_doc_template()?

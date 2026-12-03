@@ -140,10 +140,10 @@ fn managed_storage_routes(
         storage_client.clone(),
         authz_service.clone(),
     ));
-    let assertions_state = Arc::new(AssertionsState::new(
-        storage_client.clone(),
-        authz_service.clone(),
-    ));
+    let assertions_state = Arc::new(
+        AssertionsState::new(storage_client.clone(), authz_service.clone())
+            .with_legacy_policy_join(legacy_policy_join()?),
+    );
     let predicates_state = Arc::new(PredicatesState::new(
         storage_client.clone(),
         authz_service.clone(),
@@ -223,6 +223,23 @@ fn managed_storage_routes(
         ));
 
     authenticated_data_routes(authenticated_routes, auth_state, runtime)
+}
+
+/// The serve setting for owner closures across a declared legacy baseline.
+/// An invalid declaration stops startup instead of silently refusing closures.
+fn legacy_policy_join(
+) -> anyhow::Result<Option<elephant_storage::action_disposition::LegacyPolicyJoin>> {
+    let join = elephant_storage::action_disposition::LegacyPolicyJoin::from_env()
+        .map_err(anyhow::Error::msg)?;
+    if let Some(join) = &join {
+        tracing::info!(
+            from = %join.from,
+            into = %join.into.policy_id,
+            level = join.into.level,
+            "owner closures read the declared legacy baseline inside its domain"
+        );
+    }
+    Ok(join)
 }
 
 async fn validate_managed_storage(storage_client: &StorageClient) -> anyhow::Result<()> {
@@ -532,10 +549,10 @@ pub async fn run_api_with_client_and_shutdown(
         storage_client.clone(),
         authz_service.clone(),
     ));
-    let assertions_state = Arc::new(AssertionsState::new(
-        storage_client.clone(),
-        authz_service.clone(),
-    ));
+    let assertions_state = Arc::new(
+        AssertionsState::new(storage_client.clone(), authz_service.clone())
+            .with_legacy_policy_join(legacy_policy_join()?),
+    );
     let predicates_state = Arc::new(PredicatesState::new(
         storage_client.clone(),
         authz_service.clone(),

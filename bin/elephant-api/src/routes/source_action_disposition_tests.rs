@@ -867,3 +867,186 @@ async fn actual_action_proposal_current_versioned_artifact_then_source_and_depen
     drop(storage);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+fn secured(table: TableName, policy: &str, level: i32, labels: &[&str]) -> BaseFields {
+    let mut base = base(table);
+    base.security.policy_id = policy.into();
+    base.security.level = level;
+    base.security.labels = labels.iter().map(ToString::to_string).collect();
+    base
+}
+async fn statement(storage: &StorageClient, envelope: &BaseFields, text: &str) -> EvidenceSpan {
+    let mut doc_base = envelope.clone();
+    doc_base.id = RecordId::new_v4(TableName::Doc);
+    let doc = Doc {
+        base: doc_base,
+        title: "Statement".into(),
+        text: text.into(),
+        sidecar_text: None,
+        source: None,
+        media_attachments: vec![],
+        rendition_key: text.into(),
+        metadata: serde_json::json!({}),
+    };
+    DocRepository::new(storage.clone())
+        .create(doc.clone())
+        .await
+        .unwrap();
+    let mut rev_base = envelope.clone();
+    rev_base.id = RecordId::new_v4(TableName::DocRevision);
+    let rev = DocRevision {
+        base: rev_base,
+        doc: Link::new(doc.base.id.clone()),
+        text: doc.text.clone(),
+        text_hash: format!("{:x}", Sha256::digest(doc.text.as_bytes())),
+        renderer: RendererMetadata {
+            name: "original".into(),
+            version: "1".into(),
+            config_hash: None,
+        },
+        manifest: None,
+        supersedes: None,
+        status: RevisionStatus::Active,
+        rendered_at: Utc::now(),
+    };
+    DocRevisionRepository::new(storage.clone())
+        .create(rev.clone())
+        .await
+        .unwrap();
+    EvidenceSpan {
+        revision: Link::new(rev.base.id.clone()),
+        node: None,
+        start: 0,
+        end: u32::try_from(doc.text.len()).unwrap(),
+        quote_hash: rev.text_hash,
+    }
+}
+/// An imported baseline action and subject, and a newly published
+/// domain-b owner statement, on the requested backend.
+async fn imported_action_with_new_statement(embedded: bool) -> (StorageClient, CloseActionInput) {
+    let storage = if embedded {
+        StorageClient::new_embedded().await.unwrap()
+    } else {
+        let storage = StorageClient::new_memory().await.unwrap();
+        storage
+            .query_checked(concat!(
+                include_str!("../../../../crates/migrations/sql/031_source_publication.surql"),
+                "\n",
+                include_str!(
+                    "../../../../crates/migrations/sql/046_source_support_index_fence.surql"
+                )
+            ))
+            .await
+            .unwrap();
+        storage
+    };
+    let mut cfg = serde_json::to_value(base(TableName::SpaceConfig)).unwrap();
+    cfg.as_object_mut().unwrap().extend(serde_json::json!({"embedding_provider":"fake","embedding_model":"unused","embedding_dims":8}).as_object().unwrap().clone());
+    SpaceConfigRepository::new(storage.clone())
+        .create(serde_json::from_value::<SpaceConfig>(cfg).unwrap())
+        .await
+        .unwrap();
+    let subject = Entity::new(
+        base(TableName::Entity),
+        EntityType::new("person"),
+        "Owner".into(),
+    );
+    EntityRepository::new(storage.clone())
+        .create(subject.clone())
+        .await
+        .unwrap();
+    let evidence = statement(
+        &storage,
+        &base(TableName::Doc),
+        "Original provider request.",
+    )
+    .await;
+    let owner = secured(TableName::Doc, "domain-b", 1, &["audience:editors"]);
+    let owner_statement = statement(&storage, &owner, "Owner decision: close this.").await;
+    let mut raw = serde_json::to_value(base(TableName::Assertion)).unwrap();
+    raw.as_object_mut().unwrap().extend(serde_json::json!({"subject_text":"Owner","predicate_raw":"requires_action","object_text":"Original provider request","subject_entity":subject.base.id,"evidence":evidence,"asserted_at":Utc::now(),"observed_at":Utc::now(),"assertion_key":"imported-request"}).as_object().unwrap().clone());
+    let action: elephant_types::records::Assertion = serde_json::from_value(raw).unwrap();
+    Repository::create(&AssertionRepository::new(storage.clone()), action.clone())
+        .await
+        .unwrap();
+    let input = CloseActionInput {
+        action_id: action.base.id,
+        subject_entity: subject.base.id,
+        owner_statement,
+        reason: "Closed by explicit owner disposition".into(),
+        effective_at: Utc::now(),
+    };
+    (storage, input)
+}
+/// A consumer's owner class: domain-b at the owner level plus the legacy clearance.
+fn domain_owner() -> AuthPrincipal {
+    let clearance = |policy: &str, max_level: i32, labels: &[&str], handling: &[&str]| {
+        elephant_policy::Clearance {
+            policy_id: policy.into(),
+            max_level,
+            labels: labels.iter().map(ToString::to_string).collect(),
+            handling_allow: handling.iter().map(ToString::to_string).collect(),
+        }
+    };
+    AuthPrincipal {
+        clearances: vec![
+            clearance(
+                "domain-b",
+                2,
+                &["audience:group", "audience:editors", "audience:owner"],
+                &["no_voice"],
+            ),
+            clearance("default", 0, &[], &[]),
+        ],
+        ..principal()
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain both route states and the storage through every request and readback."
+)]
+async fn actual_action_route_closes_across_a_declared_legacy_baseline_only_both_backends() {
+    let declared = elephant_storage::action_disposition::LegacyPolicyJoin::parse(
+        r#"{"from":"default","into":{"policy_id":"domain-b","level":2,"labels":["audience:owner"],"handling":["no_voice"]}}"#,
+    )
+    .unwrap();
+    for embedded in [true, false] {
+        let (storage, input) = imported_action_with_new_statement(embedded).await;
+        let undeclared = Arc::new(AssertionsState::new(
+            storage.clone(),
+            Arc::new(crate::authz::AuthzService::new()),
+        ));
+        let (status, body) = post(undeclared, domain_owner(), &input, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(elephant_storage::AuditLogRepository::new(storage.clone())
+            .list(SPACE, 100, None)
+            .await
+            .unwrap()
+            .is_empty());
+        let state = Arc::new(
+            AssertionsState::new(storage.clone(), Arc::new(crate::authz::AuthzService::new()))
+                .with_legacy_policy_join(Some(declared.clone())),
+        );
+        let (status, result) = post(state.clone(), domain_owner(), &input, None).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["state"], "closed_by_owner");
+        assert_eq!(
+            post(state, domain_owner(), &input, None).await,
+            (status, result.clone())
+        );
+        let audit_id: RecordId = serde_json::from_value(result["audit_id"].clone()).unwrap();
+        let audit = elephant_storage::AuditLogRepository::new(storage.clone())
+            .get(SPACE, &audit_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut labels = audit.base.security.labels.clone();
+        labels.sort();
+        assert_eq!(audit.base.security.policy_id, "domain-b");
+        assert_eq!(audit.base.security.level, 2);
+        assert_eq!(labels, ["audience:editors", "audience:owner"]);
+        assert_eq!(audit.base.security.handling, ["no_voice"]);
+    }
+}

@@ -44,6 +44,8 @@ pub struct AssertionsState {
     pub assertion_repo: Arc<dyn AssertionRepo>,
     /// Authorization service.
     pub authz: AuthzState,
+    /// Declared legacy baseline join for new owner closures; `None` refuses.
+    pub legacy_policy_join: Option<elephant_storage::action_disposition::LegacyPolicyJoin>,
 }
 
 /// Assertion repository interface used by the API layer.
@@ -382,7 +384,18 @@ impl AssertionsState {
             mutation_storage: Some(client),
 
             authz,
+            legacy_policy_join: None,
         }
+    }
+
+    /// Owner closures may read the declared legacy baseline inside its domain.
+    #[must_use]
+    pub fn with_legacy_policy_join(
+        mut self,
+        legacy_policy_join: Option<elephant_storage::action_disposition::LegacyPolicyJoin>,
+    ) -> Self {
+        self.legacy_policy_join = legacy_policy_join;
+        self
     }
 
     /// Creates assertions state from a pre-built repository (used by fast tests).
@@ -394,6 +407,7 @@ impl AssertionsState {
             assertion_repo,
             authz,
             mutation_storage: None,
+            legacy_policy_join: None,
         }
     }
 }

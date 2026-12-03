@@ -9,6 +9,7 @@ use crate::source_publication::{conflict, integrity, stable_key};
 use crate::{AssertionRepository, AuditLogRepository, Repository, StorageClient, StorageResult};
 use chrono::{DateTime, Utc};
 use elephant_types::records::assertion::EvidenceSpan;
+use elephant_types::records::base::{BaseFields, Security};
 use elephant_types::records::{AuditAction, AuditLog};
 use elephant_types::{RecordId, TableName};
 use serde::{Deserialize, Serialize};
@@ -60,16 +61,115 @@ pub struct ActionDisposition {
     /// Exact authorized target and evidence dependencies checked atomically.
     pub dependency_fingerprints: BTreeMap<RecordId, String>,
 }
+/// A declared policy baseline that owner closures read inside another domain.
+///
+/// Policy ids stay opaque to Recall: without this declaration an owner
+/// closure whose inputs span policy domains is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyPolicyJoin {
+    /// Policy whose exact baseline (level 0, no labels, no handling) is lifted.
+    pub from: String,
+    /// Complete envelope the baseline is read as; never less restrictive.
+    #[serde(deserialize_with = "declared_envelope")]
+    pub into: Security,
+}
+
+/// The declared envelope, decoded strictly: every field is required and an
+/// unknown field is refused.
+///
+/// A stored record's [`Security`] decodes leniently (unknown fields ignored,
+/// `labels` and `handling` defaulting to empty) so historical rows keep
+/// reading. An operator declaration must not: a misspelt `labels` or
+/// `handling` would otherwise silently drop the restriction it was meant to
+/// add. Only this configuration parse is strict; record decoding is unchanged.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclaredEnvelope {
+    policy_id: String,
+    level: i32,
+    labels: Vec<String>,
+    handling: Vec<String>,
+}
+
+fn declared_envelope<'de, D>(deserializer: D) -> Result<Security, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let DeclaredEnvelope {
+        policy_id,
+        level,
+        labels,
+        handling,
+    } = DeclaredEnvelope::deserialize(deserializer)?;
+    Ok(Security {
+        policy_id,
+        level,
+        labels,
+        handling,
+    })
+}
+impl LegacyPolicyJoin {
+    /// Serve setting holding the JSON declaration; unset means no join.
+    pub const ENV: &'static str = "RECALL_LEGACY_POLICY_JOIN";
+    /// Parse and validate one JSON declaration.
+    ///
+    /// # Errors
+    /// Returns a description when the JSON is malformed or the declaration is
+    /// empty, negative or maps a policy onto itself.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let join: Self = serde_json::from_str(raw)
+            .map_err(|error| format!("{} is not a valid declaration: {error}", Self::ENV))?;
+        if join.from.trim().is_empty()
+            || join.into.policy_id.trim().is_empty()
+            || join.from == join.into.policy_id
+            || join.into.level < 0
+        {
+            return Err(format!(
+                "{} needs distinct nonempty policies and a nonnegative level",
+                Self::ENV
+            ));
+        }
+        Ok(join)
+    }
+    /// Read the serve setting. Unset or empty is `None`, today's refusal.
+    ///
+    /// # Errors
+    /// Returns a description when the setting is present but invalid.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        match std::env::var(Self::ENV) {
+            Ok(raw) if !raw.trim().is_empty() => Self::parse(&raw).map(Some),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{} is not valid UTF-8", Self::ENV))
+            }
+        }
+    }
+    fn lifts(&self, baseline: &Security, other: &Security) -> bool {
+        baseline.is_baseline_of(&self.from) && other.policy_id == self.into.policy_id
+    }
+}
 /// Canonical, currently authorized owner closure and receipt reads.
 #[derive(Debug, Clone)]
 pub struct ActionDispositionRepository {
     client: StorageClient,
+    legacy_join: Option<LegacyPolicyJoin>,
 }
 impl ActionDispositionRepository {
     /// Bind owner-action operations to an existing storage client.
     #[must_use]
     pub const fn new(client: StorageClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            legacy_join: None,
+        }
+    }
+    /// New closures may read a declared legacy baseline inside another domain.
+    /// Existing closures are verified against their stored audit, never this.
+    #[must_use]
+    pub fn with_legacy_policy_join(mut self, legacy_join: Option<LegacyPolicyJoin>) -> Self {
+        self.legacy_join = legacy_join;
+        self
     }
     /// Begin before the adapter authorizes any input. Caller must separately
     /// require explicit action-management authority; metadata is not a grant.
@@ -81,6 +181,10 @@ impl ActionDispositionRepository {
     }
     /// Close one exactly authorized action and atomically retain its audit and receipt.
     /// Refuses changed epochs, dependencies, target identity or conflicting prior closure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the ordered read, authorization and commit sequence in one place."
+    )]
     pub async fn close(
         &self,
         space: &str,
@@ -149,6 +253,7 @@ impl ActionDispositionRepository {
             &dependencies,
             dependency_fingerprints,
             &fingerprint,
+            self.legacy_join.as_ref(),
         )?;
         reader.verify_current().await?;
         drop(reader);
@@ -348,6 +453,10 @@ fn validate_current_receipt(
     }
     Ok(())
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Every closure input is explicit; none is optional context."
+)]
 fn make_disposition(
     space: &str,
     actor: &str,
@@ -356,6 +465,7 @@ fn make_disposition(
     dependencies: &[CanonicalRecord],
     dependency_fingerprints: BTreeMap<RecordId, String>,
     fingerprint: &str,
+    legacy_join: Option<&LegacyPolicyJoin>,
 ) -> StorageResult<(String, ActionDisposition, AuditLog)> {
     let commit_id = commit_id(space, &input.action_id);
     let audit_id = RecordId::new(
@@ -381,7 +491,7 @@ fn make_disposition(
         request_fingerprint: fingerprint.to_owned(),
         dependency_fingerprints,
     };
-    let mut base = elephant_types::records::BaseFields::new(audit_id, space.into(), actor.into());
+    let mut base = BaseFields::new(audit_id, space.into(), actor.into());
     base.created_at = now;
     base.updated_at = now;
     base.security
@@ -391,7 +501,7 @@ fn make_disposition(
     // stays on the original claim; every causal input restriction/source is
     // inherited so owner-evidence erasure also reaches the new receipt/audit.
     for dependency in dependencies {
-        crate::public_mutation::inherit_public_envelope(&mut base, dependency.base())?;
+        inherit_closure_envelope(&mut base, dependency.base(), legacy_join)?;
     }
     let audit = AuditLog {
         base,
@@ -405,6 +515,39 @@ fn make_disposition(
     };
     result.audit_fingerprint = source_support_fingerprint(&audit)?;
     Ok((commit_id, result, audit))
+}
+
+/// The ordinary join, except that a declared legacy baseline meeting the
+/// declared domain is first read as the declared envelope. Only security is
+/// lifted; subjects and sources still join, so nothing is ever dropped.
+fn inherit_closure_envelope(
+    output: &mut BaseFields,
+    input: &BaseFields,
+    legacy_join: Option<&LegacyPolicyJoin>,
+) -> StorageResult<()> {
+    // A lifted row from another space is still refused by the ordinary join.
+    let Some(join) = legacy_join else {
+        return crate::public_mutation::inherit_public_envelope(output, input);
+    };
+    let lifted_output = join.lifts(&output.security, &input.security);
+    let lifted_input = !lifted_output && join.lifts(&input.security, &output.security);
+    if lifted_output || lifted_input {
+        tracing::info!(
+            output = %output.id,
+            input = %input.id,
+            from = %join.from,
+            into = %join.into.policy_id,
+            "owner closure read a declared legacy baseline inside another policy domain"
+        );
+    }
+    if lifted_output {
+        output.security = join.into.clone();
+    } else if lifted_input {
+        let mut lifted = input.clone();
+        lifted.security = join.into.clone();
+        return crate::public_mutation::inherit_public_envelope(output, &lifted);
+    }
+    crate::public_mutation::inherit_public_envelope(output, input)
 }
 
 fn verify_original_plan(

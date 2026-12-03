@@ -315,8 +315,8 @@ impl SourcePublicationRepository {
     ///
     /// The new operation re-admits the exact stored input under the head's
     /// generation and the source's current authorization, as a direct intake like
-    /// a fresh PUT of the same revision. Only a failed direct intake qualifies (see
-    /// [`republish_refusal`]); imported historical publications are refused too.
+    /// a fresh PUT of the same revision. Only a failed direct intake qualifies.
+    /// Historical imports keep their original publication path.
     /// `expected_generation` and `expected_revision` are the head the caller
     /// authorized; a head that moved since is refused. The key is derived from the
     /// failed operation, so concurrent calls admit one operation; once it is

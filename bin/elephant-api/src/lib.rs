@@ -39,6 +39,9 @@ mod authorization_surface_tests;
 #[cfg(test)]
 mod managed_bootstrap_routes_tests;
 
+#[cfg(test)]
+mod read_deadline_tests;
+
 pub use auth::{jwt_auth, AuthConfig, AuthState, Principal};
 pub use authz::{AuthzService, AuthzState};
 pub use redaction::{redact_doc, redact_source};

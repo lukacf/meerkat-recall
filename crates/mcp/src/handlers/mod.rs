@@ -99,6 +99,7 @@ pub struct ToolContext {
     /// Absent for explicitly trusted embedding and skip-auth development mode.
     verified_caller: Option<elephant_auth::VerifiedCallerContext>,
     snapshot_coordinator: Option<Arc<dyn crate::snapshot_control::SnapshotCoordinator>>,
+    read_deadline: Option<std::time::Duration>,
 }
 
 impl ToolContext {
@@ -111,6 +112,7 @@ impl ToolContext {
             principal,
             verified_caller: None,
             snapshot_coordinator: None,
+            read_deadline: None,
         }
     }
 
@@ -127,6 +129,7 @@ impl ToolContext {
             principal,
             verified_caller: None,
             snapshot_coordinator: None,
+            read_deadline: None,
         }
     }
     /// Carry an already verified ingress context. Raw public policy principals
@@ -138,6 +141,21 @@ impl ToolContext {
     ) -> Self {
         self.verified_caller = caller;
         self
+    }
+
+    /// Bound every dispatcher read tool (`search_`, `get_`, `list_`,
+    /// `query_timeline`) by one deadline covering the handler and the final
+    /// read fence. Without it reads are not timed (embedded use).
+    #[must_use]
+    pub const fn with_read_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.read_deadline = Some(deadline);
+        self
+    }
+
+    /// Deadline of dispatcher read tools, if any.
+    #[must_use]
+    pub const fn read_deadline(&self) -> Option<std::time::Duration> {
+        self.read_deadline
     }
 
     /// Connect online snapshot tools to their hosting runtime's worker drain.
@@ -232,12 +250,35 @@ impl ToolDispatcher {
             || name.starts_with("list_")
             || name == "query_timeline";
         let mut result = if read {
-            elephant_storage::read_eligibility::with_read_fence(
-                self.context.storage.clone(),
-                handler.execute(&self.context, params),
-            )
-            .await
-            .map_err(|_| {
+            let fenced = if let Some(deadline) = self.context.read_deadline {
+                elephant_storage::read_eligibility::with_bounded_read_fence(
+                    self.context.storage.clone(),
+                    deadline,
+                    handler.execute(&self.context, params),
+                )
+                .await
+                .map_err(|elephant_storage::read_eligibility::ReadDeadlineExceeded| {
+                    tracing::warn!(
+                        reason = elephant_storage::read_eligibility::READ_DEADLINE_REASON,
+                        surface = "mcp",
+                        tool = name,
+                        deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+                        expiries_total = elephant_storage::read_eligibility::read_deadline_expiries(),
+                        "Read deadline exceeded; returned typed unavailable without content"
+                    );
+                    McpError::Public(elephant_types::public_error::PublicError::new(
+                        elephant_types::public_error::ErrorCode::Unavailable,
+                        "Read deadline exceeded before a complete result; nothing partial was returned",
+                    ))
+                })?
+            } else {
+                elephant_storage::read_eligibility::with_read_fence(
+                    self.context.storage.clone(),
+                    handler.execute(&self.context, params),
+                )
+                .await
+            };
+            fenced.map_err(|_| {
                 McpError::Public(elephant_types::public_error::PublicError::new(
                     elephant_types::public_error::ErrorCode::NotReady,
                     "Source publication changed during read; retry",

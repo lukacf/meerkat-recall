@@ -87,6 +87,58 @@ pub struct ElephantConfig {
 pub struct RuntimeSection {
     pub mode: RuntimeMode,
     pub ingest_enabled: bool,
+    /// Server budget of one covered read: handler plus final fence.
+    #[serde(default)]
+    pub read_deadline_secs: ReadDeadlineSecs,
+}
+
+/// Default read deadline. Admission, queueing and transport are outside the
+/// timed interval, so a client's own request budget needs margin above it.
+pub const DEFAULT_READ_DEADLINE_SECS: u64 = 30;
+/// Largest accepted read deadline.
+pub const MAX_READ_DEADLINE_SECS: u64 = 300;
+
+/// Server-side deadline of one covered read request, in whole seconds.
+///
+/// Valid values are `1..=MAX_READ_DEADLINE_SECS`. Zero, larger, negative and
+/// non-integer values are refused when the configuration is parsed; there is
+/// no "disabled" value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct ReadDeadlineSecs(u64);
+
+impl ReadDeadlineSecs {
+    /// The budget as a duration.
+    #[must_use]
+    pub const fn duration(self) -> Duration {
+        Duration::from_secs(self.0)
+    }
+}
+
+impl Default for ReadDeadlineSecs {
+    fn default() -> Self {
+        Self(DEFAULT_READ_DEADLINE_SECS)
+    }
+}
+
+impl TryFrom<u64> for ReadDeadlineSecs {
+    type Error = String;
+
+    fn try_from(secs: u64) -> std::result::Result<Self, Self::Error> {
+        if (1..=MAX_READ_DEADLINE_SECS).contains(&secs) {
+            Ok(Self(secs))
+        } else {
+            Err(format!(
+                "read_deadline_secs must be 1..={MAX_READ_DEADLINE_SECS} seconds, got {secs}"
+            ))
+        }
+    }
+}
+
+impl From<ReadDeadlineSecs> for u64 {
+    fn from(secs: ReadDeadlineSecs) -> Self {
+        secs.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +200,7 @@ impl Default for ElephantConfig {
             runtime: RuntimeSection {
                 mode: RuntimeMode::LocalMemory,
                 ingest_enabled: true,
+                read_deadline_secs: ReadDeadlineSecs::default(),
             },
             storage: StorageSection {
                 backend: StorageBackendKind::ElephantDb,
@@ -587,6 +640,7 @@ impl RuntimeManager {
                     runtime: RuntimeSection {
                         mode: RuntimeMode::LocalMemory,
                         ingest_enabled: false,
+                        read_deadline_secs: ReadDeadlineSecs::default(),
                     },
                     storage: StorageSection {
                         backend: storage.backend(),
@@ -716,6 +770,19 @@ impl RuntimeManager {
             .is_some_and(|config| {
                 config.runtime.mode.is_write_capable() && config.runtime.ingest_enabled
             })
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::expect_used,
+        reason = "Test fixtures pass only valid deadlines."
+    )]
+    pub(crate) async fn set_read_deadline_for_tests(&self, secs: u64) {
+        let mut inner = self.inner.write().await;
+        if let Some(config) = &mut inner.config {
+            config.runtime.read_deadline_secs =
+                ReadDeadlineSecs::try_from(secs).expect("valid test read deadline");
+        }
     }
 
     #[cfg(test)]
@@ -879,6 +946,20 @@ impl RuntimeManager {
             effective,
             managed_workers_running,
         })
+    }
+
+    /// Server budget of one covered read (handler plus final fence); the
+    /// default when the runtime is not configured.
+    pub async fn read_deadline(&self) -> Duration {
+        self.inner
+            .read()
+            .await
+            .config
+            .as_ref()
+            .map_or_else(ReadDeadlineSecs::default, |config| {
+                config.runtime.read_deadline_secs
+            })
+            .duration()
     }
 
     pub async fn current_storage(&self) -> Option<StorageClient> {
@@ -1550,6 +1631,7 @@ impl ElephantConfig {
                 mode,
                 ingest_enabled: env::var("PIPELINE_DISABLED")
                     .map_or(true, |v| !(v == "true" || v == "1")),
+                read_deadline_secs: ReadDeadlineSecs::default(),
             },
             storage: StorageSection {
                 backend,

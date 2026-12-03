@@ -66,6 +66,16 @@ pub async fn with_read_fence<F: std::future::Future>(
     storage: StorageClient,
     future: F,
 ) -> StorageResult<F::Output> {
+    let fenced = fenced_read(storage, future);
+    #[cfg(any(test, feature = "test-utils"))]
+    let fenced = FINAL_FENCE_TEST_DELAY.scope(Arc::default(), fenced);
+    fenced.await
+}
+
+async fn fenced_read<F: std::future::Future>(
+    storage: StorageClient,
+    future: F,
+) -> StorageResult<F::Output> {
     let reader = ReadEligibility::new(storage);
     REQUEST_READER
         .scope(reader, async {
@@ -77,12 +87,88 @@ pub async fn with_read_fence<F: std::future::Future>(
                 observed_sources: reader.observed_sources.clone(),
                 observed_definitions: reader.observed_definitions.clone(),
             });
+            final_fence_test_delay().await;
             reader.verify_current().await?;
             drop(reader);
             Ok(output)
         })
         .await
 }
+
+/// The read deadline elapsed before the read and its final fence completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("read deadline exceeded")]
+pub struct ReadDeadlineExceeded;
+
+/// [`with_read_fence`] under one deadline covering the read and its fence.
+///
+/// The budget starts when this future is first polled, covers the read AND
+/// its final fence verification, and is never renewed (not per page,
+/// dependency or fence step).
+///
+/// On expiry the fenced future is dropped and nothing it assembled is
+/// returned. The bound is cooperative: Tokio polls the read before the timer,
+/// so a read that completes on the poll where the deadline elapses is
+/// returned, and a poll that does not yield can overrun the deadline.
+/// Dropping the future does not cancel detached tasks, blocking work already
+/// started, or database or provider work already in flight.
+///
+/// # Errors
+/// [`ReadDeadlineExceeded`] on expiry; otherwise the fence result.
+pub async fn with_bounded_read_fence<F: std::future::Future>(
+    storage: StorageClient,
+    deadline: std::time::Duration,
+    future: F,
+) -> Result<StorageResult<F::Output>, ReadDeadlineExceeded> {
+    tokio::time::timeout(deadline, with_read_fence(storage, future))
+        .await
+        .map_err(|_| {
+            READ_DEADLINE_EXPIRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ReadDeadlineExceeded
+        })
+}
+
+/// Internal reason code of a read-deadline expiry in logs; the public error
+/// stays the shared retryable `unavailable`.
+pub const READ_DEADLINE_REASON: &str = "read_deadline_exceeded";
+
+static READ_DEADLINE_EXPIRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reads expired by [`with_bounded_read_fence`] since process start.
+#[must_use]
+pub fn read_deadline_expiries() -> u64 {
+    READ_DEADLINE_EXPIRIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+tokio::task_local! {
+    static FINAL_FENCE_TEST_DELAY: Arc<Mutex<Option<std::time::Duration>>>;
+}
+
+/// Test hook: delay the final fence verification of the read in progress on
+/// this task (a slow fence after an in-time handler).
+#[cfg(any(test, feature = "test-utils"))]
+pub fn delay_final_fence_for_test(delay: std::time::Duration) {
+    let _ = FINAL_FENCE_TEST_DELAY.try_with(|slot| {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(delay);
+        }
+    });
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+async fn final_fence_test_delay() {
+    let delay = FINAL_FENCE_TEST_DELAY
+        .try_with(|slot| slot.lock().ok().and_then(|slot| *slot))
+        .ok()
+        .flatten();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(not(any(test, feature = "test-utils")))]
+async fn final_fence_test_delay() {}
 
 /// A complete immutable evidence chain. No reference-only partial success.
 pub struct CurrentEvidence {

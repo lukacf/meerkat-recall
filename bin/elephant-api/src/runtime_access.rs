@@ -86,22 +86,40 @@ pub(crate) async fn enforce_runtime_access(
         return ApiFailure::new(ErrorCode::NotReady, "Storage is not configured").into_response();
     };
     let query = is_query(request.method(), path);
+    let route = path.unwrap_or("unmatched").to_owned();
+    let method = request.method().clone();
     let read_storage = storage.clone();
+    let read_deadline = runtime.read_deadline().await;
     let dispatch = async move {
         if query {
-            match elephant_storage::read_eligibility::with_read_fence(
+            // One budget from admission through the handler and the final
+            // fence. Barrier owners returned above and mutations are not timed.
+            match elephant_storage::read_eligibility::with_bounded_read_fence(
                 read_storage,
+                read_deadline,
                 next.run(request),
             )
             .await
             {
-                Ok(response) => response,
-                Err(elephant_storage::StorageError::Conflict(_)) => ApiFailure::new(
+                Ok(Ok(response)) => response,
+                Ok(Err(elephant_storage::StorageError::Conflict(_))) => ApiFailure::new(
                     ErrorCode::NotReady,
                     "Source visibility changed while assembling this response; retry the read",
                 )
                 .into_response(),
-                Err(error) => ApiFailure::from(error).into_response(),
+                Ok(Err(error)) => ApiFailure::from(error).into_response(),
+                Err(elephant_storage::read_eligibility::ReadDeadlineExceeded) => {
+                    tracing::warn!(
+                        reason = elephant_storage::read_eligibility::READ_DEADLINE_REASON,
+                        surface = "rest",
+                        %method,
+                        route = %route,
+                        deadline_ms = u64::try_from(read_deadline.as_millis()).unwrap_or(u64::MAX),
+                        expiries_total = elephant_storage::read_eligibility::read_deadline_expiries(),
+                        "Read deadline exceeded; returned typed unavailable without content"
+                    );
+                    read_deadline_exceeded().into_response()
+                }
             }
         } else {
             next.run(request).await
@@ -118,4 +136,13 @@ pub(crate) async fn enforce_runtime_access(
             .into_response()
         }
     }
+}
+
+/// Typed expiry of a covered read: retryable Unavailable (HTTP 503), with no
+/// partial content, totals or cursors.
+fn read_deadline_exceeded() -> ApiFailure {
+    ApiFailure::new(
+        ErrorCode::Unavailable,
+        "Read deadline exceeded before a complete result; nothing partial was returned",
+    )
 }

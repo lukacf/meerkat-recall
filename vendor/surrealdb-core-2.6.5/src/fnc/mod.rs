@@ -121,6 +121,7 @@ pub fn synchronous(
 		args,
 		"no such builtin function found",
 		"recall::reference_tokens" => recall::reference_tokens,
+		"recall::reference_targets" => recall::reference_targets,
 		"recall::reference_token_version" => recall::reference_token_version,
 		"recall::original_fields_match" => recall::original_fields_match,
 		"recall::original_row_matches" => recall::original_row_matches,

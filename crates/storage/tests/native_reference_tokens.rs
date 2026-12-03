@@ -898,3 +898,88 @@ fn borrowed_native_row_preserves_depth_and_unevaluated_value_refusals() {
     )
     .is_err());
 }
+
+/// Pinned reverse-index target vectors (also checked by
+/// `vendor/verify_recall_surrealdb.py`): the same key and journal/space prefix
+/// as the tokens, in the separate domain `meerkat-recall/reference-target/v1`.
+#[test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "Fixed vectors fail the fixture immediately when a target cannot be computed."
+)]
+fn native_reference_target_known_answer_vectors() {
+    let journal = "00000000-0000-4000-8000-000000000000";
+    let id = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+    assert_eq!(
+        surrealdb::recall_reference_uuid_target(journal, "probe", &key(), &id).unwrap(),
+        "ae182a47eb50f854468e0a45d80720f42042ba8be57a170608a91e546dc797b2"
+    );
+    assert_eq!(
+        surrealdb::recall_reference_key_target(journal, "probe", &key(), "entity:abc").unwrap(),
+        "fb5fdcb6a6573309ce71daa10348b5f7941a46c705d93fa6e32768c29e48b1c0"
+    );
+}
+
+/// The Rust entry point and the SQL builtin return the same targets for one
+/// value: a superset of what the lifecycle closure can match (a referenced
+/// record, a bare UUID, a record key), all opaque 64-character digests.
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "Retain immediate failure on any SDK or builtin error in this fixed fixture."
+)]
+async fn native_reference_targets_builtin_matches_the_rust_entry_point() {
+    let referenced = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let value = object([
+        ("id", reference("probe_row", Id::from("one"))),
+        ("space_id", Value::from("probe")),
+        ("link", reference("entity", Id::Uuid(referenced.into()))),
+        ("legacy", Value::from(referenced.to_string())),
+        ("key", Value::from("work_item:abc_1")),
+        ("text", Value::from("PLAINTEXT-CANARY 77")),
+    ]);
+    let journal = "00000000-0000-4000-8000-000000000000";
+    let direct =
+        surrealdb::recall_reference_targets(journal, "probe", &key(), &[], &value).unwrap();
+    assert!(direct.complete);
+    let uuid_target =
+        surrealdb::recall_reference_uuid_target(journal, "probe", &key(), &referenced).unwrap();
+    let key_target =
+        surrealdb::recall_reference_key_target(journal, "probe", &key(), "work_item:abc_1")
+            .unwrap();
+    assert!(direct.targets.contains(&uuid_target));
+    assert!(direct.targets.contains(&key_target));
+    for target in &direct.targets {
+        assert_eq!(target.len(), 64);
+        assert!(target
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+    }
+    let other_space =
+        surrealdb::recall_reference_uuid_target(journal, "other", &key(), &referenced).unwrap();
+    assert_ne!(other_space, uuid_target);
+
+    let db = Surreal::new::<Mem>(()).await.unwrap();
+    db.use_ns("recall").use_db("native-targets").await.unwrap();
+    let mut response = db
+        .query("RETURN recall::reference_targets($journal, 'probe', $key, [], $value);")
+        .bind(("journal", journal))
+        .bind(("key", Value::Bytes(key().to_vec().into())))
+        .bind(("value", value))
+        .await
+        .unwrap();
+    let returned: surrealdb::Value = response.take(0).unwrap();
+    let returned = returned.into_inner().into_json();
+    assert_eq!(returned["complete"], true);
+    let listed = returned["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| target.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(listed, direct.targets);
+    let stored = returned.to_string();
+    for plaintext in [referenced.to_string(), "PLAINTEXT-CANARY".to_owned()] {
+        assert!(!stored.contains(&plaintext), "{plaintext}");
+    }
+}

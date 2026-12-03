@@ -84,6 +84,7 @@ ADDED = {
         'src/fnc/recall.rs',
         'src/fnc/recall_hmac_tests.rs',
         'src/fnc/recall_row_tests.rs',
+        'src/fnc/recall/targets.rs',
         'src/kvs/physical_generation.rs',
         'src/kvs/recall_history.rs',
         'src/kvs/recall_history_inventory.rs',
@@ -159,7 +160,17 @@ def main():
     for message, token in expected:
         assert hmac.new(bytes(range(32)), prefix + message, hashlib.sha256).hexdigest() == token
         assert token in test
-    print(f"PASS: {checked} original files audited; bounded patch allowlist and two independent HMAC vectors verified")
+    # Reverse-index targets: same key, journal/space prefix, separate domain.
+    target_prefix = b"meerkat-recall/reference-target/v1\0" + field("00000000-0000-4000-8000-000000000000") + field("probe")
+    targets = (
+        (b"\1" + struct.pack(">Q", 16) + bytes.fromhex("11111111111141118111111111111111"), "ae182a47eb50f854468e0a45d80720f42042ba8be57a170608a91e546dc797b2"),
+        (b"\2" + field("entity:abc"), "fb5fdcb6a6573309ce71daa10348b5f7941a46c705d93fa6e32768c29e48b1c0"),
+    )
+    target_test = (ROOT.parent / "crates/storage/tests/native_reference_tokens.rs").read_text()
+    for message, target in targets:
+        assert hmac.new(bytes(range(32)), target_prefix + message, hashlib.sha256).hexdigest() == target
+        assert target in target_test
+    print(f"PASS: {checked} original files audited; bounded patch allowlist, two independent HMAC token vectors and two target vectors verified")
 
 
 if __name__ == "__main__":

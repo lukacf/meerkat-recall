@@ -958,19 +958,33 @@ impl SourcePublicationRepository {
         space: &str,
     ) -> StorageResult<Vec<serde_json::Value>> {
         Ok(self
-            .inventory(space)
+            .inventory(space, true)
             .await?
             .into_iter()
             .map(|row| row.value)
             .collect())
     }
 
-    async fn inventory(&self, space: &str) -> StorageResult<Vec<InventoryRow>> {
+    /// Every row of `space`. Without `physical_tables`, the tables only
+    /// physical erasure changes are left out (see [`physical_only_table`]) and
+    /// embedding vectors are not loaded (see [`inventory_vector_fields`]).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Both backends' inventory reads and their table filter stay in one place so the projections cannot drift."
+    )]
+    async fn inventory(
+        &self,
+        space: &str,
+        physical_tables: bool,
+    ) -> StorageResult<Vec<InventoryRow>> {
         if let Some(store) = self.client.embedded_store() {
             return store
                 .mutate(|tx| {
                     let mut rows = Vec::new();
                     for table in RECORD_TABLES {
+                        if !physical_tables && physical_only_table(table.as_str()) {
+                            continue;
+                        }
                         for (id, value) in tx.scan_raw_rows(*table)? {
                             if row_space(&value) != Some(space) {
                                 continue;
@@ -986,6 +1000,9 @@ impl SourcePublicationRepository {
                         }
                     }
                     for table in tx.extension_table_names() {
+                        if !physical_tables && physical_only_table(&table) {
+                            continue;
+                        }
                         for (key, value) in tx.scan_extension_rows(&table)? {
                             if row_space(&value) != Some(space) {
                                 continue;
@@ -1019,6 +1036,9 @@ impl SourcePublicationRepository {
         }
         let mut rows = Vec::new();
         for table in self.client.list_tables().await? {
+            if !physical_tables && physical_only_table(&table) {
+                continue;
+            }
             // Table identifiers are discovered from the database and still validated
             // before interpolation; tenant values are always bound parameters.
             if !table
@@ -1027,10 +1047,22 @@ impl SourcePublicationRepository {
             {
                 return Err(integrity("unsupported erasure inventory table identifier"));
             }
+            // A physical plan deletes by key and compares native rows, so it
+            // keeps every field; other plans only search for references.
+            let omit = if physical_tables {
+                &[][..]
+            } else {
+                inventory_vector_fields(&table)
+            };
+            let omit = if omit.is_empty() {
+                String::new()
+            } else {
+                format!(" OMIT {}", omit.join(", "))
+            };
             let mut response = self
                 .client
                 .query_bind_checked(
-                    &format!("SELECT * FROM {table} WHERE space_id = $space"),
+                    &format!("SELECT *{omit} FROM {table} WHERE space_id = $space"),
                     crate::bindings! { "space" => space },
                 )
                 .await?;
@@ -1093,7 +1125,7 @@ impl SourcePublicationRepository {
         if invalidation.observed_epoch != observed_epoch {
             return Err(conflict("canonical_epoch_changed"));
         }
-        let mut rows = self.inventory(space).await?;
+        let mut rows = self.inventory(space, physical).await?;
         let original_rows = rows.clone();
         let retained_completions = retained_erasure_completions(space, &rows)?;
         // Build the physical dependency closure over the surviving causal state,
@@ -1786,6 +1818,30 @@ impl SourcePublicationRepository {
     }
 }
 
+/// Tables a replacement or retraction plan never changes: node embeddings
+/// (legacy and serving partitions).
+///
+/// Those plans retire shared graph rows only and delete nothing, and no graph
+/// row cites one of these rows, so their selection cannot reach a graph row.
+/// Physical erasure deletes them and still reads them. On a large space they
+/// are most of the rows (one wide float vector each, decoded in full even when
+/// the query omits the vector), so loading them dominates one inventory.
+pub(crate) fn physical_only_table(table: &str) -> bool {
+    table == "chunk_embedding" || elephant_embeddings::PartitionKey::from_table_name(table).is_ok()
+}
+
+/// Embedding fields a non-physical inventory never loads. Each is an array of
+/// floats, never a reference, so it only costs memory inside the query result.
+fn inventory_vector_fields(table: &str) -> &'static [&'static str] {
+    match table {
+        "chunk_embedding" => &["vector"],
+        "entity" => &["name_embedding"],
+        "doc_chunk" => &["embedding"],
+        table if elephant_embeddings::PartitionKey::from_table_name(table).is_ok() => &["vector"],
+        _ => &[],
+    }
+}
+
 /// A conservative search projection only.
 ///
 /// Never deserialize it as an
@@ -2472,7 +2528,7 @@ impl SourcePublicationRepository {
         let observed_reference_generation =
             crate::reference_fence::reference_guard_revision(&self.client, space).await?;
         let head = self.head(space, source).await?;
-        let inventory = self.inventory(space).await?;
+        let inventory = self.inventory(space, true).await?;
         let source_token = BTreeSet::from([source.id()]);
         let historical_membership = journal.reference_membership(intent)?;
         let mut has_payload = false;
@@ -3336,7 +3392,7 @@ impl SourcePublicationRepository {
         space: &str,
         source: &RecordId,
     ) -> StorageResult<()> {
-        let rows = self.inventory(space).await?;
+        let rows = self.inventory(space, false).await?;
         for row in rows.iter().filter(|row| {
             row.table == "source_erasure_files"
                 && row

@@ -618,7 +618,7 @@ async fn physical_audit_deletion_removes_every_source_support(embedded: bool) {
         .await
         .unwrap()
         .is_empty());
-    let inventory = repository.inventory("erase-a").await.unwrap();
+    let inventory = repository.inventory("erase-a", true).await.unwrap();
     assert!(!inventory
         .iter()
         .any(|row| row.record_id.as_ref() == Some(&audit)));
@@ -705,7 +705,7 @@ async fn commit_original_orphan_audit_transaction(
             ErasureFault::None,
         )
         .await?;
-    let inventory = repository.inventory("erase-a").await?;
+    let inventory = repository.inventory("erase-a", true).await?;
     assert!(!inventory
         .iter()
         .any(|row| row.record_id.as_ref() == Some(audit)));
@@ -801,7 +801,7 @@ async fn original_purge_orphan_support_recovers_from_journal(embedded: bool) {
         repository.head("erase-a", &first.source_id).await.unwrap(),
         survivor_head
     );
-    let inventory = repository.inventory("erase-a").await.unwrap();
+    let inventory = repository.inventory("erase-a", true).await.unwrap();
     assert!(!inventory
         .iter()
         .any(|row| row.record_id.as_ref() == Some(&audit)));
@@ -959,7 +959,7 @@ async fn erasure_removes_archived_work_and_staged_artifacts(embedded: bool) {
     )
     .await
     .unwrap();
-    let before = repository.inventory("erase-a").await.unwrap();
+    let before = repository.inventory("erase-a", true).await.unwrap();
     assert!(
         before.iter().any(|row| row.table == "work_item_archive"),
         "fixture reached actual cold retention"
@@ -968,7 +968,7 @@ async fn erasure_removes_archived_work_and_staged_artifacts(embedded: bool) {
         .erase_live(mutation(&repository, &accepted, "erase-work").await)
         .await
         .unwrap();
-    let after = repository.inventory("erase-a").await.unwrap();
+    let after = repository.inventory("erase-a", true).await.unwrap();
     for table in [
         "work_item",
         "work_item_archive",
@@ -1156,7 +1156,7 @@ async fn decision_inverse_with_prior_erasure(embedded: bool, restore_reserved: b
         .expect("baseline restored by real erase transaction");
     assert_eq!(restored.display_name, baseline.display_name);
     assert_eq!(restored.base.deleted_at, None);
-    let inventory = publication.inventory("erase-a").await.unwrap();
+    let inventory = publication.inventory("erase-a", true).await.unwrap();
     assert!(!inventory
         .iter()
         .any(|row| row.table == "source_decision_receipt" || row.table == "source_commit_receipt"));
@@ -1353,7 +1353,7 @@ async fn source_scoped_managed_files_and_vectors_are_physically_removed(embedded
         .await
         .unwrap()
         .is_none());
-    let rows = publication.inventory("erase-a").await.unwrap();
+    let rows = publication.inventory("erase-a", true).await.unwrap();
     assert!(!rows.iter().any(|row| row.table == "emb__erasure_fixture"
         || row.table == "entity_profile_embedding"
         || row.table == "source_erasure_files"));
@@ -1782,7 +1782,7 @@ async fn erase_reverses_declared_extension_decision(embedded: bool) {
         Some(before)
     );
     assert!(publication
-        .inventory("erase-a")
+        .inventory("erase-a", true)
         .await
         .unwrap()
         .iter()
@@ -2018,7 +2018,7 @@ async fn erase_named_extension_reference(embedded: bool, key: &str) {
         .unwrap()
         .is_none());
     assert!(publication
-        .inventory("erase-a")
+        .inventory("erase-a", true)
         .await
         .unwrap()
         .iter()
@@ -2156,7 +2156,7 @@ async fn native_typed_extension_closure_preserves_independent_identity(embedded:
         .await
         .unwrap()
         .is_some());
-    let inventory = publication.inventory("erase-a").await.unwrap();
+    let inventory = publication.inventory("erase-a", true).await.unwrap();
     assert!(inventory
         .iter()
         .all(|row| row.reference_key() != number_id.to_string()));
@@ -2272,7 +2272,7 @@ async fn native_private_string_uuid_inventory_key_deletes_only_original_control(
         )
         .await
         .unwrap();
-    let inventory = repository.inventory("erase-a").await.unwrap();
+    let inventory = repository.inventory("erase-a", true).await.unwrap();
     let original_row = inventory
         .iter()
         .find(|row| row.native_id.as_ref() == Some(&original))
@@ -2292,7 +2292,7 @@ async fn native_private_string_uuid_inventory_key_deletes_only_original_control(
         )
         .await
         .unwrap();
-    let after = repository.inventory("erase-a").await.unwrap();
+    let after = repository.inventory("erase-a", true).await.unwrap();
     assert!(!after
         .iter()
         .any(|row| row.native_id.as_ref() == Some(&original)));
@@ -2834,7 +2834,7 @@ async fn surreal_reserved_inventory_refuses_independent_task_payload_and_owner_c
         .await
         .unwrap();
     assert!(client.recovery_status().ready);
-    let rows = publication.inventory("erase-a").await.unwrap();
+    let rows = publication.inventory("erase-a", true).await.unwrap();
     assert!(rows
         .iter()
         .all(|row| row.native_id.as_ref().is_none_or(|id| ![
@@ -2932,7 +2932,7 @@ async fn ordinary_erasure_event_labels_do_not_authorize_payload_retention(embedd
         .unwrap();
     assert!(client.recovery_status().ready);
     assert!(events.get_by_id(&forged.base.id).await.unwrap().is_none());
-    let inventory = publication.inventory("erase-a").await.unwrap();
+    let inventory = publication.inventory("erase-a", true).await.unwrap();
     let completion = inventory
         .iter()
         .find(|row| {
@@ -3159,7 +3159,7 @@ async fn surreal_restore_purges_historical_declared_native_composite_reference()
         .await
         .unwrap()
         .is_none());
-    let rows = publication.inventory("erase-a").await.unwrap();
+    let rows = publication.inventory("erase-a", true).await.unwrap();
     assert!(!rows
         .iter()
         .any(|row| row.native_id.as_ref() == Some(&carrier)));
@@ -3604,3 +3604,34 @@ fn new_continuation_rows_obey_current_and_historical_erasure_closure() {
 
 #[path = "source_lifecycle_standing_watch_tests.rs"]
 mod standing_watch_tests;
+
+/// A replacement or retraction inventory leaves out the tables only physical
+/// erasure changes and never loads an embedding vector; a physical inventory
+/// keeps the whole table list.
+#[test]
+fn non_physical_inventory_skips_vector_tables_and_fields() {
+    let partition = elephant_embeddings::PartitionKey::new(
+        "policy-a".into(),
+        "public".into(),
+        "synthetic-model".into(),
+        8,
+    )
+    .unwrap()
+    .table_name();
+    assert!(physical_only_table("chunk_embedding"));
+    assert!(physical_only_table(&partition));
+    for table in [
+        "entity",
+        "doc_chunk",
+        "doc",
+        "source",
+        "source_effect_support",
+    ] {
+        assert!(!physical_only_table(table), "{table}");
+    }
+    assert_eq!(inventory_vector_fields("chunk_embedding"), ["vector"]);
+    assert_eq!(inventory_vector_fields(&partition), ["vector"]);
+    assert_eq!(inventory_vector_fields("entity"), ["name_embedding"]);
+    assert_eq!(inventory_vector_fields("doc_chunk"), ["embedding"]);
+    assert!(inventory_vector_fields("doc").is_empty());
+}

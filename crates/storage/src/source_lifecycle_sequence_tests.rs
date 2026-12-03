@@ -184,7 +184,7 @@ async fn assert_recovered_completion(
     let publication = SourcePublicationRepository::new(storage.clone());
     assert!(
         !publication
-            .inventory("erase-a")
+            .inventory("erase-a", true)
             .await
             .unwrap()
             .iter()
@@ -339,7 +339,7 @@ async fn embedded_erasure_floor_reopens_from_original_durable_store_after_both_f
 
 async fn original_checkpoint_rows(storage: &StorageClient) -> Vec<(String, serde_json::Value)> {
     let mut rows: Vec<_> = SourcePublicationRepository::new(storage.clone())
-        .inventory("erase-a")
+        .inventory("erase-a", true)
         .await
         .unwrap()
         .into_iter()

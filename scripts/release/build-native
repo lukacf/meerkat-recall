@@ -40,6 +40,8 @@ if [[ "$(uname -s)" = Linux ]]; then
   export ORT_LIB_PATH ORT_PREFER_DYNAMIC_LINK=0
   chrt --idle 0 ionice -c3 ./scripts/repo-cargo build --locked --profile deploy -p meerkat-recall-bin --features rocksdb,fastembed
 else
+  # Keep the linker's debug map so dsymutil can collect line tables from this build.
+  export CARGO_PROFILE_DEPLOY_DEBUG=line-tables-only CARGO_PROFILE_DEPLOY_SPLIT_DEBUGINFO=unpacked CARGO_PROFILE_DEPLOY_STRIP=none
   nice -n 20 ./scripts/repo-cargo build --locked --profile deploy -p meerkat-recall-bin --features rocksdb,fastembed
 fi
 python3 scripts/release/artifact.py source-identity > "$scratch/source-after.json"
@@ -55,6 +57,8 @@ scratch, binary, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), 
 receipt = json.loads((scratch / 'source-before.json').read_text())
 with binary.open('rb') as stream:
     receipt['binary_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
+if target == 'aarch64-apple-darwin':
+    receipt['darwin_debug_profile'] = {'debug': 'line-tables-only', 'split-debuginfo': 'unpacked', 'strip': 'none'}
 receipt.update(target=target, build_command='./scripts/repo-cargo build --locked --profile deploy -p meerkat-recall-bin --features rocksdb,fastembed',
                build_profile='deploy', features=['rocksdb', 'fastembed'], default_features=True,
                rustc=subprocess.check_output(['rustc', '--version'], text=True).strip(),

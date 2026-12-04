@@ -23,6 +23,12 @@
       "version": "0.9.18",
       "registry_archive_sha256": "a87c042184d07f07de5085edc97e635f7df5a10b0c1f8ac2ba4acce1e62bfc15",
       "source_path": "crates/meerkat-gemini"
+    },
+    {
+      "name": "meerkat-copilot",
+      "version": "0.9.18",
+      "registry_archive_sha256": "82ea937efe1bc441b4b2d1716603809515ce5e17ae10b243c2c5a856758b2ee5",
+      "source_path": "crates/meerkat-copilot"
     }
   ],
   "required_behavior": [

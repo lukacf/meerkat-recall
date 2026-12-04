@@ -26,7 +26,7 @@ committed, removing it from the latest tree does not remove it from history.
 
 ## Distribution contract
 
-The current source declares Meerkat Recall `0.9.2` and exact-pins its six direct
+The current source declares Meerkat Recall `0.9.3` and exact-pins its seven direct
 Meerkat family dependencies to the published `0.9.18` release. It has no direct
 Meta dependency. Record this integration's exact versions and live acceptance
 separately; matching versions do not establish acceptance of external Meta or
@@ -63,7 +63,12 @@ builders. The recipe compares committed source identities before and after build
 The archive uses `meerkat-recall-native/v1`, records the complete source tar
 SHA256 and hashes every runtime file, including exact patched vendor source.
 
-Each archive contains `meerkat-recall`, an `elephant` symlink for the 0.1
+The macOS build also uploads a separate `-symbols.tar.gz` archive with a
+SHA-256 checksum. It contains the dSYM and a `symbols.json` receipt with the
+executable hash, arm64 UUID and source commit. Match the crash report's binary
+image UUID to that receipt before symbolication.
+
+Each runtime archive contains `meerkat-recall`, an `elephant` symlink for the 0.1
 compatibility line, license texts, and `provenance.json`
 with the source commit/tree, build command, workflow run, and binary checksum.
 The workflow creates archive checksums, uploads the candidate artifacts, then

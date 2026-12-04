@@ -142,6 +142,35 @@ class ArtifactTests(unittest.TestCase):
                     artifact.verify(self.archive, artifact.digest(self.archive))
                 self.assertFalse((self.root / "escape").exists())
 
+    def test_darwin_symbols_require_matching_arm64_image_and_line_table(self):
+        binary = self.bundle / "meerkat-recall"
+        uuid = "D1CE0000-0000-4000-BEEF-000000000001"
+        other = "D1CE0000-0000-4000-BEEF-000000000002"
+        header = "sectname __debug_line\nsegname __DWARF\naddr 0x1000\nsize "
+        build = {"source_commit": "test", "source_tree": "test", "target": "aarch64-apple-darwin",
+                 "binary_sha256": artifact.digest(binary)}
+
+        def collect(command, check):
+            dwarf = Path(command[-1]) / "Contents/Resources/DWARF" / binary.name
+            dwarf.parent.mkdir(parents=True)
+            dwarf.write_bytes(b"synthetic DWARF")
+
+        for symbol_uuid, size in ((other, "0x0040"), (uuid, "0x0000"), (uuid, "0x0040")):
+            outputs = [f"UUID: {uuid} (arm64) binary", f"UUID: {symbol_uuid} (arm64) dwarf", header + size]
+            with self.subTest(uuid=symbol_uuid, size=size), patch.object(artifact.subprocess, "run", collect), \
+                    patch.object(artifact.subprocess, "check_output", side_effect=outputs):
+                if symbol_uuid != uuid or size == "0x0000":
+                    with self.assertRaises(ValueError):
+                        artifact.package_darwin_symbols(binary, self.archive, build, 1)
+                    continue
+                symbols = artifact.package_darwin_symbols(binary, self.archive, build, 1)
+                with tarfile.open(symbols) as archive:
+                    receipt = json.load(archive.extractfile("symbols.json"))
+                self.assertEqual(receipt["uuid"], uuid)
+                self.assertEqual(receipt["binary_sha256"], artifact.digest(binary))
+                self.assertEqual(symbols.with_suffix("").with_suffix(".sha256").read_text().split()[0],
+                                 artifact.digest(symbols))
+
     def test_actual_packager_preserves_every_patched_source_and_provision_helper(self):
         source = self.root / "source"
         source.mkdir()

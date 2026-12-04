@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.3] - Candidate
+
+### API and providers
+- Keep managed source-inventory cursors valid across requests to the same listener.
+- Support republication of a terminally failed direct intake as a new operation
+  after checking the current source revision and write permissions.
+- Accept `include_total: false` on entity and assertion searches. Unranked
+  searches can stop after the next visible row. Ranked searches and callers
+  requesting exact totals retain their existing behavior.
+- Use the Meerkat 0.9.18 Copilot Responses dialect on the four supported GitHub
+  Copilot API roots. Requests continue through the existing provider authorizer.
+
+### Storage
+- Skip embedding-table scans for logical replacement and retraction. Physical
+  erasure continues to inspect the full inventory.
+- Register the source retraction inverse schema. Add native keyed references
+  and transactional cleanup for the optional reverse index. Scans are the default.
+- Support an explicit legacy-policy declaration and a bounded read deadline for
+  the routes documented in the deployment guide.
+- Serialize source finalizers across spaces within a single process. Operators can
+  opt into a per-plan reference memo for lifecycle scans.
+- Restore native decision and commit receipt rows with their original value types.
+- Add point lookups and request-local caching for support checks on reads.
+
+### Native archives
+- Package matching macOS arm64 crash symbols with the executable digest and
+  image UUID. Offline macOS builds verify the cached static ONNX runtime.
+
 ### Fixes
 - Await the managed local database connection's accepted work and shutdown after
   workers and API requests drain, before the Tokio runtime exits. Retain the

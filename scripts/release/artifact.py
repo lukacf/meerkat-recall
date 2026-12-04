@@ -337,6 +337,39 @@ def package(root: Path, binary: Path, target: str, output: Path, receipt: Path) 
     return archive
 
 
+def darwin_uuid(path: Path) -> str:
+    output = subprocess.check_output(["xcrun", "dwarfdump", "--uuid", str(path)], text=True).strip()
+    match = re.fullmatch(r"UUID: ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) \(arm64\) [^\n]+", output, re.I)
+    if not match:
+        raise ValueError(f"expected a single arm64 Mach-O UUID for {path.name}")
+    return match[1].upper()
+
+
+def package_darwin_symbols(binary: Path, archive: Path, build: dict, epoch: int) -> Path:
+    uuid = darwin_uuid(binary)
+    with tempfile.TemporaryDirectory(prefix="recall-symbols-") as directory:
+        root = Path(directory)
+        bundle = root / "meerkat-recall.dSYM"
+        subprocess.run(["xcrun", "dsymutil", "--num-threads", "1", str(binary),
+                        "-o", str(bundle)], check=True)
+        dwarf = bundle / "Contents/Resources/DWARF" / binary.name
+        if darwin_uuid(dwarf) != uuid:
+            raise ValueError("dSYM and executable UUIDs differ")
+        if digest(binary) != build["binary_sha256"]:
+            raise ValueError("symbol input differs from the packaged executable")
+        headers = subprocess.check_output(["xcrun", "otool", "-l", str(dwarf)], text=True)
+        sizes = re.findall(r"(?m)^ *sectname __debug_line *$\s+segname __DWARF\s+addr 0x[0-9a-fA-F]+\s+size (0x[0-9a-fA-F]+)", headers)
+        if not any(int(size, 16) for size in sizes):
+            raise ValueError("dSYM has no DWARF line table")
+        receipt = {key: build[key] for key in ("source_commit", "source_tree", "binary_sha256", "target")}
+        receipt.update(uuid=uuid, dwarf_sha256=digest(dwarf))
+        (root / "symbols.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+        result = archive.with_name(archive.name.removesuffix(".tar.gz") + "-symbols.tar.gz")
+        archive_tree(root, result, epoch)
+    result.with_suffix("").with_suffix(".sha256").write_text(f"{digest(result)}  {result.name}\n")
+    return result
+
+
 def safe_members(tar: tarfile.TarFile) -> list[tarfile.TarInfo]:
     members = tar.getmembers()
     names = set()
@@ -473,6 +506,11 @@ def main() -> None:
         elif args.command == "package":
             path = package(args.root, args.binary, args.target, args.output_dir, args.build_receipt)
             result = {"archive": str(path), "sha256": digest(path)}
+            if args.target == "aarch64-apple-darwin":
+                build = json.loads(args.build_receipt.read_text())
+                symbols = package_darwin_symbols(args.binary, path, build,
+                                                int(git(args.root, "show", "-s", "--format=%ct", "HEAD")))
+                result["symbols"] = {"archive": str(symbols), "sha256": digest(symbols)}
         else:
             result = verify(args.archive, args.sha256, getattr(args, "destination", None))
         print(json.dumps(result, indent=2, sort_keys=True))

@@ -399,6 +399,13 @@ fn migration_inventory(root: &Path) -> Result<Vec<serde_json::Value>> {
         path.extension()
             .is_some_and(|extension| extension == "surql")
     });
+    // 049 is installed and removed at runtime by the finalize closure mode
+    // (elephant_storage::reference_targets); it has no receipt and is not part
+    // of the registry.
+    paths.retain(|path| {
+        path.file_name()
+            .is_none_or(|name| name != "049_reference_targets.surql")
+    });
     paths.sort();
     require(
         paths.len() == 49 && paths.len() == schema_files().len(),

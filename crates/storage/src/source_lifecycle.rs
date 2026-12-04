@@ -221,6 +221,11 @@ struct LifecyclePlan {
 }
 
 /// Control authority survives payload erasure and contains no source document.
+/// Whether `table` is control authority that survives payload erasure.
+pub(crate) fn retained_control_table(table: &str) -> bool {
+    RETAINED_CONTROL_TABLES.contains(&table)
+}
+
 const RETAINED_CONTROL_TABLES: &[&str] = &[
     "source_head",
     "source_authorization",
@@ -1039,6 +1044,10 @@ impl SourcePublicationRepository {
             if !physical_tables && physical_only_table(&table) {
                 continue;
             }
+            // The reverse index is derived from these rows, not part of them.
+            if crate::reference_targets::index_table(&table) {
+                continue;
+            }
             // Table identifiers are discovered from the database and still validated
             // before interpolation; tenant values are always bound parameters.
             if !table
@@ -1104,6 +1113,11 @@ impl SourcePublicationRepository {
         source: &RecordId,
         physical: bool,
     ) -> StorageResult<LifecyclePlan> {
+        // Scan mode leaves no reverse index behind an earlier shadow or indexed
+        // run (once per process, best-effort).
+        if crate::reference_targets::closure_mode() == crate::reference_targets::ClosureMode::Scan {
+            crate::reference_targets::disable_once(&self.client).await;
+        }
         let historical_membership = if physical {
             let journal = self.client.erasure_journal()?;
             let intent = journal
@@ -1816,6 +1830,61 @@ impl SourcePublicationRepository {
         plan.support_continuations = Some(prepared);
         Ok(())
     }
+}
+
+/// Reverse-index targets of everything a plan removes.
+fn erased_reference_targets(
+    journal: &crate::erasure_journal::ErasureJournal,
+    space: &str,
+    plan: &LifecyclePlan,
+) -> StorageResult<Vec<String>> {
+    let key = journal.reference_key_bytes();
+    let target_error = |_| integrity("private reference target normalization failed");
+    let mut targets = plan.removed_identity_tokens.clone();
+    for id in &plan.removed {
+        targets.insert(
+            surrealdb::recall_reference_uuid_target(journal.identity(), space, key, id)
+                .map_err(target_error)?,
+        );
+    }
+    for removed_key in &plan.removed_keys {
+        targets.insert(
+            surrealdb::recall_reference_key_target(journal.identity(), space, key, removed_key)
+                .map_err(target_error)?,
+        );
+    }
+    Ok(targets.into_iter().collect())
+}
+
+/// Native ids of every row a physical purge deletes: plan, support and
+/// invalidation deletes, inverses and extension effects without a postimage.
+/// Their own reverse-index rows go with them, even when a walk bound left a row
+/// incomplete without its own target (the candidate clause cannot see it).
+/// Surviving rows are excluded: a re-related edge's fresh target row stays.
+fn purged_native_ids(plan: &LifecyclePlan) -> Vec<Thing> {
+    let mut ids = plan
+        .deletes
+        .iter()
+        .chain(&plan.support_deletes)
+        .chain(&plan.invalidation_deletes)
+        .filter_map(|row| row.native_id.clone())
+        .collect::<Vec<_>>();
+    ids.extend(
+        plan.inverse_effects
+            .iter()
+            .filter(|effect| effect.after.is_none())
+            .filter_map(|effect| effect.before.as_ref())
+            .map(|row| crate::surreal::thing_from_record_id(&row.base().id)),
+    );
+    ids.extend(
+        plan.extension_effects
+            .iter()
+            .filter(|effect| effect.after.is_none())
+            .map(|effect| effect.id.clone()),
+    );
+    ids.sort_by_key(ToString::to_string);
+    ids.dedup();
+    ids
 }
 
 /// Tables a replacement or retraction plan never changes: node embeddings
@@ -2894,7 +2963,18 @@ impl SourcePublicationRepository {
             space,
             "purge_retired_events",
         )?;
+        // The reverse index holds the purged rows' own links and erased-identity
+        // targets of earlier deletes; both go in this same transaction. The
+        // statements delete nothing when no index exists.
+        let erased_targets = erased_reference_targets(journal, space, plan)?;
+        crate::reference_targets::append_purge_prelude_sql(
+            &mut sql,
+            &mut bindings,
+            &erased_targets,
+        );
         append_plan_sql(&mut sql, &mut bindings, space, plan, true, fault)?;
+        let purged = purged_native_ids(plan);
+        crate::reference_targets::append_purge_sql(&mut sql, &mut bindings, &purged);
         for (index, asset) in plan.media_assets.iter().enumerate() {
             bindings.insert(
                 format!("asset_id_{index}"),

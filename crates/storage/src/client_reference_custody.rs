@@ -132,7 +132,10 @@ impl StorageClient {
             .tables
             .into_keys()
             .collect::<Vec<_>>();
-        crate::reference_fence::install_native_reference_guards(self, &tables).await
+        crate::reference_fence::install_native_reference_guards(self, &tables).await?;
+        // Restored rows were written without index events: an existing reverse
+        // reference index is stale until rebuilt, whatever the mode.
+        crate::reference_targets::invalidate(self).await
     }
 
     /// Read-only version and independent known-vector handshake before admission.

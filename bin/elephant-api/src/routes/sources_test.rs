@@ -115,6 +115,19 @@ mod tests {
         next.run(req).await
     }
 
+    async fn mock_auth_without_source_write(req: Request<Body>, next: Next) -> impl IntoResponse {
+        let mut req = req;
+        req.extensions_mut().insert(AuthPrincipal {
+            subject: "reader".to_string(),
+            space_id: Some("test_space".to_string()),
+            scopes: vec!["read:source".to_string()],
+            security_level: 10,
+            security_labels: vec![],
+            ..AuthPrincipal::default()
+        });
+        next.run(req).await
+    }
+
     fn create_test_source(hash: &str) -> Source {
         let id = RecordId::new_v4(TableName::Source);
         let mut base = BaseFields::new(id, "test_space".to_string(), "test_agent".to_string());
@@ -246,6 +259,176 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn test_republish_admits_only_a_terminally_failed_source() {
+        use elephant_types::publication::{OperationState, PublicationFence};
+        use elephant_types::records::{WorkItem, WorkItemStatus};
+        let (app, storage) = setup_test_app().await;
+        let source = create_test_source("hashrepublish");
+        let source_id = source.base.id.to_string();
+        let republish = |app: Router, id: String| async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/sources/{id}/republish"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        };
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sources")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&source).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            republish(app.clone(), source_id.clone()).await,
+            StatusCode::CONFLICT,
+            "a live operation is not republished"
+        );
+        assert_eq!(
+            republish(app.clone(), RecordId::new_v4(TableName::Source).to_string()).await,
+            StatusCode::NOT_FOUND
+        );
+
+        let publication = elephant_storage::SourcePublicationRepository::new(storage.clone());
+        let id = RecordId::from_str(&source_id).expect("source id");
+        let head = publication
+            .head("test_space", &id)
+            .await
+            .expect("head")
+            .expect("accepted source");
+        let fence = PublicationFence {
+            source_id: id.clone(),
+            generation: head.generation.clone(),
+            revision_id: head.desired_revision.clone().expect("desired revision"),
+            operation_id: head.operation_id.clone(),
+        };
+        let work = elephant_storage::WorkItemRepository::new(storage.clone());
+        let item = work
+            .create(WorkItem {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkItem),
+                    "test_space".into(),
+                    "test".into(),
+                ),
+                kind: "extract_assertions".into(),
+                payload: serde_json::json!({"_publication":fence}),
+                status: WorkItemStatus::Runnable,
+                priority: 0,
+                idempotency_key: "republish-route".into(),
+                attempts: 0,
+                lease_expires_at: None,
+                leased_by: None,
+                run_after: None,
+                last_error: None,
+            })
+            .await
+            .expect("queue");
+        let claimed = work
+            .claim_with_lease(
+                "test_space",
+                &item.base.id,
+                "worker",
+                chrono::Utc::now() + chrono::Duration::minutes(5),
+            )
+            .await
+            .expect("claim")
+            .expect("claimed");
+        publication
+            .record_execution_state(
+                "test_space",
+                &fence,
+                &elephant_storage::work_attempt_repository::fence_from_claim(&claimed)
+                    .expect("attempt"),
+                OperationState::FailedTerminal,
+                Some("terminal_failure"),
+            )
+            .await
+            .expect("terminal failure");
+
+        // Without write:source the route refuses before any admission.
+        let reader = source_routes()
+            .layer(middleware::from_fn(mock_auth_without_source_write))
+            .with_state(Arc::new(SourcesState::new(
+                storage.clone(),
+                Arc::new(AuthzService::new()),
+            )));
+        assert_eq!(
+            republish(
+                reader.clone(),
+                RecordId::new_v4(TableName::Source).to_string()
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "check operation scopes before looking up the source"
+        );
+        assert_eq!(
+            republish(reader, source_id.clone()).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            publication
+                .head("test_space", &id)
+                .await
+                .expect("head")
+                .expect("source")
+                .operation_id,
+            head.operation_id,
+            "a refused caller admitted nothing"
+        );
+
+        assert_eq!(
+            republish(app.clone(), source_id.clone()).await,
+            StatusCode::ACCEPTED
+        );
+        let republished = publication
+            .head("test_space", &id)
+            .await
+            .expect("head")
+            .expect("source");
+        assert_ne!(republished.operation_id, head.operation_id);
+        assert_eq!(republished.desired_revision, head.desired_revision);
+        assert_eq!(
+            publication
+                .operation("test_space", &republished.operation_id)
+                .await
+                .expect("operation")
+                .expect("present")
+                .state,
+            OperationState::Accepted
+        );
+        drop(publication);
+        // The new operation was enqueued like a PUT: its triage is runnable.
+        let triage = work
+            .find_by_status_and_kind("test_space", WorkItemStatus::Runnable, "triage_source", 100)
+            .await
+            .expect("queue");
+        drop(work);
+        assert!(
+            triage
+                .iter()
+                .any(|item| item.payload["_publication"]["operation_id"]
+                    == serde_json::json!(republished.operation_id)),
+            "triage enqueued for the republished operation"
+        );
+        assert_eq!(
+            republish(app, source_id).await,
+            StatusCode::CONFLICT,
+            "the new operation is live"
+        );
     }
 
     #[tokio::test]

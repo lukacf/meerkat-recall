@@ -309,6 +309,91 @@ impl SourcePublicationRepository {
             .await
     }
 
+    /// Accepts the current revision of a source again as a new operation, after
+    /// its current operation failed terminally. A terminal stage failure ends an
+    /// operation for good, so its revision is otherwise never published.
+    ///
+    /// The new operation re-admits the exact stored input under the head's
+    /// generation and the source's current authorization, as a direct intake like
+    /// a fresh PUT of the same revision. Only a failed direct intake qualifies.
+    /// Historical imports keep their original publication path.
+    /// `expected_generation` and `expected_revision` are the head the caller
+    /// authorized; a head that moved since is refused. The key is derived from the
+    /// failed operation, so concurrent calls admit one operation; once it is
+    /// admitted the head no longer fails and a later call is refused.
+    pub async fn republish_failed(
+        &self,
+        space: &str,
+        source_id: &RecordId,
+        expected_generation: &str,
+        expected_revision: &str,
+    ) -> StorageResult<(OperationReceipt, SourceRevision)> {
+        let head = self
+            .head(space, source_id)
+            .await?
+            .ok_or_else(|| conflict("source_head_missing"))?;
+        if head.lifecycle != SourceVisibility::Active {
+            return Err(conflict("republish_requires_active_source"));
+        }
+        if head.generation != expected_generation
+            || head.desired_revision.as_deref() != Some(expected_revision)
+        {
+            return Err(conflict("republish_head_changed"));
+        }
+        let failed = self
+            .read_control::<StoredOperation>(OPERATION_TABLE, &head.operation_id, space)
+            .await?
+            .ok_or_else(|| integrity("head has no operation"))?;
+        if let Some(code) = republish_refusal(&failed) {
+            return Err(conflict(code));
+        }
+        let key = format!("republish:{}", head.operation_id);
+        let fence = elephant_types::publication::PublicationFence {
+            source_id: source_id.clone(),
+            generation: head.generation.clone(),
+            revision_id: expected_revision.to_owned(),
+            operation_id: head.operation_id.clone(),
+        };
+        // An imported historical publication completes by certified embedding
+        // coverage only; a fresh operation would extract its old text. Its
+        // adoption manifest is the evidence; a refusal needs no receipt.
+        if crate::source_publication_manifest::SourcePublicationManifestRepository::new(
+            self.client.clone(),
+        )
+        .get(space, &fence)
+        .await?
+        .is_some_and(|manifest| manifest.historical_adoption.is_some())
+        {
+            return Err(conflict("republish_historical_unsupported"));
+        }
+        let revision = self
+            .revision(space, source_id, expected_revision)
+            .await?
+            .ok_or_else(|| integrity("failed head revision is unavailable"))?;
+        // The new operation's envelope comes from the stored input. Admit it only
+        // while that still is the source's authorization: a later reclassification
+        // must not be undone by re-admitting an older envelope.
+        let authorized = self.authorization_snapshot(space, source_id).await?;
+        if authorized.as_ref().map(|current| &current.envelope)
+            != Some(&SourceAuthorizationEnvelope::from(&revision.source))
+        {
+            return Err(conflict("republish_authorization_changed"));
+        }
+        let receipt = Box::pin(self.accept(AcceptSourceRevision {
+            source: revision.source.clone(),
+            revision_id: expected_revision.to_owned(),
+            expected: SourcePrecondition::Generation(head.generation.clone()),
+            request_fingerprint: stable_key(&[space, &key, &failed.request_fingerprint]),
+            idempotency_key: key,
+            reactivate: false,
+            recreate_after_erasure: false,
+            authorized,
+            authorized_document: None,
+        }))
+        .await?;
+        Ok((receipt, revision))
+    }
+
     /// Accepts background reprocessing intent under its original queue attempt.
     ///
     /// A completed identical receipt may be read again; a new acceptance requires
@@ -1063,6 +1148,24 @@ fn normalize_accepted_source(
     }
     source.base.updated_at = Utc::now();
     Ok(source)
+}
+
+/// Why a failed operation cannot be admitted again as a direct intake, if it
+/// cannot: it must have failed terminally, and only a direct intake qualifies.
+/// Contact intents, watch- and reprocess-produced work keep their sealed
+/// admission rules, and an unknown original producer is never treated as
+/// unrestricted.
+pub(crate) fn republish_refusal(failed: &StoredOperation) -> Option<&'static str> {
+    if failed.receipt.state != OperationState::FailedTerminal {
+        return Some("republish_requires_failed_terminal");
+    }
+    if failed.contact_digest.is_some() {
+        return Some("republish_contact_unsupported");
+    }
+    if failed.producer_origin != elephant_types::publication::SourceProducerOrigin::Direct {
+        return Some("republish_producer_unsupported");
+    }
+    None
 }
 
 pub(crate) fn stable_key(parts: &[&str]) -> String {
@@ -1970,6 +2073,368 @@ mod tests {
     )]
     async fn surreal_execution_status_is_source_and_attempt_fenced() {
         execution_state_requires_original_authority(false).await;
+    }
+
+    /// Republishes against the head as it reads now, as the route does after
+    /// authorizing it.
+    async fn republish_current(
+        repo: &SourcePublicationRepository,
+        id: &RecordId,
+    ) -> StorageResult<(OperationReceipt, SourceRevision)> {
+        let Some(head) = repo.head("business-a", id).await? else {
+            return repo
+                .republish_failed("business-a", id, "absent", "absent")
+                .await;
+        };
+        let revision = head.desired_revision.unwrap_or_default();
+        Box::pin(repo.republish_failed("business-a", id, &head.generation, &revision)).await
+    }
+
+    /// A terminally failed operation is admitted again as a new operation of the
+    /// same stored revision; anything else is refused.
+    #[expect(
+        clippy::significant_drop_tightening,
+        clippy::too_many_lines,
+        reason = "Keep fixture and repository owners alive through the whole conformance phase."
+    )]
+    async fn republish_contract(embedded: bool) {
+        use elephant_types::publication::PublicationFence;
+        use elephant_types::records::{WorkItem, WorkItemStatus};
+        let client = client(embedded).await;
+        if !embedded {
+            client
+                .query_checked(include_str!("../../migrations/sql/032_work_recovery.surql"))
+                .await
+                .expect("attempt schema");
+        }
+        let repo = SourcePublicationRepository::new(client.clone());
+        let id = RecordId::new_v4(TableName::Source);
+        let accepted = repo
+            .accept(request(&id, "r1", SourcePrecondition::Absent))
+            .await
+            .expect("accept");
+        let refused = |result: StorageResult<(OperationReceipt, SourceRevision)>, code: &str| {
+            assert!(
+                matches!(&result, Err(StorageError::Conflict(found)) if found == code),
+                "expected {code}, got {result:?}"
+            );
+        };
+        refused(
+            republish_current(&repo, &id).await,
+            "republish_requires_failed_terminal",
+        );
+        let publication = PublicationFence {
+            source_id: id.clone(),
+            generation: accepted.source_generation.clone(),
+            revision_id: "r1".into(),
+            operation_id: accepted.operation_id.clone(),
+        };
+        let work_repo = crate::WorkItemRepository::new(client.clone());
+        let work = work_repo
+            .create(WorkItem {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkItem),
+                    "business-a".into(),
+                    "test".into(),
+                ),
+                kind: "extract_assertions".into(),
+                payload: serde_json::json!({"_publication":publication}),
+                status: WorkItemStatus::Runnable,
+                priority: 0,
+                idempotency_key: "republish-test".into(),
+                attempts: 0,
+                lease_expires_at: None,
+                leased_by: None,
+                run_after: None,
+                last_error: None,
+            })
+            .await
+            .expect("queue");
+        let claimed = work_repo
+            .claim_with_lease(
+                "business-a",
+                &work.base.id,
+                "worker",
+                Utc::now() + chrono::Duration::minutes(5),
+            )
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let attempt =
+            crate::work_attempt_repository::fence_from_claim(&claimed).expect("captured attempt");
+        repo.record_execution_state(
+            "business-a",
+            &publication,
+            &attempt,
+            OperationState::FailedTerminal,
+            Some("terminal_failure"),
+        )
+        .await
+        .expect("terminal stage failure");
+
+        // A source authorization that differs from the stored input refuses: a
+        // later reclassification is never undone by an older envelope.
+        let stored = repo
+            .revision("business-a", &id, "r1")
+            .await
+            .expect("revision")
+            .expect("stored input");
+        let sources = crate::SourceRepository::new(client.clone());
+        let mut reclassified = sources
+            .get_with_deleted("business-a", &id)
+            .await
+            .expect("source row")
+            .expect("accepted source row");
+        reclassified.base.security.level += 1;
+        sources
+            .update("business-a", &id, reclassified.clone())
+            .await
+            .expect("reclassify the source");
+        refused(
+            republish_current(&repo, &id).await,
+            "republish_authorization_changed",
+        );
+        let mut current = reclassified;
+        current.base.security = stored.source.base.security.clone();
+        sources
+            .update("business-a", &id, current)
+            .await
+            .expect("authorization matches the stored input again");
+
+        // A head that moved since the caller authorized it is refused.
+        refused(
+            repo.republish_failed("business-a", &id, "stale-generation", "r1")
+                .await,
+            "republish_head_changed",
+        );
+        // Only a terminally failed direct intake qualifies.
+        let failed: StoredOperation = repo
+            .read_control(OPERATION_TABLE, &accepted.operation_id, "business-a")
+            .await
+            .expect("failed operation")
+            .expect("present");
+        assert_eq!(republish_refusal(&failed), None);
+        let mut contact = failed.clone();
+        contact.contact_digest = Some("sealed".into());
+        assert_eq!(
+            republish_refusal(&contact),
+            Some("republish_contact_unsupported")
+        );
+        for origin in [
+            elephant_types::publication::SourceProducerOrigin::UnknownOriginal,
+            elephant_types::publication::SourceProducerOrigin::Watch {
+                watch_id: RecordId::new_v4(TableName::SourceWatch),
+                watch_fingerprint: "watch".into(),
+                work_item_id: work.base.id.clone(),
+                work_run_id: RecordId::new_v4(TableName::WorkRun),
+                original_attempt: attempt.clone(),
+                work_intent_fingerprint: "intent".into(),
+            },
+            elephant_types::publication::SourceProducerOrigin::Reprocess {
+                job_id: RecordId::new_v4(TableName::ReprocessJob),
+                selection_artifact_id: RecordId::new_v4(TableName::WorkArtifact),
+                source_intent_id: RecordId::new_v4(TableName::WorkArtifact),
+                selection_digest: "selection".into(),
+                intent_fingerprint: "intent".into(),
+                currency_restricted: true,
+                original_attempt: None,
+            },
+        ] {
+            let mut produced = failed.clone();
+            produced.producer_origin = origin;
+            assert_eq!(
+                republish_refusal(&produced),
+                Some("republish_producer_unsupported")
+            );
+        }
+
+        // Concurrent submissions admit at most one new operation.
+        let (first, second) =
+            tokio::join!(republish_current(&repo, &id), republish_current(&repo, &id));
+        let admitted: std::collections::BTreeSet<String> = [&first, &second]
+            .into_iter()
+            .filter_map(|result| result.as_ref().ok())
+            .map(|(receipt, _)| receipt.operation_id.clone())
+            .collect();
+        assert_eq!(admitted.len(), 1, "one new operation: {first:?} {second:?}");
+        let (republished, revision) = first.or(second).expect("republish");
+        assert_eq!(republished.state, OperationState::Accepted);
+        assert_ne!(republished.operation_id, accepted.operation_id);
+        assert_ne!(republished.source_generation, accepted.source_generation);
+        assert_eq!(republished.desired_revision.as_deref(), Some("r1"));
+        assert_eq!(revision.revision_id, "r1");
+        let head = repo
+            .head("business-a", &id)
+            .await
+            .expect("head")
+            .expect("present");
+        assert_eq!(head.operation_id, republished.operation_id);
+        assert_eq!(head.desired_revision.as_deref(), Some("r1"));
+        // A republish renders afresh: its document identity, and with it the
+        // render revision and every tree node id derived from that, differs
+        // from the failed operation's, so no earlier tree is ever replayed.
+        let republished_fence = PublicationFence {
+            source_id: id.clone(),
+            generation: republished.source_generation.clone(),
+            revision_id: "r1".into(),
+            operation_id: republished.operation_id.clone(),
+        };
+        assert_ne!(
+            crate::source_intake::accepted_document_id(&republished_fence, "template-doc")
+                .expect("republished document id"),
+            crate::source_intake::accepted_document_id(&publication, "template-doc")
+                .expect("failed document id")
+        );
+        assert_eq!(
+            repo.operation("business-a", &accepted.operation_id)
+                .await
+                .expect("operation")
+                .expect("present")
+                .state,
+            OperationState::FailedTerminal,
+            "the failed operation stays failed"
+        );
+        // The head now carries a live operation: nothing to republish.
+        refused(
+            republish_current(&repo, &id).await,
+            "republish_requires_failed_terminal",
+        );
+        refused(
+            republish_current(&repo, &RecordId::new_v4(TableName::Source)).await,
+            "source_head_missing",
+        );
+    }
+
+    /// Accepts r1 of a fresh source and fails its operation terminally.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture and repository owners alive through the whole setup."
+    )]
+    async fn terminally_failed_source(
+        client: &StorageClient,
+        repo: &SourcePublicationRepository,
+    ) -> (RecordId, OperationReceipt) {
+        use elephant_types::publication::PublicationFence;
+        use elephant_types::records::{WorkItem, WorkItemStatus};
+        let id = RecordId::new_v4(TableName::Source);
+        let accepted = repo
+            .accept(request(&id, "r1", SourcePrecondition::Absent))
+            .await
+            .expect("accept");
+        let publication = PublicationFence {
+            source_id: id.clone(),
+            generation: accepted.source_generation.clone(),
+            revision_id: "r1".into(),
+            operation_id: accepted.operation_id.clone(),
+        };
+        let work_repo = crate::WorkItemRepository::new(client.clone());
+        let work = work_repo
+            .create(WorkItem {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkItem),
+                    "business-a".into(),
+                    "test".into(),
+                ),
+                kind: "extract_assertions".into(),
+                payload: serde_json::json!({"_publication":publication}),
+                status: WorkItemStatus::Runnable,
+                priority: 0,
+                idempotency_key: format!("failed-{id}"),
+                attempts: 0,
+                lease_expires_at: None,
+                leased_by: None,
+                run_after: None,
+                last_error: None,
+            })
+            .await
+            .expect("queue");
+        let claimed = work_repo
+            .claim_with_lease(
+                "business-a",
+                &work.base.id,
+                "worker",
+                Utc::now() + chrono::Duration::minutes(5),
+            )
+            .await
+            .expect("claim")
+            .expect("claimed");
+        repo.record_execution_state(
+            "business-a",
+            &publication,
+            &crate::work_attempt_repository::fence_from_claim(&claimed).expect("attempt"),
+            OperationState::FailedTerminal,
+            Some("terminal_failure"),
+        )
+        .await
+        .expect("terminal stage failure");
+        (id, accepted)
+    }
+
+    /// A PUT of a new revision and a republish racing on one failed head: the
+    /// generation precondition lets exactly one of them in.
+    #[expect(
+        clippy::large_futures,
+        clippy::significant_drop_tightening,
+        reason = "Keep the conformance helper's original await and allocation shape."
+    )]
+    async fn republish_races_a_put(embedded: bool) {
+        let client = client(embedded).await;
+        if !embedded {
+            client
+                .query_checked(include_str!("../../migrations/sql/032_work_recovery.surql"))
+                .await
+                .expect("attempt schema");
+        }
+        let repo = SourcePublicationRepository::new(client.clone());
+        let (id, accepted) = terminally_failed_source(&client, &repo).await;
+        let mut put = request(
+            &id,
+            "r2",
+            SourcePrecondition::Generation(accepted.source_generation.clone()),
+        );
+        put.authorized = repo
+            .authorization_snapshot("business-a", &id)
+            .await
+            .expect("authorization");
+        let (republished, replaced) = tokio::join!(
+            repo.republish_failed("business-a", &id, &accepted.source_generation, "r1"),
+            repo.accept(put)
+        );
+        assert!(
+            republished.is_ok() != replaced.is_ok(),
+            "exactly one admission: {republished:?} {replaced:?}"
+        );
+        let head = repo
+            .head("business-a", &id)
+            .await
+            .expect("head")
+            .expect("present");
+        let winner = republished
+            .map(|(receipt, _)| receipt)
+            .or(replaced)
+            .expect("one admitted");
+        assert_eq!(head.operation_id, winner.operation_id);
+        assert_eq!(head.desired_revision, winner.desired_revision);
+    }
+
+    #[tokio::test]
+    async fn embedded_republish_and_put_race_admit_one() {
+        Box::pin(republish_races_a_put(true)).await;
+    }
+
+    #[tokio::test]
+    async fn surreal_republish_and_put_race_admit_one() {
+        Box::pin(republish_races_a_put(false)).await;
+    }
+
+    #[tokio::test]
+    async fn embedded_republish_admits_only_a_terminally_failed_head() {
+        Box::pin(republish_contract(true)).await;
+    }
+
+    #[tokio::test]
+    async fn surreal_republish_admits_only_a_terminally_failed_head() {
+        Box::pin(republish_contract(false)).await;
     }
 
     #[expect(

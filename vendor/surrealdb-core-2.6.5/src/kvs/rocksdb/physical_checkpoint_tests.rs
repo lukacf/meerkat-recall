@@ -145,6 +145,61 @@ fn native_inventory_includes_archived_wal_and_refuses_unknown_payload_directory(
 	assert!(generations(directory.path(), Instant::now() + Duration::from_secs(5)).is_err());
 }
 
+#[test]
+fn a_vanished_entry_restarts_the_whole_listing_and_keeps_every_check() {
+	let directory = TestDirectory::new();
+	fs::write(directory.path().join("000001.log"), b"live WAL").unwrap();
+	fs::write(directory.path().join("000002.sst"), b"purged").unwrap();
+	let mut attempts = 0;
+	let rows = generations_with(
+		directory.path(),
+		Instant::now() + Duration::from_secs(5),
+		|entry| {
+			if entry.ends_with("000002.sst") && entry.exists() {
+				attempts += 1;
+				fs::remove_file(entry).unwrap();
+				return Err(std::io::ErrorKind::NotFound.into());
+			}
+			fs::symlink_metadata(entry)
+		},
+	)
+	.unwrap();
+	assert_eq!(attempts, 1);
+	assert_eq!(rows.keys().collect::<Vec<_>>(), ["000001.log"]);
+	assert_eq!(rows["000001.log"].bytes, 8);
+
+	let denied = generations_with(
+		directory.path(),
+		Instant::now() + Duration::from_secs(5),
+		|_| Err(std::io::ErrorKind::PermissionDenied.into()),
+	);
+	assert!(denied.is_err());
+
+	let started = Instant::now();
+	let exhausted = generations_with(
+		directory.path(),
+		started + Duration::from_millis(50),
+		|_| Err(std::io::ErrorKind::NotFound.into()),
+	);
+	assert!(matches!(exhausted, Err(error) if error.to_string().contains("budget exhausted")));
+
+	fs::create_dir(directory.path().join("unclassified-history")).unwrap();
+	let mut vanished_once = false;
+	let refused = generations_with(
+		directory.path(),
+		Instant::now() + Duration::from_secs(5),
+		|entry| {
+			if !vanished_once {
+				vanished_once = true;
+				return Err(std::io::ErrorKind::NotFound.into());
+			}
+			fs::symlink_metadata(entry)
+		},
+	);
+	assert!(vanished_once);
+	assert!(refused.is_err());
+}
+
 #[tokio::test]
 async fn unknown_generation_refuses_receipt_and_poison_closes_admission() {
 	let directory = TestDirectory::new();

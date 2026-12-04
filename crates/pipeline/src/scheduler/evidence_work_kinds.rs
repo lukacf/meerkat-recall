@@ -6,7 +6,6 @@
 //! Work kinds:
 //! - `render_doc`: source → doc_revision
 //! - `build_doc_tree`: doc_revision → doc_node tree
-//! - `embed_chunks`: chunk nodes → embeddings
 
 // Allow index casts - node positions and text lengths are small enough to fit in i32/u32
 #![allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
@@ -18,17 +17,15 @@ use std::sync::Mutex;
 use elephant_types::publication::{PublicationFence, SourceVisibility};
 use elephant_types::records::source::Source;
 
-use elephant_embeddings::{EmbeddingProvider, PartitionManager};
 use elephant_storage::doc_node_repository::DocNodeRepository;
 use elephant_storage::doc_revision_repository::DocRevisionRepository;
 use elephant_storage::error::StorageError;
-use elephant_storage::{DocRepository, NodeEmbeddingRepository, Repository, StorageClient};
+use elephant_storage::{DocRepository, Repository, StorageClient};
 use elephant_types::ids::TableName;
 use elephant_types::records::base::BaseFields;
 use elephant_types::records::doc::Doc;
 use elephant_types::records::doc_node::{DocNode, NodeRole, TextSpan};
 use elephant_types::records::doc_revision::{DocRevision, RevisionStatus};
-use elephant_types::records::NodeEmbedding;
 use elephant_types::Link;
 use elephant_types::RecordId;
 
@@ -60,9 +57,6 @@ pub const RENDER_DOC_KIND: &str = "render_doc";
 
 /// Work kind identifier for build_doc_tree.
 pub const BUILD_DOC_TREE_KIND: &str = "build_doc_tree";
-
-/// Work kind identifier for embed_chunks.
-pub const EMBED_CHUNKS_KIND: &str = "embed_chunks";
 
 fn default_summarizer(
     storage: &StorageClient,
@@ -103,17 +97,6 @@ pub struct BuildDocTreeResult {
     pub root_node_id: RecordId,
     /// Detected content type.
     pub content_type: ContentType,
-}
-
-/// Result of embed_chunks work kind.
-#[derive(Debug, Clone)]
-pub struct EmbedChunksResult {
-    /// Number of chunks that were embedded.
-    pub chunks_embedded: usize,
-    /// IDs of the doc_node chunks that were embedded.
-    pub embedded_node_ids: Vec<RecordId>,
-    /// Embedding model used.
-    pub model: String,
 }
 
 /// Configuration for doc tree building.
@@ -708,6 +691,34 @@ fn detect_sections(text: &str) -> Vec<DetectedSection> {
     }
 
     sections
+}
+
+/// A Paragraph node is embedded whole. One longer than this many bytes is
+/// split into several Paragraph nodes, so every embedding input stays far
+/// inside the model limit.
+const MAX_PARAGRAPH_BYTES: usize = 4_000;
+
+/// Paragraphs of a range, each at most `MAX_PARAGRAPH_BYTES`. A paragraph
+/// that already fits is unchanged; a longer one is split by `bound_span`
+/// into adjacent, non-overlapping paragraphs.
+#[allow(clippy::cast_possible_truncation)] // Text positions fit in u32
+fn bounded_paragraphs(text: &str, range_start: u32, range_end: u32) -> Vec<DetectedParagraph> {
+    detect_paragraphs(text, range_start, range_end)
+        .into_iter()
+        .flat_map(|para| {
+            bound_span(
+                text,
+                para.start as usize,
+                para.end as usize,
+                MAX_PARAGRAPH_BYTES,
+                0,
+            )
+        })
+        .map(|(start, end)| DetectedParagraph {
+            start: start as u32,
+            end: end as u32,
+        })
+        .collect()
 }
 
 /// Detects paragraph boundaries in text within a given range.
@@ -1505,7 +1516,7 @@ async fn build_doc_tree_with_original_work(
         }
     } else if config.create_paragraphs {
         // No sections, but create paragraphs directly under root
-        let paragraphs = detect_paragraphs(text, 0, text_len);
+        let paragraphs = bounded_paragraphs(text, 0, text_len);
 
         if paragraphs.is_empty() {
             // No paragraphs detected, fall back to chunking directly
@@ -1690,7 +1701,7 @@ async fn build_section_content(
     let mut chunk_nodes = 0;
 
     if config.create_paragraphs {
-        let paragraphs = detect_paragraphs(ctx.text, range_start, range_end);
+        let paragraphs = bounded_paragraphs(ctx.text, range_start, range_end);
 
         if paragraphs.is_empty() {
             // No paragraphs in this range, create chunks directly
@@ -2005,141 +2016,6 @@ async fn create_html_tables_under_parent(
     Ok(nodes_created)
 }
 
-/// Executes the embed_chunks work kind.
-///
-/// Generates embeddings for chunk nodes belonging to a revision.
-///
-/// # Errors
-///
-/// Returns an error if node retrieval, embedding generation, or storage fails.
-pub async fn execute_embed_chunks<P: EmbeddingProvider>(
-    storage: &StorageClient,
-    revision_id: &RecordId,
-    embed_provider: &P,
-) -> Result<EmbedChunksResult, PipelineError> {
-    let node_repo = DocNodeRepository::new(storage.clone());
-    let revision_repo = DocRevisionRepository::new(storage.clone());
-    let partition_manager = PartitionManager::new();
-    let embedding_repo = NodeEmbeddingRepository::new(storage.clone(), partition_manager);
-
-    // Fetch the revision to get the text. Point get by id instead of loading
-    // every active revision just to .find() this one.
-    let revision = revision_repo
-        .get_by_id(revision_id)
-        .await
-        .map_err(PipelineError::StorageError)?
-        .filter(|revision| revision.status == RevisionStatus::Active)
-        .ok_or_else(|| PipelineError::NotFound(revision_id.to_string()))?;
-
-    let revision_text = &revision.text;
-
-    // Find all chunk nodes for this revision
-    let chunk_nodes = node_repo
-        .find_chunks_by_revision(revision_id)
-        .await
-        .map_err(PipelineError::StorageError)?;
-
-    if chunk_nodes.is_empty() {
-        return Ok(EmbedChunksResult {
-            chunks_embedded: 0,
-            embedded_node_ids: vec![],
-            model: embed_provider.model().to_string(),
-        });
-    }
-
-    // Extract text for each chunk using its span. Same discipline as the
-    // embed worker: skip a span that lies outside the text, clamp one that
-    // merely runs past the end, and never let one bad node fail the batch.
-    let mut kept_nodes = Vec::with_capacity(chunk_nodes.len());
-    let mut texts: Vec<String> = Vec::with_capacity(chunk_nodes.len());
-    for node in chunk_nodes {
-        let start = node.span.start as usize;
-        let mut end = node.span.end as usize;
-
-        if start >= revision_text.len() || start > end {
-            tracing::warn!(
-                node = %node.base.id,
-                revision = %revision_id,
-                span_start = start,
-                span_end = end,
-                text_len = revision_text.len(),
-                "Chunk span lies outside the revision text; skipping node"
-            );
-            continue;
-        }
-        if end > revision_text.len() {
-            tracing::warn!(
-                node = %node.base.id,
-                revision = %revision_id,
-                span_start = start,
-                span_end = end,
-                text_len = revision_text.len(),
-                "Chunk span clamped to the revision text"
-            );
-            end = revision_text.len();
-        }
-        // Adjust to char boundaries to avoid panicking on multi-byte UTF-8
-        let mut safe_start = start;
-        while safe_start > 0 && !revision_text.is_char_boundary(safe_start) {
-            safe_start -= 1;
-        }
-        let mut safe_end = end;
-        while safe_end < revision_text.len() && !revision_text.is_char_boundary(safe_end) {
-            safe_end += 1;
-        }
-
-        texts.push(revision_text[safe_start..safe_end].to_string());
-        kept_nodes.push(node);
-    }
-    let chunk_nodes = kept_nodes;
-
-    if chunk_nodes.is_empty() {
-        return Ok(EmbedChunksResult {
-            chunks_embedded: 0,
-            embedded_node_ids: vec![],
-            model: embed_provider.model().to_string(),
-        });
-    }
-
-    // Generate embeddings for all chunks
-    let embeddings = embed_provider.embed(&texts).await?;
-
-    // Store embeddings in NodeEmbeddingRepository
-    let mut embedded_node_ids = Vec::with_capacity(chunk_nodes.len());
-    for (node, embedding) in chunk_nodes.iter().zip(embeddings) {
-        let mut base = BaseFields::new(
-            node.base.id.clone(),
-            node.base.space_id.clone(),
-            node.base.created_by.clone(),
-        );
-        base.security = node.base.security.clone();
-        base.subjects = node.base.subjects.clone();
-        base.subjects_state = node.base.subjects_state;
-        base.provenance = node.base.provenance.clone();
-
-        let chunk_embedding = NodeEmbedding {
-            base,
-            node: Link::new(node.base.id.clone()),
-            model: embed_provider.model().to_string(),
-            dims: i32::try_from(embedding.len()).unwrap_or(0),
-            vector: embedding,
-        };
-
-        embedding_repo
-            .store_embedding(chunk_embedding)
-            .await
-            .map_err(PipelineError::StorageError)?;
-
-        embedded_node_ids.push(node.base.id.clone());
-    }
-
-    Ok(EmbedChunksResult {
-        chunks_embedded: embedded_node_ids.len(),
-        embedded_node_ids,
-        model: embed_provider.model().to_string(),
-    })
-}
-
 /// Splits text into chunks with overlap.
 ///
 /// Returns a vector of (start, end) byte offsets on UTF-8 character boundaries.
@@ -2238,10 +2114,66 @@ fn find_sentence_boundaries(text: &str) -> Vec<usize> {
     boundaries
 }
 
+/// Splits `text[start..end]` into pieces of at most `max_size` bytes.
+///
+/// A span that already fits is returned unchanged. Otherwise each piece ends
+/// at the last sentence boundary inside the span that keeps it within the
+/// bound; a run with no usable boundary goes to `split_text_into_chunks` for
+/// that run only. Pieces cover the span exactly, in order.
+fn bound_span(
+    text: &str,
+    start: usize,
+    end: usize,
+    max_size: usize,
+    overlap: usize,
+) -> Vec<(usize, usize)> {
+    if end - start <= max_size {
+        return vec![(start, end)];
+    }
+    let span = &text[start..end];
+    let ends = find_sentence_boundaries(span)
+        .into_iter()
+        .filter(|&boundary| boundary > 0 && boundary < span.len())
+        .chain(std::iter::once(span.len()));
+    let mut pieces = Vec::new();
+    let mut piece_start = 0usize;
+    let mut last_fit: Option<usize> = None;
+    let fixed = |pieces: &mut Vec<(usize, usize)>, from: usize, to: usize| {
+        pieces.extend(
+            split_text_into_chunks(&span[from..to], max_size, overlap)
+                .into_iter()
+                .map(|(s, e)| (start + from + s as usize, start + from + e as usize)),
+        );
+    };
+    for boundary in ends {
+        if boundary - piece_start <= max_size {
+            last_fit = Some(boundary);
+            continue;
+        }
+        if let Some(fit) = last_fit.take() {
+            pieces.push((start + piece_start, start + fit));
+            piece_start = fit;
+            if boundary - piece_start <= max_size {
+                last_fit = Some(boundary);
+                continue;
+            }
+        }
+        // No sentence boundary inside piece_start..boundary keeps it in bound.
+        fixed(&mut pieces, piece_start, boundary);
+        piece_start = boundary;
+    }
+    if let Some(fit) = last_fit {
+        pieces.push((start + piece_start, start + fit));
+    }
+    pieces
+}
+
 /// Splits text into chunks respecting sentence boundaries.
 ///
-/// Chunks will not split mid-sentence. If a sentence is longer than max_size,
-/// it will be placed in its own chunk (may exceed max_size).
+/// Chunks do not split mid-sentence while they fit `max_size`. A chunk that
+/// would exceed it (a long run without sentence punctuation, or the tail after
+/// the last boundary) is re-split by `bound_span`, so every chunk is at most
+/// `max_size` bytes. Chunks that already fit are unchanged.
 #[allow(clippy::cast_possible_truncation)]
 fn semantic_split_text(text: &str, max_size: usize, overlap: usize) -> Vec<(u32, u32)> {
     if text.is_empty() || max_size == 0 {
@@ -2292,7 +2224,21 @@ fn semantic_split_text(text: &str, max_size: usize, overlap: usize) -> Vec<(u32,
         chunks.push((chunk_start as u32, text_len as u32));
     }
 
+    // The overlap step above can restart a chunk at 0, so the first piece of
+    // an over-long chunk may repeat a span already emitted. Keep a piece only
+    // when it extends the text covered so far; chunks that already fit always
+    // do, so their output is unchanged.
+    let mut covered = 0usize;
     chunks
+        .into_iter()
+        .flat_map(|(start, end)| bound_span(text, start as usize, end as usize, max_size, overlap))
+        .filter(|&(_, end)| {
+            let extends = end > covered;
+            covered = covered.max(end);
+            extends
+        })
+        .map(|(start, end)| (start as u32, end as u32))
+        .collect()
 }
 
 /// Validates that a span is within the revision text bounds.
@@ -3235,93 +3181,6 @@ mod tests {
             .expect("get")
             .expect("exists");
         assert_eq!(old_rev.status, RevisionStatus::Superseded);
-    }
-
-    #[tokio::test]
-    async fn test_embed_chunks_success() {
-        use elephant_embeddings::FakeEmbeddingProvider;
-
-        let storage = StorageClient::new_memory().await.expect("storage");
-        let doc = make_doc(
-            "This is a test document with enough content to create multiple chunks for embedding.",
-        );
-
-        // Render the doc
-        let mut registry = RendererRegistry::new();
-        registry.register(Box::new(PassthroughRenderer::new()));
-
-        let render_result = render_fixture(&storage, &registry, &doc, Some("text/plain"))
-            .await
-            .expect("render");
-
-        // Build the doc tree to create chunk nodes
-        let config = DocTreeConfig {
-            max_chunk_size: 30,
-            chunk_overlap: 5,
-            ..Default::default()
-        };
-
-        let tree_result = execute_build_doc_tree(&storage, &render_result.revision_id, &config)
-            .await
-            .expect("build tree");
-
-        assert!(
-            tree_result.chunk_nodes >= 1,
-            "Should have at least one chunk node"
-        );
-
-        // Embed the chunks
-        let provider = FakeEmbeddingProvider::new("test-model", 384);
-        let embed_result = execute_embed_chunks(&storage, &render_result.revision_id, &provider)
-            .await
-            .expect("embed chunks");
-
-        assert_eq!(embed_result.chunks_embedded, tree_result.chunk_nodes);
-        assert_eq!(
-            embed_result.embedded_node_ids.len(),
-            tree_result.chunk_nodes
-        );
-        assert_eq!(embed_result.model, "test-model");
-    }
-
-    #[tokio::test]
-    async fn test_embed_chunks_empty_revision() {
-        use elephant_embeddings::FakeEmbeddingProvider;
-
-        let storage = StorageClient::new_memory().await.expect("storage");
-        let doc = make_doc("Short");
-
-        // Render the doc
-        let mut registry = RendererRegistry::new();
-        registry.register(Box::new(PassthroughRenderer::new()));
-
-        let render_result = render_fixture(&storage, &registry, &doc, Some("text/plain"))
-            .await
-            .expect("render");
-
-        // Build doc tree with large chunk size so everything fits in one chunk (the root)
-        let config = DocTreeConfig {
-            max_chunk_size: 1000,
-            chunk_overlap: 0,
-            ..Default::default()
-        };
-
-        let tree_result = execute_build_doc_tree(&storage, &render_result.revision_id, &config)
-            .await
-            .expect("build tree");
-
-        // With small text and large chunk size, we should have at least 1 chunk
-        assert!(tree_result.chunk_nodes >= 1);
-
-        // Embed the chunks
-        let provider = FakeEmbeddingProvider::new("test-model", 384);
-        let embed_result = execute_embed_chunks(&storage, &render_result.revision_id, &provider)
-            .await
-            .expect("embed chunks");
-
-        // Should have embedded the chunk(s)
-        assert_eq!(embed_result.chunks_embedded, tree_result.chunk_nodes);
-        assert_eq!(embed_result.model, "test-model");
     }
 
     #[tokio::test]
@@ -4868,5 +4727,469 @@ mod tests {
             )),
             "Should have embeddable nodes (chunk/paragraph/summary)"
         );
+    }
+
+    /// The pre-bound sentence splitter, kept verbatim as the oracle for
+    /// "chunks that already fit are unchanged".
+    fn legacy_semantic_split(text: &str, max_size: usize, overlap: usize) -> Vec<(u32, u32)> {
+        if text.is_empty() || max_size == 0 {
+            return Vec::new();
+        }
+        let boundaries = find_sentence_boundaries(text);
+        let text_len = text.len();
+        if boundaries.is_empty() {
+            return split_text_into_chunks(text, max_size, overlap);
+        }
+        let mut chunks = Vec::new();
+        let mut chunk_start = 0usize;
+        let mut last_boundary = 0usize;
+        for &boundary in &boundaries {
+            let chunk_len = boundary - chunk_start;
+            if chunk_len > max_size && last_boundary > chunk_start {
+                chunks.push((chunk_start as u32, last_boundary as u32));
+                chunk_start = if last_boundary > overlap {
+                    let overlap_target = last_boundary - overlap;
+                    boundaries
+                        .iter()
+                        .filter(|&&b| b <= last_boundary && b >= overlap_target)
+                        .copied()
+                        .next_back()
+                        .unwrap_or(last_boundary)
+                } else {
+                    0
+                };
+            }
+            last_boundary = boundary;
+        }
+        if chunk_start < text_len {
+            chunks.push((chunk_start as u32, text_len as u32));
+        }
+        chunks
+    }
+
+    /// Deterministic sentences of varied length: "Wordwordword ... word."
+    fn synthetic_sentences(count: usize, seed: usize) -> String {
+        let mut text = String::new();
+        for index in 0..count {
+            let words = 3 + (index * 7 + seed) % 23;
+            for word in 0..words {
+                text.push_str(if word == 0 { "Alpha" } else { " beta" });
+            }
+            text.push_str(if index % 5 == 4 { ".\n" } else { ". " });
+        }
+        text
+    }
+
+    /// Every piece fits `max`, sits on char boundaries, and the pieces cover
+    /// the text in order without gaps; each piece extends the covered text
+    /// (overlap may repeat bytes, never a whole span).
+    fn assert_bounded_cover(text: &str, pieces: &[(u32, u32)], max: usize) {
+        let mut cursor = 0u32;
+        for &(start, end) in pieces {
+            assert!(start <= cursor, "gap before {start}");
+            assert!(end > cursor, "piece {start}..{end} repeats covered text");
+            assert!(
+                (end - start) as usize <= max,
+                "piece {start}..{end} over {max}"
+            );
+            assert!(text.is_char_boundary(start as usize) && text.is_char_boundary(end as usize));
+            cursor = cursor.max(end);
+        }
+        assert_eq!(cursor as usize, text.len());
+    }
+
+    #[test]
+    fn semantic_split_bounds_a_long_run_without_sentence_punctuation() {
+        // A link list or flattened table: one sentence, then 6 KB with no
+        // sentence boundary at all.
+        let mut text = "A short opening sentence. ".to_string();
+        for index in 0..600 {
+            text.push_str(&format!("cell{index} "));
+        }
+        let old = legacy_semantic_split(&text, 512, 50);
+        assert!(old.iter().any(|(start, end)| end - start > 512), "{old:?}");
+        let chunks = semantic_split_text(&text, 512, 50);
+        assert_bounded_cover(&text, &chunks, 512);
+        assert!(chunks.len() > 10);
+    }
+
+    #[test]
+    fn semantic_split_bounds_the_tail_and_long_sentences_between_boundaries() {
+        let run: String = "word ".repeat(300);
+        // A long sentence between two boundaries, then a long unterminated tail
+        // that still contains one interior boundary.
+        let text = format!("First. {run}ends here. Short one. {run}. Then more {run}");
+        let old = legacy_semantic_split(&text, 512, 50);
+        assert!(old.iter().any(|(start, end)| end - start > 512), "{old:?}");
+        let chunks = semantic_split_text(&text, 512, 50);
+        assert_bounded_cover(&text, &chunks, 512);
+        // A sentence boundary inside an over-long span is still preferred.
+        assert!(chunks
+            .iter()
+            .any(|&(_, end)| text[..end as usize].ends_with("Short one.")));
+    }
+
+    /// A short first sentence followed by one over the bound: the overlap step
+    /// restarts the long chunk at 0, and its first piece must not repeat the
+    /// short chunk already emitted.
+    fn short_then_long_sentence() -> String {
+        format!("Hej! {}end. A closing sentence.", "word ".repeat(120))
+    }
+
+    #[test]
+    fn semantic_split_never_repeats_a_chunk_after_a_short_first_sentence() {
+        let text = short_then_long_sentence();
+        let old = legacy_semantic_split(&text, 512, 50);
+        assert_eq!(old[0], (0, 4), "{old:?}");
+        assert_eq!(old[1].0, 0, "{old:?}");
+        let chunks = semantic_split_text(&text, 512, 50);
+        assert_eq!(chunks[0], (0, 4));
+        assert_bounded_cover(&text, &chunks, 512);
+    }
+
+    async fn no_repeated_chunk_contract(storage: StorageClient) {
+        let text = short_then_long_sentence();
+        let nodes = rendered_tree(&storage, &text, &DocTreeConfig::default()).await;
+        let mut chunks: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.role == NodeRole::Chunk)
+            .collect();
+        chunks.sort_by_key(|node| node.position);
+        let spans: Vec<_> = chunks
+            .iter()
+            .map(|node| (node.span.start, node.span.end))
+            .collect();
+        assert_bounded_cover(&text, &spans, 512);
+        let unique: BTreeSet<_> = spans.iter().collect();
+        assert_eq!(unique.len(), spans.len(), "{spans:?}");
+    }
+
+    #[tokio::test]
+    async fn surreal_a_tree_never_repeats_a_chunk_span() {
+        no_repeated_chunk_contract(StorageClient::new_memory().await.expect("surreal")).await;
+    }
+
+    #[tokio::test]
+    async fn embedded_a_tree_never_repeats_a_chunk_span() {
+        no_repeated_chunk_contract(StorageClient::new_embedded().await.expect("embedded")).await;
+    }
+
+    #[test]
+    fn semantic_split_leaves_chunks_that_already_fit_unchanged() {
+        for seed in 0..40 {
+            let text = synthetic_sentences(30 + seed, seed);
+            for (max, overlap) in [(512, 50), (200, 0), (120, 30)] {
+                let old = legacy_semantic_split(&text, max, overlap);
+                if old.iter().all(|(start, end)| (end - start) as usize <= max) {
+                    assert_eq!(semantic_split_text(&text, max, overlap), old, "seed {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bound_span_splits_a_pathological_single_token_at_fixed_size() {
+        let token = "x".repeat(100_000);
+        let text = format!("Lead sentence. {token}");
+        let chunks = semantic_split_text(&text, 512, 50);
+        assert_bounded_cover(&text, &chunks, 512);
+        let paragraphs = bounded_paragraphs(&text, 0, text.len() as u32);
+        let spans: Vec<_> = paragraphs.iter().map(|p| (p.start, p.end)).collect();
+        assert_bounded_cover(&text, &spans, MAX_PARAGRAPH_BYTES);
+        // Paragraph pieces never overlap; they are adjacent.
+        assert!(spans.windows(2).all(|pair| pair[0].1 == pair[1].0));
+        // Multi-byte characters are never cut.
+        let wide = "\u{00e5}".repeat(30_000);
+        let wide_chunks = semantic_split_text(&wide, 512, 50);
+        assert_bounded_cover(&wide, &wide_chunks, 512);
+    }
+
+    #[test]
+    fn bounded_paragraphs_split_only_long_paragraphs_at_sentence_boundaries() {
+        let short = synthetic_sentences(5, 1);
+        let long = synthetic_sentences(220, 3).replace('\n', " ");
+        assert!(long.len() > 3 * MAX_PARAGRAPH_BYTES);
+        let text = format!("{short}\n\n{long}\n\n{short}");
+        let detected = detect_paragraphs(&text, 0, text.len() as u32);
+        assert_eq!(detected.len(), 3);
+        let bounded = bounded_paragraphs(&text, 0, text.len() as u32);
+        assert!(bounded.len() >= 5);
+        assert_eq!(
+            (bounded[0].start, bounded[0].end),
+            (detected[0].start, detected[0].end)
+        );
+        let last = bounded.last().unwrap();
+        assert_eq!((last.start, last.end), (detected[2].start, detected[2].end));
+        let pieces: Vec<_> = bounded[1..bounded.len() - 1].iter().collect();
+        assert_eq!(pieces[0].start, detected[1].start);
+        assert_eq!(pieces.last().unwrap().end, detected[1].end);
+        for pair in pieces.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+            assert!(text[..pair[0].end as usize].ends_with('.'));
+        }
+        for piece in pieces {
+            assert!((piece.end - piece.start) as usize <= MAX_PARAGRAPH_BYTES);
+        }
+    }
+
+    async fn rendered_tree(
+        storage: &StorageClient,
+        text: &str,
+        config: &DocTreeConfig,
+    ) -> Vec<DocNode> {
+        let doc = make_doc(text);
+        let mut registry = RendererRegistry::new();
+        registry.register(Box::new(PassthroughRenderer::new()));
+        let rendered = render_fixture(storage, &registry, &doc, Some("text/plain"))
+            .await
+            .expect("render");
+        execute_build_doc_tree(storage, &rendered.revision_id, config)
+            .await
+            .expect("build tree");
+        DocNodeRepository::new(storage.clone())
+            .find_by_revision(&rendered.revision_id)
+            .await
+            .expect("nodes")
+    }
+
+    /// A long, realistic-shaped document (synthetic text) whose paragraphs and
+    /// sentence chunks already fit: headings, prose paragraphs up to ~3 KB,
+    /// short list lines, short unpunctuated lines, a signature block.
+    fn realistic_fitting_document() -> String {
+        let mut text = String::new();
+        for section in 0..12 {
+            text.push_str(&format!("# Heading number {section}\n\n"));
+            for paragraph in 0..(3 + section % 4) {
+                let sentences = 2 + (section * 5 + paragraph * 3) % 38;
+                let body = synthetic_sentences(sentences, section + paragraph).replace('\n', " ");
+                text.push_str(body.trim_end());
+                text.push_str("\n\n");
+            }
+            for item in 0..(section % 5) {
+                text.push_str(&format!("- list item {item} without a full stop\n"));
+            }
+            text.push_str("\nKind regards\nA. Sender\nexample.test/contact\n\n");
+        }
+        text
+    }
+
+    /// Documents that already fit get the same tree as before the bound: every
+    /// paragraph is exactly a detected paragraph and every chunk exactly a
+    /// legacy sentence chunk, with the same positions, depths and keys.
+    async fn fitting_tree_is_unchanged_contract(storage: StorageClient) {
+        let text = realistic_fitting_document();
+        assert!(text.len() > 40_000, "{}", text.len());
+        let config = DocTreeConfig::default();
+        let old_paragraphs = detect_paragraphs(&text, 0, text.len() as u32);
+        assert!(old_paragraphs.len() > 60);
+        let mut expected_chunks = Vec::new();
+        for paragraph in &old_paragraphs {
+            assert!(((paragraph.end - paragraph.start) as usize) <= MAX_PARAGRAPH_BYTES);
+            let range = &text[paragraph.start as usize..paragraph.end as usize];
+            let chunks = legacy_semantic_split(range, config.max_chunk_size, config.chunk_overlap);
+            assert!(chunks
+                .iter()
+                .all(|(s, e)| (e - s) as usize <= config.max_chunk_size));
+            expected_chunks.push(chunks);
+        }
+        assert!(old_paragraphs
+            .iter()
+            .any(|p| (p.end - p.start) as usize > 2_500));
+        let nodes = rendered_tree(&storage, &text, &config).await;
+        let revision = nodes[0].revision.id().clone();
+        let mut paragraphs: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Paragraph)
+            .collect();
+        paragraphs.sort_by_key(|n| n.position);
+        assert_eq!(paragraphs.len(), old_paragraphs.len());
+        let mut counter = 0;
+        for (index, (node, old)) in paragraphs.iter().zip(&old_paragraphs).enumerate() {
+            assert_eq!((node.span.start, node.span.end), (old.start, old.end));
+            assert_eq!(node.node_key, format!("para_{revision}_{index}"));
+            assert_eq!((node.position, node.depth), (index as i32, 1));
+            let mut chunks: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.parent.as_ref().map(Link::id) == Some(&node.base.id))
+                .collect();
+            chunks.sort_by_key(|n| n.position);
+            let expected = &expected_chunks[index];
+            assert_eq!(chunks.len(), expected.len());
+            for (local, (chunk, (start, end))) in chunks.iter().zip(expected).enumerate() {
+                assert_eq!(chunk.role, NodeRole::Chunk);
+                assert_eq!(
+                    (chunk.span.start, chunk.span.end),
+                    (old.start + start, old.start + end)
+                );
+                assert_eq!(chunk.node_key, format!("chunk_{revision}_{counter}"));
+                assert_eq!((chunk.position, chunk.depth), (local as i32, 2));
+                counter += 1;
+            }
+        }
+        assert_eq!(
+            nodes.iter().filter(|n| n.role == NodeRole::Chunk).count(),
+            counter
+        );
+        // Sections mode: each section's paragraphs and chunks are the legacy ones.
+        let sectioned = DocTreeConfig {
+            detect_sections: true,
+            ..DocTreeConfig::default()
+        };
+        let nodes = rendered_tree(&storage, &text, &sectioned).await;
+        let sections: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Section)
+            .collect();
+        assert_eq!(sections.len(), 12);
+        for section in sections {
+            let old = detect_paragraphs(&text, section.span.start, section.span.end);
+            let mut paragraphs: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.role == NodeRole::Paragraph)
+                .filter(|n| n.parent.as_ref().map(Link::id) == Some(&section.base.id))
+                .collect();
+            paragraphs.sort_by_key(|n| n.position);
+            let spans: Vec<_> = paragraphs
+                .iter()
+                .map(|n| (n.span.start, n.span.end))
+                .collect();
+            let old_spans: Vec<_> = old.iter().map(|p| (p.start, p.end)).collect();
+            assert_eq!(spans, old_spans);
+            for paragraph in paragraphs {
+                let range = &text[paragraph.span.start as usize..paragraph.span.end as usize];
+                let expected: Vec<_> =
+                    legacy_semantic_split(range, sectioned.max_chunk_size, sectioned.chunk_overlap)
+                        .into_iter()
+                        .map(|(s, e)| (paragraph.span.start + s, paragraph.span.start + e))
+                        .collect();
+                let mut chunks: Vec<_> = nodes
+                    .iter()
+                    .filter(|n| n.parent.as_ref().map(Link::id) == Some(&paragraph.base.id))
+                    .collect();
+                chunks.sort_by_key(|n| n.position);
+                let spans: Vec<_> = chunks.iter().map(|n| (n.span.start, n.span.end)).collect();
+                assert_eq!(spans, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn surreal_a_fitting_document_gets_the_same_tree_as_before_the_bound() {
+        fitting_tree_is_unchanged_contract(StorageClient::new_memory().await.expect("surreal"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn embedded_a_fitting_document_gets_the_same_tree_as_before_the_bound() {
+        fitting_tree_is_unchanged_contract(StorageClient::new_embedded().await.expect("embedded"))
+            .await;
+    }
+
+    /// Every input the embed worker sends (Chunk, Paragraph) fits its bound,
+    /// for the shapes that used to produce one unbounded input.
+    async fn every_embeddable_node_fits_contract(storage: StorageClient) {
+        let run: String = (0..900)
+            .map(|index| format!("https://example.test/{index} "))
+            .collect();
+        let long_paragraph = synthetic_sentences(260, 2).replace('\n', " ");
+        let token = "y".repeat(100_000);
+        let text = format!(
+            "# Links\n\nIntro. {run}\n\n# Body\n\n{long_paragraph}\n\nShort tail paragraph.\n\n{token}\n"
+        );
+        for config in [
+            DocTreeConfig::default(),
+            DocTreeConfig {
+                detect_sections: true,
+                ..DocTreeConfig::default()
+            },
+        ] {
+            let nodes = rendered_tree(&storage, &text, &config).await;
+            let mut paragraphs = 0;
+            for node in &nodes {
+                let len = (node.span.end - node.span.start) as usize;
+                match node.role {
+                    NodeRole::Chunk => assert!(len <= config.max_chunk_size, "chunk {len}"),
+                    NodeRole::Paragraph => {
+                        paragraphs += 1;
+                        assert!(len <= MAX_PARAGRAPH_BYTES, "paragraph {len}");
+                    }
+                    NodeRole::Summary => panic!("no summaries in this config"),
+                    _ => {}
+                }
+            }
+            assert!(paragraphs > 30, "{paragraphs}");
+            // Chunks still cover each paragraph and stay inside it.
+            for paragraph in nodes.iter().filter(|node| node.role == NodeRole::Paragraph) {
+                let children: Vec<_> = nodes
+                    .iter()
+                    .filter(|node| node.parent.as_ref().map(Link::id) == Some(&paragraph.base.id))
+                    .collect();
+                assert!(!children.is_empty());
+                for child in children {
+                    assert!(child.span.start >= paragraph.span.start);
+                    assert!(child.span.end <= paragraph.span.end);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn surreal_every_embeddable_node_of_a_rendered_tree_fits_the_bound() {
+        every_embeddable_node_fits_contract(StorageClient::new_memory().await.expect("surreal"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn embedded_every_embeddable_node_of_a_rendered_tree_fits_the_bound() {
+        every_embeddable_node_fits_contract(StorageClient::new_embedded().await.expect("embedded"))
+            .await;
+    }
+
+    /// Split paragraph pieces coalesce into one extraction window whose anchor
+    /// is the first piece and whose members are all the pieces, so the bundle
+    /// read rule (anchor == node_id, anchor in node_ids, span inside the window)
+    /// accepts evidence anywhere in the original paragraph, before and after
+    /// the manifest sorts node_ids by id.
+    #[tokio::test]
+    async fn split_paragraphs_coalesce_into_one_bundle_anchored_on_the_first_piece() {
+        let storage = StorageClient::new_memory().await.expect("surreal");
+        let long = synthetic_sentences(140, 4).replace('\n', " ");
+        assert!(long.len() > 2 * MAX_PARAGRAPH_BYTES && long.len() < 12_000);
+        let text = format!("{long}\n");
+        let nodes = rendered_tree(&storage, &text, &DocTreeConfig::default()).await;
+        let mut pieces: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.role == NodeRole::Paragraph)
+            .collect();
+        pieces.sort_by_key(|node| node.span.start);
+        assert!(pieces.len() >= 3);
+        let revision = DocRevisionRepository::new(storage.clone())
+            .get_by_id(pieces[0].revision.id())
+            .await
+            .expect("revision")
+            .expect("exists");
+        let config = crate::scheduler::extraction_work_kinds::ExtractionPlanConfig {
+            preferred_roles: vec![NodeRole::Paragraph, NodeRole::Chunk],
+            ..Default::default()
+        };
+        let plan = crate::scheduler::extraction_work_kinds::prepare_extraction_plan(
+            &revision, &nodes, "v1", &config,
+        )
+        .expect("plan");
+        assert_eq!(plan.node_selections.len(), 1);
+        let selection = &plan.node_selections[0];
+        assert_eq!(selection.role, NodeRole::Paragraph);
+        assert_eq!(selection.node_id, pieces[0].base.id);
+        let members: Vec<_> = pieces.iter().map(|node| node.base.id.clone()).collect();
+        assert_eq!(selection.node_ids, members);
+        assert_eq!(selection.span_start, pieces[0].span.start);
+        assert_eq!(selection.span_end, pieces.last().unwrap().span.end);
+        let mut persisted = selection.node_ids.clone();
+        persisted.sort_by_key(ToString::to_string);
+        assert!(persisted.contains(&selection.node_id));
+        for piece in &pieces {
+            assert!(selection.span_start <= piece.span.start);
+            assert!(piece.span.end <= selection.span_end);
+        }
     }
 }

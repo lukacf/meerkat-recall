@@ -4,7 +4,9 @@ use crate::ctx::{Context, MutableContext};
 use crate::dbs::Options;
 use crate::doc::{CursorDoc, Document};
 use crate::err::Error;
+use crate::idx::ft::FtIndex;
 use crate::idx::index::IndexOperation;
+use crate::idx::IndexKeyBase;
 use crate::key::index::df::Df;
 use crate::key::index::ib;
 use crate::key::index::ib::Ib;
@@ -14,7 +16,7 @@ use crate::kvs::ds::TransactionFactory;
 use crate::kvs::LockType::Optimistic;
 use crate::kvs::{Key, Transaction, TransactionType, Val};
 use crate::sql::statements::DefineIndexStatement;
-use crate::sql::{Id, Object, Thing, Value};
+use crate::sql::{Id, Index, Object, Thing, Value};
 use ahash::{HashMap, HashMapExt};
 use futures::channel::oneshot::{channel, Receiver, Sender};
 #[cfg(not(target_family = "wasm"))]
@@ -1122,6 +1124,17 @@ impl Building {
 	) -> Result<(), Error> {
 		let mut rc = false;
 		let mut stack = TreeStack::new();
+		// Recall: a full-text index is loaded once per batch and persisted once
+		// by `finish`, instead of once per record. The same per-record
+		// operations run in the same order, so the indexed content is equal.
+		let mut full_text = match &self.ix.index {
+			Index::Search(p) => {
+				let (ns, db) = self.opt.ns_db()?;
+				let ikb = IndexKeyBase::new(ns, db, &self.ix)?;
+				Some(FtIndex::new(ctx, &self.opt, &p.az, ikb, p, TransactionType::Write).await?)
+			}
+			_ => None,
+		};
 		// Index the records
 		for (k, v) in values.into_iter() {
 			if self.is_aborted().await {
@@ -1149,9 +1162,21 @@ impl Building {
 			};
 
 			// Index the record
-			let mut io =
-				IndexOperation::new(ctx, &self.opt, &self.ix, None, opt_values.clone(), &rid);
-			stack.enter(|stk| io.compute(stk, &mut rc)).finish().await?;
+			if let Some(ft) = full_text.as_mut() {
+				match opt_values {
+					Some(n) => {
+						stack
+							.enter(|stk| ft.index_document(stk, ctx, &self.opt, &rid, n))
+							.finish()
+							.await?
+					}
+					None => ft.remove_document(ctx, &rid).await?,
+				}
+			} else {
+				let mut io =
+					IndexOperation::new(ctx, &self.opt, &self.ix, None, opt_values.clone(), &rid);
+				stack.enter(|stk| io.compute(stk, &mut rc)).finish().await?;
+			}
 
 			// Increment the count and update the status
 			*count += 1;
@@ -1161,6 +1186,9 @@ impl Building {
 				updated: None,
 			})
 			.await;
+		}
+		if let Some(ft) = full_text {
+			ft.finish(ctx).await?;
 		}
 		// Check if we trigger the compaction
 		self.check_index_compaction(tx, &mut rc).await?;

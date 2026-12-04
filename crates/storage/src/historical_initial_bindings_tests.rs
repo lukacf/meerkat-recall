@@ -89,6 +89,8 @@ async fn fixture(
                 original_document,
                 revision,
                 nodes: vec![],
+                selection: None,
+                retained: vec![],
             }],
             original_sources: vec![],
             graph: vec![],

@@ -57,6 +57,15 @@ mod replan;
 pub use replan::{source_bundle_id_for_plan, source_embedding_work_id_for_plan, source_plan_id};
 
 pub(crate) const MANIFEST_TABLE: &str = "source_publication_manifest";
+
+/// Answer of [`SourcePublicationManifestRepository::uncompleted_manifests`].
+#[derive(Debug, Clone)]
+pub struct UncompletedManifests {
+    /// Manifests without a completion certificate, in (space, operation) order.
+    pub manifests: Vec<SourcePublicationManifest>,
+    /// Every manifest of every space, completed or not.
+    pub total: usize,
+}
 pub(crate) const REGISTRATION_TABLE: &str = "source_bundle_registration";
 pub(crate) const COMPLETION_TABLE: &str = "source_publication_completion";
 pub(crate) const DOCUMENT_TABLE: &str = "source_document_mapping";
@@ -76,6 +85,20 @@ pub struct SourceDocumentMapping {
     pub publication: PublicationFence,
 }
 
+/// A node of a source publication whose assertions were withheld after its
+/// grounding failed; the document itself published. Listed for re-extraction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithheldSourceNode {
+    /// Rendered revision the node belongs to.
+    pub revision_id: RecordId,
+    /// Node whose assertions were withheld.
+    pub node_id: RecordId,
+    /// Typed grounding outcome, e.g. `grounding_repair_exhausted`.
+    pub reason: String,
+    /// Extraction run whose rejected proposal or empty repair it records.
+    pub rejected_run: String,
+}
+
 /// One exact planned extraction output. IDs are chosen before work is enqueued.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedSourceBundle {
@@ -91,6 +114,14 @@ pub struct ExpectedSourceBundle {
     pub span_start: u32,
     /// Exclusive end of the selected text range.
     pub span_end: u32,
+}
+
+impl ExpectedSourceBundle {
+    /// The persisted order of `node_ids`: sorted by id, so the anchor
+    /// (`node_id`) is a member but not necessarily the first entry.
+    pub(crate) fn normalize_node_ids(&mut self) {
+        self.node_ids.sort_by_key(ToString::to_string);
+    }
 }
 
 /// A real indexed vector is required for this exact evidence node.
@@ -746,6 +777,47 @@ impl SourcePublicationManifestRepository {
         Ok(())
     }
 
+    /// The withheld nodes among a publication's validated extraction bundles,
+    /// in manifest order; `None` without a manifest. Bundles not yet validated
+    /// are not listed.
+    ///
+    /// # Errors
+    /// Returns storage failures.
+    pub async fn withheld_nodes(
+        &self,
+        space: &str,
+        publication: &PublicationFence,
+    ) -> StorageResult<Option<Vec<WithheldSourceNode>>> {
+        let Some(manifest) = self.get(space, publication).await? else {
+            return Ok(None);
+        };
+        let artifacts = crate::WorkArtifactRepository::new(self.client.clone());
+        let mut nodes = Vec::new();
+        for bundle in &manifest.bundles {
+            let Some(artifact) = artifacts.get(space, &bundle.artifact_id).await? else {
+                continue;
+            };
+            let Some(withheld) = artifact.data["payload"]["data"].get("withheld") else {
+                continue;
+            };
+            let text = |key: &str| {
+                withheld
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            nodes.push(WithheldSourceNode {
+                revision_id: bundle.revision_id.clone(),
+                node_id: bundle.node_id.clone(),
+                reason: text("reason"),
+                rejected_run: text("rejected_run"),
+            });
+        }
+        drop(artifacts);
+        Ok(Some(nodes))
+    }
+
     /// Read only the exact captured acceptance; never substitute a latest head.
     pub async fn get(
         &self,
@@ -755,6 +827,22 @@ impl SourcePublicationManifestRepository {
         SourcePublicationRepository::new(self.client.clone())
             .read_control(MANIFEST_TABLE, &manifest_key(space, publication), space)
             .await
+    }
+
+    /// [`Self::get`] with the same fresh read, decoding through a request memo:
+    /// identical payload bytes under the same key decode once per request.
+    pub(crate) async fn get_memo(
+        &self,
+        space: &str,
+        publication: &PublicationFence,
+        memo: &crate::read_pure_memo::PureMemo,
+    ) -> StorageResult<Option<std::sync::Arc<crate::read_pure_memo::ManifestEntry>>> {
+        let row = manifest_key(space, publication);
+        SourcePublicationRepository::new(self.client.clone())
+            .read_control_payload(MANIFEST_TABLE, &row, space)
+            .await?
+            .map(|payload| memo.manifest(self.client.incarnation_id(), space, &row, payload))
+            .transpose()
     }
 
     /// Load a sealed proof for the canonical commit. Missing plan is incomplete.
@@ -866,7 +954,19 @@ impl SourcePublicationManifestRepository {
     /// All-space durable recovery, independent of work queue contents. A crash
     /// before any child or finalizer enqueue leaves its immutable plan here.
     pub async fn pending_all(&self) -> StorageResult<Vec<SourcePublicationManifest>> {
-        let manifests = if let Some(store) = self.client.embedded_store() {
+        let mut pending = Vec::new();
+        for manifest in self.all_manifests().await? {
+            if self.is_pending(&manifest).await? {
+                pending.push(manifest);
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Every manifest of every space, validated, in (space, operation) order.
+    /// [`Self::pending_all`] is exactly these filtered by [`Self::is_pending`].
+    pub async fn all_manifests(&self) -> StorageResult<Vec<SourcePublicationManifest>> {
+        let mut manifests = if let Some(store) = self.client.embedded_store() {
             store
                 .mutate(|tx| {
                     tx.scan_extension_rows(MANIFEST_TABLE)?
@@ -898,33 +998,133 @@ impl SourcePublicationManifestRepository {
                 .map(|row| decode_payload(&row.payload))
                 .collect::<StorageResult<Vec<_>>>()?
         };
-        let publication_repo = SourcePublicationRepository::new(self.client.clone());
-        let mut pending = Vec::new();
-        for manifest in manifests {
+        for manifest in &manifests {
             manifest.validate()?;
-            let Some(head) = publication_repo
-                .head(&manifest.space_id, &manifest.publication.source_id)
-                .await?
-            else {
-                continue;
-            };
-            if head_matches(&head, &manifest)
-                && self
-                    .completion(&manifest.space_id, &manifest.publication)
-                    .await?
-                    .is_none()
-            {
-                pending.push(manifest);
-            }
         }
-        drop(publication_repo);
-        pending.sort_by_key(|manifest| {
+        manifests.sort_by_key(|manifest| {
             (
                 manifest.space_id.clone(),
                 manifest.publication.operation_id.clone(),
             )
         });
-        Ok(pending)
+        Ok(manifests)
+    }
+
+    /// The manifests recovery may still owe: those without a completion
+    /// certificate, validated, in (space, operation) order, plus how many
+    /// manifests exist. A completed manifest is never pending
+    /// ([`Self::is_pending`]), so it is skipped by its key alone: its payload is
+    /// not returned, decoded or validated (the native engine still reads each
+    /// manifest and completion record to answer the key scan). The rest are what
+    /// [`Self::pending_all`] filters.
+    pub async fn uncompleted_manifests(&self) -> StorageResult<UncompletedManifests> {
+        #[derive(Deserialize)]
+        struct PayloadDb {
+            payload: String,
+        }
+        let (total, payloads): (usize, Vec<String>) =
+            if let Some(store) = self.client.embedded_store() {
+                store
+                    .mutate(|tx| {
+                        let completed = tx
+                            .scan_extension_rows(COMPLETION_TABLE)?
+                            .into_iter()
+                            .map(|(key, _)| {
+                                key.strip_prefix(&format!("{COMPLETION_TABLE}:"))
+                                    .unwrap_or(&key)
+                                    .to_owned()
+                            })
+                            .collect::<BTreeSet<_>>();
+                        let rows = tx.scan_extension_rows(MANIFEST_TABLE)?;
+                        let total = rows.len();
+                        let prefix = format!("{MANIFEST_TABLE}:");
+                        let payloads = rows
+                            .into_iter()
+                            .filter(|(key, _)| {
+                                !completed.contains(key.strip_prefix(&prefix).unwrap_or(key))
+                            })
+                            .map(|(_, row)| {
+                                row.get("payload")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| integrity("manifest payload missing"))
+                            })
+                            .collect::<StorageResult<Vec<_>>>()?;
+                        Ok((total, payloads))
+                    })
+                    .await?
+            } else {
+                let mut response = self
+                    .client
+                    .query_bind_checked(
+                        "SELECT VALUE meta::id(id) FROM source_publication_manifest;\n\
+                         SELECT VALUE meta::id(id) FROM source_publication_completion;",
+                        BTreeMap::<String, Value>::new(),
+                    )
+                    .await?;
+                let manifests: Vec<String> = response
+                    .take(0)
+                    .map_err(|error| integrity(&error.to_string()))?;
+                let completed: BTreeSet<String> = response
+                    .take::<Vec<String>>(1)
+                    .map_err(|error| integrity(&error.to_string()))?
+                    .into_iter()
+                    .collect();
+                let total = manifests.len();
+                let candidates: Vec<String> = manifests
+                    .into_iter()
+                    .filter(|key| !completed.contains(key))
+                    .collect();
+                let mut payloads = Vec::with_capacity(candidates.len());
+                for chunk in candidates.chunks(256) {
+                    let rows: Vec<Value> = chunk
+                        .iter()
+                        .map(|key| Value::from(control_thing(MANIFEST_TABLE, key)))
+                        .collect();
+                    let mut response = self
+                        .client
+                        .query_bind_checked(
+                            "SELECT payload FROM $rows",
+                            crate::bindings! { "rows" => rows },
+                        )
+                        .await?;
+                    let rows: Vec<PayloadDb> = response
+                        .take(0)
+                        .map_err(|error| integrity(&error.to_string()))?;
+                    payloads.extend(rows.into_iter().map(|row| row.payload));
+                }
+                (total, payloads)
+            };
+        let mut manifests = payloads
+            .iter()
+            .map(|payload| decode_payload::<SourcePublicationManifest>(payload))
+            .collect::<StorageResult<Vec<_>>>()?;
+        for manifest in &manifests {
+            manifest.validate()?;
+        }
+        manifests.sort_by_key(|manifest| {
+            (
+                manifest.space_id.clone(),
+                manifest.publication.operation_id.clone(),
+            )
+        });
+        Ok(UncompletedManifests { manifests, total })
+    }
+
+    /// Whether recovery still owes a manifest: the current head still names
+    /// its publication and it has no completion certificate.
+    pub async fn is_pending(&self, manifest: &SourcePublicationManifest) -> StorageResult<bool> {
+        let Some(head) = SourcePublicationRepository::new(self.client.clone())
+            .head(&manifest.space_id, &manifest.publication.source_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(head_matches(&head, manifest)
+            && self
+                .completion(&manifest.space_id, &manifest.publication)
+                .await?
+                .is_none())
     }
 
     /// Completion certificate for restart/replay diagnostics.
@@ -999,7 +1199,7 @@ impl SourcePublicationManifest {
         self.embeddings
             .sort_by_key(|embedding| embedding.node_id.to_string());
         for bundle in &mut self.bundles {
-            bundle.node_ids.sort_by_key(ToString::to_string);
+            bundle.normalize_node_ids();
         }
     }
 

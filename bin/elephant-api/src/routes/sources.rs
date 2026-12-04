@@ -1737,7 +1737,19 @@ async fn restore_source(
             Json(ApiError::validation(e.to_string())),
         )
     })?;
-    match state.source_repo.get_with_deleted(&space_id, &rid).await {
+    // A source row retention removed after its retraction is authorized
+    // through the image the retraction recorded.
+    let found = match state.source_repo.get_with_deleted(&space_id, &rid).await {
+        Ok(None) => {
+            elephant_storage::source_publication::SourcePublicationRepository::new(
+                state.storage.clone(),
+            )
+            .retracted_source_image(&space_id, &rid)
+            .await
+        }
+        other => other,
+    };
+    match found {
         Ok(Some(existing)) => {
             state
                 .authz
@@ -1929,6 +1941,105 @@ async fn republish_source(
     ))
 }
 
+/// GET /v1/sources/{id}/withheld - nodes of the source's current publication
+/// whose assertions were withheld after grounding failed. The document itself
+/// published; these nodes are the ones to re-extract later. Ids and reasons
+/// only. Readable exactly when GET /v1/sources/{id} is: the same scope,
+/// envelope and current-read eligibility, with the same refusals.
+async fn withheld_source_nodes(
+    State(state): State<Arc<SourcesState>>,
+    axum::Extension(principal): axum::Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
+    let space_id = require_space_id(&principal)?;
+    let rid = parse_id(&id, TableName::Source).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::validation(e.to_string())),
+        )
+    })?;
+    let source = state
+        .source_repo
+        .get(&space_id, &rid)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError::internal(e.to_string())),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ApiError::not_found("Source", &id)),
+            )
+        })?;
+    state
+        .authz
+        .authorize_record_read(&principal, &source, "read:source")
+        .map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    code: e.code,
+                    message: e.message,
+                    details: None,
+                }),
+            )
+        })?;
+    super::current_read::require(
+        Some(&state.storage),
+        &state.authz,
+        &principal,
+        source,
+        "read:source",
+    )
+    .await?;
+    let head = elephant_storage::source_publication::SourcePublicationRepository::new(
+        state.storage.clone(),
+    )
+    .head(&space_id, &rid)
+    .await
+    .map_err(|e| ApiError::storage(&e))?;
+    let Some((head, revision_id)) = head.and_then(|head| {
+        head.desired_revision
+            .clone()
+            .map(|revision| (head, revision))
+    }) else {
+        // A source without an accepted revision has nothing withheld.
+        return Ok(Json(serde_json::json!({
+            "source_id": rid.to_string(),
+            "operation_id": null,
+            "revision_id": null,
+            "published": false,
+            "count": 0,
+            "withheld": [],
+        })));
+    };
+    let fence = elephant_types::publication::PublicationFence {
+        source_id: rid.clone(),
+        generation: head.generation.clone(),
+        revision_id: revision_id.clone(),
+        operation_id: head.operation_id.clone(),
+    };
+    let nodes =
+        elephant_storage::source_publication_manifest::SourcePublicationManifestRepository::new(
+            state.storage.clone(),
+        )
+        .withheld_nodes(&space_id, &fence)
+        .await
+        .map_err(|e| ApiError::storage(&e))?
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "source_id": rid.to_string(),
+        "operation_id": head.operation_id,
+        "revision_id": revision_id,
+        "published": head.published_revision.as_deref() == Some(revision_id.as_str()),
+        "count": nodes.len(),
+        "withheld": nodes,
+    })))
+}
+
 #[path = "source_historical_noop.rs"]
 mod historical_noop;
 
@@ -1943,6 +2054,7 @@ pub fn source_routes() -> Router<Arc<SourcesState>> {
         .route("/v1/sources/{id}", delete(delete_source))
         .route("/v1/sources/{id}/restore", post(restore_source))
         .route("/v1/sources/{id}/republish", post(republish_source))
+        .route("/v1/sources/{id}/withheld", get(withheld_source_nodes))
         .route(
             "/v1/sources/{id}/historical-unchanged",
             post(historical_noop::verify),

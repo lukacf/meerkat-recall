@@ -20,16 +20,19 @@ PATCHED = {
         'src/doc/field.rs',
         'src/doc/process.rs',
         'src/fnc/array.rs',
+        'src/fnc/crypto.rs',
         'src/fnc/mod.rs',
         'src/fnc/object.rs',
         'src/idx/index.rs',
         'src/idx/planner/checker.rs',
         'src/idx/trees/hnsw/docs.rs',
+        'src/idx/trees/hnsw/elements.rs',
         'src/idx/trees/hnsw/mod.rs',
         'src/idx/trees/hnsw/index.rs',
         'src/idx/trees/knn.rs',
         'src/idx/trees/store/hnsw.rs',
         'src/idx/trees/store/mod.rs',
+        'src/idx/trees/vector.rs',
         'src/key/debug.rs',
         'src/kvs/ds.rs',
         'src/kvs/index.rs',
@@ -47,6 +50,7 @@ PATCHED = {
         'src/rpc/response.rs',
         'src/sql/array.rs',
         'src/sql/closure.rs',
+        'src/sql/escape.rs',
         'src/sql/idiom.rs',
         'src/sql/object.rs',
         'src/sql/statements/foreach.rs',
@@ -166,7 +170,7 @@ def main():
         (b"\1" + struct.pack(">Q", 16) + bytes.fromhex("11111111111141118111111111111111"), "ae182a47eb50f854468e0a45d80720f42042ba8be57a170608a91e546dc797b2"),
         (b"\2" + field("entity:abc"), "fb5fdcb6a6573309ce71daa10348b5f7941a46c705d93fa6e32768c29e48b1c0"),
     )
-    target_test = (ROOT.parent / "crates/storage/tests/native_reference_tokens.rs").read_text()
+    target_test = (ROOT.parent / "crates/storage/src/reference_targets_tests.rs").read_text()
     for message, target in targets:
         assert hmac.new(bytes(range(32)), target_prefix + message, hashlib.sha256).hexdigest() == target
         assert target in target_test

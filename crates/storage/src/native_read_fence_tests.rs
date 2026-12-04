@@ -282,6 +282,12 @@ async fn present_mapping_and_registration_writers_touch_original_space_revision(
         let first = format!("{table}-original");
         let second = format!("{table}-moved");
         assert_eq!(guard_revision(&client, &first).await, None);
+        assert_eq!(
+            crate::observed_reference_guard_revision(&client, &first)
+                .await
+                .unwrap(),
+            None
+        );
         client
             .query_bind_checked(
                 "CREATE $record SET space_id=$space,source_id='source:fixture',payload='{}',state={};",
@@ -291,6 +297,12 @@ async fn present_mapping_and_registration_writers_touch_original_space_revision(
             .unwrap();
         let original = guard_revision(&client, &first).await.unwrap();
         assert!(original > 0);
+        assert_eq!(
+            crate::observed_reference_guard_revision(&client, &first)
+                .await
+                .unwrap(),
+            Some(original)
+        );
         client
             .query_bind_checked(
                 "UPDATE $record SET space_id=$space;",

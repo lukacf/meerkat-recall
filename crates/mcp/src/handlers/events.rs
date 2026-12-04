@@ -17,7 +17,7 @@ use elephant_storage::canonical_commit::CanonicalRecord;
 use elephant_storage::public_mutation::{inherit_public_envelope, PublicMutation};
 use elephant_storage::{
     parse_id, AssertionRepository, EntityRepository, EventRepository, Repository, SearchCriteria,
-    SourceRepository, StorageClient, DEFAULT_UPCOMING_LIMIT, UPCOMING_SCAN_LIMIT,
+    SourceRepository, StorageClient, UpcomingAfter, DEFAULT_UPCOMING_LIMIT, UPCOMING_SCAN_LIMIT,
 };
 use elephant_types::ids::TableName;
 use elephant_types::records::assertion::Assertion;
@@ -99,6 +99,13 @@ pub struct ListUpcomingEventsInput {
     /// Maximum items to return; defaults to and is capped at `DEFAULT_UPCOMING_LIMIT`.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Statuses left out before authorization and paging (for example
+    /// superseded and rejected). Empty by default: every status is returned.
+    #[serde(default)]
+    pub exclude_statuses: Vec<EventStatus>,
+    /// A previous page's `next_cursor`: continue strictly after its last row.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +119,38 @@ pub struct ListUpcomingEventsOutput {
     /// True when more visible upcoming events existed than were returned.
     #[serde(default)]
     pub truncated: bool,
+    /// Pass back as `cursor` for the rest of the window: the last returned
+    /// row's `time_start|id`. Set when `truncated` and a row was returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `time_start|id` of the last listed row: a keyset position in the
+/// listing's `(time_start, id)` order. It only ever names a row the caller
+/// was given.
+fn upcoming_cursor(event: &Event) -> Option<String> {
+    UpcomingAfter::of(event).map(|after| {
+        format!(
+            "{}|{}",
+            after
+                .time_start
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            after.id
+        )
+    })
+}
+
+fn parse_upcoming_cursor(cursor: &str) -> McpResult<UpcomingAfter> {
+    let invalid = || McpError::InvalidParameters("invalid list_upcoming_events cursor".into());
+    let (start, id) = cursor.split_once('|').ok_or_else(invalid)?;
+    let time_start = chrono::DateTime::parse_from_rfc3339(start)
+        .map_err(|_| invalid())?
+        .with_timezone(&chrono::Utc);
+    let id = parse_id(id, TableName::Event).map_err(|_| invalid())?;
+    if id.table() != TableName::Event {
+        return Err(invalid());
+    }
+    Ok(UpcomingAfter { time_start, id })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -731,8 +770,21 @@ impl ToolHandler for GetEventHandler {
                 .map_err(|e| McpError::ExecutionError(e.to_string()));
         }
 
+        let history = self
+            .repo
+            .begin_historical_read(&event)
+            .await
+            .map_err(|error| McpError::ExecutionError(error.to_string()))?;
         let event = crate::current_read::require(ctx, event, "read:event").await?;
-        let response = ToolResponse::success(event);
+        let historical_participants = self
+            .repo
+            .historical_participants(history)
+            .await
+            .map_err(|error| McpError::ExecutionError(error.to_string()))?;
+        let response = ToolResponse::success(elephant_storage::event_subjects::EventDetail {
+            event,
+            historical_participants,
+        });
         serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
     }
 }
@@ -832,7 +884,9 @@ impl ToolHandler for ListUpcomingEventsHandler {
             "Includes events still in progress and day-precision events dated today ",
             "(UTC-conservative: up to 24h back; filter the exact local day client-side). ",
             "Returns at most `limit` items (default and max 50); `truncated` is true when ",
-            "more visible events existed.\n\n",
+            "more visible events existed, and then `next_cursor` continues the window when passed ",
+            "back as `cursor`. `exclude_statuses` (e.g. [\"superseded\", \"rejected\"]) ",
+            "leaves those statuses out before paging.\n\n",
             "Example:\n",
             r#"{ "days": 14, "include_candidates": false }"#,
         )
@@ -850,7 +904,13 @@ impl ToolHandler for ListUpcomingEventsHandler {
                     "default": DEFAULT_UPCOMING_LIMIT,
                     "minimum": 1,
                     "maximum": DEFAULT_UPCOMING_LIMIT
-                }
+                },
+                "exclude_statuses": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["candidate", "approved", "superseded", "rejected"] },
+                    "default": []
+                },
+                "cursor": { "type": "string" }
             }
         })
     }
@@ -875,27 +935,52 @@ impl ToolHandler for ListUpcomingEventsHandler {
             .limit
             .unwrap_or(DEFAULT_UPCOMING_LIMIT)
             .clamp(1, DEFAULT_UPCOMING_LIMIT);
-        let mut events = self
+        let after = input
+            .cursor
+            .as_deref()
+            .map(parse_upcoming_cursor)
+            .transpose()?;
+        // Excluded statuses are dropped in the query, so they are neither
+        // projected nor counted against the scan or the page.
+        let page = self
             .repo
-            .get_upcoming_at(
+            .get_upcoming_page_at(
                 &space_id,
                 input.days,
                 chrono::Utc::now(),
                 UPCOMING_SCAN_LIMIT,
+                &input.exclude_statuses,
+                after.as_ref(),
             )
             .await
             .map_err(|e| McpError::ExecutionError(e.to_string()))?;
         // Hitting the scan ceiling means more rows may exist beyond what was read.
-        let scan_exhausted = events.len() >= UPCOMING_SCAN_LIMIT;
+        let scan_exhausted = page.scan_exhausted;
+        let mut events = page.events;
         if !input.include_candidates {
             events.retain(|event| event.status != EventStatus::Candidate);
         }
         // Page only after candidate and authorization filtering, so callers never get a
-        // short page while more visible rows exist.
-        let mut items = authorized_events(ctx, events).await?;
+        // short page while more visible rows exist. Rows come in time order and the
+        // answer is the first `limit` visible ones, so projection stops at `limit + 1`
+        // visible rows (enough to know whether more exist) instead of projecting the
+        // whole window.
+        let mut items =
+            crate::current_read::filter_first(ctx, events, "read:event", limit + 1).await?;
         let truncated = scan_exhausted || items.len() > limit;
         items.truncate(limit);
-        let output = ListUpcomingEventsOutput { items, truncated };
+        // The cursor names the last row returned, never a hidden one; when no
+        // row is visible in a whole scan there is nothing to resume after.
+        let next_cursor = if truncated {
+            items.last().and_then(upcoming_cursor)
+        } else {
+            None
+        };
+        let output = ListUpcomingEventsOutput {
+            items,
+            truncated,
+            next_cursor,
+        };
         let response = ToolResponse::success(output);
         serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
     }
@@ -1408,11 +1493,21 @@ mod tests {
     /// Seeds `visible` events readable at clearance level 1 and `hidden` events at level 5,
     /// all starting in the next few hours. Hidden rows come first in time order so a
     /// cap-before-filter would starve the visible page.
+    async fn seed_upcoming(storage: &StorageClient, visible: usize, hidden: usize) {
+        seed_upcoming_with(storage, visible + hidden, |index| index < hidden).await;
+    }
+
+    /// Seeds `count` events starting one minute apart; `is_hidden(index)` events
+    /// are at clearance level 5, the rest are readable at level 1.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "Keep fixture storage and repository owners alive through all authorization and pagination assertions"
     )]
-    async fn seed_upcoming(storage: &StorageClient, visible: usize, hidden: usize) {
+    async fn seed_upcoming_with(
+        storage: &StorageClient,
+        count: usize,
+        is_hidden: impl Fn(usize) -> bool,
+    ) {
         let repo = EventRepository::new(storage.clone());
         let source = SourceRepository::new(storage.clone())
             .create(Source::new(
@@ -1427,8 +1522,8 @@ mod tests {
             .await
             .expect("create supporting source");
         let now = chrono::Utc::now();
-        for index in 0..visible + hidden {
-            let is_hidden = index < hidden;
+        for index in 0..count {
+            let is_hidden = is_hidden(index);
             let mut base = BaseFields::new(
                 RecordId::new_v4(TableName::Event),
                 "default".to_string(),
@@ -1528,6 +1623,165 @@ mod tests {
         assert!(output.truncated);
     }
 
+    /// Projection stops at `limit + 1` visible events, and the answer is
+    /// exactly the former project-every-event-then-truncate answer: the same
+    /// items in the same order and the same `truncated`, with hidden events at
+    /// the front, in the middle and at the end of the window.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture storage and repository owners alive through all authorization and pagination assertions"
+    )]
+    async fn upcoming_early_stop_equals_project_all_then_truncate() {
+        let storage = StorageClient::new_embedded().await.expect("storage");
+        let count = 70;
+        let hidden = |index: usize| index < 4 || index % 3 == 1 || index >= 66;
+        seed_upcoming_with(&storage, count, hidden).await;
+        let ctx = upcoming_ctx(&storage);
+        for limit in [1_usize, 2, 3, 5, 10, 21, 30, 50] {
+            // The former path: project every scanned event, then truncate.
+            let events = EventRepository::new(storage.clone())
+                .get_upcoming_at("default", 30, chrono::Utc::now(), UPCOMING_SCAN_LIMIT)
+                .await
+                .expect("scan");
+            let scan_exhausted = events.len() >= UPCOMING_SCAN_LIMIT;
+            let mut expected = crate::current_read::filter(&ctx, events, "read:event")
+                .await
+                .expect("filter");
+            let expected_truncated = scan_exhausted || expected.len() > limit;
+            expected.truncate(limit);
+
+            let projected = || crate::current_read::PROJECTED.with(std::cell::Cell::get);
+            let before = projected();
+            let output = list_upcoming(&storage, json!({ "limit": limit })).await;
+            let used = projected() - before;
+
+            let titles = |events: &[Event]| -> Vec<String> {
+                events.iter().map(|event| event.title.clone()).collect()
+            };
+            assert_eq!(titles(&output.items), titles(&expected), "limit {limit}");
+            assert_eq!(output.truncated, expected_truncated, "limit {limit}");
+            // Exactly the events up to and including the (limit + 1)th visible one.
+            let mut visible = 0;
+            let mut through = count;
+            for index in 0..count {
+                if !hidden(index) {
+                    visible += 1;
+                    if visible == limit + 1 {
+                        through = index + 1;
+                        break;
+                    }
+                }
+            }
+            assert_eq!(used, through, "limit {limit}: projected {used} of {count}");
+        }
+    }
+
+    /// `exclude_statuses` returns exactly the unexcluded answer with those
+    /// statuses removed, then paged (items, order, truncation), for a narrow
+    /// and a wide clearance, and projects fewer events to get there.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture storage and repository owners alive through all authorization and pagination assertions"
+    )]
+    async fn excluded_statuses_equal_the_filtered_unexcluded_answer_with_fewer_projections() {
+        let storage = StorageClient::new_embedded().await.expect("storage");
+        let count = 48;
+        seed_upcoming_with(&storage, count, |index| index % 5 == 2).await;
+        // Mark a spread of rows superseded or rejected, hidden ones included.
+        let repo = EventRepository::new(storage.clone());
+        for mut event in repo
+            .get_upcoming_at("default", 30, chrono::Utc::now(), UPCOMING_SCAN_LIMIT)
+            .await
+            .expect("scan")
+        {
+            let index: usize = event.title["Event ".len()..].parse().expect("index");
+            event.status = match index % 7 {
+                1 | 4 => EventStatus::Superseded,
+                5 => EventStatus::Rejected,
+                _ => continue,
+            };
+            let id = event.base.id.clone();
+            repo.update("default", &id, event).await.expect("status");
+        }
+        let dead = ["superseded", "rejected"];
+        let dead_in_scan = repo
+            .get_upcoming_at("default", 30, chrono::Utc::now(), UPCOMING_SCAN_LIMIT)
+            .await
+            .expect("scan")
+            .iter()
+            .filter(|event| dead.contains(&event.status.to_string().as_str()))
+            .count();
+        assert!(dead_in_scan > 0);
+        let narrow = upcoming_ctx(&storage);
+        let mut wide = upcoming_ctx(&storage);
+        wide.principal.clearances[0].max_level = 5;
+        let handler = ListUpcomingEventsHandler::new(storage.clone());
+        let call = |ctx: ToolContext, params: Value| {
+            let handler = &handler;
+            async move {
+                let response = handler.execute(&ctx, params).await.expect("response");
+                let decoded: ToolResponse<ListUpcomingEventsOutput> =
+                    serde_json::from_value(response).expect("decode");
+                decoded.data.expect("data")
+            }
+        };
+        let titles = |events: &[Event]| -> Vec<String> {
+            events.iter().map(|event| event.title.clone()).collect()
+        };
+        let projected = || crate::current_read::PROJECTED.with(std::cell::Cell::get);
+        for (class, ctx) in [("narrow", &narrow), ("wide", &wide)] {
+            let all = call(
+                ctx.clone(),
+                json!({ "days": 30, "include_candidates": true }),
+            )
+            .await;
+            assert!(!all.truncated, "{class}: the whole window fits one page");
+            let live: Vec<Event> = all
+                .items
+                .iter()
+                .filter(|event| !dead.contains(&event.status.to_string().as_str()))
+                .cloned()
+                .collect();
+            assert!(
+                live.len() < all.items.len(),
+                "{class}: the fixture has dead rows"
+            );
+            for limit in [1_usize, 3, 10, 20, 50] {
+                let before = projected();
+                let excluded = call(
+                    ctx.clone(),
+                    json!({ "days": 30, "include_candidates": true, "limit": limit, "exclude_statuses": dead }),
+                )
+                .await;
+                let used_excluded = projected() - before;
+                let before = projected();
+                let unexcluded = call(
+                    ctx.clone(),
+                    json!({ "days": 30, "include_candidates": true, "limit": limit }),
+                )
+                .await;
+                let used_unexcluded = projected() - before;
+                let mut expected = live.clone();
+                let expected_truncated = expected.len() > limit;
+                expected.truncate(limit);
+                assert_eq!(
+                    titles(&excluded.items),
+                    titles(&expected),
+                    "{class} {limit}"
+                );
+                assert_eq!(excluded.truncated, expected_truncated, "{class} {limit}");
+                assert!(!unexcluded.items.is_empty());
+                if limit == 50 {
+                    // The whole window: every scanned row is projected without
+                    // the exclusion, and exactly the excluded ones are not with it.
+                    assert_eq!(used_unexcluded - used_excluded, dead_in_scan, "{class}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     #[expect(
         clippy::significant_drop_tightening,
@@ -1540,5 +1794,262 @@ mod tests {
         let output = list_upcoming(&storage, json!({ "limit": 12 })).await;
         assert_eq!(output.items.len(), 12);
         assert!(!output.truncated);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep original repository and handler ownership through all authorization checks."
+    )]
+    async fn tombstone_mcp_detail_is_authorized_placeholder_only() {
+        let storage = StorageClient::new_embedded().await.unwrap();
+        canonical_test_space(&storage).await;
+        let entities = EntityRepository::new(storage.clone());
+        let mut entity = elephant_types::records::Entity::new(
+            BaseFields::new(
+                RecordId::new_v4(TableName::Entity),
+                "default".into(),
+                "test".into(),
+            ),
+            "person".into(),
+            "DO_NOT_EXPOSE_NAME".into(),
+        );
+        entity.metadata = json!({"secret":"DO_NOT_EXPOSE_METADATA"});
+        let entity = entities.create(entity).await.unwrap();
+        let source = SourceRepository::new(storage.clone())
+            .create(Source::new(
+                BaseFields::new(
+                    RecordId::new_v4(TableName::Source),
+                    "default".into(),
+                    "test".into(),
+                ),
+                SourceType::Manual,
+                "manual evidence".into(),
+            ))
+            .await
+            .unwrap();
+        let mut event = Event::new(
+            BaseFields::new(
+                RecordId::new_v4(TableName::Event),
+                "default".into(),
+                "test".into(),
+            ),
+            "history",
+            vec![],
+            vec![Link::new(source.base.id.clone())],
+        )
+        .unwrap();
+        event.base.subjects = vec![
+            Link::new(entity.base.id.clone()),
+            Link::new(entity.base.id.clone()),
+        ];
+        let event = EventRepository::new(storage.clone())
+            .create(event)
+            .await
+            .unwrap();
+        entities.delete("default", &entity.base.id).await.unwrap();
+        let handler = GetEventHandler::new(storage.clone());
+        let principal = make_test_principal("default", &["read:event", "read:source"]);
+        let value = handler
+            .execute(
+                &ToolContext::new(storage.clone(), principal.clone()),
+                json!({"id":event.base.id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["data"]["subjects"], json!(event.base.subjects));
+        assert_eq!(
+            value["data"]["historical_participants"],
+            json!([
+                {"subject_index":0,"id":entity.base.id,"status":"deleted"},
+                {"subject_index":1,"id":entity.base.id,"status":"deleted"}
+            ])
+        );
+        assert!(!value.to_string().contains("DO_NOT_EXPOSE"));
+        let mut denied = principal.clone();
+        denied.subject_allowlist = Some(HashSet::new());
+        let refused = handler
+            .execute(
+                &ToolContext::new(storage.clone(), denied),
+                json!({"id":event.base.id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert!(refused["data"].is_null());
+        let mut foreign = principal;
+        foreign.space_id = "other".into();
+        let absent = handler
+            .execute(
+                &ToolContext::new(storage.clone(), foreign),
+                json!({"id":event.base.id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(absent["ok"], false);
+        assert!(absent["data"].is_null());
+        assert!(entities
+            .get("default", &entity.base.id)
+            .await
+            .unwrap()
+            .is_none());
+        SourceRepository::new(storage.clone())
+            .delete("default", &source.base.id)
+            .await
+            .unwrap();
+        assert!(handler
+            .execute(
+                &ToolContext::new(
+                    storage,
+                    make_test_principal("default", &["read:event", "read:source"])
+                ),
+                json!({"id":event.base.id})
+            )
+            .await
+            .is_err());
+    }
+
+    async fn follow_upcoming(
+        storage: &StorageClient,
+        limit: usize,
+    ) -> Vec<ListUpcomingEventsOutput> {
+        let mut pages = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..500 {
+            let mut params = json!({ "limit": limit, "days": 30 });
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let page = list_upcoming(storage, params).await;
+            cursor.clone_from(&page.next_cursor);
+            let done = cursor.is_none();
+            pages.push(page);
+            if done {
+                return pages;
+            }
+        }
+        panic!("cursor never ended");
+    }
+
+    fn titles(pages: &[ListUpcomingEventsOutput]) -> Vec<String> {
+        pages
+            .iter()
+            .flat_map(|page| page.items.iter().map(|event| event.title.clone()))
+            .collect()
+    }
+
+    /// Following `next_cursor` lists every visible event of the window once,
+    /// in order, and each cursor names the last row the caller was given.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture storage and repository owners alive through all authorization and pagination assertions"
+    )]
+    async fn test_list_upcoming_cursor_pages_the_whole_window() {
+        let storage = StorageClient::new_embedded().await.expect("storage");
+        let count = 160;
+        let hidden = |index: usize| index % 5 == 2;
+        seed_upcoming_with(&storage, count, hidden).await;
+        let expected: Vec<String> = (0..count)
+            .filter(|index| !hidden(*index))
+            .map(|index| format!("Event {index}"))
+            .collect();
+        for limit in [1_usize, 7, 50] {
+            let pages = follow_upcoming(&storage, limit).await;
+            assert_eq!(titles(&pages), expected, "limit {limit}");
+            for page in &pages[..pages.len() - 1] {
+                assert!(page.truncated);
+                assert_eq!(page.items.len(), limit);
+                let last = page.items.last().expect("a full page");
+                assert_eq!(page.next_cursor, upcoming_cursor(last));
+            }
+            let last = pages.last().expect("pages");
+            assert!(
+                !last.truncated && last.next_cursor.is_none(),
+                "limit {limit}"
+            );
+        }
+    }
+
+    /// Events sharing one start instant are split across pages by id, never
+    /// repeated or skipped.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture storage and repository owners alive through all authorization and pagination assertions"
+    )]
+    async fn test_list_upcoming_cursor_splits_ties_by_id() {
+        let storage = StorageClient::new_embedded().await.expect("storage");
+        let repo = EventRepository::new(storage.clone());
+        let source = SourceRepository::new(storage.clone())
+            .create(Source::new(
+                BaseFields::new(
+                    RecordId::new_v4(TableName::Source),
+                    "default".to_string(),
+                    "tester".to_string(),
+                ),
+                SourceType::Manual,
+                "upcoming-ties-fixture".to_string(),
+            ))
+            .await
+            .expect("create supporting source");
+        let start = chrono::Utc::now() + chrono::Duration::days(2);
+        for index in 0..12 {
+            let mut event = Event::new(
+                BaseFields::new(
+                    RecordId::new_v4(TableName::Event),
+                    "default".to_string(),
+                    "tester".to_string(),
+                ),
+                format!("Tie {index}"),
+                Vec::new(),
+                vec![Link::new(source.base.id.clone())],
+            )
+            .expect("event");
+            event.status = EventStatus::Approved;
+            event.time_start = Some(start + chrono::Duration::hours(i64::from(index / 4)));
+            event.time_precision = TimePrecision::Minute;
+            repo.create(event).await.expect("create event");
+        }
+        let whole = list_upcoming(&storage, json!({ "days": 30 })).await;
+        assert_eq!(whole.items.len(), 12);
+        assert!(whole.next_cursor.is_none());
+        let pages = follow_upcoming(&storage, 3).await;
+        let listed: Vec<String> = pages
+            .iter()
+            .flat_map(|page| page.items.iter().map(|event| event.base.id.to_string()))
+            .collect();
+        let expected: Vec<String> = whole
+            .items
+            .iter()
+            .map(|event| event.base.id.to_string())
+            .collect();
+        assert_eq!(listed, expected);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture storage alive through every refused cursor"
+    )]
+    async fn test_list_upcoming_refuses_a_malformed_cursor() {
+        let storage = StorageClient::new_embedded().await.expect("storage");
+        let handler = ListUpcomingEventsHandler::new(storage.clone());
+        let assertion = RecordId::new_v4(TableName::Assertion);
+        for cursor in [
+            "not-a-cursor".to_string(),
+            "yesterday|event:00000000-0000-0000-0000-000000000000".to_string(),
+            "2026-11-01T00:00:00Z|not-an-id".to_string(),
+            format!("2026-11-01T00:00:00Z|{assertion}"),
+        ] {
+            let result = handler
+                .execute(&upcoming_ctx(&storage), json!({ "cursor": cursor }))
+                .await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParameters(_))),
+                "{cursor}: {result:?}"
+            );
+        }
     }
 }

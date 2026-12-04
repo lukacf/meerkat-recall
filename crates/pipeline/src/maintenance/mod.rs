@@ -12,6 +12,7 @@
 mod atomic_graph;
 
 pub mod classification_backfill;
+pub mod control;
 pub mod failed_work_recovery;
 pub mod identity_sweep;
 
@@ -55,6 +56,14 @@ pub struct MaintenanceSweepResult {
     /// Failed-work recovery results.
     #[serde(skip)]
     pub failed_work_recovery: FailedWorkRecoveryStats,
+    /// The semantic phases did not run: they failed on evidence authorization
+    /// at this space's current canonical epoch and are idle until it moves.
+    #[serde(skip)]
+    pub semantic_idled: bool,
+    /// The space's private erasure guard revision when the sweep ended. It
+    /// advances on every fenced write, so successive sweeps give the rate.
+    #[serde(skip)]
+    pub reference_guard_revision: Option<u64>,
 }
 
 /// Result of an entity embedding sweep.
@@ -126,6 +135,15 @@ pub struct IdentitySweepResult {
     pub rejected: usize,
     /// Number of pairs skipped (already have a candidate record).
     pub skipped: usize,
+    /// Token-sharing pairs whose entities sit in different spaces or security
+    /// policy domains. They can never merge, so they are counted, not sent to
+    /// the identity model.
+    #[serde(default)]
+    pub cross_domain_pairs: usize,
+    /// Pairs whose preparation was refused (a conflict or invalid state); the
+    /// pair's effects were dropped and the sweep continued.
+    #[serde(default)]
+    pub skipped_incompatible: usize,
 }
 
 /// Result of an entity type consolidation sweep.
@@ -150,13 +168,23 @@ pub struct PredicateSweepResult {
     pub proposals_created: usize,
     /// Number of previously unseen predicates registered before hygiene ran.
     pub registered: usize,
+    /// Previously unseen predicates left unregistered: no contributor's
+    /// evidence verifies.
+    #[serde(default)]
+    pub unverifiable: usize,
+    /// Contributor evidence checks made to choose registrations.
+    #[serde(default)]
+    pub contributors_checked: usize,
+    /// The most contributors checked for one name.
+    #[serde(default)]
+    pub contributors_checked_max: usize,
 }
 
 impl std::fmt::Display for MaintenanceSweepResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "entity_hygiene({} scanned, {} retired, {} rels deleted, {} rels repointed, {} assertions superseded, {} assertions repointed) | rels({} scanned, {} slots, {} merged) | assertions({} scanned, {} slots, {} superseded) | identity({} eval, {} merged, {} proposed, {} rejected) | types({} scanned, {} reclassified) | predicates({} scanned, {} aliased, {} proposed, {} registered) | embeddings({} scanned, {} embedded, {} failed) | recovery({} examined, {} requeued, {} too recent, {} out of attempts)",
+            "entity_hygiene({} scanned, {} retired, {} rels deleted, {} rels repointed, {} assertions superseded, {} assertions repointed) | rels({} scanned, {} slots, {} merged) | assertions({} scanned, {} slots, {} superseded) | identity({} eval, {} merged, {} proposed, {} rejected, {} cross-domain, {} skipped incompatible) | types({} scanned, {} reclassified) | predicates({} scanned, {} aliased, {} proposed, {} registered, {} unverifiable, {} contributors checked, {} max per name) | embeddings({} scanned, {} embedded, {} failed) | recovery({} examined, {} requeued, {} too recent, {} out of attempts)",
             self.entity_hygiene.scanned,
             self.entity_hygiene.retired,
             self.entity_hygiene.relationships_deleted,
@@ -173,12 +201,17 @@ impl std::fmt::Display for MaintenanceSweepResult {
             self.identity.auto_merged,
             self.identity.proposed,
             self.identity.rejected,
+            self.identity.cross_domain_pairs,
+            self.identity.skipped_incompatible,
             self.entity_type.scanned,
             self.entity_type.reclassified,
             self.predicate.scanned,
             self.predicate.aliases_created,
             self.predicate.proposals_created,
             self.predicate.registered,
+            self.predicate.unverifiable,
+            self.predicate.contributors_checked,
+            self.predicate.contributors_checked_max,
             self.entity_embeddings.scanned,
             self.entity_embeddings.embedded,
             self.entity_embeddings.failed,
@@ -186,7 +219,18 @@ impl std::fmt::Display for MaintenanceSweepResult {
             self.failed_work_recovery.requeued,
             self.failed_work_recovery.too_recent,
             self.failed_work_recovery.attempts_exhausted,
-        )
+        )?;
+        match self.reference_guard_revision {
+            Some(revision) => write!(f, " | guard_revision({revision})")?,
+            None => write!(f, " | guard_revision(none)")?,
+        }
+        if self.semantic_idled {
+            write!(
+                f,
+                " | semantic idled (evidence authorization, unchanged epoch)"
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -266,8 +310,72 @@ pub async fn run_maintenance_sweep_with_attempt(
     attempt: Option<elephant_types::publication::AttemptFence>,
     work_run: Option<&RecordId>,
 ) -> Result<MaintenanceSweepResult, crate::error::PipelineError> {
-    use crate::maintenance_commit::PlanningTruthMaintenanceStorage;
+    run_maintenance_sweep_controlled(
+        storage,
+        space_id,
+        config,
+        predicate_embedding_provider,
+        attempt,
+        work_run,
+        &control::MaintenanceControl::default(),
+    )
+    .await
+}
+
+/// [`run_maintenance_sweep_with_attempt`] under a worker's control: a stop
+/// request is honoured before every phase (and within the commit's evidence
+/// validation), and with an evidence memo a space whose semantic transaction
+/// failed deterministically on evidence authorization idles those phases
+/// until its canonical epoch moves.
+///
+/// # Errors
+/// As [`run_maintenance_sweep_with_attempt`], plus
+/// [`crate::PipelineError::Cancelled`] when a stop reached a checkpoint.
+pub async fn run_maintenance_sweep_controlled(
+    storage: &elephant_storage::StorageClient,
+    space_id: &str,
+    config: &MaintenanceConfig,
+    predicate_embedding_provider: &dyn EmbeddingProvider,
+    attempt: Option<elephant_types::publication::AttemptFence>,
+    work_run: Option<&RecordId>,
+    control: &control::MaintenanceControl,
+) -> Result<MaintenanceSweepResult, crate::error::PipelineError> {
     use crate::PipelineError;
+
+    let cancel = &control.cancel;
+    // A queued sweep writes nothing, vectors included, unless its original
+    // attempt still owns the run (rechecked and captured below).
+    if let Some(fence) = &attempt {
+        let id = work_run.ok_or_else(|| {
+            PipelineError::InvalidState("Queued maintenance requires its original work run".into())
+        })?;
+        original_maintenance_run(storage, space_id, fence, id).await?;
+    }
+    cancel.checkpoint("maintenance.entity_embeddings")?;
+    // Entity search vectors derive from entity text alone and are owned outside
+    // the semantic transaction. They run first, so a semantic phase that fails
+    // on every sweep (or a late one) cannot keep them from being written.
+    let entity_embeddings =
+        match run_entity_embedding_sweep(storage, space_id, predicate_embedding_provider).await {
+            Ok(embeddings) => embeddings,
+            Err(error) => {
+                tracing::warn!("Entity embedding sweep failed: {error}");
+                EntityEmbeddingSweepResult::default()
+            }
+        };
+    if entity_embeddings.embedded > 0 || entity_embeddings.failed > 0 {
+        // warn, not info: production runs RUST_LOG=warn, and a failing
+        // semantic phase below would otherwise leave no record of this work.
+        tracing::warn!(
+            "Entity embedding sweep for '{space_id}': scanned={} embedded={} skipped={} deferred={} failed={}",
+            entity_embeddings.scanned,
+            entity_embeddings.embedded,
+            entity_embeddings.skipped,
+            entity_embeddings.deferred,
+            entity_embeddings.failed,
+        );
+    }
+    cancel.checkpoint("maintenance.semantic")?;
 
     // Native extension references belong to identity's owner registry. Install
     // its epoch guards before capturing the first decision snapshot.
@@ -276,83 +384,370 @@ pub async fn run_maintenance_sweep_with_attempt(
     let mut tables = registry.tables().map(str::to_owned).collect::<Vec<_>>();
     tables.sort();
     elephant_storage::canonical_commit::ensure_extension_epoch_guards(storage, &tables).await?;
-    let planning =
-        PlanningTruthMaintenanceStorage::new(storage.clone(), space_id, attempt.clone()).await?;
-    if let Some(fence) = &attempt {
-        let id = work_run.ok_or_else(|| {
-            PipelineError::InvalidState("Queued maintenance requires its original work run".into())
-        })?;
-        capture_maintenance_run(&planning, storage, space_id, fence, id).await?;
+    // Shadow/indexed finalize closure only: a bounded pass collecting reverse
+    // index rows whose payload row was deleted. It never fails the sweep.
+    if let Err(error) = elephant_storage::reference_targets::collect_stale(
+        storage,
+        elephant_storage::reference_targets::gc_batch(),
+    )
+    .await
+    {
+        tracing::warn!(%error, "reference target sweep failed");
+    }
+    // Only the periodic worker passes a memo; queued and operator sweeps run
+    // every time. The space's canonical epoch is the fence it is keyed on.
+    let evidence_memo = control.evidence_memo.as_ref();
+    let observed_epoch =
+        elephant_storage::canonical_commit::CanonicalRepository::new(storage.clone())
+            .epoch(space_id)
+            .await?;
+    if let Some(memo) = evidence_memo {
+        match memo.blocked_at(space_id) {
+            Some(blocked) if blocked == observed_epoch => {
+                return Ok(MaintenanceSweepResult {
+                    entity_embeddings,
+                    semantic_idled: true,
+                    reference_guard_revision: observed_guard_revision(storage, space_id).await,
+                    ..MaintenanceSweepResult::default()
+                });
+            }
+            Some(_) => {
+                info!(
+                    "Maintenance for '{space_id}': canonical epoch moved since the evidence-authorization refusal; re-running the semantic phases"
+                );
+                memo.clear(space_id);
+            }
+            None => {}
+        }
     }
     let backfill = classification_backfill_enabled();
+    #[cfg(test)]
+    let backfill = backfill || FORCE_BACKFILL.with(std::cell::Cell::get);
     let input = serde_json::json!({"config": config, "classification_backfill": backfill,
         "predicate_embedding_model": predicate_embedding_provider.model(),
         "predicate_embedding_dimensions": predicate_embedding_provider.dimensions()});
-    let mut result = if let Some(replayed) = planning
-        .replay("run_maintenance_sweep", space_id, &input)
-        .await?
-    {
-        replayed
-    } else {
+    // Each semantic phase is its own canonical commit, planned and committed
+    // back to back. Every commit in the space moves its canonical epoch, so a
+    // single all-phase plan (minutes long) lost to concurrent ingest commits
+    // on every cycle; a short phase that loses is re-planned at once.
+    let semantic = async {
         let mut result = MaintenanceSweepResult::default();
-        // The opt-in repair runs first in the overlay so subsequent decisions
-        // consume its inherited security envelope, never historical public defaults.
-        if backfill {
-            result.classification_backfill =
-                classification_backfill::prepare_classification_backfill_sweep(
-                    &planning, storage, space_id,
-                )
-                .await?;
+        // A phase that fails does not stop the independent phases after it:
+        // its own commit never happened, and each later phase plans from the
+        // current state. Cancellation and an evidence-authorization refusal
+        // still end the sweep at once, as before, and so does a failed
+        // classification backfill: the later phases must consume its
+        // inherited envelopes, never historical public defaults. The first
+        // failure is still returned, so the sweep is reported failed after
+        // the others ran.
+        let mut failed: Option<PipelineError> = None;
+        for phase in SweepPhase::all(backfill) {
+            cancel.checkpoint(phase.checkpoint())?;
+            #[cfg(test)]
+            let forced = FAIL_PHASE.with(std::cell::Cell::get) == Some(phase.name());
+            #[cfg(not(test))]
+            let forced = false;
+            let outcome = if forced {
+                Err(PipelineError::InvalidState("test phase failure".into()))
+            } else {
+                Box::pin(run_sweep_phase(
+                    storage,
+                    space_id,
+                    config,
+                    predicate_embedding_provider,
+                    attempt.as_ref(),
+                    work_run,
+                    control,
+                    phase,
+                    &input,
+                ))
+                .await
+            };
+            match outcome {
+                Ok(part) => phase.merge(&mut result, part),
+                Err(error)
+                    if phase == SweepPhase::ClassificationBackfill
+                        || matches!(error, PipelineError::Cancelled(_))
+                        || control::is_evidence_authorization_failure(&error) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        space = space_id,
+                        phase = phase.name(),
+                        %error,
+                        "maintenance phase failed; the remaining phases still run"
+                    );
+                    failed.get_or_insert(error);
+                }
+            }
         }
-        result.entity_hygiene = atomic_graph::hygiene(&planning, storage, space_id).await?;
-        result.relationships = atomic_graph::relationships(&planning, storage, space_id).await?;
-        result.assertions = atomic_graph::assertions(&planning, storage, space_id).await?;
-        result.identity =
-            identity_sweep::prepare_identity_sweep(&planning, storage, space_id, config).await?;
-        let consolidation = entity_type_consolidation::prepare_entity_type_sweep(
-            &planning,
-            storage,
-            space_id,
-            &EntityTypeConsolidationConfig::default(),
-        )
-        .await?;
-        result.entity_type = EntityTypeSweepResult {
-            scanned: consolidation.entities_scanned,
-            reclassified: consolidation.entities_classified,
-            skipped: consolidation.entities_skipped,
-        };
-        result.predicate = prepare_predicate_sweep(
-            &planning,
-            storage,
-            space_id,
-            predicate_embedding_provider,
-            work_run,
-        )
-        .await?;
-        planning
-            .audit_pending_effects("run_maintenance_sweep")
-            .await?;
-        planning
-            .commit("run_maintenance_sweep", space_id, &input, &result)
-            .await?;
-        result
+        match failed {
+            Some(error) => Err(error),
+            None => Ok::<_, PipelineError>(result),
+        }
+    };
+    let mut result = match Box::pin(semantic).await {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some(memo) = evidence_memo {
+                if control::is_evidence_authorization_failure(&error) {
+                    let refused_at = elephant_storage::canonical_commit::CanonicalRepository::new(
+                        storage.clone(),
+                    )
+                    .epoch(space_id)
+                    .await?;
+                    if memo.record(space_id, &refused_at) {
+                        // One warn per (space, epoch); later polls idle silently
+                        // until the space's canonical state moves.
+                        tracing::warn!(
+                            "Maintenance for '{space_id}': the semantic phases fail on evidence authorization (imported or legacy envelopes); idling them until the canonical epoch moves"
+                        );
+                    }
+                }
+            }
+            return Err(error);
+        }
     };
 
-    // These owners maintain derived search vectors and operational queue state.
-    // Neither is included in the semantic transaction's result receipt.
-    match run_entity_embedding_sweep(storage, space_id, predicate_embedding_provider).await {
-        Ok(embeddings) => result.entity_embeddings = embeddings,
-        Err(error) => tracing::warn!("Entity embedding sweep failed: {error}"),
-    }
+    // Derived search vectors (above) and operational queue state are not part
+    // of the semantic transaction's result receipt.
+    result.entity_embeddings = entity_embeddings;
     if let Some(cutoff) = failed_work_recovery::recovery_cutoff_from_env() {
+        cancel.checkpoint("maintenance.failed_work_recovery")?;
         tracing::warn!("Starting failed-work recovery for space {space_id} (cutoff {cutoff})");
         match failed_work_recovery::run_failed_work_recovery(storage, space_id, cutoff).await {
             Ok(recovery) => result.failed_work_recovery = recovery,
             Err(error) => tracing::warn!("Failed-work recovery failed: {error}"),
         }
     }
+    result.reference_guard_revision = observed_guard_revision(storage, space_id).await;
     info!("Maintenance complete for space {space_id}: {result}");
     Ok(result)
+}
+
+/// Observability only: a failed read leaves the summary field empty and never
+/// fails the sweep.
+async fn observed_guard_revision(
+    storage: &elephant_storage::StorageClient,
+    space_id: &str,
+) -> Option<u64> {
+    elephant_storage::observed_reference_guard_revision(storage, space_id)
+        .await
+        .inspect_err(|error| {
+            tracing::debug!("Maintenance guard revision unavailable for '{space_id}': {error}");
+        })
+        .ok()
+        .flatten()
+}
+
+/// How often a sweep phase is re-planned after losing its commit to a
+/// concurrent one before the sweep gives up until its next poll.
+const SWEEP_PHASE_TRIES: usize = 6;
+
+/// One committed step of the semantic sweep, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepPhase {
+    ClassificationBackfill,
+    EntityHygiene,
+    Relationships,
+    Assertions,
+    Identity,
+    EntityType,
+    Predicate,
+}
+
+impl SweepPhase {
+    fn all(backfill: bool) -> Vec<Self> {
+        let mut phases = Vec::with_capacity(7);
+        // The opt-in repair runs first so subsequent decisions consume its
+        // inherited security envelope, never historical public defaults.
+        if backfill {
+            phases.push(Self::ClassificationBackfill);
+        }
+        phases.extend([
+            Self::EntityHygiene,
+            Self::Relationships,
+            Self::Assertions,
+            Self::Identity,
+            Self::EntityType,
+            Self::Predicate,
+        ]);
+        phases
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ClassificationBackfill => "classification_backfill",
+            Self::EntityHygiene => "entity_hygiene",
+            Self::Relationships => "relationships",
+            Self::Assertions => "assertions",
+            Self::Identity => "identity",
+            Self::EntityType => "entity_type",
+            Self::Predicate => "predicate",
+        }
+    }
+
+    fn checkpoint(self) -> &'static str {
+        match self {
+            Self::ClassificationBackfill => "maintenance.classification_backfill",
+            Self::EntityHygiene => "maintenance.entity_hygiene",
+            Self::Relationships => "maintenance.relationships",
+            Self::Assertions => "maintenance.assertions",
+            Self::Identity => "maintenance.identity",
+            Self::EntityType => "maintenance.entity_type",
+            Self::Predicate => "maintenance.predicate",
+        }
+    }
+
+    fn merge(self, into: &mut MaintenanceSweepResult, part: MaintenanceSweepResult) {
+        match self {
+            Self::ClassificationBackfill => {
+                into.classification_backfill = part.classification_backfill;
+            }
+            Self::EntityHygiene => into.entity_hygiene = part.entity_hygiene,
+            Self::Relationships => into.relationships = part.relationships,
+            Self::Assertions => into.assertions = part.assertions,
+            Self::Identity => into.identity = part.identity,
+            Self::EntityType => into.entity_type = part.entity_type,
+            Self::Predicate => into.predicate = part.predicate,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test control: fail the named sweep phase before it plans.
+    pub(crate) static FAIL_PHASE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// Test control: run the classification backfill phase whatever the
+    /// environment says.
+    pub(crate) static FORCE_BACKFILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A commit refused only because another commit in the space landed first:
+/// its canonical epoch moved, or the store's optimistic transaction collided.
+pub(crate) fn lost_to_concurrent_commit(error: &crate::PipelineError) -> bool {
+    match error {
+        crate::PipelineError::StorageError(elephant_storage::StorageError::Conflict(code)) => {
+            code.contains("canonical_inputs_changed")
+        }
+        crate::PipelineError::StorageError(elephant_storage::StorageError::QueryError(message)) => {
+            message.contains("read or write conflict") && message.contains("can be retried")
+        }
+        _ => false,
+    }
+}
+
+/// Plans and commits one sweep phase under its own epoch fence, re-planning
+/// from current state when a concurrent commit wins. A phase that changes
+/// nothing commits nothing.
+#[allow(clippy::too_many_arguments)]
+async fn run_sweep_phase(
+    storage: &elephant_storage::StorageClient,
+    space_id: &str,
+    config: &MaintenanceConfig,
+    predicate_embedding_provider: &dyn EmbeddingProvider,
+    attempt: Option<&elephant_types::publication::AttemptFence>,
+    work_run: Option<&RecordId>,
+    control: &control::MaintenanceControl,
+    phase: SweepPhase,
+    input: &serde_json::Value,
+) -> Result<MaintenanceSweepResult, crate::PipelineError> {
+    let cancel = &control.cancel;
+    use crate::maintenance_commit::PlanningTruthMaintenanceStorage;
+    let kind = format!("run_maintenance_sweep.{}", phase.name());
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let planning =
+            PlanningTruthMaintenanceStorage::new(storage.clone(), space_id, attempt.cloned())
+                .await?
+                .with_cancel(cancel.clone());
+        if let Some(fence) = attempt {
+            let id = work_run.ok_or_else(|| {
+                crate::PipelineError::InvalidState(
+                    "Queued maintenance requires its original work run".into(),
+                )
+            })?;
+            capture_maintenance_run(&planning, storage, space_id, fence, id).await?;
+        }
+        if let Some(replayed) = planning.replay(&kind, space_id, input).await? {
+            return Ok(replayed);
+        }
+        let mut part = MaintenanceSweepResult::default();
+        match phase {
+            SweepPhase::ClassificationBackfill => {
+                part.classification_backfill =
+                    classification_backfill::prepare_classification_backfill_sweep(
+                        &planning, storage, space_id,
+                    )
+                    .await?;
+            }
+            SweepPhase::EntityHygiene => {
+                part.entity_hygiene = atomic_graph::hygiene(&planning, storage, space_id).await?;
+            }
+            SweepPhase::Relationships => {
+                part.relationships =
+                    atomic_graph::relationships(&planning, storage, space_id).await?;
+            }
+            SweepPhase::Assertions => {
+                part.assertions = atomic_graph::assertions(&planning, storage, space_id).await?;
+            }
+            SweepPhase::Identity => {
+                part.identity =
+                    identity_sweep::prepare_identity_sweep(&planning, storage, space_id, config)
+                        .await?;
+            }
+            SweepPhase::EntityType => {
+                let consolidation = entity_type_consolidation::prepare_entity_type_sweep(
+                    &planning,
+                    storage,
+                    space_id,
+                    &EntityTypeConsolidationConfig::default(),
+                )
+                .await?;
+                part.entity_type = EntityTypeSweepResult {
+                    scanned: consolidation.entities_scanned,
+                    reclassified: consolidation.entities_classified,
+                    skipped: consolidation.entities_skipped,
+                };
+            }
+            SweepPhase::Predicate => {
+                part.predicate = prepare_predicate_sweep(
+                    &planning,
+                    storage,
+                    space_id,
+                    predicate_embedding_provider,
+                    work_run,
+                )
+                .await?;
+            }
+        }
+        let plan = planning.prepared_plan()?;
+        if plan.effects.is_empty() && plan.extension_effects.is_empty() && plan.outbox.is_empty() {
+            return Ok(part);
+        }
+        cancel.checkpoint("maintenance.audit")?;
+        planning.audit_pending_effects(&kind).await?;
+        cancel.checkpoint("maintenance.commit")?;
+        #[cfg(test)]
+        if let Some(hook) = &control.before_phase_commit {
+            (hook.0)(phase.name()).await;
+        }
+        match planning.commit(&kind, space_id, input, &part).await {
+            Ok(()) => return Ok(part),
+            Err(error) if tries < SWEEP_PHASE_TRIES && lost_to_concurrent_commit(&error) => {
+                tracing::debug!(
+                    phase = phase.name(),
+                    tries,
+                    "sweep phase lost its commit to a concurrent one; re-planning"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// The actual run is a decision input, not just another run for this work ID.
@@ -363,6 +758,17 @@ async fn capture_maintenance_run(
     fence: &elephant_types::publication::AttemptFence,
     run_id: &RecordId,
 ) -> Result<(), crate::PipelineError> {
+    planning.observe(&original_maintenance_run(storage, space, fence, run_id).await?)
+}
+
+/// The work run bound to `fence`, or a refusal when it differs from the
+/// original attempt.
+async fn original_maintenance_run(
+    storage: &elephant_storage::StorageClient,
+    space: &str,
+    fence: &elephant_types::publication::AttemptFence,
+    run_id: &RecordId,
+) -> Result<elephant_types::records::WorkRun, crate::PipelineError> {
     let run = elephant_storage::WorkRunRepository::new(storage.clone())
         .get(space, run_id)
         .await?
@@ -379,14 +785,17 @@ async fn capture_maintenance_run(
             "Maintenance work run differs from the original attempt".into(),
         ));
     }
-    planning.observe(&run)
+    Ok(run)
 }
 
-/// Maximum entities (re-)embedded per sweep cycle: bounds provider cost per
-/// tick; the next tick continues where this one left off.
-const MAX_EMBEDS_PER_SWEEP: usize = 256;
 /// Candidate scan bound per sweep cycle.
 const MAX_EMBED_CANDIDATES_PER_SWEEP: usize = 4_096;
+/// Maximum entities (re-)embedded per sweep cycle: bounds provider cost per
+/// tick (at most 64 calls of [`EMBED_BATCH_SIZE`]); the next tick continues
+/// where this one left off. Equal to the candidate bound, so the first sweep
+/// over a store that has no vectors yet (an import) covers every candidate it
+/// scans instead of trickling in over many ticks.
+const MAX_EMBEDS_PER_SWEEP: usize = MAX_EMBED_CANDIDATES_PER_SWEEP;
 /// Texts per provider call.
 const EMBED_BATCH_SIZE: usize = 64;
 
@@ -487,11 +896,38 @@ pub async fn run_entity_embedding_sweep(
                 continue;
             }
         };
-        for ((candidate, _, hash), vector) in chunk.iter().zip(vectors) {
-            match repo
-                .set_name_embedding(space_id, &candidate.entity_id, &vector, &model, hash)
-                .await
-            {
+        let stored = if model.starts_with("recall:") {
+            // One guarded storage attempt per provider batch. Only a batch that
+            // commits without the per-row fallback (set_profile_embeddings)
+            // makes fewer guarded transactions than one per vector; nothing
+            // here measures epoch rotations, avoided read failures or speed.
+            let items: Vec<_> = chunk
+                .iter()
+                .zip(vectors)
+                .map(|((candidate, _, hash), vector)| {
+                    (candidate.entity_id.clone(), vector, hash.clone())
+                })
+                .collect();
+            match repo.set_profile_embeddings(space_id, &model, &items).await {
+                Ok(results) => results,
+                Err(e) => {
+                    tracing::warn!("Entity embedding batch store failed for space {space_id}: {e}");
+                    result.failed += chunk.len();
+                    continue;
+                }
+            }
+        } else {
+            let mut results = Vec::with_capacity(chunk.len());
+            for ((candidate, _, hash), vector) in chunk.iter().zip(vectors) {
+                results.push(
+                    repo.set_name_embedding(space_id, &candidate.entity_id, &vector, &model, hash)
+                        .await,
+                );
+            }
+            results
+        };
+        for ((candidate, _, _), stored) in chunk.iter().zip(stored) {
+            match stored {
                 Ok(()) => result.embedded += 1,
                 Err(e) => {
                     tracing::warn!("Failed to store embedding for {}: {e}", candidate.entity_id);
@@ -1316,6 +1752,152 @@ mod tests {
             .await
             .expect("find predicate");
         assert!(predicate.is_some());
+    }
+
+    /// A predicate whose first contributor's evidence no longer verifies is
+    /// registered from the next one; a predicate with no verifiable
+    /// contributor is counted and left unregistered, and the sweep succeeds.
+    /// The sweep-level evidence-authorization stop still ends it.
+    #[tokio::test]
+    async fn an_unverifiable_predicate_contributor_is_skipped() {
+        use crate::maintenance::atomic_graph::REFUSE_CONTRIBUTOR;
+        let space_id = "maintenance_predicate_unverifiable";
+        let storage = setup_storage(space_id).await;
+        let entity_repo = EntityRepository::new(storage.clone());
+        let rel_repo = RelRepository::new(storage.clone());
+        let subject = entity_repo
+            .create(test_entity(space_id, "Ada Example", "person"))
+            .await
+            .expect("create subject");
+        let object = entity_repo
+            .create(test_entity(space_id, "Example School", "organization"))
+            .await
+            .expect("create object");
+        let mut refused = Vec::new();
+        for (rel_type, refuse) in [
+            ("attends_school", true),
+            ("attends_school", false),
+            ("works_at", true),
+        ] {
+            let rel = rel_repo
+                .create(test_rel(
+                    space_id,
+                    &subject.base.id,
+                    &object.base.id,
+                    rel_type,
+                    ClaimStatus::Approved,
+                    0.9,
+                ))
+                .await
+                .expect("create relationship");
+            if refuse {
+                refused.push((rel.base.id, "maintenance evidence node lineage differs"));
+            }
+        }
+        REFUSE_CONTRIBUTOR.with(|refuse| *refuse.borrow_mut() = refused.clone());
+        let outcome = sync_predicate_registry_from_graph(&storage, space_id).await;
+        REFUSE_CONTRIBUTOR.with(|refuse| refuse.borrow_mut().clear());
+        let result = outcome.expect("one unverifiable record does not fail the sweep");
+        assert_eq!(
+            (result.registered, result.unverifiable),
+            (1, 1),
+            "{result:?}"
+        );
+        let registry = PredicateRegistryRepository::new(storage.clone());
+        assert!(registry
+            .find_by_predicate_id(space_id, "attends_school")
+            .await
+            .expect("find")
+            .is_some());
+        assert!(registry
+            .find_by_predicate_id(space_id, "works_at")
+            .await
+            .expect("find")
+            .is_none());
+
+        // The evidence-authorization refusal is the sweep's, not the record's.
+        let authorization = refused
+            .iter()
+            .map(|(id, _)| (id.clone(), control::EVIDENCE_AUTHORIZATION_CHANGED))
+            .collect();
+        REFUSE_CONTRIBUTOR.with(|refuse| *refuse.borrow_mut() = authorization);
+        let outcome = sync_predicate_registry_from_graph(&storage, space_id).await;
+        REFUSE_CONTRIBUTOR.with(|refuse| refuse.borrow_mut().clear());
+        assert!(
+            matches!(&outcome, Err(error) if control::is_evidence_authorization_failure(error)),
+            "{outcome:?}"
+        );
+    }
+
+    /// A registration inherits the first verifiable contributor in a stable
+    /// order (relationships here, in record-id order), so the inherited
+    /// contributor cannot flip between sweeps; a refused first contributor
+    /// passes to the next one in that order.
+    #[tokio::test]
+    async fn a_predicate_inherits_its_first_verifiable_contributor_in_id_order() {
+        use crate::maintenance::atomic_graph::REFUSE_CONTRIBUTOR;
+        for refuse_first in [false, true] {
+            let space_id = if refuse_first {
+                "maintenance_predicate_order_refused"
+            } else {
+                "maintenance_predicate_order"
+            };
+            let storage = setup_storage(space_id).await;
+            let entity_repo = EntityRepository::new(storage.clone());
+            let rel_repo = RelRepository::new(storage.clone());
+            let object = entity_repo
+                .create(test_entity(space_id, "Example School", "organization"))
+                .await
+                .expect("create object");
+            let mut rels = Vec::new();
+            for name in ["Ada Example", "Bo Example", "Cy Example"] {
+                let subject = entity_repo
+                    .create(test_entity(space_id, name, "person"))
+                    .await
+                    .expect("create subject");
+                let rel = rel_repo
+                    .create(test_rel(
+                        space_id,
+                        &subject.base.id,
+                        &object.base.id,
+                        "attends_school",
+                        ClaimStatus::Approved,
+                        0.9,
+                    ))
+                    .await
+                    .expect("create relationship");
+                rels.push((rel.base.id, subject.base.id));
+            }
+            rels.sort();
+            if refuse_first {
+                REFUSE_CONTRIBUTOR.with(|refuse| {
+                    *refuse.borrow_mut() = vec![(
+                        rels[0].0.clone(),
+                        "maintenance evidence node lineage differs",
+                    )];
+                });
+            }
+            let outcome = sync_predicate_registry_from_graph(&storage, space_id).await;
+            REFUSE_CONTRIBUTOR.with(|refuse| refuse.borrow_mut().clear());
+            let result = outcome.expect("sync");
+            assert_eq!(result.registered, 1, "{result:?}");
+            assert_eq!(
+                result.contributors_checked,
+                if refuse_first { 2 } else { 1 },
+                "{result:?}"
+            );
+            let registered = PredicateRegistryRepository::new(storage)
+                .find_by_predicate_id(space_id, "attends_school")
+                .await
+                .expect("find")
+                .expect("registered");
+            let expected = &rels[usize::from(refuse_first)].1;
+            assert_eq!(
+                registered.base.subjects,
+                vec![Link::new(expected.clone())],
+                "the registration inherits the first verifiable contributor in id order"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2237,6 +2819,21 @@ mod tests {
             )
             .await
             .expect("whole sweep");
+            // The summary carries the space's guard revision as one number.
+            let guard = elephant_storage::observed_reference_guard_revision(&storage, space)
+                .await
+                .expect("guard revision");
+            assert_eq!(result.reference_guard_revision, guard);
+            if embedded {
+                assert!(guard.is_some_and(|revision| revision > 0), "{guard:?}");
+            }
+            assert!(
+                result.to_string().ends_with(&match guard {
+                    Some(revision) => format!(" | guard_revision({revision})"),
+                    None => " | guard_revision(none)".into(),
+                }),
+                "{result}"
+            );
             assert_eq!(result.entity_hygiene.retired, 1);
             assert_eq!(result.relationships.merged, 1);
             assert_eq!(result.predicate.registered, 1);
@@ -2266,6 +2863,107 @@ mod tests {
                 .is_empty());
         }
     }
+    /// A failed phase does not stop the independent phases after it, and the
+    /// sweep is still reported failed.
+    #[tokio::test]
+    async fn a_failed_phase_still_runs_the_later_phases() {
+        for embedded in [true, false] {
+            let space = "maintenance_phase_isolation";
+            let storage = setup_backend(space, embedded).await;
+            let (subject, object) = persist_test_endpoints(&storage, space).await;
+            RelRepository::new(storage.clone())
+                .create(test_rel(
+                    space,
+                    &subject,
+                    &object,
+                    "knows",
+                    ClaimStatus::Candidate,
+                    0.9,
+                ))
+                .await
+                .expect("rel");
+            let config = MaintenanceConfig {
+                max_candidates_per_sweep: 0,
+                ..Default::default()
+            };
+            FAIL_PHASE.with(|phase| phase.set(Some("identity")));
+            let outcome = run_maintenance_sweep(
+                &storage,
+                space,
+                &config,
+                &ControlledEmbeddingProvider::new(vec![]),
+            )
+            .await;
+            FAIL_PHASE.with(|phase| phase.set(None));
+            assert!(
+                matches!(&outcome, Err(crate::PipelineError::InvalidState(message)) if message == "test phase failure"),
+                "the identity failure is still reported: {outcome:?}"
+            );
+            // The predicate phase runs after identity and registered the
+            // relationship's predicate anyway.
+            assert_eq!(
+                PredicateRegistryRepository::new(storage.clone())
+                    .list(space, 10, None)
+                    .await
+                    .expect("registry")
+                    .len(),
+                1,
+                "later phases ran after the failed one"
+            );
+        }
+    }
+
+    /// A failed classification backfill ends the sweep at once: no later
+    /// phase plans on the historical public-default envelopes it would have
+    /// replaced.
+    #[tokio::test]
+    async fn a_failed_classification_backfill_stops_the_later_phases() {
+        for embedded in [true, false] {
+            let space = "maintenance_backfill_prerequisite";
+            let storage = setup_backend(space, embedded).await;
+            let (subject, object) = persist_test_endpoints(&storage, space).await;
+            RelRepository::new(storage.clone())
+                .create(test_rel(
+                    space,
+                    &subject,
+                    &object,
+                    "knows",
+                    ClaimStatus::Candidate,
+                    0.9,
+                ))
+                .await
+                .expect("rel");
+            let config = MaintenanceConfig {
+                max_candidates_per_sweep: 0,
+                ..Default::default()
+            };
+            FORCE_BACKFILL.with(|force| force.set(true));
+            FAIL_PHASE.with(|phase| phase.set(Some("classification_backfill")));
+            let outcome = run_maintenance_sweep(
+                &storage,
+                space,
+                &config,
+                &ControlledEmbeddingProvider::new(vec![]),
+            )
+            .await;
+            FAIL_PHASE.with(|phase| phase.set(None));
+            FORCE_BACKFILL.with(|force| force.set(false));
+            assert!(
+                matches!(&outcome, Err(crate::PipelineError::InvalidState(message)) if message == "test phase failure"),
+                "the backfill failure is reported: {outcome:?}"
+            );
+            // The predicate phase would register the relationship's predicate.
+            assert!(
+                PredicateRegistryRepository::new(storage.clone())
+                    .list(space, 10, None)
+                    .await
+                    .expect("registry")
+                    .is_empty(),
+                "no later phase ran after the failed backfill"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn queued_sweep_binds_original_run_fence_and_captures_its_read_set() {
         use crate::maintenance_commit::PlanningTruthMaintenanceStorage;
@@ -2446,3 +3144,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "entity_embedding_first_tests.rs"]
+mod entity_embedding_first_tests;

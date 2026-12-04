@@ -322,6 +322,10 @@ struct NativeReplayProof {
 }
 
 struct RestartProof {
+    source_pair: Option<(
+        crate::historical_source_pair::SourceVersion,
+        crate::historical_source_pair::SourceVersion,
+    )>,
     native_replay: Option<NativeReplayProof>,
     marker: CatchupMarker,
     before_epoch: String,
@@ -377,6 +381,41 @@ async fn write_and_interrupt(root: &std::path::Path, embedded: bool) -> RestartP
     before.metadata = serde_json::json!({"name_embedding":[0.5,-0.25,0.0],"name_embedding_model":"original-model","name_embedding_text_hash":"original-text-hash","name_embedding_dims":3});
     insert_original(&client, &TransferRecord::Entity(before.clone())).await;
     assert_exact_row(&client, &TransferRecord::Entity(before.clone())).await;
+    let initial_pair = if embedded {
+        None
+    } else {
+        // Seed the original native carrier using its production image/transaction
+        // helpers; the separate fresh-transfer fixture covers public admission.
+        let table = crate::historical_source_pair::TABLE;
+        let sql=format!("DEFINE TABLE {table} SCHEMALESS; DEFINE INDEX source_pair_logical ON TABLE {table} FIELDS space_id,logical_record,kind;{}",crate::reference_fence::native_reference_event(table));
+        client
+            .query_checked(&sql)
+            .await
+            .expect("fixture carrier schema");
+        let raw = serde_json::to_string_pretty(&before).expect("original source bytes");
+        let original = crate::transfer_batch::PairedTransferRecord::from_json("entity", &raw)
+            .expect("paired original");
+        let version = original
+            .initial_version(&"a".repeat(64), &"b".repeat(64))
+            .expect("initial source version");
+        let change =
+            crate::historical_source_pair::transition(None, &version).expect("initial pair");
+        let mut sql = String::from("BEGIN TRANSACTION;");
+        let mut binds = std::collections::BTreeMap::new();
+        crate::historical_source_pair::append_transitions_sql(
+            &mut sql,
+            &mut binds,
+            "historical",
+            &[change],
+        )
+        .expect("pair SQL");
+        sql.push_str("COMMIT TRANSACTION;");
+        client
+            .query_bind_checked(&sql, binds)
+            .await
+            .expect("initial pair transaction");
+        Some(version)
+    };
     let target = entity();
     crate::EntityRepository::new(client.clone())
         .create(target.clone())
@@ -521,6 +560,7 @@ async fn write_and_interrupt(root: &std::path::Path, embedded: bool) -> RestartP
     let before_row = TransferRecord::Entity(before.clone());
     let after_row = TransferRecord::Entity(after.clone());
     let mut effects = PreparedHistoricalEffects {
+        source_effects: crate::historical_source_pair_delta::PreparedSourceEffects::default(),
         controls: vec![HistoricalControlEffect {
             table: "source_head",
             key: crate::source_publication::head_key("historical", &source),
@@ -540,6 +580,57 @@ async fn write_and_interrupt(root: &std::path::Path, embedded: bool) -> RestartP
         projected_embeddings: Vec::new(),
         batch_digest: "f".repeat(64),
         expected_epoch: before_epoch.clone(),
+    };
+    let source_pair = if let Some(initial) = initial_pair {
+        let raw_after = serde_json::to_string_pretty(&after).expect("changed original bytes");
+        let declaration = crate::historical_source_pair_delta::HistoricalSourceDelta {
+            id: before.base.id.clone(),
+            kind: HistoricalChangeKind::Update,
+            before: initial.lexical.clone(),
+            after: Some(raw_after),
+            destructive_intent: false,
+        };
+        let prepared = crate::historical_delta::HistoricalDeltaBatch {
+            version: 2,
+            migration_id: marker.migration_id.clone(),
+            source_space_id: "historical".into(),
+            space_id: "historical".into(),
+            before_snapshot_sha256: "a".repeat(64),
+            after_snapshot_sha256: "e".repeat(64),
+            planner_delta_sha256: marker.delta_sha256.clone(),
+            batch_ordinal: 0,
+            previous_batch_receipt: None,
+            expected_epoch: before_epoch.clone(),
+            rows: effects.projected_rows.clone(),
+            embeddings: Vec::new(),
+            retained_controls: Vec::new(),
+            source_rows: vec![declaration],
+            source_embeddings: Vec::new(),
+            source_control: None,
+            source_lineage: Some(crate::historical_source_pair_delta::SourceLineage {
+                initial_snapshot_sha256: "a".repeat(64),
+                initial_plan_sha256: "b".repeat(64),
+            }),
+        }
+        .prepare()
+        .expect("paired declaration");
+        effects.source_effects = crate::historical_source_pair_delta::prepare_effects(
+            &exclusive,
+            &prepared,
+            &effects.projected_rows,
+        )
+        .await
+        .expect("actual source/native effect preparation");
+        let next = crate::historical_source_pair::decode_version(
+            effects.source_effects.pairs[0].effects[0]
+                .after
+                .as_ref()
+                .expect("new immutable version"),
+        )
+        .expect("exact next version");
+        Some((initial, next))
+    } else {
+        None
     };
     effects
         .projected_rows
@@ -613,6 +704,10 @@ async fn write_and_interrupt(root: &std::path::Path, embedded: bool) -> RestartP
         expected_epoch: before_epoch.clone(),
         rows: raw_rows,
         embeddings: Vec::new(),
+        source_rows: Vec::new(),
+        source_embeddings: Vec::new(),
+        source_control: None,
+        source_lineage: None,
         retained_controls: Vec::new(),
     }
     .prepare()
@@ -685,6 +780,13 @@ async fn write_and_interrupt(root: &std::path::Path, embedded: bool) -> RestartP
         &before_epoch,
         &after_epoch,
     );
+    receipt.extension_ids.extend(
+        effects
+            .source_effects
+            .pairs
+            .iter()
+            .flat_map(|pair| pair.effects.iter().map(|effect| effect.id.clone())),
+    );
     let mut state: HistoricalCatchupBatchReceipt =
         serde_json::from_value(receipt.replay_output.clone().expect("state")).expect("state");
     state.operational_effects = crate::historical_delta_operations::receipt_effects(&operational);
@@ -708,6 +810,22 @@ async fn write_and_interrupt(root: &std::path::Path, embedded: bool) -> RestartP
         Some(before.clone())
     );
     assert_exact_row(&exclusive, &TransferRecord::Entity(before.clone())).await;
+    if let Some((initial, next)) = &source_pair {
+        assert_eq!(
+            crate::historical_source_pair::read_current_source(&exclusive, &initial.lineage)
+                .await
+                .expect("rollback source head")
+                .version_key,
+            initial.version_key().expect("key")
+        );
+        assert!(crate::historical_source_pair::read_historical_source(
+            &exclusive,
+            &initial.lineage,
+            &next.version_key().expect("key")
+        )
+        .await
+        .is_err());
+    }
     exact_vector(&exclusive, &vector).await;
     for row in &extra_before {
         assert_exact_row(&exclusive, row).await;
@@ -861,6 +979,7 @@ async fn write_and_interrupt(root: &std::path::Path, embedded: bool) -> RestartP
     drop(guard);
     drop(client);
     RestartProof {
+        source_pair,
         native_replay,
         marker,
         before_epoch,
@@ -885,6 +1004,7 @@ async fn write_and_interrupt(root: &std::path::Path, embedded: bool) -> RestartP
 )]
 async fn reopen_and_verify(root: &std::path::Path, embedded: bool, proof: RestartProof) {
     let RestartProof {
+        source_pair,
         native_replay,
         marker,
         before_epoch,
@@ -926,6 +1046,24 @@ async fn reopen_and_verify(root: &std::path::Path, embedded: bool, proof: Restar
         Some(after.clone())
     );
     assert_exact_row(&resume, &TransferRecord::Entity(after.clone())).await;
+    if let Some((initial, next)) = &source_pair {
+        let current = crate::historical_source_pair::read_current_source(&resume, &next.lineage)
+            .await
+            .expect("reopened exact head/native observation");
+        assert_eq!(current.version_key, next.version_key().expect("key"));
+        assert_eq!(current.lexical, next.lexical);
+        assert_eq!(
+            crate::historical_source_pair::read_historical_source(
+                &resume,
+                &initial.lineage,
+                &initial.version_key().expect("key")
+            )
+            .await
+            .expect("reopened original exact bytes")
+            .lexical,
+            initial.lexical
+        );
+    }
     exact_vector(&resume, &vector_after).await;
     for control in &operational {
         let actual = crate::historical_delta_operations::full_optional(
@@ -961,6 +1099,27 @@ async fn reopen_and_verify(root: &std::path::Path, embedded: bool, proof: Restar
         .await
         .expect("committed DB manifest recovered after store/runtime restart");
         let expected = recovered.effects().to_vec();
+        if source_pair.is_some() {
+            let pair_effects: Vec<_> = expected
+                .iter()
+                .filter(|effect| effect.table == crate::historical_source_pair::TABLE)
+                .collect();
+            assert_eq!(
+                pair_effects.len(),
+                2,
+                "generated head/version both in durable effects and ledger replay"
+            );
+            assert_eq!(
+                pair_effects
+                    .iter()
+                    .filter(|effect| effect.before_sha256.is_none())
+                    .count(),
+                1
+            );
+            assert!(pair_effects
+                .iter()
+                .all(|effect| effect.after_sha256.is_some()));
+        }
         assert!(
             expected
                 .iter()

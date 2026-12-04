@@ -49,7 +49,7 @@ fn valid_sha(value: &str) -> bool {
 }
 fn file_sha(path: &Path) -> StorageResult<String> {
     let mut file = File::open(path).map_err(io)?;
-    let mut hash = Sha256::new();
+    let mut hash = crate::digest::Sha256Stream::default();
     let mut bytes = vec![0_u8; 64 * 1024].into_boxed_slice();
     loop {
         let n = file.read(&mut bytes).map_err(io)?;
@@ -58,7 +58,7 @@ fn file_sha(path: &Path) -> StorageResult<String> {
         }
         hash.update(&bytes[..n]);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(hash.hex())
 }
 fn safe_path(path: &Path, exists: bool) -> StorageResult<()> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {

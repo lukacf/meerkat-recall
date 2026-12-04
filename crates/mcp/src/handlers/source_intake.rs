@@ -101,6 +101,53 @@ pub(crate) async fn restore_intake(
     control: IntakeControl,
     authorized_document: Option<&Doc>,
 ) -> McpResult<AcceptedSourceIntake> {
+    // A retraction that recorded its inverse is restored from it: the same
+    // publication, documents and graph support, nothing re-accepted.
+    if let Some(prepared) = elephant_storage::source_intake::PreparedSourceRestore::prepare(
+        &ctx.storage,
+        &source,
+        &control,
+        "mcp.source_intake",
+    )
+    .await
+    .map_err(storage_error)?
+    {
+        let denied = |error| McpError::ExecutionError(format!("Access denied: {error}"));
+        if source.base.space_id != ctx.principal.space_id
+            || ctx.principal.space_id.trim().is_empty()
+        {
+            return Err(McpError::InvalidParameters(
+                "source must belong to selected space".into(),
+            ));
+        }
+        ctx.authz
+            .authorize_record_read(&ctx.principal, &source, "read:source")
+            .map_err(denied)?;
+        ctx.authz
+            .authorize_record_write(&ctx.principal, &source, "write:source")
+            .map_err(denied)?;
+        for document in prepared.documents.iter().chain(authorized_document) {
+            ctx.authz
+                .authorize_record_read(&ctx.principal, document, "read:doc:metadata")
+                .map_err(denied)?;
+            ctx.authz
+                .authorize_record_write(&ctx.principal, document, "write:doc")
+                .map_err(denied)?;
+        }
+        let accepted = prepared.accept(&ctx.storage).await.map_err(storage_error)?;
+        if let Err(error) = elephant_pipeline::source_queue::requeue_restored_source(
+            &ctx.storage,
+            &accepted.publication,
+            &accepted.source.base.space_id,
+            "mcp.source_intake",
+        )
+        .await
+        {
+            tracing::warn!(operation_id = %accepted.operation.operation_id, %error,
+                "restored source awaits queue recovery");
+        }
+        return Ok(accepted);
+    }
     source.base.deleted_at = None;
     accept_intake_mode(
         ctx,

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, patch, post},
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -495,6 +495,10 @@ pub struct ResolutionUpdateRequest {
     /// Optional rationale for the status change.
     #[serde(default)]
     pub rationale: Option<String>,
+    /// The fingerprint read from `GET /v1/assertions/{id}/resolution`; a
+    /// mismatch is 409.
+    #[serde(default)]
+    pub expected_fingerprint: Option<String>,
 }
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
@@ -625,6 +629,8 @@ async fn search_assertions(
     let mut visible = Vec::new();
     let mut scored = Vec::new();
     let mut total = 0usize;
+    // The principal is projected once for this request, not per record.
+    let prepared = state.authz.prepare(&principal);
 
     loop {
         let assertions = state
@@ -707,10 +713,10 @@ async fn search_assertions(
         } else {
             usize::MAX
         };
-        let filtered_batch = super::current_read::filter_up_to(
+        let filtered_batch = super::current_read::filter_prepared_up_to(
             state.storage.as_ref(),
             &state.authz,
-            &principal,
+            &prepared,
             filtered_batch,
             "read:assertion",
             lookahead,
@@ -1146,30 +1152,123 @@ async fn update_resolution(
             )
         })?;
 
+    // A row the current read would not show is not found here either.
+    super::current_read::require(
+        state.storage.as_ref(),
+        &state.authz,
+        &principal,
+        assertion.clone(),
+        "read:assertion",
+    )
+    .await?;
+
     // Only the resolution fields are written, and only while the row still
     // has the envelope authorized above: a stale snapshot never overwrites a
     // newer classification, subject set or entity link.
-    let result = match mutation {
-        Some(mutation) => {
-            let mut proposed = assertion.clone();
-            proposed.resolution_status = req.status;
-            if let Some(rationale) = req.rationale {
-                proposed.retry_state.abstention_reason = Some(rationale);
-            }
-            mutation
-                .replace(&assertion, proposed, false, &principal.subject)
-                .await
-        }
-        None => {
-            state
-                .assertion_repo
-                .resolve_guarded(&space_id, &rid, &assertion, req.status, req.rationale)
-                .await
-        }
-    };
-    result
+    if let Some(mutation) = mutation {
+        return Box::pin(
+            elephant_storage::record_status::change_assertion_resolution(
+                mutation,
+                &assertion,
+                req.status,
+                req.expected_fingerprint.as_deref(),
+                req.rationale,
+                &principal.subject,
+            ),
+        )
+        .await
+        .map(|(_, written)| Json(written))
+        .map_err(resolution_error);
+    }
+    if req.expected_fingerprint.as_deref().is_some_and(|expected| {
+        elephant_storage::record_status::assertion_status(&assertion)
+            .is_ok_and(|current| current.fingerprint != expected)
+    }) {
+        return Err(resolution_error(
+            elephant_storage::record_status::StatusChangeError::Stale,
+        ));
+    }
+    state
+        .assertion_repo
+        .resolve_guarded(&space_id, &rid, &assertion, req.status, req.rationale)
+        .await
         .map(Json)
         .map_err(|error| assertion_storage_error(&error))
+}
+
+/// A refused resolution change. Stale reads and unresolved imported lineage
+/// get their own 409 codes; other storage failures keep the route's mapping.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "A map_err adapter takes the error by value."
+)]
+fn resolution_error(
+    error: elephant_storage::record_status::StatusChangeError,
+) -> (StatusCode, Json<ApiError>) {
+    use elephant_storage::record_status::StatusChangeError;
+    let (status, code) = match &error {
+        StatusChangeError::Invalid(_) => (StatusCode::BAD_REQUEST, "VALIDATION_ERROR"),
+        StatusChangeError::Stale => (StatusCode::CONFLICT, "CONFLICT"),
+        StatusChangeError::HistoricalLineageUnresolved => {
+            (StatusCode::CONFLICT, "HISTORICAL_LINEAGE_UNRESOLVED")
+        }
+        StatusChangeError::Storage(error) => return assertion_storage_error(error),
+    };
+    (
+        status,
+        Json(ApiError {
+            code: code.into(),
+            message: error.to_string(),
+            details: None,
+        }),
+    )
+}
+
+/// GET /v1/assertions/{id}/resolution - Resolution status and fingerprint,
+/// for writers.
+async fn get_resolution(
+    State(state): State<Arc<AssertionsState>>,
+    axum::Extension(principal): axum::Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> ApiResult<elephant_storage::record_status::RecordStatus> {
+    let space_id = require_space_id(&principal)?;
+    let rid = parse_id(&id, TableName::Assertion).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::validation(e.to_string())),
+        )
+    })?;
+    let assertion = state
+        .assertion_repo
+        .get(&space_id, &rid)
+        .await
+        .map_err(|error| ApiError::storage(&error))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ApiError::not_found("Assertion", &id)),
+            )
+        })?;
+    state
+        .authz
+        .authorize_record_write(&principal, &assertion, "write:assertion")
+        .map_err(assertion_forbidden)?;
+    state
+        .authz
+        .authorize_record_read(&principal, &assertion, "read:assertion")
+        .map_err(assertion_forbidden)?;
+    let assertion = super::current_read::require(
+        state.storage.as_ref(),
+        &state.authz,
+        &principal,
+        assertion.clone(),
+        "read:assertion",
+    )
+    .await
+    .map(|_| assertion)?;
+    elephant_storage::record_status::assertion_status(&assertion)
+        .map(Json)
+        .map_err(resolution_error)
 }
 
 /// Storage failure as an API error: a guard conflict is 409 and carries no
@@ -1178,7 +1277,8 @@ fn assertion_storage_error(error: &elephant_storage::StorageError) -> (StatusCod
     if matches!(error, elephant_storage::StorageError::ErasureInProgress) {
         return ApiError::storage(error);
     }
-    if matches!(error, elephant_storage::StorageError::Conflict(_)) {
+    if let elephant_storage::StorageError::Conflict(code) = error {
+        crate::public_error::log_conflict(code);
         return (
             StatusCode::CONFLICT,
             Json(ApiError {
@@ -1331,7 +1431,10 @@ pub fn assertion_routes() -> Router<Arc<AssertionsState>> {
             get(get_assertion).delete(delete_assertion),
         )
         .route("/v1/assertions/{id}/restore", post(restore_assertion))
-        .route("/v1/assertions/{id}/resolution", patch(update_resolution))
+        .route(
+            "/v1/assertions/{id}/resolution",
+            get(get_resolution).patch(update_resolution),
+        )
 }
 
 #[cfg(test)]

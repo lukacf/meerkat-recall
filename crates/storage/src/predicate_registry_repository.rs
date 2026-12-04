@@ -490,11 +490,13 @@ impl PredicateRegistryRepository {
             return store.get::<PredicateRegistry>(space_id, id, true).await;
         }
 
+        // Record access: `FROM predicate_registry WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
                 &format!(
-                    "SELECT {PREDICATE_REGISTRY_PROJECTION} FROM predicate_registry WHERE id = $id AND space_id = $space_id"
+                    "SELECT {PREDICATE_REGISTRY_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'predicate_registry'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

@@ -632,6 +632,21 @@ pub mod validate_artifacts {
                                 Ok(()) => {}
                                 Err(error) => errors.push(error.to_string()),
                             }
+                            if let Some(marker) = &payload.withheld {
+                                if !super::super::extraction_repair::withheld_failure_recorded(
+                                    &staged_commit.storage,
+                                    space_id,
+                                    artifact,
+                                    marker,
+                                )
+                                .await?
+                                {
+                                    errors.push(
+                                        "Withheld extraction does not record a terminal grounding failure of its run"
+                                            .into(),
+                                    );
+                                }
+                            }
                         }
                         Err(PipelineError::ValidationError(error)) => errors.push(error),
                         Err(error) => return Err(error),
@@ -779,6 +794,36 @@ pub mod validate_artifacts {
             return Err(PipelineError::ValidationError(
                 "Source artifact validation produced no candidates".into(),
             ));
+        }
+        // A validated withheld candidate is the run's only outcome. The
+        // rejected proposal or empty repair it records stays durable beside
+        // it and is never handed on; anything else beside it is refused.
+        let withheld = |artifact: &WorkArtifact| {
+            artifact.artifact_type == KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
+                && artifact.status == ArtifactStatus::Validated
+                && artifact.data.get("withheld").is_some()
+        };
+        if let Some(candidate) = artifacts.iter().find(|artifact| withheld(artifact)) {
+            let recorded = |artifact: &WorkArtifact| {
+                artifact.artifact_type == KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
+                    && artifact.data.get("withheld").is_none()
+                    && (artifact.status == ArtifactStatus::Rejected
+                        || artifact.status == ArtifactStatus::Validated
+                            && artifact
+                                .data
+                                .get("assertions")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(Vec::is_empty))
+            };
+            if artifacts
+                .iter()
+                .any(|artifact| artifact.base.id != candidate.base.id && !recorded(artifact))
+            {
+                return Err(PipelineError::ValidationError(
+                    "Source artifact validation rejected a candidate".into(),
+                ));
+            }
+            return Ok(vec![candidate.clone()]);
         }
         if artifacts.iter().any(|artifact| {
             artifact.status != ArtifactStatus::Validated

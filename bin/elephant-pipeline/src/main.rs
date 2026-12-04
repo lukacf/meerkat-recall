@@ -21,10 +21,12 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
 mod pipeline_shutdown;
-use tracing::{error, info, warn, Level};
+pub use pipeline_shutdown::{configure_shutdown_timeout, worker_drain_deadline};
+use tracing::{debug, error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 use elephant_embeddings::EmbeddingProviderCache;
+use elephant_pipeline::maintenance::control as maintenance_control;
 use elephant_pipeline::provider_dispatch::ProviderDispatchContext;
 use elephant_pipeline::renderer::default::{DefaultTextRenderer, PassthroughRenderer};
 use elephant_pipeline::renderer::multimodal::MultimodalRenderer;
@@ -43,6 +45,7 @@ use elephant_pipeline::scheduler::staged_commit::{
     CommitBundleArtifactData, CommitBundleKind, CommitBundlePayload, COMMIT_BUNDLE_ARTIFACT_TYPE,
 };
 use elephant_pipeline::scheduler::work_queue::WorkQueueConfig;
+use elephant_pipeline::source_finalization::FINALIZE_SOURCE_REVISION_KIND;
 use elephant_pipeline::source_queue::{enqueue_idempotent, inherit_source_context};
 use elephant_pipeline::{
     error::PipelineError,
@@ -212,6 +215,7 @@ mod work_item_tests {
     mod source_finalizer_contention_tests;
     mod source_finalizer_readiness_epoch_tests;
     mod source_graph_progress_tests;
+    mod source_recovery_memo_tests;
     mod source_triage_decision_tests;
     mod source_watch_attempt_tests;
     mod source_watch_recovery_tests;
@@ -546,10 +550,6 @@ mod work_item_tests {
         }
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "Keep repository owners alive through the original regression assertion scope."
-    )]
     async fn create_work_run(
         storage: &StorageClient,
         space_id: &str,
@@ -574,11 +574,25 @@ mod work_item_tests {
             config_hash: None,
         };
 
+        create_fixture_run(storage, &work_run).await
+    }
+
+    async fn create_fixture_run(storage: &StorageClient, work_run: &WorkRun) -> RecordId {
+        let work_run_id = work_run.base.id.clone();
+        // A SurrealDB optimistic transaction can abort under load having
+        // committed nothing; the fixture retries that abort, nothing else.
         let work_run_repo = WorkRunRepository::new(storage.clone());
-        work_run_repo
-            .create(work_run)
-            .await
-            .expect("create work_run");
+        for attempt in 1..=3 {
+            match work_run_repo.create(work_run.clone()).await {
+                Ok(_) => break,
+                Err(error)
+                    if attempt < 3
+                        && error.to_string().contains(
+                            elephant_pipeline::source_finalization::RETRYABLE_COMMIT_CONFLICT,
+                        ) => {}
+                Err(error) => panic!("create work_run: {error:?}"),
+            }
+        }
 
         work_run_id
     }
@@ -4362,21 +4376,36 @@ fn normalized_literal_for_event_lineage(
 async fn enqueue_work_successor(
     storage: &StorageClient,
     parent: &WorkItem,
-    mut child: WorkItem,
+    child: WorkItem,
 ) -> anyhow::Result<WorkItem> {
+    Ok(enqueue_work_successor_created(storage, parent, child)
+        .await?
+        .0)
+}
+
+/// [`enqueue_work_successor`], and whether the call may have written: false
+/// only for an exact replay of an existing plain successor. The producer paths
+/// (truth maintenance, reprocess, metadata) report true: not known, so never
+/// taken for a no-op.
+async fn enqueue_work_successor_created(
+    storage: &StorageClient,
+    parent: &WorkItem,
+    mut child: WorkItem,
+) -> anyhow::Result<(WorkItem, bool)> {
     if parent.kind.starts_with("tm_") || parent.kind == WORK_KIND_EXECUTE_REPROCESS_JOB {
         let run = original_execution_run(storage, parent).await?;
         child.base.security.clone_from(&parent.base.security);
         child.base.subjects.clone_from(&parent.base.subjects);
         child.base.subjects_state = parent.base.subjects_state;
         child.base.provenance.clone_from(&parent.base.provenance);
-        return Ok(
+        return Ok((
             elephant_storage::work_producer_repository::WorkProducerRepository::new(
                 storage.clone(),
             )
             .enqueue_successor(parent, &run, child, true)
             .await?,
-        );
+            true,
+        ));
     }
     inherit_source_context(parent, &mut child)?;
     child.payload[source_runtime::PREDECESSOR] = serde_json::json!(parent.base.id.to_string());
@@ -4390,15 +4419,16 @@ async fn enqueue_work_successor(
         && elephant_pipeline::source_queue::publication_from_work(parent)?.is_some()
     {
         let run = original_execution_run(storage, parent).await?;
-        return Ok(
+        return Ok((
             elephant_storage::work_producer_repository::WorkProducerRepository::new(
                 storage.clone(),
             )
             .enqueue_source_metadata(parent, &run, child)
             .await?,
-        );
+            true,
+        ));
     }
-    Ok(enqueue_idempotent(storage, child).await?)
+    Ok(elephant_pipeline::source_queue::enqueue_idempotent_created(storage, child).await?)
 }
 
 /// Locate the actual receipt for the captured original claim, never a latest run.
@@ -6766,6 +6796,155 @@ async fn wait_for_work_queue_wake(
     }
 }
 
+/// Source recovery sweeps run beside the work queue's claim path, one at a
+/// time. A sweep reads every recoverable operation and manifest when epochs
+/// keep moving (minutes on a large store); run inline before each claim pass
+/// it held every claim for that long. A poll while a sweep runs starts none.
+///
+/// Recovery closes crash gaps (accepted work never enqueued, a plan with no
+/// child), so it does not run on every claim poll: a sweep starts at most once
+/// per `interval` (`PIPELINE_SOURCE_RECOVERY_INTERVAL_SECS`, default 300 s),
+/// the first at worker start. Run on every 5 s poll it kept an idle worker at
+/// about two cores. The same gate paces the sweep's other backstops (reprocess
+/// handoff and reindex enqueue recovery): their primary paths enqueue directly,
+/// so only a crash gap waits, now at most one interval instead of one poll.
+struct RecoverySweeps {
+    running: Option<tokio::task::JoinHandle<source_runtime::RecoveryMemo>>,
+    memo: source_runtime::RecoveryMemo,
+    interval: std::time::Duration,
+    quiet_recheck: std::time::Duration,
+    last_started: Option<tokio::time::Instant>,
+}
+
+impl Default for RecoverySweeps {
+    fn default() -> Self {
+        Self::new(std::time::Duration::ZERO, source_runtime::QUIET_RECHECK)
+    }
+}
+
+impl RecoverySweeps {
+    fn new(interval: std::time::Duration, quiet_recheck: std::time::Duration) -> Self {
+        Self {
+            running: None,
+            memo: source_runtime::RecoveryMemo::default(),
+            interval,
+            quiet_recheck,
+            last_started: None,
+        }
+    }
+
+    /// Start a sweep with the remembered outcomes unless one is running or the
+    /// last one started less than the interval ago.
+    async fn start<F, Fut>(&mut self, sweep: F) -> bool
+    where
+        F: FnOnce(source_runtime::RecoveryMemo) -> Fut,
+        Fut: std::future::Future<Output = source_runtime::RecoveryMemo> + Send + 'static,
+    {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| !running.is_finished())
+        {
+            return false;
+        }
+        if self
+            .last_started
+            .is_some_and(|at| at.elapsed() < self.interval)
+        {
+            return false;
+        }
+        self.finish().await;
+        self.last_started = Some(tokio::time::Instant::now());
+        self.memo.quiet_recheck = Some(self.quiet_recheck);
+        self.running = Some(tokio::spawn(sweep(std::mem::take(&mut self.memo))));
+        true
+    }
+
+    /// Wait for a running sweep and keep its outcomes; a failed sweep task
+    /// leaves the memo empty, as a restart does.
+    async fn finish(&mut self) {
+        if let Some(running) = self.running.take() {
+            match running.await {
+                Ok(memo) => self.memo = memo,
+                Err(error) => warn!(%error, "Source recovery sweep task failed"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod recovery_sweep_tests {
+    use super::RecoverySweeps;
+    use std::sync::Arc;
+
+    /// The claim path never waits on a sweep: starting one returns at once, a
+    /// poll while it runs starts none, and its outcomes reach the next sweep.
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Synthetic synchronization failures should fail this test."
+    )]
+    async fn a_sweep_runs_beside_the_caller_and_hands_on_its_memo() {
+        let mut sweeps = RecoverySweeps::default();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let held = Arc::clone(&gate);
+        let started = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sweeps.start(move |mut memo| async move {
+                held.notified().await;
+                memo.checked = 7;
+                memo
+            }),
+        )
+        .await
+        .expect("starting a held sweep does not wait for it");
+        assert!(started);
+        assert!(
+            !sweeps.start(|memo| async move { memo }).await,
+            "one sweep at a time"
+        );
+        gate.notify_one();
+        sweeps.finish().await;
+        assert_eq!(sweeps.memo.checked, 7);
+        let (seen, observed) = tokio::sync::oneshot::channel();
+        assert!(
+            sweeps
+                .start(move |memo| async move {
+                    seen.send(memo.checked).expect("observer");
+                    memo
+                })
+                .await
+        );
+        assert_eq!(observed.await.expect("next sweep ran"), 7, "memo handed on");
+    }
+
+    /// Claim polls keep their pace; sweeps start at most once per interval:
+    /// the first at once, then none until the interval has passed since the
+    /// last start, and the configured quiet recheck reaches every sweep.
+    #[tokio::test(start_paused = true)]
+    async fn sweeps_start_at_most_once_per_interval() {
+        let interval = std::time::Duration::from_secs(300);
+        let quiet = std::time::Duration::from_secs(1234);
+        let mut sweeps = RecoverySweeps::new(interval, quiet);
+        let mut started = Vec::new();
+        // One claim poll every 5 s for 15 minutes.
+        for poll in 0..=180_u64 {
+            let ran = sweeps
+                .start(move |memo| async move {
+                    assert_eq!(memo.quiet_recheck, Some(quiet));
+                    memo
+                })
+                .await;
+            if ran {
+                started.push(poll * 5);
+            }
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            sweeps.finish().await;
+        }
+        assert_eq!(started, vec![0, 300, 600, 900]);
+    }
+}
+
 #[expect(
     clippy::large_futures,
     clippy::option_if_let_else,
@@ -6791,7 +6970,8 @@ async fn run_work_queue_loop(
         scan_limit: config.scan_limit,
     };
 
-    let work_queue = WorkQueue::new(storage.clone(), queue_config.clone());
+    let work_queue = WorkQueue::new(storage.clone(), queue_config.clone())
+        .with_lease_recovery_interval(config.lease_recovery_interval());
     let work_run_repo = WorkRunRepository::new(storage.clone());
     let dag_executor = DagExecutor::new(storage.clone());
     let budget = load_budget_from_env();
@@ -6821,7 +7001,17 @@ async fn run_work_queue_loop(
 
     let semaphore = Arc::new(Semaphore::new(config.max_concurrent));
     let extract_semaphore = Arc::new(Semaphore::new(config.max_extract_concurrent));
+    // One source finalizer at a time. Each reads whole-space lifecycle
+    // inventories, and a claim queued behind another one only spent its
+    // execution deadline waiting, then failed as a timeout.
+    let finalize_semaphore = Arc::new(Semaphore::new(1));
     let mut tasks = JoinSet::new();
+    // Source recovery sweeps beside the claim path, with the outcomes that
+    // needed no work remembered for this worker's later sweeps.
+    let mut recovery = RecoverySweeps::new(
+        config.recovery_sweep_interval(),
+        config.recovery_quiet_recheck(),
+    );
     let poll = tokio::time::sleep(config.poll_interval());
     tokio::pin!(poll);
 
@@ -6843,14 +7033,19 @@ async fn run_work_queue_loop(
                             warn!("Task failed during drain: {e}");
                         }
                     }
+                    recovery.finish().await;
                     break;
                 }
             }
             wake = wait_for_work_queue_wake(&mut tasks, poll.as_mut()) => {
                 if wake == WorkQueueWake::Poll {
                     poll.as_mut().reset(tokio::time::Instant::now() + config.poll_interval());
-                    let recovery: anyhow::Result<()> = async { storage.with_activity(source_runtime::recover_sources(&storage)).await??; Ok(()) }.await;
-                    if let Err(error) = recovery { warn!(%error, "Source recovery sweep incomplete; durable intent retained"); }
+                    let storage = storage.clone();
+                    recovery.start(move |mut memo| async move {
+                        let sweep: anyhow::Result<()> = async { storage.with_activity(source_runtime::recover_sources_with(&storage, &mut memo)).await??; Ok(()) }.await;
+                        if let Err(error) = sweep { warn!(%error, "Source recovery sweep incomplete; durable intent retained"); }
+                        memo
+                    }).await;
                 }
                 // Coalesce completions into one bounded claim pass. The wake
                 // grants no authority: the existing claim still checks due time,
@@ -6871,12 +7066,24 @@ async fn run_work_queue_loop(
                         break;
                     }
                     let extract_slots = extract_semaphore.available_permits();
+                    // At most one finalizer per batch: a claim increments its
+                    // attempts, so claiming extra finalizers only to release
+                    // them would spend their transient retry budget.
+                    let finalizer_selected = std::sync::atomic::AtomicBool::new(false);
                     let claimed_items = match work_queue
                         .claim_batch_prefer_kind(
                             EXTRACT_ASSERTIONS_KIND,
                             extract_slots,
                             free_permits,
-                            |item| config.allows_kind(&item.kind),
+                            |item| {
+                                config.allows_kind(&item.kind)
+                                    && (item.kind != FINALIZE_SOURCE_REVISION_KIND
+                                        || (finalize_semaphore.available_permits() > 0
+                                            && !finalizer_selected.swap(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            )))
+                            },
                         )
                         .await
                     {
@@ -7040,12 +7247,24 @@ async fn run_work_queue_loop(
                         } else {
                             None
                         };
+                        let finalize_permit = if item.kind == FINALIZE_SOURCE_REVISION_KIND {
+                            let Ok(slot) = finalize_semaphore.clone().try_acquire_owned() else {
+                                // Several finalizers can share one claimed batch.
+                                let _ = work_queue.release(&item.base.space_id, &item.base.id).await;
+                                drop(permit);
+                                continue;
+                            };
+                            Some(slot)
+                        } else {
+                            None
+                        };
 
                             tasks.spawn(async move {
                             let activity_client = (*storage).clone();
                             if let Err(error) = activity_client.with_activity(async {
                             let _permit = permit; // Hold permit until task completes
                             let _extract_permit = extract_permit;
+                            let _finalize_permit = finalize_permit;
                             let timeout = std::time::Duration::from_secs(work_item_timeout_secs);
                                 let estimates = {
                                     let mut est = budget_estimates_from_payload(&item.payload);
@@ -7481,7 +7700,10 @@ async fn run_truth_maintenance_loop(
     loop {
         tokio::select! {
             _ = rx.changed() => {
-                if *rx.borrow() { break; }
+                if *rx.borrow() {
+                    info!("Truth maintenance worker received shutdown signal");
+                    break;
+                }
             }
             () = tokio::time::sleep(config.poll_interval()) => {
                 let spaces = match event_repo.get_all_spaces().await {
@@ -7524,13 +7746,23 @@ async fn complete_work_item_and_promote(
 /// How often the embed loop logs each space's embedding progress.
 const EMBED_PROGRESS_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(900);
 
+/// How long the embed loop reuses its list of spaces. Listing them groups
+/// every document, so it is not repeated each poll; a new space's first
+/// document waits at most this long.
+const EMBED_SPACES_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Logs one space's embedding progress for the operator.
 ///
 /// Counts are derived from space content, so they go to the server log under
 /// the `elephant::embedding_progress` target at debug, never to an API. Opt in
 /// with `RUST_LOG=...,elephant::embedding_progress=debug`; the default `info`
 /// filter leaves it off, and while it is off the loop never runs the count.
-async fn report_embedding_progress(node_repo: &DocNodeRepository, space_id: &str, model: &str) {
+async fn report_embedding_progress(
+    node_repo: &DocNodeRepository,
+    space_id: &str,
+    model: &str,
+    refused_pending: usize,
+) {
     match node_repo.count_embedding_progress(space_id).await {
         Ok(counts) => tracing::debug!(
             target: "elephant::embedding_progress",
@@ -7538,6 +7770,7 @@ async fn report_embedding_progress(node_repo: &DocNodeRepository, space_id: &str
             pending = counts.pending,
             embedded = counts.embedded(),
             unembeddable = counts.unembeddable,
+            refused_pending,
             embedded_by_model = ?counts.embedded_by_model,
             active_model = model,
             "embedding progress"
@@ -7564,7 +7797,31 @@ async fn run_embed_loop(
     embed_config: EmbedWorkerConfig,
     mut rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    // The pending page's index is built off the readiness path; until it is
+    // ready the page scans doc_node as before.
+    let index_storage = storage.clone();
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        match elephant_storage::doc_node_repository::ensure_pending_embedding_index(&index_storage)
+            .await
+        {
+            Ok(
+                action @ (elephant_storage::doc_node_repository::PendingIndexAction::Defined
+                | elephant_storage::doc_node_repository::PendingIndexAction::Rebuilt),
+            ) => info!(
+                ?action,
+                seconds = started.elapsed().as_secs_f64(),
+                "Pending-embedding index built"
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                warn!(%error, "Pending-embedding index unavailable; the pending page scans doc_node");
+            }
+        }
+    });
     let mut last_progress_report: Option<std::time::Instant> = None;
+    let mut listed_spaces: Option<(std::time::Instant, Vec<String>)> = None;
+    let mut walks = elephant_pipeline::embed::BackgroundEmbedWalks::default();
     loop {
         tokio::select! {
             _ = rx.changed() => {
@@ -7574,9 +7831,16 @@ async fn run_embed_loop(
                 }
             }
             () = tokio::time::sleep(embed_config.poll_interval()) => {
-                let spaces = match doc_repo.get_all_spaces().await {
-                    Ok(spaces) => spaces,
-                    Err(error) => { error!(%error, "Cannot discover embedding spaces"); continue; }
+                let spaces = match listed_spaces.as_ref().filter(|(at, _)| at.elapsed() < EMBED_SPACES_REFRESH_INTERVAL) {
+                    Some((_, listed)) => listed.clone(),
+                    None => match doc_repo.get_all_spaces().await {
+                        Ok(listed) => {
+                            walks.retain_spaces(&listed);
+                            listed_spaces = Some((std::time::Instant::now(), listed.clone()));
+                            listed
+                        }
+                        Err(error) => { error!(%error, "Cannot discover embedding spaces"); continue; }
+                    },
                 };
                 // The count walks doc_node: only pay for it when the operator
                 // opted in to the debug progress target (off under the default
@@ -7603,7 +7867,7 @@ async fn run_embed_loop(
                     );
 
                     let outcome: anyhow::Result<_> = async {
-                        Ok(storage.with_activity(worker.process_pending(&space_id, embed_config.batch_size)).await??)
+                        Ok(storage.with_activity(walks.pass(&worker, &space_id, embed_config.batch_size)).await??)
                     }.await;
                     match outcome {
                         Ok(result) => {
@@ -7619,7 +7883,11 @@ async fn run_embed_loop(
                         }
                     }
                     if report_progress {
-                        report_embedding_progress(&node_repo, &space_id, &policy.model).await;
+                        let refused_pending = walks.refused_pending(&node_repo, &space_id).await.unwrap_or_else(|error| {
+                            warn!(%space_id, %error, "Refused embedding count failed");
+                            0
+                        });
+                        report_embedding_progress(&node_repo, &space_id, &policy.model, refused_pending).await;
                     }
                 }
             }
@@ -7694,6 +7962,19 @@ pub async fn run_pipeline_with_client(
     result
 }
 
+/// Resolves once `rx` carries a stop request (or its sender is gone). Works on
+/// its own clone, so racing it never consumes the caller's change marker.
+async fn shutdown_requested(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Runs the full pipeline runtime using a caller-provided shutdown channel.
 ///
 /// # Errors
@@ -7765,6 +8046,7 @@ pub async fn run_pipeline_with_shutdown(
                 tokio::select! {
                     _ = rx.changed() => {
                         if *rx.borrow() {
+                            info!("Work history archival worker received shutdown signal");
                             break;
                         }
                     }
@@ -7914,9 +8196,14 @@ pub async fn run_pipeline_with_shutdown(
 
             // Get list of spaces to sweep
             let space_config_repo = SpaceConfigRepository::new(client.clone());
+            // A stop reaches the sweep in flight (between its phases, and the
+            // worker drops it unless its canonical commit is running), and a
+            // space whose semantic phases fail on evidence authorization idles
+            // them until its canonical epoch moves.
+            let cancel = maintenance_control::MaintenanceCancel::new();
+            let evidence_memo = maintenance_control::EvidenceBlockMemo::new();
 
-
-            loop {
+            'worker: loop {
                 tokio::select! {
                     _ = rx.changed() => {
                         if *rx.borrow() {
@@ -7930,24 +8217,49 @@ pub async fn run_pipeline_with_shutdown(
                             Err(error) => { error!(%error, "Cannot enumerate maintenance spaces"); continue; }
                         };
                         for space_id in &space_ids {
+                            if *rx.borrow() {
+                                info!("Maintenance worker received shutdown signal");
+                                break 'worker;
+                            }
                             let observer = elephant_pipeline::provider_usage::DurableUsageObserver::for_activity(client.clone(), space_id, "maintenance_sweep");
                             let context = ProviderDispatchContext::new(space_config_repo.clone(), space_id.clone()).with_observer(observer.clone());
                             let (_policy, embedding_provider, _binding) = match context.embedding(ModelOperation::DocumentEmbedding).await {
                                 Ok(binding) => binding,
                                 Err(error) => { warn!(%space_id, %error, "Maintenance embedding blocked by configuration"); continue; }
                             };
-                            let outcome: anyhow::Result<_> = async { Ok(client.with_activity(
-                                elephant_pipeline::provider_dispatch::with_dispatch_observer(observer, Box::pin(elephant_pipeline::maintenance::run_maintenance_sweep_with_attempt(
+                            let control = maintenance_control::MaintenanceControl {
+                                cancel: cancel.clone(),
+                                evidence_memo: Some(evidence_memo.clone()),
+                            };
+                            let sweep = async { Ok(client.with_activity(
+                                elephant_pipeline::provider_dispatch::with_dispatch_observer(observer, Box::pin(elephant_pipeline::maintenance::run_maintenance_sweep_controlled(
                                 &client,
                                 space_id,
                                 &maint_cfg,
                                 embedding_provider.as_ref(),
                                 None,
                                 None,
-                            )))).await??) }.await;
+                                &control,
+                            )))).await??) };
+                            let outcome: anyhow::Result<_> = match maintenance_control::race_with_stop(sweep, shutdown_requested(rx.clone()), &cancel).await {
+                                maintenance_control::Raced::Finished(outcome) => outcome,
+                                maintenance_control::Raced::Stopped { finished } => {
+                                    info!(
+                                        "Maintenance worker received shutdown signal ({} for '{space_id}')",
+                                        if finished.is_some() {
+                                            "its canonical commit in flight completed first"
+                                        } else {
+                                            "sweep abandoned before its canonical commit started; writes of earlier phases, such as entity vectors, stand"
+                                        }
+                                    );
+                                    break 'worker;
+                                }
+                            };
                             match outcome {
                                 Ok(result) => {
-                                    if result.identity.candidates_evaluated > 0
+                                    if result.semantic_idled {
+                                        debug!("Maintenance sweep for '{space_id}': {result}");
+                                    } else if result.identity.candidates_evaluated > 0
                                         || result.entity_hygiene.retired > 0
                                         || result.entity_hygiene.relationships_deleted > 0
                                         || result.entity_hygiene.assertions_superseded > 0
@@ -7956,6 +8268,7 @@ pub async fn run_pipeline_with_shutdown(
                                         || result.predicate.proposals_created > 0
                                         || result.predicate.aliases_created > 0
                                         || result.predicate.registered > 0
+                                        || result.predicate.unverifiable > 0
                                         || result.entity_type.reclassified > 0
                                         || result.entity_embeddings.embedded > 0
                                         || result.entity_embeddings.failed > 0
@@ -7968,6 +8281,13 @@ pub async fn run_pipeline_with_shutdown(
                                         );
                                     }
                                 }
+                                Err(e) if matches!(
+                                    e.downcast_ref::<elephant_pipeline::PipelineError>(),
+                                    Some(elephant_pipeline::PipelineError::Cancelled(_))
+                                ) => {
+                                    info!("Maintenance worker received shutdown signal ({e})");
+                                    break 'worker;
+                                }
                                 Err(e) => {
                                     error!(
                                         "Maintenance sweep failed for '{space_id}': {e}",
@@ -7976,9 +8296,24 @@ pub async fn run_pipeline_with_shutdown(
                             }
 
                             let source_watch_repo = SourceWatchRepository::new(client.clone());
-                            match source_watch_repo.list_due(space_id, Utc::now(), 100).await {
+                            let due = match maintenance_control::race_with_stop(
+                                source_watch_repo.list_due(space_id, Utc::now(), 100),
+                                shutdown_requested(rx.clone()),
+                                &cancel,
+                            ).await {
+                                maintenance_control::Raced::Finished(due) => due,
+                                maintenance_control::Raced::Stopped { .. } => {
+                                    info!("Maintenance worker received shutdown signal");
+                                    break 'worker;
+                                }
+                            };
+                            match due {
                                 Ok(watches) => {
                                     for watch in watches {
+                                        if *rx.borrow() {
+                                            info!("Maintenance worker received shutdown signal");
+                                            break 'worker;
+                                        }
                                         if let Err(error) = enqueue_source_watch_refresh(
                                             &client,
                                             &watch,

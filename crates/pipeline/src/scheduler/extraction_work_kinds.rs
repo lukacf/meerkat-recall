@@ -46,6 +46,35 @@ pub const EXTRACTION_PLAN_ARTIFACT_TYPE: &str = "extraction_plan";
 pub const EXTRACT_ASSERTIONS_KIND: &str = "extract_assertions";
 /// Artifact type emitted by extract_assertions before validation/commit.
 pub const KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE: &str = "knowledge_candidates";
+
+/// Source-stage identity kind of a node's withheld candidate. The artifact
+/// itself is an ordinary knowledge candidate; only its identity differs from
+/// the proposal it stands in for.
+const WITHHELD_CANDIDATE_KIND: &str = "knowledge_candidates_withheld";
+
+/// Why a node's assertions were withheld while its document still publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithheldReason {
+    /// The repaired proposal still held claims without verified support, or
+    /// no repair was left after the rejected proposal.
+    GroundingRepairExhausted,
+    /// The repair of a rejected proposal returned no claims.
+    GroundingRepairEmpty,
+}
+
+/// Marks a knowledge candidate that carries no assertions because grounding
+/// failed terminally for its node. Nothing of the rejected proposal is
+/// promoted, and the document still publishes. It is accepted only with zero
+/// assertions, from the run whose grounding failure it records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithheldAssertions {
+    /// The terminal grounding outcome.
+    pub reason: WithheldReason,
+    /// The extraction run whose rejected proposal or empty repair it records.
+    pub rejected_run: String,
+}
 /// Backward-compatible artifact type used by pre-rename staged extraction data.
 pub const LEGACY_ASSERTION_BATCH_ARTIFACT_TYPE: &str = "assertion_batch";
 
@@ -93,6 +122,9 @@ pub struct ExtractionArtifactData {
     pub model: String,
     /// Revision text length for validation.
     pub revision_text_len: u32,
+    /// Present only when the node's assertions were withheld.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<WithheldAssertions>,
 }
 
 /// Serialized raw assertion for storage.
@@ -466,7 +498,7 @@ pub async fn execute_plan_extraction(
 
 /// Prepare complete rendered coverage. Budget limits never authorize sealing a
 /// successful partial plan. Lower-priority roles fill gaps left by larger nodes.
-fn prepare_extraction_plan(
+pub(super) fn prepare_extraction_plan(
     revision: &DocRevision,
     nodes: &[DocNode],
     policy_version: &str,
@@ -1534,6 +1566,23 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         None => RecordId::new_v4(TableName::WorkArtifact),
     };
     if let Some(context) = &source_stage {
+        // A node withheld by this run is its outcome; the rejected proposal
+        // beside it is history, never revalidated as the producer's result.
+        if let Some(result) = boxed_extraction_work(|| {
+            replay_withheld(
+                context,
+                storage,
+                &node,
+                revision_id,
+                node_id,
+                work_run_id,
+                [start, end],
+            )
+        })
+        .await?
+        {
+            return Ok(result);
+        }
         if let Some(artifact) = boxed_extraction_work(|| {
             context.replay(
                 storage,
@@ -1565,7 +1614,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
                 ));
             }
             if let Some(max_attempts) = configured_max_attempts {
-                boxed_extraction_work(|| {
+                let outcome = boxed_extraction_work(|| {
                     super::extraction_repair::validate_producer(
                         storage,
                         space_id,
@@ -1575,6 +1624,23 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
                     )
                 })
                 .await?;
+                if let super::extraction_repair::ProducerOutcome::Withhold(reason) = outcome {
+                    return boxed_extraction_work(|| {
+                        withhold_node(
+                            storage,
+                            context,
+                            &node,
+                            &lineage,
+                            work_run_id,
+                            actor,
+                            [start, end],
+                            (data.tokens_used, data.model.clone()),
+                            reason,
+                            None,
+                        )
+                    })
+                    .await;
+                }
             }
             return Ok(ExtractAssertionsResult {
                 artifact_id,
@@ -1654,7 +1720,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_media_attachments(media_attachments);
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {
-        boxed_extraction_work(|| {
+        let admission = boxed_extraction_work(|| {
             super::extraction_repair::prepare(
                 storage,
                 extractor,
@@ -1667,6 +1733,20 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             )
         })
         .await?;
+        // A repair whose original deadline or tokens are already spent ends
+        // the node's grounding before any model call.
+        if admission == super::extraction_repair::RepairAdmission::AllowanceSpent {
+            return withhold_exhausted_repair(
+                storage,
+                context,
+                &node,
+                &lineage,
+                work_run_id,
+                actor,
+                [start, end],
+            )
+            .await;
+        }
     }
     // Recheck the original plan after guidance reads and before model work.
     if let Some(context) = &source_stage {
@@ -1675,13 +1755,95 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     // Execute extraction
     let extract_started = Instant::now();
     let repairing = ctx.repair.is_some();
-    let mut extraction_result = extractor.extract(ctx).await.map_err(|error| {
-        if repairing && matches!(error, PipelineError::BudgetExceeded(_)) {
+    let extracted = extractor.extract(ctx).await.map_err(|error| {
+        if repairing
+            && matches!(
+                error,
+                PipelineError::BudgetExceeded(_)
+                    | PipelineError::ExtractionFailure {
+                        code: "extraction_budget_exceeded",
+                        ..
+                    }
+            )
+        {
             PipelineError::GroundingRepairExhausted
         } else {
             error
         }
-    })?;
+    });
+    let mut extraction_result = match (extracted, &source_stage) {
+        // The repair ran out of its allowance: the rejected proposal stays
+        // the node's last one, exactly as when a repair is rejected again.
+        (Err(PipelineError::GroundingRepairExhausted), Some(context)) if repairing => {
+            return withhold_exhausted_repair(
+                storage,
+                context,
+                &node,
+                &lineage,
+                work_run_id,
+                actor,
+                [start, end],
+            )
+            .await;
+        }
+        // A failure of the node's own content ends its extraction: a repair
+        // is exhausted, and an original extraction withholds the node. An
+        // environmental failure (credentials, overload, deadline) is never
+        // this and stays retryable or held.
+        (Err(PipelineError::ExtractionFailure { code, .. }), Some(context))
+            if configured_max_attempts.is_some()
+                && super::extraction_repair::deterministic_node_failure(code) =>
+        {
+            if repairing {
+                return withhold_exhausted_repair(
+                    storage,
+                    context,
+                    &node,
+                    &lineage,
+                    work_run_id,
+                    actor,
+                    [start, end],
+                )
+                .await;
+            }
+            super::extraction_repair::record_node_failure(
+                storage,
+                &lineage.revision.base.space_id,
+                work_run_id,
+                code,
+            )
+            .await?;
+            // Invalid structured output is often a sampling fluke: it gets the
+            // one fresh extraction a repair would, and withholds only when the
+            // node's second attempt fails the same way.
+            if code == "structured_output_invalid"
+                && configured_max_attempts.is_some_and(|max| max >= 2)
+                && !super::extraction_repair::prior_node_failure(
+                    storage,
+                    &lineage.revision.base.space_id,
+                    work_run_id,
+                    code,
+                )
+                .await?
+            {
+                return Err(PipelineError::GroundingRepairRequired);
+            }
+            return Box::pin(withhold_node(
+                storage,
+                context,
+                &node,
+                &lineage,
+                work_run_id,
+                actor,
+                [start, end],
+                (0, String::new()),
+                WithheldReason::GroundingRepairExhausted,
+                Some(code),
+            ))
+            .await;
+        }
+        (extracted, _) => extracted?,
+    };
     let extract_ms = extract_started.elapsed().as_millis();
     apply_revision_offsets(
         &mut extraction_result.raw_assertions,
@@ -1740,6 +1902,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         model: extraction_result.model.clone(),
         #[allow(clippy::cast_possible_truncation)]
         revision_text_len: revision.text.len() as u32,
+        withheld: None,
     };
 
     let mut artifact_data = serde_json::to_value(&artifact_data)
@@ -1793,9 +1956,9 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         .create(artifact)
         .await
         .map_err(PipelineError::StorageError)?;
-    if source_stage.is_some() {
+    if let Some(context) = &source_stage {
         if let Some(max_attempts) = configured_max_attempts {
-            boxed_extraction_work(|| {
+            let outcome = boxed_extraction_work(|| {
                 super::extraction_repair::validate_producer(
                     storage,
                     space_id,
@@ -1805,6 +1968,26 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
                 )
             })
             .await?;
+            if let super::extraction_repair::ProducerOutcome::Withhold(reason) = outcome {
+                return boxed_extraction_work(|| {
+                    withhold_node(
+                        storage,
+                        context,
+                        &node,
+                        &lineage,
+                        work_run_id,
+                        actor,
+                        [start, end],
+                        (
+                            extraction_result.tokens_used,
+                            extraction_result.model.clone(),
+                        ),
+                        reason,
+                        None,
+                    )
+                })
+                .await;
+            }
         }
     }
     let persistence_ms = persistence_started.elapsed().as_millis();
@@ -1831,6 +2014,187 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         assertions_extracted: extraction_result.assertion_count(),
         tokens_used: extraction_result.tokens_used,
         model: extraction_result.model,
+    })
+}
+
+/// The withheld candidate this run already recorded for its node, if any.
+async fn replay_withheld(
+    context: &super::source_stage::SourceStageContext,
+    storage: &StorageClient,
+    node: &DocNode,
+    revision_id: &RecordId,
+    node_id: &RecordId,
+    work_run_id: &RecordId,
+    window: [usize; 2],
+) -> Result<Option<ExtractAssertionsResult>, PipelineError> {
+    let id = context.artifact_id(
+        WITHHELD_CANDIDATE_KIND,
+        revision_id,
+        Some(node_id),
+        work_run_id,
+    )?;
+    let Some(artifact) = context
+        .replay(
+            storage,
+            &id,
+            KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE,
+            work_run_id,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let data: ExtractionArtifactData = serde_json::from_value(artifact.data.clone())
+        .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
+    if data.withheld.is_none()
+        || !data.assertions.is_empty()
+        || data.node_id != node_id.to_string()
+        || data.revision_id != revision_id.to_string()
+        || artifact.data.get("_source_window") != Some(&serde_json::json!(window))
+        || artifact.base.security != node.base.security
+        || artifact.base.subjects != node.base.subjects
+        || artifact.base.subjects_state != node.base.subjects_state
+    {
+        return Err(PipelineError::ValidationError(
+            "Persisted withheld extraction belongs to another input".into(),
+        ));
+    }
+    Ok(Some(ExtractAssertionsResult {
+        artifact_id: id,
+        assertions_extracted: 0,
+        tokens_used: data.tokens_used,
+        model: data.model,
+    }))
+}
+
+/// An exhausted repair withholds its node only when an earlier run of the same
+/// work recorded the rejected proposal it was repairing. Otherwise (an original
+/// run, or history that cannot be read exactly) the exhaustion stays terminal.
+async fn withhold_exhausted_repair(
+    storage: &StorageClient,
+    context: &super::source_stage::SourceStageContext,
+    node: &DocNode,
+    lineage: &super::grounding::GroundingLineage,
+    work_run_id: &RecordId,
+    actor: &str,
+    window: [usize; 2],
+) -> Result<ExtractAssertionsResult, PipelineError> {
+    if !super::extraction_repair::prior_rejection_recorded(
+        storage,
+        &lineage.revision.base.space_id,
+        work_run_id,
+    )
+    .await?
+    {
+        return Err(PipelineError::GroundingRepairExhausted);
+    }
+    Box::pin(withhold_node(
+        storage,
+        context,
+        node,
+        lineage,
+        work_run_id,
+        actor,
+        window,
+        (0, String::new()),
+        WithheldReason::GroundingRepairExhausted,
+        None,
+    ))
+    .await
+}
+
+/// Grounding failed terminally for this node: record a candidate with no
+/// assertions and the typed reason, so the document still publishes while
+/// nothing of the rejected proposal is promoted. The rejected proposal (or
+/// empty repair) stays in the run as the evidence the marker points to.
+#[allow(clippy::too_many_arguments)]
+async fn withhold_node(
+    storage: &StorageClient,
+    context: &super::source_stage::SourceStageContext,
+    node: &DocNode,
+    lineage: &super::grounding::GroundingLineage,
+    work_run_id: &RecordId,
+    actor: &str,
+    window: [usize; 2],
+    (tokens_used, model): (u32, String),
+    reason: WithheldReason,
+    cause: Option<&str>,
+) -> Result<ExtractAssertionsResult, PipelineError> {
+    let space_id = &lineage.revision.base.space_id;
+    let revision_id = &lineage.revision.base.id;
+    let node_id = &node.base.id;
+    let id = context.artifact_id(
+        WITHHELD_CANDIDATE_KIND,
+        revision_id,
+        Some(node_id),
+        work_run_id,
+    )?;
+    let data = ExtractionArtifactData {
+        source_id: Some(lineage.source.base.id.to_string()),
+        node_id: node_id.to_string(),
+        revision_id: revision_id.to_string(),
+        assertions: Vec::new(),
+        tokens_used,
+        model: model.clone(),
+        revision_text_len: u32::try_from(lineage.revision.text.len()).map_err(|_| {
+            PipelineError::InvalidInput("Revision text length exceeds u32 range".into())
+        })?,
+        withheld: Some(WithheldAssertions {
+            reason,
+            rejected_run: work_run_id.to_string(),
+        }),
+    };
+    let mut data = serde_json::to_value(&data)
+        .map_err(|error| PipelineError::ConfigError(error.to_string()))?;
+    context.tag(&mut data)?;
+    data.as_object_mut()
+        .ok_or_else(|| {
+            PipelineError::ValidationError("Extraction payload is not an object".into())
+        })?
+        .insert("_source_window".into(), serde_json::json!(window));
+    if let Some(code) = cause {
+        // The deterministic cause of an original extraction's failure, beside
+        // the marker (whose shape older releases decode strictly).
+        data.as_object_mut()
+            .ok_or_else(|| {
+                PipelineError::ValidationError("Extraction payload is not an object".into())
+            })?
+            .insert("withheld_cause".into(), serde_json::json!({"code": code}));
+    }
+    context.ensure_current(storage).await?;
+    let mut base = BaseFields::new(id.clone(), space_id.clone(), actor.to_string());
+    base.security = node.base.security.clone();
+    base.subjects = node.base.subjects.clone();
+    base.subjects_state = node.base.subjects_state;
+    base.provenance = node.base.provenance.clone();
+    apply_work_run_provenance(storage, work_run_id, space_id, &mut base.provenance).await?;
+    WorkArtifactRepository::new(storage.clone())
+        .create(WorkArtifact {
+            base,
+            work_run: Link::new(work_run_id.clone()),
+            artifact_type: KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE.to_string(),
+            data,
+            status: ArtifactStatus::Draft,
+            validation_errors: None,
+            validated_at: None,
+            committed_at: None,
+        })
+        .await
+        .map_err(PipelineError::StorageError)?;
+    tracing::warn!(
+        space_id = %space_id,
+        source_id = %lineage.source.base.id,
+        revision_id = %revision_id,
+        node_id = %node_id,
+        work_run_id = %work_run_id,
+        reason = ?reason,
+        "Extraction withheld a node's assertions after grounding failed; the document still publishes"
+    );
+    Ok(ExtractAssertionsResult {
+        artifact_id: id,
+        assertions_extracted: 0,
+        tokens_used,
+        model,
     })
 }
 

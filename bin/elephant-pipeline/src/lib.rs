@@ -11,3 +11,4 @@ pub mod runtime;
 pub use runtime::config;
 pub use runtime::run_pipeline_with_client;
 pub use runtime::run_pipeline_with_shutdown;
+pub use runtime::{configure_shutdown_timeout, worker_drain_deadline};

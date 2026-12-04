@@ -8,6 +8,8 @@
 //! - PUT /v1/timeline/{id} - Update event
 //! - DELETE /v1/timeline/{id} - Soft delete event
 //! - POST /v1/timeline/{id}/restore - Restore soft-deleted event
+//! - GET /v1/timeline/{id}/status - Status and fingerprint, for writers
+//! - POST /v1/timeline/{id}/status - Change only the event's status
 //! - POST /v1/timeline/batch - Batch operations
 
 use std::sync::Arc;
@@ -25,6 +27,8 @@ use elephant_storage::public_mutation::PublicMutation;
 
 #[path = "timeline_mutation.rs"]
 mod mutation;
+#[path = "timeline_status.rs"]
+mod status;
 #[cfg(test)]
 use elephant_storage::MockEventRepository;
 use elephant_storage::{
@@ -414,7 +418,7 @@ async fn get_event(
     State(state): State<Arc<TimelineState>>,
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
     Path(id): Path<String>,
-) -> ApiResult<Event> {
+) -> ApiResult<elephant_storage::event_subjects::EventDetail> {
     let space_id = require_space_id(&principal)?;
     let rid = parse_id(&id, TableName::Event).map_err(|e| {
         (
@@ -426,16 +430,36 @@ async fn get_event(
         Ok(Some(event)) => {
             authorize_event(state.as_ref(), &principal, &event, "read:event")
                 .map_err(|e| (StatusCode::FORBIDDEN, Json(e)))?;
-            Ok(Json(
-                super::current_read::require(
-                    state.storage.as_ref(),
-                    &state.authz,
-                    &principal,
-                    event,
-                    "read:event",
-                )
-                .await?,
-            ))
+            let history = match &state.storage {
+                Some(storage) => Some(
+                    elephant_storage::EventRepository::new(storage.clone())
+                        .begin_historical_read(&event)
+                        .await
+                        .map_err(|error| ApiError::storage(&error))?,
+                ),
+                None => None,
+            };
+            let event = super::current_read::require(
+                state.storage.as_ref(),
+                &state.authz,
+                &principal,
+                event,
+                "read:event",
+            )
+            .await?;
+            let historical_participants = match (&state.storage, history) {
+                (Some(storage), Some(history)) => {
+                    elephant_storage::EventRepository::new(storage.clone())
+                        .historical_participants(history)
+                        .await
+                        .map_err(|error| ApiError::storage(&error))?
+                }
+                _ => Vec::new(),
+            };
+            Ok(Json(elephant_storage::event_subjects::EventDetail {
+                event,
+                historical_participants,
+            }))
         }
         Ok(None) => Err((
             StatusCode::NOT_FOUND,
@@ -552,8 +576,15 @@ async fn restore_event(
             if let Some(mutation) = &mut mutation {
                 let mut proposed = existing.clone();
                 proposed.base.deleted_at = None;
-                mutation::authorize_inputs(&state, &principal, mutation, &mut proposed, false)
-                    .await?;
+                mutation::authorize_inputs(
+                    &state,
+                    &principal,
+                    mutation,
+                    &mut proposed,
+                    false,
+                    Some(&existing),
+                )
+                .await?;
             }
             let result = match mutation {
                 Some(mutation) => mutation.restore(&existing, &principal.subject).await,
@@ -566,14 +597,17 @@ async fn restore_event(
             };
             match result {
                 Ok(restored) => Ok(Json(restored)),
-                Err(elephant_storage::StorageError::Conflict(_)) => Err((
-                    StatusCode::CONFLICT,
-                    Json(ApiError {
-                        code: "CONFLICT".to_string(),
-                        message: "record changed since it was authorized; retry".to_string(),
-                        details: None,
-                    }),
-                )),
+                Err(elephant_storage::StorageError::Conflict(code)) => {
+                    crate::public_error::log_conflict(&code);
+                    Err((
+                        StatusCode::CONFLICT,
+                        Json(ApiError {
+                            code: "CONFLICT".to_string(),
+                            message: "record changed since it was authorized; retry".to_string(),
+                            details: None,
+                        }),
+                    ))
+                }
                 Err(e) => Err(ApiError::storage(&e)),
             }
         }
@@ -668,7 +702,7 @@ async fn batch_events(
 
     for (index, mut event) in req.items.into_iter().enumerate() {
         event.base.space_id.clone_from(&space_id);
-        let result = async {
+        let result = Box::pin(async {
             let mutation = mutation::begin(&state, &principal, &space_id).await?;
             let observed = state
                 .event_repo
@@ -676,7 +710,7 @@ async fn batch_events(
                 .await
                 .map_err(|error| ApiError::storage(&error))?;
             mutation::save(&state, &principal, mutation, observed.as_ref(), event, true).await
-        }
+        })
         .await;
         match result {
             Ok(Json(event)) => succeeded.push(event),
@@ -707,6 +741,10 @@ pub fn timeline_routes() -> Router<Arc<TimelineState>> {
         .route("/v1/timeline/{id}", put(update_event))
         .route("/v1/timeline/{id}", delete(delete_event))
         .route("/v1/timeline/{id}/restore", post(restore_event))
+        .route(
+            "/v1/timeline/{id}/status",
+            get(status::get_status).post(status::set_status),
+        )
 }
 
 #[cfg(test)]

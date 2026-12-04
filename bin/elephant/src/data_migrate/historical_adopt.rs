@@ -5,7 +5,7 @@ use super::source_spool::{file_sha, readonly, SourceSpool};
 use anyhow::{ensure, Context};
 use elephant_storage::canonical_commit::CanonicalRecord;
 use elephant_storage::historical_adoption::{
-    document_mapping_sha256, historical_evidence_links, HistoricalAdoptionInput,
+    document_mapping_sha256, historical_snapshot_links, HistoricalAdoptionInput,
     HistoricalAdoptionRepository, HistoricalDocumentInput, HistoricalGroupRows,
     HistoricalOriginalDocument, HistoricalRowEffect, HistoricalSourceGroup,
     MAX_HISTORICAL_GROUP_DOCUMENTS, MAX_INITIAL_BINDING_BATCH_BYTES,
@@ -16,13 +16,15 @@ use elephant_storage::StorageClient;
 use elephant_types::records::base::{BaseFields, Security, SubjectsState};
 use elephant_types::records::{Doc, DocNode, DocRevision, Source, SpaceConfig};
 use elephant_types::{RecordId, TableName};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "historical_adopt_preflight.rs"]
+pub(super) mod preflight;
 #[path = "historical_snapshot_plan.rs"]
 mod snapshot_plan;
 
@@ -49,6 +51,7 @@ pub(super) struct PreparedAdoption {
     input: HistoricalAdoptionInput,
     config: SpaceConfig,
     config_input_sha256: String,
+    preflight: preflight::AdoptionPreflight,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,7 +64,11 @@ pub(super) struct AdoptionReport {
     pub source_input_sha256: String,
     pub receipts_sha256: String,
     pub groups: usize,
+    pub revision_accounting: preflight::RevisionAccounting,
+    pub revision_affected_ids: preflight::AffectedIds,
     pub graph_staged_without_provable_membership: BTreeMap<String, u64>,
+    /// Declared quote conversion and snapshot classification, as committed.
+    pub quote_conversion: preflight::QuoteConversionAccounting,
     pub state: &'static str,
 }
 
@@ -120,10 +127,29 @@ fn producer_plan_digest(raw: &str) -> anyhow::Result<String> {
     digest.update(b"}");
     Ok(hex::encode(digest.finalize()))
 }
-fn original(db: &Connection, table: &str, id: &str) -> anyhow::Result<serde_json::Value> {
-    let (size, bytes, hash): (usize, Vec<u8>, String) = db.query_row(
-        "SELECT length(lexical),lexical,lexical_sha256 FROM raw_rows WHERE t=? AND k=? AND length(lexical)<=?",
-        params![table, id, MAX_ROW_BYTES], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+pub(super) fn original_exists(db: &Connection, table: &str, id: &str) -> anyhow::Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT 1 FROM raw_rows WHERE t=? AND k=?",
+            params![table, id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+pub(super) fn original(
+    db: &Connection,
+    table: &str,
+    id: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let (size, bytes, hash): (usize, Vec<u8>, String) = db
+        .query_row(
+            "SELECT length(lexical),lexical,lexical_sha256 FROM raw_rows WHERE t=? AND k=? AND length(lexical)<=?",
+            params![table, id, MAX_ROW_BYTES],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .with_context(|| format!("original row missing: {table}"))?;
     ensure!(
         size == bytes.len() && hex::encode(Sha256::digest(&bytes)) == hash,
         "original lexical row changed"
@@ -157,6 +183,73 @@ fn prepare_mode(
     index_path: &Path,
     catchup: bool,
 ) -> anyhow::Result<PreparedAdoption> {
+    let (report, prepared) = prepare_collect(spool, plan_path, config_path, index_path, catchup);
+    ensure!(
+        !report.blocking(),
+        "historical adoption preflight refused: {}",
+        report.summary()
+    );
+    prepared.context("historical adoption preflight incomplete")
+}
+
+/// Collect-all preflight for `data-migrate-validate`: the same stages and
+/// checks as import, without a target, writes beyond the scratch index, or
+/// model calls.
+pub(super) fn preflight_report(
+    spool: &SourceSpool,
+    plan_path: &Path,
+    config_path: &Path,
+    index_path: &Path,
+) -> preflight::AdoptionPreflight {
+    prepare_collect(spool, plan_path, config_path, index_path, false).0
+}
+
+/// Every stage reports into one preflight. A stage failure is recorded with
+/// its class and the stages it blocks are reported as not evaluated.
+fn prepare_collect(
+    spool: &SourceSpool,
+    plan_path: &Path,
+    config_path: &Path,
+    index_path: &Path,
+    catchup: bool,
+) -> (preflight::AdoptionPreflight, Option<PreparedAdoption>) {
+    let mut report = preflight::AdoptionPreflight::new();
+    let prepared = match prepare_stages(
+        spool,
+        plan_path,
+        config_path,
+        index_path,
+        catchup,
+        &mut report,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            report.refuse(
+                format!("adoption_input:{}", preflight::refusal_class(&error)),
+                None,
+                &[],
+            );
+            report.not_evaluated("adoption_groups_after_input_failure", 1);
+            None
+        }
+    };
+    report.finish();
+    let prepared = prepared.map(|mut prepared| {
+        prepared.preflight = report.clone();
+        prepared
+    });
+    (report, prepared)
+}
+
+#[allow(clippy::too_many_lines)]
+fn prepare_stages(
+    spool: &SourceSpool,
+    plan_path: &Path,
+    config_path: &Path,
+    index_path: &Path,
+    catchup: bool,
+    report: &mut preflight::AdoptionPreflight,
+) -> anyhow::Result<Option<PreparedAdoption>> {
     spool.verify_unchanged()?;
     let original_plan = read_small_raw(plan_path)?;
     let plan = strict_json(&original_plan)?;
@@ -258,6 +351,10 @@ fn prepare_mode(
         plan_id: spool.plan_id.clone(),
         groups,
         snapshot_groups: Vec::new(),
+        quote_conversion: Some(
+            elephant_storage::historical_quote_conversion::LEGACY_QUOTE_CONVERSION_VERSION
+                .to_owned(),
+        ),
     };
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -268,23 +365,50 @@ fn prepare_mode(
     }
     options.open(index_path)?.sync_all()?;
     let index = Connection::open(index_path)?;
-    index.execute_batch("PRAGMA cache_size=-8192; PRAGMA synchronous=FULL; CREATE TABLE links(t TEXT,k TEXT,rt TEXT,rk TEXT,PRIMARY KEY(t,k,rt,rk)); CREATE INDEX links_reverse ON links(rt,rk); CREATE TABLE memberships(t TEXT,k TEXT,external TEXT,PRIMARY KEY(t,k,external)); CREATE INDEX memberships_external ON memberships(external,t,k); CREATE TABLE graph(t TEXT,k TEXT,PRIMARY KEY(t,k));")?;
-    build_index(spool, &index, &input)?;
-    input.snapshot_groups =
-        snapshot_plan::partition(&db, &index, &input.source_space_id, &input.space_id)?;
-    validate_population_for_mode(&input, catchup)?;
-    ensure!(
-        serde_json::to_vec(&input)?.len() <= 64 * 1024 * 1024,
-        "complete adoption declaration byte bound"
-    );
-    // Preflight the same exact bounded groups used by the writer. This refuses
-    // unsupported shapes before any destination bytes are created.
-    for group in &input.groups {
-        let _ = group_rows(&db, &index, group, &input.source_space_id, &input.space_id)?;
+    // links_reverse covers the per-document reverse lookups (rt, rk, t -> k);
+    // with only (rt, rk) the planner scanned every link of the table instead.
+    index.execute_batch("PRAGMA cache_size=-8192; PRAGMA synchronous=FULL; CREATE TABLE links(t TEXT,k TEXT,rt TEXT,rk TEXT,PRIMARY KEY(t,k,rt,rk)); CREATE INDEX links_reverse ON links(rt,rk,t,k); CREATE TABLE memberships(t TEXT,k TEXT,external TEXT,PRIMARY KEY(t,k,external)); CREATE INDEX memberships_external ON memberships(external,t,k); CREATE TABLE graph(t TEXT,k TEXT,PRIMARY KEY(t,k));")?;
+    if let Err(error) = build_index(spool, &index, &input) {
+        report.refuse(
+            format!("membership_index:{}", preflight::refusal_class(&error)),
+            None,
+            &[],
+        );
+        report.not_evaluated(
+            "groups_after_membership_index_failure",
+            input.groups.len() as u64,
+        );
+        return Ok(None);
     }
+    match snapshot_plan::partition(&db, &index, &input.source_space_id, &input.space_id) {
+        Ok(groups) => input.snapshot_groups = groups,
+        Err(error) => {
+            report.refuse(
+                format!("snapshot_partition:{}", preflight::refusal_class(&error)),
+                None,
+                &[],
+            );
+            report.not_evaluated("snapshot_groups_after_partition_failure", 1);
+        }
+    }
+    if let Err(error) = validate_population_for_mode(&input, catchup) {
+        report.refuse(
+            format!("adoption_population:{}", preflight::refusal_class(&error)),
+            None,
+            &[],
+        );
+    }
+    if serde_json::to_vec(&input)?.len() > 64 * 1024 * 1024 {
+        report.refuse("complete adoption declaration byte bound".into(), None, &[]);
+    }
+    // Preflight the same exact bounded groups and shared revision rule used by
+    // the writer, collecting every refusal before any destination bytes exist.
+    // The membership index is complete; group reads use their own read-only
+    // connections to it.
     drop(index);
+    preflight::evaluate(&db, (&spool.path, index_path), &input, report);
     spool.verify_unchanged()?;
-    Ok(PreparedAdoption {
+    Ok(Some(PreparedAdoption {
         spool_path: spool.path.clone(),
         spool_sha256: spool.inventory_sha256.clone(),
         index_path: index_path.into(),
@@ -292,7 +416,8 @@ fn prepare_mode(
         input,
         config,
         config_input_sha256: file_sha(config_path)?,
-    })
+        preflight: preflight::AdoptionPreflight::new(),
+    }))
 }
 
 fn validate_population_for_mode(
@@ -332,16 +457,13 @@ fn build_index(
             if page.is_empty() {
                 break;
             }
-            db.execute_batch("BEGIN IMMEDIATE;")?;
-            for row in &page {
+            // Rows are decoded on worker threads; inserts stay in page order.
+            let decoded = super::source_spool::in_parallel(page.iter().collect(), |row| {
                 let value = strict_json(&row.lexical)?;
                 if value["space_id"].as_str() != Some(input.source_space_id.as_str())
                     || value["deleted_at"] != serde_json::Value::Null
                 {
-                    continue;
-                }
-                if GRAPH.contains(&table) {
-                    db.execute("INSERT INTO graph VALUES (?,?)", params![table, row.id])?;
+                    return Ok(None);
                 }
                 let record: CanonicalRecord = serde_json::from_value(
                     serde_json::json!({"table":table,"record":elephant_storage::transfer_batch::historical_record_projection(table, &value)?}),
@@ -350,7 +472,20 @@ fn build_index(
                     record.base().space_id == input.source_space_id,
                     "historical graph has foreign space"
                 );
-                let refs = historical_evidence_links(&record)?;
+                // Declared precedence (zero-span-snapshot-v1): an explicit 0..0
+                // span is ungrounded and its placeholder revision/node never
+                // establishes document-group membership. Such rows stay
+                // unassigned and the snapshot planner classifies them.
+                Ok(Some(historical_snapshot_links(&record)?))
+            })?;
+            db.execute_batch("BEGIN IMMEDIATE;")?;
+            for (row, refs) in page.iter().zip(decoded) {
+                let Some(refs) = refs else {
+                    continue;
+                };
+                if GRAPH.contains(&table) {
+                    db.execute("INSERT INTO graph VALUES (?,?)", params![table, row.id])?;
+                }
                 for id in refs {
                     db.execute(
                         "INSERT OR IGNORE INTO links VALUES (?,?,?,?)",
@@ -399,15 +534,150 @@ fn member_ids(db: &Connection, table: &str, external: &str) -> anyhow::Result<Ve
     );
     Ok(rows)
 }
+/// One group's rows plus the shared per-document accounting. A group with any
+/// retain-only document is not published; its copied rows stay unchanged.
+pub(super) struct PreparedGroup {
+    pub(super) rows: Option<HistoricalGroupRows>,
+    pub(super) documents: Vec<preflight::DocumentOutcome>,
+    /// Closed graph membership per table; for a retained group these rows stay
+    /// copied but without a publication.
+    pub(super) graph: BTreeMap<&'static str, u64>,
+    /// Referenced graph identities absent from the whole snapshot.
+    pub(super) dangling: Vec<(&'static str, String)>,
+    /// Tombstoned members outside the retained event-subject role; not adopted.
+    pub(super) unresolved_tombstones: Vec<String>,
+}
+
+fn revision_nodes(
+    db: &Connection,
+    index: &Connection,
+    revision: &RecordId,
+    source_space: &str,
+    target_space: &str,
+    bytes: &mut usize,
+) -> anyhow::Result<Vec<DocNode>> {
+    let mut stmt = index.prepare(
+        "SELECT k FROM links WHERE t='doc_node' AND rt='doc_revision' AND rk=? ORDER BY k",
+    )?;
+    let ids = stmt
+        .query_map([revision.to_string()], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(
+        ids.len() <= MAX_GROUP_GRAPH,
+        "original node population exceeds group bound"
+    );
+    let mut nodes = Vec::new();
+    for id in ids {
+        let raw = original(db, "doc_node", &id)?;
+        *bytes = bytes
+            .checked_add(serde_json::to_vec(&raw)?.len())
+            .context("group size overflow")?;
+        ensure!(
+            *bytes <= MAX_GROUP_BYTES,
+            "historical node group bound exceeded"
+        );
+        let mut node: DocNode = serde_json::from_value(raw)?;
+        ensure!(
+            node.base.space_id == source_space,
+            "original node source space differs"
+        );
+        node.base.space_id = target_space.into();
+        nodes.push(node);
+    }
+    Ok(nodes)
+}
+
+type SelectedDocumentRows = (
+    DocRevision,
+    Vec<DocNode>,
+    Option<elephant_storage::historical_adoption::HistoricalRevisionSelection>,
+    Vec<(DocRevision, Vec<DocNode>)>,
+);
+
+/// Apply the shared revision rule to every live original revision of one
+/// document. Preflight, import and S1 regeneration all come through here.
+fn document_rows(
+    db: &Connection,
+    index: &Connection,
+    document: &Doc,
+    source_space: &str,
+    target_space: &str,
+    bytes: &mut usize,
+) -> anyhow::Result<(Option<SelectedDocumentRows>, preflight::DocumentOutcome)> {
+    use elephant_storage::historical_adoption::{
+        choose_historical_revision, HistoricalRevisionChoice,
+    };
+    let mut stmt = index
+        .prepare("SELECT k FROM links WHERE t='doc_revision' AND rt='doc' AND rk=? ORDER BY k")?;
+    let ids = stmt
+        .query_map([document.base.id.to_string()], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut revisions = Vec::with_capacity(ids.len());
+    let mut nodes = Vec::with_capacity(ids.len());
+    for id in ids {
+        let revision_raw = original(db, "doc_revision", &id)?;
+        *bytes = bytes
+            .checked_add(serde_json::to_vec(&revision_raw)?.len())
+            .context("group size overflow")?;
+        ensure!(
+            *bytes <= MAX_GROUP_BYTES,
+            "historical revision group bound exceeded"
+        );
+        let mut revision: DocRevision = serde_json::from_value(revision_raw)?;
+        ensure!(
+            revision.base.space_id == source_space,
+            "original revision source space differs"
+        );
+        revision.base.space_id = target_space.into();
+        nodes.push(revision_nodes(
+            db,
+            index,
+            &revision.base.id,
+            source_space,
+            target_space,
+            bytes,
+        )?);
+        revisions.push(revision);
+    }
+    let node_slices: Vec<&[DocNode]> = nodes.iter().map(Vec::as_slice).collect();
+    let choice = choose_historical_revision(document, &revisions, &node_slices)?;
+    let outcome = preflight::DocumentOutcome::new(document, &revisions, &choice);
+    let selected = match choice {
+        HistoricalRevisionChoice::Original { index, selection } => {
+            let revision = revisions.remove(index);
+            let selected_nodes = nodes.remove(index);
+            let retained = if selection.is_some() {
+                revisions.into_iter().zip(nodes).collect()
+            } else {
+                Vec::new()
+            };
+            Some((revision, selected_nodes, selection, retained))
+        }
+        HistoricalRevisionChoice::Derived {
+            revision,
+            selection,
+        } => Some((
+            *revision,
+            Vec::new(),
+            Some(selection),
+            revisions.into_iter().zip(nodes).collect(),
+        )),
+        HistoricalRevisionChoice::RetainOnly { .. } => None,
+    };
+    Ok((selected, outcome))
+}
+
 fn group_rows(
     db: &Connection,
     index: &Connection,
     group: &HistoricalSourceGroup,
     source_space: &str,
     target_space: &str,
-) -> anyhow::Result<HistoricalGroupRows> {
+) -> anyhow::Result<PreparedGroup> {
     let mut bytes = 0usize;
     let mut documents = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut retain_only = false;
     let mut source_ids = BTreeSet::new();
     for declared in &group.documents {
         let raw = original(db, "doc", &declared.legacy_doc_id.to_string())?;
@@ -433,76 +703,40 @@ fn group_rows(
         if let Some(source) = &document.source {
             source_ids.insert(source.id().clone());
         }
-        let mut stmt = index.prepare(
-            "SELECT k FROM links WHERE t='doc_revision' AND rt='doc' AND rk=? ORDER BY k",
-        )?;
-        let revisions = stmt
-            .query_map([declared.legacy_doc_id.to_string()], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut active = Vec::new();
-        for id in revisions {
-            let revision_raw = original(db, "doc_revision", &id)?;
-            bytes = bytes
-                .checked_add(serde_json::to_vec(&revision_raw)?.len())
-                .context("group size overflow")?;
-            ensure!(
-                bytes <= MAX_GROUP_BYTES,
-                "historical revision group bound exceeded"
-            );
-            let mut revision: DocRevision = serde_json::from_value(revision_raw)?;
-            ensure!(
-                revision.base.space_id == source_space,
-                "original revision source space differs"
-            );
-            revision.base.space_id = target_space.into();
-            if revision.status == elephant_types::records::doc_revision::RevisionStatus::Active {
-                active.push(revision);
-            }
-        }
-        ensure!(
-            active.len() == 1,
-            "original document must have one active immutable revision"
-        );
-        let revision = active.pop().context("active revision")?;
-        let mut stmt = index.prepare(
-            "SELECT k FROM links WHERE t='doc_node' AND rt='doc_revision' AND rk=? ORDER BY k",
-        )?;
-        let ids = stmt
-            .query_map([revision.base.id.to_string()], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        ensure!(
-            ids.len() <= MAX_GROUP_GRAPH,
-            "original node population exceeds group bound"
-        );
-        let mut nodes = Vec::new();
-        for id in ids {
-            let raw = original(db, "doc_node", &id)?;
-            bytes = bytes
-                .checked_add(serde_json::to_vec(&raw)?.len())
-                .context("group size overflow")?;
-            ensure!(
-                bytes <= MAX_GROUP_BYTES,
-                "historical node group bound exceeded"
-            );
-            let mut node: DocNode = serde_json::from_value(raw)?;
-            ensure!(
-                node.base.space_id == source_space,
-                "original node source space differs"
-            );
-            node.base.space_id = target_space.into();
-            nodes.push(node);
-        }
+        let (selected, outcome) =
+            document_rows(db, index, &document, source_space, target_space, &mut bytes)?;
+        outcomes.push(outcome);
         ensure!(
             bytes <= MAX_GROUP_BYTES,
             "historical group payload bound exceeded"
         );
+        let Some((revision, nodes, selection, retained)) = selected else {
+            retain_only = true;
+            continue;
+        };
         documents.push(HistoricalOriginalDocument {
             document,
             original_document: raw,
             revision,
             nodes,
+            selection,
+            retained,
+        });
+    }
+    if retain_only {
+        let mut graph = BTreeMap::new();
+        for table in GRAPH {
+            graph.insert(
+                *table,
+                u64::try_from(member_ids(index, table, &group.external_source_id)?.len())?,
+            );
+        }
+        return Ok(PreparedGroup {
+            rows: None,
+            documents: outcomes,
+            graph,
+            dangling: Vec::new(),
+            unresolved_tombstones: Vec::new(),
         });
     }
     let original_sources = source_ids
@@ -532,25 +766,30 @@ fn group_rows(
         ensure!(
             row.revision.base.deleted_at.is_none()
                 && row.revision.doc.id() == &row.document.base.id
-                && row.revision.text == row.document.text
-                && row
-                    .revision
-                    .text_hash
-                    .strip_prefix("sha256:")
-                    .unwrap_or(&row.revision.text_hash)
-                    == hex::encode(Sha256::digest(row.document.text.as_bytes())),
+                && row.revision.text == row.document.text,
             "historical original revision lineage or text differs"
         );
+        elephant_storage::historical_adoption::verify_historical_selection(
+            &row.document,
+            &row.revision,
+            &row.nodes,
+            row.selection.as_ref(),
+            &row.retained,
+        )?;
+        let unaddressable: BTreeSet<&RecordId> = row
+            .selection
+            .iter()
+            .flat_map(|selection| &selection.unaddressable_nodes)
+            .collect();
         for node in &row.nodes {
             ensure!(
                 node.base.deleted_at.is_none()
                     && node.revision.id() == &row.revision.base.id
-                    && node.span.start < node.span.end
-                    && row
-                        .revision
-                        .text
-                        .get(node.span.start as usize..node.span.end as usize)
-                        .is_some(),
+                    && (unaddressable.contains(&node.base.id)
+                        || elephant_storage::historical_adoption::node_addresses_revision(
+                            node,
+                            &row.revision,
+                        )),
                 "historical original node span or lineage differs"
             );
         }
@@ -562,8 +801,15 @@ fn group_rows(
         "historical original source is deleted"
     );
     let mut graph = Vec::new();
+    let mut dangling = Vec::new();
     for table in GRAPH {
         for id in member_ids(index, table, &group.external_source_id)? {
+            // A typed reference to a row the snapshot never contained has no
+            // original to adopt. The referencing row keeps it unchanged.
+            if !original_exists(db, table, &id)? {
+                dangling.push((*table, id));
+                continue;
+            }
             let mut raw = original(db, table, &id)?;
             ensure!(
                 raw["space_id"] == source_space,
@@ -582,11 +828,63 @@ fn group_rows(
             )?);
         }
     }
-    Ok(HistoricalGroupRows {
-        documents,
-        original_sources,
-        graph,
+    // A tombstoned entity stays a terminal dependency only when every live
+    // reference to it in the group is a retained event-subject role. Any other
+    // tombstone is not adopted: it is never evidence or support, the live rows
+    // keep the reference unchanged, and the writer's own check stays exact.
+    let unresolved_tombstones = unresolved_group_tombstones(&graph)?;
+    graph.retain(|record| !unresolved_tombstones.contains(&record.base().id));
+    elephant_storage::historical_adoption::retained_tombstones(&graph)?;
+    let mut counts = BTreeMap::new();
+    for table in GRAPH {
+        counts.insert(*table, 0_u64);
+    }
+    for record in &graph {
+        if let Some(count) = counts.get_mut(record.base().id.table().as_str()) {
+            *count += 1;
+        }
+    }
+    Ok(PreparedGroup {
+        rows: Some(HistoricalGroupRows {
+            documents,
+            original_sources,
+            graph,
+        }),
+        documents: outcomes,
+        graph: counts,
+        dangling,
+        unresolved_tombstones: unresolved_tombstones
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect(),
     })
+}
+
+fn unresolved_group_tombstones(graph: &[CanonicalRecord]) -> anyhow::Result<BTreeSet<RecordId>> {
+    use elephant_storage::historical_adoption::{
+        historical_snapshot_links, retained_event_subject,
+    };
+    let tombstones: BTreeSet<RecordId> = graph
+        .iter()
+        .filter(|record| record.base().deleted_at.is_some())
+        .map(|record| record.base().id.clone())
+        .collect();
+    let mut valid = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
+    for record in graph
+        .iter()
+        .filter(|record| record.base().deleted_at.is_none())
+    {
+        for id in historical_snapshot_links(record)?.intersection(&tombstones) {
+            if retained_event_subject(record, id) {
+                valid.insert(id.clone());
+            } else {
+                unresolved.insert(id.clone());
+            }
+        }
+    }
+    unresolved.extend(tombstones.difference(&valid).cloned());
+    Ok(unresolved)
 }
 
 impl PreparedAdoption {
@@ -597,6 +895,10 @@ impl PreparedAdoption {
             .bootstrap_configuration(&self.input.snapshot_sha256, self.config.clone())
             .await?)
     }
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve original repository and guard lifetimes through the complete operation and assertions."
+    )]
     pub async fn adopt<F>(
         self,
         dst: &StorageClient,
@@ -627,31 +929,94 @@ impl PreparedAdoption {
         }
         let mut output = options.open(receipts_path)?;
         let mut digest = Sha256::new();
-        for group in &self.input.groups {
-            let rows = group_rows(
-                &db,
-                &index,
-                group,
-                &self.input.source_space_id,
-                &self.input.space_id,
-            )?;
-            let committed = authority
-                .adopt_group_with_effects(&group.external_source_id, rows)
-                .await?;
-            reconcile_effects(&committed.native_effects)?;
-            let bytes = serde_json::to_vec(&committed.receipt)?;
-            output.write_all(&bytes)?;
-            output.write_all(b"\n")?;
-            digest.update(bytes);
-            digest.update(b"\n");
+        let mut accounting = preflight::RevisionAccounting::default();
+        let mut affected = preflight::AffectedIds::default();
+        let mut quote = preflight::QuoteConversionAccounting {
+            version: self.input.quote_conversion.clone(),
+            ..preflight::QuoteConversionAccounting::default()
+        };
+        // Converted rows and spans as recorded in the committed proofs.
+        let mut committed_rows = BTreeMap::<String, u64>::new();
+        let mut committed_spans = BTreeMap::<String, u64>::new();
+        let manifests =
+            elephant_storage::source_publication_manifest::SourcePublicationManifestRepository::new(
+                dst.clone(),
+            );
+        let mut adopted = 0usize;
+        // Original group rows are read ahead on worker threads, one batch in
+        // flight, while groups commit strictly in order.
+        let batches: Vec<Vec<HistoricalSourceGroup>> = self
+            .input
+            .groups
+            .chunks(preflight::GROUP_READ_BATCH)
+            .map(<[HistoricalSourceGroup]>::to_vec)
+            .collect();
+        let read_ahead = |batch: Vec<HistoricalSourceGroup>| {
+            let spool = self.spool_path.clone();
+            let index = self.index_path.clone();
+            let source = self.input.source_space_id.clone();
+            let target = self.input.space_id.clone();
+            tokio::task::spawn_blocking(move || {
+                preflight::read_groups((&spool, &index), &batch, &source, &target)
+            })
+        };
+        let mut next = batches.first().cloned().map(read_ahead);
+        for (position, batch) in batches.iter().enumerate() {
+            let read = next.take().context("group read-ahead missing")?.await?;
+            next = batches.get(position + 1).cloned().map(read_ahead);
+            ensure!(read.len() == batch.len(), "group read-ahead differs");
+            for (group, prepared) in batch.iter().zip(read) {
+                let prepared = prepared?;
+                accounting.add(&prepared, &mut affected);
+                if self.input.quote_conversion.is_some() {
+                    quote.add_group(&db, &prepared)?;
+                }
+                // A retained-only group keeps its copied rows and gets no publication.
+                let Some(rows) = prepared.rows else {
+                    continue;
+                };
+                adopted += 1;
+                let committed = authority
+                    .adopt_group_with_effects(&group.external_source_id, rows)
+                    .await?;
+                reconcile_effects(&committed.native_effects)?;
+                let publication = elephant_types::publication::PublicationFence {
+                    source_id: committed.receipt.source_id.clone(),
+                    generation: committed.receipt.operation.source_generation.clone(),
+                    revision_id: committed.receipt.accepted_revision.clone(),
+                    operation_id: committed.receipt.operation.operation_id.clone(),
+                };
+                let manifest = manifests
+                    .get(&self.input.space_id, &publication)
+                    .await?
+                    .context("committed historical manifest absent")?;
+                for (id, conversions) in manifest
+                    .historical_adoption
+                    .as_ref()
+                    .map(|proof| &proof.quote_conversions)
+                    .into_iter()
+                    .flatten()
+                {
+                    let table = id.table().as_str().to_owned();
+                    *committed_rows.entry(table.clone()).or_default() += 1;
+                    *committed_spans.entry(table).or_default() += conversions.len() as u64;
+                }
+                let bytes = serde_json::to_vec(&committed.receipt)?;
+                output.write_all(&bytes)?;
+                output.write_all(b"\n")?;
+                digest.update(bytes);
+                digest.update(b"\n");
+            }
         }
         for group in &self.input.snapshot_groups {
-            let rows = snapshot_plan::rows(
+            let rows = preflight::account_snapshot_group(
                 &db,
                 group,
-                &self.input.source_space_id,
-                &self.input.space_id,
+                &self.input,
+                &mut accounting,
+                &mut affected,
             )?;
+            quote.add_snapshot(&rows);
             let committed = Box::pin(authority.adopt_snapshot_graph(rows)).await?;
             reconcile_effects(&committed.native_effects)?;
             let bytes = serde_json::to_vec(&committed.receipt)?;
@@ -662,6 +1027,16 @@ impl PreparedAdoption {
         }
         drop(authority);
         output.sync_all()?;
+        ensure!(
+            accounting == self.preflight.accounting && affected == self.preflight.affected_ids,
+            "adoption revision accounting differs from preflight"
+        );
+        ensure!(
+            quote == self.preflight.quote_conversion
+                && committed_rows == quote.rows_converted
+                && committed_spans == quote.spans_converted,
+            "quote conversion accounting differs from preflight or committed proofs"
+        );
         let mut staged = BTreeMap::new();
         let mut query=index.prepare("SELECT g.t,count(*) FROM graph g WHERE NOT EXISTS(SELECT 1 FROM memberships m WHERE m.t=g.t AND m.k=g.k) AND NOT EXISTS(SELECT 1 FROM snapshot_memberships m WHERE m.t=g.t AND m.k=g.k) GROUP BY g.t ORDER BY g.t")?;
         for row in query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))? {
@@ -686,8 +1061,11 @@ impl PreparedAdoption {
             plan_id: self.input.plan_id,
             configuration_input_sha256: self.config_input_sha256,
             receipts_sha256: hex::encode(digest.finalize()),
-            groups: self.input.groups.len() + self.input.snapshot_groups.len(),
+            groups: adopted + self.input.snapshot_groups.len(),
+            revision_accounting: accounting,
+            revision_affected_ids: affected,
             graph_staged_without_provable_membership: staged,
+            quote_conversion: quote,
             state: "historical_graph_adopted_current_embedding_coverage_pending",
         })
     }
@@ -897,7 +1275,9 @@ impl PreparedAdoption {
                         group,
                         &self.input.source_space_id,
                         &self.input.space_id,
-                    )?;
+                    )?
+                    .rows
+                    .context("S1 regeneration of a retained-only group is not supported")?;
                     authority.adopt_group_with_effects(&external, rows).await?;
                 } else {
                     let group = snapshots
@@ -925,7 +1305,7 @@ impl PreparedAdoption {
         }
         ensure!(next == total, "S1 regeneration incomplete");
         self.verify_inputs()?;
-        Ok(authority.close_regeneration().await?)
+        Ok(Box::pin(authority.close_regeneration()).await?)
     }
 }
 
@@ -952,6 +1332,7 @@ mod plan_digest_tests {
             plan_id: "c".repeat(64),
             groups: Vec::new(),
             snapshot_groups: Vec::new(),
+            quote_conversion: None,
         };
         assert!(validate_population_for_mode(&input, false).is_err());
         validate_population_for_mode(&input, true).context("complete empty S1 allowed")?;
@@ -1020,6 +1401,73 @@ sys.stdout.buffer.write(p.canonical(value))
         );
         assert!(producer_plan_digest(&raw.replacen("\"z\":{", "\"z\":{\"number\":2,", 1)).is_err());
         assert!(producer_plan_digest(&raw.replacen('{', "{\"a\":[],", 1)).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod group_tombstone_tests {
+    use super::*;
+    use elephant_types::records::entity::EntityType;
+    use elephant_types::records::{Entity, Event};
+    use elephant_types::Link;
+
+    #[expect(
+        clippy::expect_used,
+        reason = "Malformed synthetic fixture data must fail this test."
+    )]
+    fn entity(n: u64, deleted: bool) -> Entity {
+        let id: RecordId = format!("entity:00000000-0000-4000-8000-{n:012}")
+            .parse()
+            .expect("fixture id");
+        let mut entity = Entity::new(
+            BaseFields::new(id, "household".into(), "synthetic".into()),
+            EntityType::new("person"),
+            format!("E{n}"),
+        );
+        if deleted {
+            entity.base.deleted_at = Some(chrono::Utc::now());
+        }
+        entity
+    }
+
+    #[test]
+    fn only_event_subject_tombstones_stay_group_dependencies() -> anyhow::Result<()> {
+        let participant = entity(1, true);
+        let live_role = entity(2, true);
+        let unreferenced = entity(3, true);
+        let mut live = entity(4, false);
+        live.base.subjects = vec![Link::new(live_role.base.id.clone())];
+        let source = RecordId::new_v4(TableName::Source);
+        let mut event = Event::new(
+            BaseFields::new(
+                RecordId::new_v4(TableName::Event),
+                "household".into(),
+                "synthetic".into(),
+            ),
+            "Synthetic",
+            vec![],
+            vec![Link::new(source)],
+        )?;
+        event.base.subjects = vec![Link::new(participant.base.id.clone())];
+        let mut graph = vec![
+            CanonicalRecord::Entity(Box::new(participant.clone())),
+            CanonicalRecord::Entity(Box::new(live_role.clone())),
+            CanonicalRecord::Entity(Box::new(unreferenced.clone())),
+            CanonicalRecord::Entity(Box::new(live)),
+            CanonicalRecord::Event(Box::new(event)),
+        ];
+        assert!(elephant_storage::historical_adoption::retained_tombstones(&graph).is_err());
+        let unresolved = unresolved_group_tombstones(&graph)?;
+        assert_eq!(
+            unresolved,
+            BTreeSet::from([live_role.base.id, unreferenced.base.id])
+        );
+        graph.retain(|record| !unresolved.contains(&record.base().id));
+        assert_eq!(
+            elephant_storage::historical_adoption::retained_tombstones(&graph)?,
+            BTreeSet::from([participant.base.id])
+        );
         Ok(())
     }
 }

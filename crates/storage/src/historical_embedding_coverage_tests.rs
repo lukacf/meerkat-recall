@@ -182,7 +182,7 @@ async fn fixture_options(
             doc_content_sha256:original_document_content_sha256(&doc)?,original_text_sha256:digest(doc.text.as_bytes()),original_text_utf8_bytes:doc.text.len(),title_sha256:digest(doc.title.as_bytes()),security_sha256:canonical_hash(&doc.base.security),provenance_sha256:canonical_hash(&doc.base.provenance),accepted_request_fingerprint:None,accepted_revision:None,
         };
         let group=HistoricalSourceGroup {external_source_id:"original".into(),document_mapping_sha256:document_mapping_sha256([(&declaration.legacy_doc_id,declaration.original_row_sha256.as_str())])?,documents:vec![declaration]};
-        let input=HistoricalAdoptionInput {source_space_id:"history-test".into(),space_id:"history-test".into(),snapshot_sha256:"b".repeat(64),idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:jsonl_hash(group.documents.iter().map(|d|serde_json::to_value(d).unwrap())),groups_sha256:jsonl_hash([serde_json::json!({"external_source_id":group.external_source_id,"documents":1,"document_mapping_sha256":group.document_mapping_sha256})]),groups:vec![group],snapshot_groups:vec![]};
+        let input=HistoricalAdoptionInput {source_space_id:"history-test".into(),space_id:"history-test".into(),snapshot_sha256:"b".repeat(64),idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:jsonl_hash(group.documents.iter().map(|d|serde_json::to_value(d).unwrap())),groups_sha256:jsonl_hash([serde_json::json!({"external_source_id":group.external_source_id,"documents":1,"document_mapping_sha256":group.document_mapping_sha256})]),groups:vec![group],snapshot_groups:vec![], quote_conversion: None };
         let revision=DocRevision {base:BaseFields::new(RecordId::new_v4(TableName::DocRevision),"history-test".into(),"original".into()),doc:Link::new(doc.base.id.clone()),text:doc.text.clone(),text_hash:digest(doc.text.as_bytes()),renderer:RendererMetadata{name:"original".into(),version:"1".into(),config_hash:None},manifest:None,supersedes:None,status:RevisionStatus::Active,rendered_at:Utc::now()};
         let mut nodes=Vec::new();
         for (index,role) in [NodeRole::Chunk,NodeRole::Paragraph,NodeRole::Summary].into_iter().enumerate() {
@@ -209,7 +209,7 @@ async fn fixture_options(
             let original = serde_json::to_value(&entity).unwrap();
             let original_hash = canonical_hash(&original);
             let group = crate::historical_adoption::HistoricalSnapshotGraphGroup::from_rows(BTreeMap::from([(entity.base.id.clone(),original_hash.clone())]))?;
-            let input = HistoricalAdoptionInput {source_space_id:"history-test".into(),space_id:"history-test".into(),snapshot_sha256:"b".repeat(64),idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:digest(b""),groups_sha256:digest(b""),groups:vec![],snapshot_groups:vec![group]};
+            let input = HistoricalAdoptionInput {source_space_id:"history-test".into(),space_id:"history-test".into(),snapshot_sha256:"b".repeat(64),idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:digest(b""),groups_sha256:digest(b""),groups:vec![],snapshot_groups:vec![group], quote_conversion: None };
             let authority = HistoricalAdoptionRepository::new(exclusive.clone()).prepare_authority(input)?;
             let committed = Box::pin(authority.adopt_snapshot_graph(vec![crate::historical_adoption::HistoricalSnapshotGraphRow {record,original_row:original,original_row_sha256:original_hash}])).await?;
             return Ok((committed.receipt,nodes,entity,referenced,None,None));
@@ -227,7 +227,7 @@ async fn fixture_options(
             Some(row)
         } else {None};
         let authority=HistoricalAdoptionRepository::new(exclusive.clone()).prepare_authority(input)?;
-        let receipt=authority.adopt_group("original",HistoricalGroupRows {documents:vec![HistoricalOriginalDocument {original_document:serde_json::to_value(&doc).unwrap(),document:doc,revision,nodes:nodes.clone()}],original_sources:vec![],graph:vec![CanonicalRecord::Entity(Box::new(entity.clone())),CanonicalRecord::Entity(Box::new(merged)),CanonicalRecord::Entity(Box::new(inventory))]}).await?;
+        let receipt=authority.adopt_group("original",HistoricalGroupRows {documents:vec![HistoricalOriginalDocument {original_document:serde_json::to_value(&doc).unwrap(),document:doc,revision,nodes:nodes.clone(),selection:None,retained:vec![]}],original_sources:vec![],graph:vec![CanonicalRecord::Entity(Box::new(entity.clone())),CanonicalRecord::Entity(Box::new(merged)),CanonicalRecord::Entity(Box::new(inventory))]}).await?;
         let shared_snapshot=if let Some(row)=snapshot_row {
             let result=Box::pin(authority.adopt_snapshot_graph(vec![row])).await?;
             Some(PublicationFence {source_id:result.receipt.source_id,generation:result.receipt.operation.source_generation,revision_id:result.receipt.accepted_revision,operation_id:result.receipt.operation.operation_id})
@@ -237,7 +237,7 @@ async fn fixture_options(
             let original = serde_json::to_value(second).unwrap();
             let original_hash = canonical_hash(&original);
             let group = crate::historical_adoption::HistoricalSnapshotGraphGroup::from_rows(BTreeMap::from([(second.base.id.clone(),original_hash.clone())]))?;
-            let input = HistoricalAdoptionInput {source_space_id:"history-test".into(),space_id:"history-test".into(),snapshot_sha256:"b".repeat(64),idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:digest(b""),groups_sha256:digest(b""),groups:vec![],snapshot_groups:vec![group]};
+            let input = HistoricalAdoptionInput {source_space_id:"history-test".into(),space_id:"history-test".into(),snapshot_sha256:"b".repeat(64),idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:digest(b""),groups_sha256:digest(b""),groups:vec![],snapshot_groups:vec![group], quote_conversion: None };
             Some(Box::pin(HistoricalAdoptionRepository::new(exclusive.clone()).prepare_authority(input)?.adopt_snapshot_graph(vec![crate::historical_adoption::HistoricalSnapshotGraphRow {record:CanonicalRecord::Entity(Box::new(second.clone())),original_row:original,original_row_sha256:original_hash}])).await?.receipt)
         } else { None };
         Ok((receipt,nodes,entity,referenced,shared_snapshot,second_receipt))
@@ -1398,3 +1398,9 @@ async fn historical_coverage_native_physical_graph_and_identity_corruption_refus
         .result
         .is_err());
 }
+
+#[path = "historical_tombstone_coverage_tests.rs"]
+mod retained_tombstone_tests;
+
+#[path = "review_a11_tests.rs"]
+mod review_a11_tests;

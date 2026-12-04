@@ -1141,9 +1141,9 @@ impl Datastore {
 		namespace: &str,
 		database: &str,
 	) -> Result<RecallHistorySnapshot, Error> {
-		if !(1..=300_000).contains(&timeout_ms) {
+		if !(1..=crate::rpc::recall_physical_checkpoint::MAX_TIMEOUT_MS).contains(&timeout_ms) {
 			return Err(Error::Ds(
-				"native history requires a finite 1..=300000ms budget".into(),
+				"native history requires a finite 1..=3600000ms budget".into(),
 			));
 		}
 		let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -1234,9 +1234,9 @@ impl Datastore {
 		timeout_ms: u64,
 		authorities: Option<Vec<RecallHistoryAuthority>>,
 	) -> Result<(), Error> {
-		if !(1..=300_000).contains(&timeout_ms) {
+		if !(1..=crate::rpc::recall_physical_checkpoint::MAX_TIMEOUT_MS).contains(&timeout_ms) {
 			return Err(Error::Ds(
-				"physical checkpoint requires a finite 1..=300000ms budget".into(),
+				"physical checkpoint requires a finite 1..=3600000ms budget".into(),
 			));
 		}
 		if !self.recall_physical_checkpoint_supported() {

@@ -1,0 +1,231 @@
+{
+  "backend": "elephant-db",
+  "version": 1,
+  "exported_at": "2026-01-03T00:00:00Z",
+  "tables": {
+    "entity": [
+      {
+        "id": "entity:00000000-0000-4000-8000-000000000001",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "type": "person",
+        "display_name": "SYNTHETIC_LIVE_SUCCESSOR",
+        "metadata": {}
+      },
+      {
+        "id": "entity:00000000-0000-4000-8000-000000000002",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "type": "person",
+        "display_name": "DO_NOT_EXPOSE_TOMBSTONE",
+        "deleted_at": "2026-01-02T00:00:00Z",
+        "aliases": [
+          "DO_NOT_EXPOSE_ALIAS"
+        ],
+        "metadata": {
+          "private_sentinel": "DO_NOT_EXPOSE_METADATA",
+          "name_embedding": [
+            -0.0,
+            0.5
+          ],
+          "name_embedding_model": "synthetic-preservation-2",
+          "name_embedding_text_hash": "synthetic-original"
+        }
+      }
+    ],
+    "event": [
+      {
+        "id": "event:00000000-0000-4000-8000-000000000004",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [
+          "entity:00000000-0000-4000-8000-000000000002",
+          "entity:00000000-0000-4000-8000-000000000001",
+          "entity:00000000-0000-4000-8000-000000000002"
+        ],
+        "subjects_state": "complete",
+        "title": "Synthetic sealed successor event",
+        "status": "approved",
+        "time_precision": "unknown",
+        "confidence": 1.0,
+        "time_confidence": 1.0,
+        "assertion_refs": [],
+        "source_refs": [
+          "source:00000000-0000-4000-8000-000000000003"
+        ],
+        "metadata": {
+          "fixed_original": true
+        },
+        "unknown_lexical_field": "retain  whitespace\n🦉"
+      }
+    ],
+    "source": [
+      {
+        "id": "source:00000000-0000-4000-8000-000000000003",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "type": "manual",
+        "hash": "synthetic-source",
+        "external_id": "synthetic-source",
+        "metadata": {}
+      }
+    ],
+    "migration_history": [
+      {
+        "id": "migration_history:fake_embedding_purge_v1",
+        "name": "fake_embedding_purge_v1",
+        "checksum": "fake-embedding-ramp-v1",
+        "applied_at": "2026-01-01T00:00:00Z"
+      }
+    ],
+    "doc": [
+      {
+        "id": "doc:00000000-0000-4000-8000-000000000005",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "metadata": {},
+        "title": "Synthetic original document",
+        "text": "Original evidence\n",
+        "source": "source:00000000-0000-4000-8000-000000000003",
+        "sidecar_text": null,
+        "media_attachments": [],
+        "rendition_key": "original"
+      }
+    ],
+    "doc_revision": [
+      {
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "id": "doc_revision:00000000-0000-4000-8000-000000000006",
+        "doc": "doc:00000000-0000-4000-8000-000000000005",
+        "text": "Original evidence\n",
+        "text_hash": "a0e62a5b391f0559d69a7d0f53e572e6f94811193eacd57ac0a6cbcb8a88ba17",
+        "renderer": {
+          "name": "original",
+          "version": "fixture",
+          "config_hash": null
+        },
+        "manifest": null,
+        "supersedes": null,
+        "status": "active",
+        "rendered_at": "2026-01-01T00:00:00Z"
+      }
+    ],
+    "doc_node": [
+      {
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "id": "doc_node:00000000-0000-4000-8000-000000000007",
+        "revision": "doc_revision:00000000-0000-4000-8000-000000000006",
+        "role": "chunk",
+        "span": {
+          "start": 0,
+          "end": 18
+        },
+        "node_key": "original",
+        "text": null,
+        "parent": null,
+        "position": 0,
+        "depth": 0,
+        "embedding_model": null,
+        "collection": null
+      }
+    ]
+  }
+}

@@ -31,6 +31,15 @@ pub use surrealdb::sql::Thing as NativeRecordIdentity;
 /// Decode this wrapper before inspecting its inner native value.
 pub use surrealdb::Value as NativeQueryValue;
 
+/// Parse the exact `type::string` rendering of a record identity. Returns
+/// `None` unless the parsed identity renders to the same text.
+#[must_use]
+pub fn parse_record_identity(text: &str) -> Option<NativeRecordIdentity> {
+    surrealdb::sql::thing(text)
+        .ok()
+        .filter(|thing| thing.to_string() == text)
+}
+
 use crate::{EmbeddedMutation, StorageClient, StorageError, StorageResult};
 
 /// One declared extension row's complete native before/after image.

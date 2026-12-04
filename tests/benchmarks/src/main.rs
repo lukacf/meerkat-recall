@@ -852,7 +852,7 @@ async fn main() -> Result<()> {
             cases.extend(run_quality_suite(cli.backend).await?);
         }
         BenchmarkSuite::Transcripts => {
-            let transcript_cases = run_transcript_suite(config, cli.backend).await?;
+            let transcript_cases = Box::pin(run_transcript_suite(config, cli.backend)).await?;
             if transcript_cases.is_empty() {
                 bail!(
                     "no transcript scenarios were found; configure local ~/.codex or ~/.claude corpora before running --suite transcripts"
@@ -886,7 +886,7 @@ async fn main() -> Result<()> {
                         "ELEPHANT_ENABLE_LOCAL_TRANSCRIPTS=1 requires local ~/.codex or ~/.claude transcript corpora"
                     );
                 }
-                cases.extend(run_transcript_suite(config, cli.backend).await?);
+                cases.extend(Box::pin(run_transcript_suite(config, cli.backend)).await?);
             }
             if include_llm_qa_in_all() {
                 ensure_llm_benchmark_configured()?;
@@ -1582,7 +1582,7 @@ async fn run_scenario_suite(
             }),
         ));
 
-        let prepared = prepare_alice_fixture(backend).await?;
+        let prepared = Box::pin(prepare_alice_fixture(backend)).await?;
         let search_results = prepared.search_result_count;
         let dispatcher = prepared.dispatcher;
         let query = prepared.search_query.clone();
@@ -5021,7 +5021,10 @@ async fn run_pipeline_overlap_once(backend: StorageBackendKind) -> Result<Pipeli
         let client = client.clone();
         let barrier = barrier.clone();
         writer_handles.push(tokio::spawn(async move {
-            run_pipeline_doc(client, barrier, title, text, collection, dims).await
+            Box::pin(run_pipeline_doc(
+                client, barrier, title, text, collection, dims,
+            ))
+            .await
         }));
     }
 

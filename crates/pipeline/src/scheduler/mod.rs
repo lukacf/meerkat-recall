@@ -54,8 +54,7 @@ pub use dag_executor::DagExecutor;
 pub use deadletter::DeadletterHandler;
 pub use evidence_work_kinds::{
     execute_build_doc_tree, execute_render_doc, validate_node_spans, validate_span,
-    BuildDocTreeResult, DocTreeConfig, RenderDocResult, BUILD_DOC_TREE_KIND, EMBED_CHUNKS_KIND,
-    RENDER_DOC_KIND,
+    BuildDocTreeResult, DocTreeConfig, RenderDocResult, BUILD_DOC_TREE_KIND, RENDER_DOC_KIND,
 };
 pub use extraction_work_kinds::{
     execute_extract_assertions, execute_plan_extraction, resolve_extraction_guidance_status,
@@ -102,7 +101,7 @@ mod multimodal_e2e_tests;
 pub mod work_kinds {
     pub use super::evidence_work_kinds::{
         execute_build_doc_tree, execute_render_doc, validate_node_spans, validate_span,
-        BUILD_DOC_TREE_KIND, EMBED_CHUNKS_KIND, RENDER_DOC_KIND,
+        BUILD_DOC_TREE_KIND, RENDER_DOC_KIND,
     };
     pub use super::extraction_work_kinds::{
         execute_extract_assertions, execute_plan_extraction, EXTRACT_ASSERTIONS_KIND,

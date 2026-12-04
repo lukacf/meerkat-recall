@@ -238,8 +238,18 @@ pub fn policy_for_binding(binding: &ResolvedModelBinding) -> EmbeddingResult<Emb
     let identity = binding
         .vector_partition()
         .map_err(|_| blocked("invalid embedding profile"))?;
+    policy_for_partition(&identity)
+}
+
+/// Pure vector/key identity, shared by dispatch and read-only candidate planning.
+/// This does not authorize dispatch or consult credentials.
+/// # Errors
+/// Refuses an unencodable partition identity.
+pub fn policy_for_partition(
+    identity: &elephant_types::provider_binding::VectorPartition,
+) -> EmbeddingResult<EmbeddingPolicy> {
     let model =
-        serde_json::to_string(&identity).map_err(|_| blocked("invalid partition identity"))?;
+        serde_json::to_string(identity).map_err(|_| blocked("invalid partition identity"))?;
     Ok(EmbeddingPolicy::new(
         &identity.provider,
         format!("recall:{model}"),
@@ -252,6 +262,7 @@ pub struct GovernedEmbeddingProvider {
     dispatch: EmbeddingDispatch,
     policy: EmbeddingPolicy,
     local: Arc<crate::local_model_cache::VerifiedLocalModelCache>,
+    transports: Arc<crate::provider_transport::ProviderTransports>,
 }
 
 impl GovernedEmbeddingProvider {
@@ -266,6 +277,7 @@ impl GovernedEmbeddingProvider {
             dispatch,
             policy,
             local: Arc::default(),
+            transports: Arc::default(),
         })
     }
 }
@@ -279,6 +291,17 @@ impl GovernedEmbeddingProvider {
         local: Arc<crate::local_model_cache::VerifiedLocalModelCache>,
     ) -> Self {
         self.local = local;
+        self
+    }
+
+    /// Reuse the service's provider HTTP clients. They hold no credential,
+    /// approval or accounting state; each call still authorizes.
+    #[must_use]
+    pub fn with_transports(
+        mut self,
+        transports: Arc<crate::provider_transport::ProviderTransports>,
+    ) -> Self {
+        self.transports = transports;
         self
     }
 
@@ -323,10 +346,13 @@ impl EmbeddingProvider for GovernedEmbeddingProvider {
                     &binding,
                     secret.ok_or_else(|| blocked("approved credential is unavailable"))?,
                 )?;
-                crate::OpenAIEmbeddingProvider::new(config)
-                    .with_dispatch(self.dispatch.clone())?
-                    .embed(texts)
-                    .await?
+                crate::OpenAIEmbeddingProvider::governed_over(
+                    config,
+                    self.dispatch.clone(),
+                    self.transports.client(&binding)?,
+                )
+                .embed(texts)
+                .await?
             }
             "fastembed" => self.embed_local(&binding, texts).await?,
             _ => return Err(blocked("approved provider does not support embeddings")),
@@ -357,6 +383,7 @@ mod tests {
 
     include!("governed_usage_tests.rs");
     include!("governed_full_input_tests.rs");
+    include!("governed_transport_tests.rs");
 
     #[derive(Debug)]
     struct Approval {
@@ -633,9 +660,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "The pending future borrows this provider; retain its owner through refusal, socket absence and shared-slot reuse assertions."
+    #[cfg_attr(
+        feature = "fastembed",
+        expect(
+            clippy::significant_drop_tightening,
+            reason = "The pending future borrows this provider; retain its owner through refusal, socket absence and shared-slot reuse assertions."
+        )
     )]
     async fn queued_embedding_rechecks_approval_after_shared_remote_wait() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -680,9 +710,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "The original provider is moved into the third request task after the first two responses stall; its lifetime must cover that physical request."
+    #[cfg_attr(
+        feature = "fastembed",
+        expect(
+            clippy::significant_drop_tightening,
+            reason = "The original provider is moved into the third request task after the first two responses stall; its lifetime must cover that physical request."
+        )
     )]
     async fn physical_embedding_capacity_covers_response_body_and_cancellation() {
         async fn read_request(socket: &mut tokio::net::TcpStream) {

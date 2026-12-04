@@ -125,6 +125,7 @@ impl FailureDiagnostic {
                 Self::new("input", "input_validation", "invalid_input")
             }
             PipelineError::InvalidState(_) => Self::new("state", "state", "invalid_state"),
+            PipelineError::Cancelled(_) => Self::new("shutdown", "shutdown", "cancelled"),
         }
     }
 

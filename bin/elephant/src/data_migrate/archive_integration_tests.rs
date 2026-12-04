@@ -67,9 +67,11 @@ async fn actual_python_archive_initial_cut_keeps_original_bytes_and_complete_spl
     let client = StorageClient::new_memory().await.unwrap();
     client
         .with_transfer_barrier(&digest, move |exclusive| async move {
-            copy(&spool, &exclusive, &scratch, &report, adoption, &receipts)
-                .await
-                .map_err(|e| elephant_storage::StorageError::DataIntegrityError(format!("{e:#}")))
+            Box::pin(copy(
+                &spool, &exclusive, &scratch, &report, adoption, &receipts,
+            ))
+            .await
+            .map_err(|e| elephant_storage::StorageError::DataIntegrityError(format!("{e:#}")))
         })
         .await
         .unwrap();
@@ -392,11 +394,13 @@ async fn archive_owned_admin_success_and_error_close_before_same_runtime_reopen(
     let client = target.clone().connect().await.unwrap();
     client
         .with_transfer_barrier(&digest, move |exclusive| async move {
-            copy(&spool, &exclusive, &scratch, &report, adoption, &receipts)
-                .await
-                .map_err(|error| {
-                    elephant_storage::StorageError::DataIntegrityError(format!("{error:#}"))
-                })
+            Box::pin(copy(
+                &spool, &exclusive, &scratch, &report, adoption, &receipts,
+            ))
+            .await
+            .map_err(|error| {
+                elephant_storage::StorageError::DataIntegrityError(format!("{error:#}"))
+            })
         })
         .await
         .unwrap();

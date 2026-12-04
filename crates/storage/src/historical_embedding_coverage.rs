@@ -304,14 +304,22 @@ impl PreparedCoverage {
         {
             return Err(integrity("coverage canonical input not live"));
         }
+        self.capture_canonical_image(client, &row).await?;
+        Ok(row)
+    }
+    async fn capture_canonical_image(
+        &mut self,
+        client: &StorageClient,
+        row: &CanonicalRecord,
+    ) -> StorageResult<()> {
         if client.embedded_store().is_none() {
-            let id = crate::surreal::thing_from_record_id(id);
+            let id = crate::surreal::thing_from_record_id(&row.base().id);
             let actual = native_row(client, &id).await?;
             validate_native_typed_image(&id, &actual, row.native()?)?;
             self.capture_native(id, actual)?;
         }
         self.canonical.push(row.clone());
-        Ok(row)
+        Ok(())
     }
     async fn node_vector(
         &mut self,
@@ -648,6 +656,14 @@ impl PreparedCoverage {
                 if !proof.node_matches(mapping, &node)? {
                     return Err(integrity("coverage original node changed"));
                 }
+                // Preserved with its vector, but its span addresses no exact text.
+                if expected
+                    .revision_selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.unaddressable_nodes.contains(&node.base.id))
+                {
+                    continue;
+                }
                 if !matches!(
                     node.role,
                     NodeRole::Chunk | NodeRole::Paragraph | NodeRole::Summary
@@ -691,17 +707,66 @@ impl PreparedCoverage {
         if self.canonical.len().saturating_add(closure.len()) > 100_000 {
             return Err(integrity("coverage full reference closure exceeds bound"));
         }
+        let mut rows = Vec::with_capacity(closure.len());
+        let mut bytes = 0usize;
         for (id, hash) in &closure {
-            let row = self.canonical(client, id).await?;
-            if row.fingerprint()? != *hash {
+            let row = required(
+                CanonicalRecord::load(client, &self.space, id).await?,
+                "coverage canonical input missing",
+            )?;
+            if row.base().id != *id
+                || row.base().space_id != self.space
+                || row.fingerprint()? != *hash
+            {
                 return Err(integrity("coverage original graph changed"));
             }
+            bytes = bytes.saturating_add(
+                serde_json::to_vec(&row)
+                    .map_err(|_| integrity("coverage reference encode"))?
+                    .len(),
+            );
+            if bytes > 128 * 1024 * 1024 {
+                return Err(integrity("coverage reference bytes bound exceeded"));
+            }
+            rows.push(row);
+        }
+        let tombstones = crate::historical_adoption::retained_tombstones(&rows)?;
+        for row in rows {
+            let id = &row.base().id;
+            if let Some(snapshot) = &proof.snapshot_graph {
+                let links = if tombstones.contains(id) {
+                    BTreeSet::new()
+                } else {
+                    crate::historical_adoption::historical_snapshot_links(&row)?
+                };
+                if snapshot.typed_references.get(id) != Some(&links) {
+                    return Err(integrity("coverage snapshot reference edges differ"));
+                }
+            }
+            if tombstones.contains(id) {
+                let snapshot = required(
+                    proof.snapshot_graph.as_ref(),
+                    "coverage historical participant proof absent",
+                )?;
+                if proof.graph_fingerprints.contains_key(id)
+                    || snapshot.original_rows_sha256.contains_key(id)
+                    || snapshot.typed_references.get(id) != Some(&BTreeSet::new())
+                {
+                    return Err(integrity("coverage tombstone is not a terminal reference"));
+                }
+                // Full native/typed preimage remains in coverage CAS. Deleted
+                // participants do not demand or acquire active vector coverage.
+                self.capture_canonical_image(client, &row).await?;
+                continue;
+            }
+            self.capture_canonical_image(client, &row).await?;
             if let CanonicalRecord::DocNode(node) = &row {
                 self.capture_snapshot_node(client, node, &closure, inputs)
                     .await?;
             }
             if let CanonicalRecord::Entity(entity) = row {
-                self.capture_entity_coverage(client, id, *entity, inputs)
+                let id = entity.base.id.clone();
+                self.capture_entity_coverage(client, &id, *entity, inputs)
                     .await?;
             }
         }

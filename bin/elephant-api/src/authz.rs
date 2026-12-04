@@ -13,7 +13,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use elephant_policy::{AbacEngine, AccessDecision, Principal as AbacPrincipal, RecordAttributes};
+use elephant_policy::{
+    AbacEngine, AccessDecision, Principal as AbacPrincipal, RecordAttributes, RecordView,
+};
 use elephant_types::records::base::{Security, SubjectsState};
 use elephant_types::records::{Entity, HasSecurity};
 use elephant_types::Link;
@@ -45,6 +47,19 @@ impl AuthzError {
             message: format!("Access denied: {reason}"),
         }
     }
+}
+
+/// An authenticated principal projected once for one request.
+///
+/// Contains the operation scopes and ordered (explicit or legacy) clearances,
+/// subject allowlist and purposes, as [`AuthzService::evaluate`] would project them for every
+/// evaluation. Built from the request's principal and never shared across
+/// requests; it holds no decision.
+#[derive(Debug, Clone)]
+pub struct PreparedPrincipal {
+    bypass_abac: bool,
+    wildcard: bool,
+    principal: AbacPrincipal,
 }
 
 /// ABAC authorization service.
@@ -138,6 +153,16 @@ impl AuthzService {
         }
     }
 
+    /// Projects `auth_principal` once for a request (see [`PreparedPrincipal`]).
+    #[must_use]
+    pub fn prepare(&self, auth_principal: &AuthPrincipal) -> PreparedPrincipal {
+        PreparedPrincipal {
+            bypass_abac: auth_principal.bypass_abac,
+            wildcard: auth_principal.scopes.iter().any(|s| s == "*"),
+            principal: self.to_abac_principal(auth_principal),
+        }
+    }
+
     /// Evaluates access for a principal against record attributes.
     ///
     /// # Errors
@@ -152,19 +177,62 @@ impl AuthzService {
         if auth_principal.bypass_abac {
             return Ok(());
         }
+        self.evaluate_prepared(&self.prepare(auth_principal), record.view(), required_scope)
+    }
 
-        let mut abac_principal = self.to_abac_principal(auth_principal);
-        if auth_principal.scopes.iter().any(|s| s == "*") {
-            abac_principal.scopes.insert(required_scope.to_string());
+    /// [`Self::evaluate`] for a principal prepared once for the request: the
+    /// same bypass, wildcard scope, projection and engine rules, without
+    /// copying the principal or the record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `AuthzError` if access is denied.
+    pub fn evaluate_prepared(
+        &self,
+        prepared: &PreparedPrincipal,
+        record: RecordView<'_>,
+        required_scope: &str,
+    ) -> Result<(), AuthzError> {
+        if prepared.bypass_abac {
+            return Ok(());
         }
-        let decision = self
-            .engine
-            .evaluate(&abac_principal, record, required_scope);
+        // A wildcard token is granted the required scope, as if it were added.
+        let scope_granted = prepared.wildcard || prepared.principal.scopes.contains(required_scope);
+        let decision = self.engine.evaluate_view(
+            prepared.principal.view(),
+            scope_granted,
+            record,
+            required_scope,
+        );
 
         match decision {
             AccessDecision::Allow => Ok(()),
             AccessDecision::Deny(reason) => Err(AuthzError::access_denied(&reason)),
         }
+    }
+
+    /// [`Self::authorize_record_read`] for a prepared principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `AuthzError` if access is denied.
+    pub fn authorize_prepared_read(
+        &self,
+        prepared: &PreparedPrincipal,
+        record: &impl HasSecurity,
+        required_scope: &str,
+    ) -> Result<(), AuthzError> {
+        let subjects = record.subjects();
+        self.evaluate_prepared(
+            prepared,
+            RecordView {
+                space_id: record.space_id(),
+                security: record.security(),
+                subjects: &subjects,
+                subjects_state: record.subjects_state(),
+            },
+            required_scope,
+        )
     }
 
     /// Generic record read authorization.
@@ -178,8 +246,10 @@ impl AuthzService {
         record: &impl HasSecurity,
         required_scope: &str,
     ) -> Result<(), AuthzError> {
-        let record_attrs = self.record_attributes_from_generic(record);
-        self.evaluate(auth_principal, &record_attrs, required_scope)
+        if auth_principal.bypass_abac {
+            return Ok(());
+        }
+        self.authorize_prepared_read(&self.prepare(auth_principal), record, required_scope)
     }
 
     /// Generic record write authorization.
@@ -193,8 +263,10 @@ impl AuthzService {
         record: &impl HasSecurity,
         required_scope: &str,
     ) -> Result<(), AuthzError> {
-        let record_attrs = self.record_attributes_from_generic(record);
-        self.evaluate(auth_principal, &record_attrs, required_scope)
+        if auth_principal.bypass_abac {
+            return Ok(());
+        }
+        self.authorize_prepared_read(&self.prepare(auth_principal), record, required_scope)
     }
 
     /// Checks operation and tenant authority before looking up an administrative
@@ -234,10 +306,11 @@ impl AuthzService {
         records: Vec<T>,
         required_scope: &str,
     ) -> Vec<T> {
+        let prepared = self.prepare(auth_principal);
         records
             .into_iter()
             .filter(|r| {
-                self.authorize_record_read(auth_principal, r, required_scope)
+                self.authorize_prepared_read(&prepared, r, required_scope)
                     .is_ok()
             })
             .collect()
@@ -302,6 +375,165 @@ mod tests {
         base.subjects_state = SubjectsState::Unknown;
 
         Entity::new(base, EntityType::new("person"), "Test Entity".to_string())
+    }
+
+    /// The evaluation as it was before principals were prepared: project
+    /// the principal for every record, add the required scope for a wildcard
+    /// token, then run the engine.
+    fn reference_evaluate(
+        service: &AuthzService,
+        auth: &AuthPrincipal,
+        record: &RecordAttributes,
+        scope: &str,
+    ) -> Result<(), String> {
+        if auth.bypass_abac {
+            return Ok(());
+        }
+        let mut principal = service.to_abac_principal(auth);
+        if auth.scopes.iter().any(|s| s == "*") {
+            principal.scopes.insert(scope.to_string());
+        }
+        match service.engine.evaluate(&principal, record, scope) {
+            AccessDecision::Allow => Ok(()),
+            AccessDecision::Deny(reason) => Err(AuthzError::access_denied(&reason).message),
+        }
+    }
+
+    fn clearance(policy: &str, level: i32, labels: &[&str], handling: &[&str]) -> Clearance {
+        Clearance {
+            policy_id: policy.into(),
+            max_level: level,
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
+            handling_allow: handling.iter().map(|h| (*h).to_string()).collect(),
+        }
+    }
+
+    /// Prepared evaluation decides exactly as the per-record projection did,
+    /// with the same denial text, across legacy and explicit (ordered,
+    /// duplicated) clearances, wildcard and aliased scopes, bypass, subject
+    /// allowlists, purposes and record attributes.
+    #[test]
+    fn prepared_evaluation_equals_per_record_projection() {
+        let s1 = RecordId::new_v4(TableName::Entity);
+        let s2 = RecordId::new_v4(TableName::Entity);
+        let services = [
+            AuthzService::new(),
+            AuthzService::with_purposes(HashSet::from(["care".to_string()])),
+        ];
+        let scope_sets: [&[&str]; 6] = [
+            &["read:entity"],
+            &["*"],
+            &["read:doc"],
+            &[],
+            &["read:doc:raw", "read:timeline"],
+            &["write:entity", "read:source:raw"],
+        ];
+        let clearance_sets: Vec<Vec<Clearance>> = vec![
+            vec![],
+            vec![
+                clearance("default", 1, &["a"], &[]),
+                clearance("default", 3, &["a", "b"], &["handling:subjectless_ok"]),
+            ],
+            vec![clearance(
+                "tenant_policy_v1",
+                2,
+                &["a", "b", "c"],
+                &["handling:trusted_context"],
+            )],
+        ];
+        let allowlists = [None, Some(vec![]), Some(vec![s1.clone()])];
+        let mut principals = Vec::new();
+        for scopes in scope_sets {
+            for clearances in &clearance_sets {
+                for allowlist in &allowlists {
+                    for (purpose, bypass) in [
+                        (vec![], false),
+                        (vec!["care".into()], false),
+                        (vec![], true),
+                    ] {
+                        for (level, labels) in [(0, vec![]), (2, vec!["a".to_string(), "b".into()])]
+                        {
+                            principals.push(AuthPrincipal {
+                                subject: "caller".into(),
+                                space_id: Some("test_space".into()),
+                                scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+                                security_level: level,
+                                security_labels: labels,
+                                clearances: clearances.clone(),
+                                subject_allowlist: allowlist.clone(),
+                                purpose: purpose.clone(),
+                                bypass_abac: bypass,
+                                ..AuthPrincipal::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut records = Vec::new();
+        for space in ["test_space", "other_space"] {
+            for policy in ["default", "tenant_policy_v1", "unknown"] {
+                for level in [0, 2, 3] {
+                    for labels in [&[][..], &["a"], &["a", "b"], &["c"]] {
+                        for handling in [
+                            &[][..],
+                            &["handling:trusted_context"],
+                            &["handling:subjectless_ok"],
+                        ] {
+                            for (subjects, state) in [
+                                (vec![], SubjectsState::Complete),
+                                (vec![Link::new(s1.clone())], SubjectsState::Complete),
+                                (vec![Link::new(s2.clone())], SubjectsState::Unknown),
+                            ] {
+                                records.push(RecordAttributes {
+                                    space_id: space.into(),
+                                    security: Security {
+                                        policy_id: policy.into(),
+                                        level,
+                                        labels: labels.iter().map(|l| (*l).to_string()).collect(),
+                                        handling: handling
+                                            .iter()
+                                            .map(|h| (*h).to_string())
+                                            .collect(),
+                                    },
+                                    subjects,
+                                    subjects_state: state,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut compared = 0usize;
+        for service in &services {
+            for principal in &principals {
+                let prepared = service.prepare(principal);
+                for record in &records {
+                    for scope in [
+                        "read:entity",
+                        "read:doc:metadata",
+                        "read:event",
+                        "write:entity",
+                    ] {
+                        let expected = reference_evaluate(service, principal, record, scope);
+                        let prepared_result = service
+                            .evaluate_prepared(&prepared, record.view(), scope)
+                            .map_err(|e| e.message);
+                        let direct = service
+                            .evaluate(principal, record, scope)
+                            .map_err(|e| e.message);
+                        assert_eq!(
+                            prepared_result, expected,
+                            "{principal:?} {record:?} {scope}"
+                        );
+                        assert_eq!(direct, expected, "{principal:?} {record:?} {scope}");
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(compared > 100_000, "{compared}");
     }
 
     #[test]

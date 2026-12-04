@@ -759,6 +759,12 @@ const SEMANTIC_CANDIDATE_MULTIPLIER: usize = 8;
 const SEMANTIC_MIN_CANDIDATES: usize = 24;
 const MAX_VISIBLE_TEXT_SEARCH_PAGES: usize = 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// Repository pages the visible text search read on this thread.
+    pub(crate) static TEXT_SEARCH_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Document filters.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DocFilters {
@@ -780,6 +786,14 @@ pub struct SearchDocsOutput {
     pub total: usize,
     /// Search mode actually used to produce the results.
     pub mode: String,
+    /// More visible matches may exist than `total` counts: the search stopped
+    /// once `k` visible results were in hand. `false` means fewer than `k`
+    /// were visible within the searched window: every match in lexical mode;
+    /// in semantic mode the candidate window, which is capped, so a capped
+    /// search may still have missed deeper matches. Decided from the visible
+    /// results only, so it never reveals whether hidden matches exist.
+    #[serde(default)]
+    pub more_may_exist: bool,
 }
 
 /// Document search result.
@@ -971,7 +985,7 @@ impl ToolHandler for SearchDocsHandler {
             .is_some_and(|filters| filters.include_deleted);
 
         if !use_vector {
-            let (docs, total) = collect_visible_text_search_results(
+            let (docs, total, more_may_exist) = collect_visible_text_search_results(
                 &self.doc_repo,
                 ctx,
                 &space_id,
@@ -988,6 +1002,7 @@ impl ToolHandler for SearchDocsHandler {
                 items: ranked_doc_results(&ctx.principal, docs),
                 total,
                 mode: "lexical".into(),
+                more_may_exist,
             }))
             .map_err(|error| McpError::ExecutionError(error.to_string()));
         }
@@ -1006,7 +1021,7 @@ impl ToolHandler for SearchDocsHandler {
                     ));
                 }
                 warn!("Embedding provider failed, falling back to text search: {err}");
-                let (docs, total_results) = collect_visible_text_search_results(
+                let (docs, total_results, more_may_exist) = collect_visible_text_search_results(
                     &self.doc_repo,
                     ctx,
                     &space_id,
@@ -1026,6 +1041,7 @@ impl ToolHandler for SearchDocsHandler {
                     total: total_results,
                     items,
                     mode: "lexical-fallback".to_string(),
+                    more_may_exist,
                 };
 
                 let response = ToolResponse::success(output);
@@ -1036,7 +1052,7 @@ impl ToolHandler for SearchDocsHandler {
 
         let Some(vector) = embeddings.into_iter().next() else {
             warn!("Embedding provider returned no vectors, falling back to text search");
-            let (docs, total_results) = collect_visible_text_search_results(
+            let (docs, total_results, more_may_exist) = collect_visible_text_search_results(
                 &self.doc_repo,
                 ctx,
                 &space_id,
@@ -1056,6 +1072,7 @@ impl ToolHandler for SearchDocsHandler {
                 total: total_results,
                 items,
                 mode: "lexical-fallback".to_string(),
+                more_may_exist,
             };
 
             let response = ToolResponse::success(output);
@@ -1067,68 +1084,59 @@ impl ToolHandler for SearchDocsHandler {
             .filters
             .as_ref()
             .and_then(|filters| filters.collection.as_deref());
-        let mut candidate_limit = semantic_candidate_limit(input.k.max(1));
-
         let keys = build_partition_keys(&self.storage, &policy, &ctx.principal).await;
-        loop {
-            let mut best_scores: HashMap<RecordId, f64> = HashMap::new();
-            let mut had_partition_error = false;
-            let mut may_have_more = false;
-            // Highest "lowest returned score" across partitions that filled
-            // their window: no unseen chunk anywhere can score above it.
-            let mut full_partition_floor: Option<f64> = None;
-
-            for key in &keys {
-                match self
-                    .embedding_repo
-                    .search_partition_window(
-                        key,
-                        &space_id,
-                        &vector,
-                        candidate_limit,
-                        collection,
-                        include_deleted,
-                    )
-                    .await
-                {
-                    Ok(window) => {
-                        if window.full {
-                            may_have_more = true;
-                            full_partition_floor = window.raise_floor(full_partition_floor);
-                        }
-                        for hit in window.hits {
-                            best_scores
-                                .entry(hit.doc_id)
-                                .and_modify(|score| {
-                                    if hit.score > *score {
-                                        *score = hit.score;
-                                    }
-                                })
-                                .or_insert(hit.score);
-                        }
-                    }
-                    Err(err) => {
-                        had_partition_error = true;
-                        warn!("Vector search partition {} failed: {err}", key.table_name());
-                    }
+        let started = std::time::Instant::now();
+        let embedding_repo = &self.embedding_repo;
+        let (keys_ref, vector_ref, space_ref) = (&keys, &vector, &space_id);
+        // The collection stays inside the nearest-neighbour condition: for a
+        // small collection that walk is slow but finds its true nearest
+        // documents, where filtering an unfiltered window afterwards lost most
+        // of them (measured at production scale). The cap bounds the walks.
+        let semantic = collect_semantic_candidates(
+            &self.doc_repo,
+            ctx,
+            &space_id,
+            input.k,
+            include_deleted,
+            |limit| async move {
+                let mut windows = Vec::with_capacity(keys_ref.len());
+                for key in keys_ref {
+                    windows.push((
+                        key.table_name(),
+                        embedding_repo
+                            .search_partition_window(
+                                key,
+                                space_ref,
+                                vector_ref,
+                                limit,
+                                collection,
+                                include_deleted,
+                            )
+                            .await,
+                    ));
                 }
-            }
-
-            if best_scores.is_empty() {
-                if had_partition_error {
+                windows
+            },
+        )
+        .await?;
+        let (docs, passes, capped) = match semantic {
+            SemanticCandidates::Ranked {
+                docs,
+                passes,
+                capped,
+            } => (docs, passes, capped),
+            SemanticCandidates::Empty { partition_error } => {
+                if partition_error {
                     warn!("Vector search failed for all partitions; falling back to text search");
                 }
-                let (docs, total_results) = collect_visible_text_search_results(
+                let (docs, total_results, more_may_exist) = collect_visible_text_search_results(
                     &self.doc_repo,
                     ctx,
                     &space_id,
                     &input.query,
                     input.k,
                     include_deleted,
-                    input
-                        .filters
-                        .as_ref()
-                        .and_then(|filters| filters.collection.as_deref()),
+                    collection,
                 )
                 .await?;
 
@@ -1138,129 +1146,261 @@ impl ToolHandler for SearchDocsHandler {
                     total: total_results,
                     items,
                     mode: "lexical-fallback".to_string(),
+                    more_may_exist,
                 };
 
                 let response = ToolResponse::success(output);
                 return serde_json::to_value(response)
                     .map_err(|e| McpError::ExecutionError(e.to_string()));
             }
+        };
+        let (docs, total_results, blended_lexical, more_visible) =
+            blend_semantic_with_lexical_results(
+                &self.doc_repo,
+                ctx,
+                &space_id,
+                &input.query,
+                input.k,
+                include_deleted,
+                collection,
+                docs,
+            )
+            .await?;
+        log_semantic_search(
+            keys.len(),
+            &passes,
+            capped,
+            collection.is_some(),
+            started.elapsed(),
+        );
+        let items = ranked_doc_results(&ctx.principal, docs.into_iter().take(input.k).collect());
 
-            if had_partition_error {
-                return Err(McpError::ExecutionError(
-                    "Semantic search is temporarily unavailable; one or more vector partitions failed"
-                        .to_string(),
-                ));
+        let output = SearchDocsOutput {
+            total: total_results,
+            items,
+            more_may_exist: more_visible,
+            mode: if blended_lexical {
+                "semantic+lexical".to_string()
+            } else {
+                "semantic".to_string()
+            },
+        };
+
+        let response = ToolResponse::success(output);
+        serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
+    }
+}
+
+/// At most this many doublings of the first semantic candidate window. Each
+/// pass re-runs every partition's nearest-neighbour walk plus a projection of
+/// the whole window, and a window that never settles (few visible documents,
+/// ineligible top hits, long documents filling it with chunks) doubled until
+/// it had read the whole space.
+const SEMANTIC_MAX_DOUBLINGS: usize = 3;
+
+/// A semantic search taking longer than this is logged as a warning.
+const SLOW_SEMANTIC_SEARCH_MS: u128 = 5_000;
+
+/// One pass of the semantic candidate window, for the per-search log line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemanticPass {
+    limit: usize,
+    full_partitions: usize,
+    visible: usize,
+    ms: u128,
+}
+
+/// The semantic candidates of one search.
+#[derive(Debug)]
+enum SemanticCandidates {
+    /// No partition returned a hit.
+    Empty { partition_error: bool },
+    /// The visible documents, best first.
+    Ranked {
+        docs: Vec<Doc>,
+        passes: Vec<SemanticPass>,
+        capped: bool,
+    },
+}
+
+/// Gather the visible semantic candidates, widening the window until the
+/// first `k` visible documents are settled, no partition has more, or
+/// [`SEMANTIC_MAX_DOUBLINGS`] is reached. At the cap the visible documents in
+/// hand are the answer, best first. `windows` runs one pass's
+/// nearest-neighbour query over every partition at the given limit.
+#[allow(clippy::too_many_lines)]
+async fn collect_semantic_candidates<F, Fut>(
+    doc_repo: &DocRepository,
+    ctx: &ToolContext,
+    space_id: &str,
+    k: usize,
+    include_deleted: bool,
+    windows: F,
+) -> McpResult<SemanticCandidates>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<
+        Output = Vec<(
+            String,
+            elephant_storage::StorageResult<elephant_storage::PartitionWindow>,
+        )>,
+    >,
+{
+    let mut candidate_limit = semantic_candidate_limit(k.max(1));
+    let mut passes: Vec<SemanticPass> = Vec::new();
+    loop {
+        let pass_started = std::time::Instant::now();
+        let mut best_scores: HashMap<RecordId, f64> = HashMap::new();
+        let mut had_partition_error = false;
+        let mut may_have_more = false;
+        let mut full_partitions = 0usize;
+        // Highest "lowest returned score" across partitions that filled
+        // their window: no unseen chunk anywhere can score above it.
+        let mut full_partition_floor: Option<f64> = None;
+
+        for (table, window) in windows(candidate_limit).await {
+            match window {
+                Ok(window) => {
+                    if window.full {
+                        may_have_more = true;
+                        full_partitions += 1;
+                        full_partition_floor = window.raise_floor(full_partition_floor);
+                    }
+                    for hit in window.hits {
+                        best_scores
+                            .entry(hit.doc_id)
+                            .and_modify(|score| {
+                                if hit.score > *score {
+                                    *score = hit.score;
+                                }
+                            })
+                            .or_insert(hit.score);
+                    }
+                }
+                Err(err) => {
+                    had_partition_error = true;
+                    warn!("Vector search partition {table} failed: {err}");
+                }
             }
-
-            let mut doc_ids: Vec<(RecordId, f64)> = best_scores.into_iter().collect();
-            doc_ids.sort_by(|left, right| {
-                right
-                    .1
-                    .total_cmp(&left.1)
-                    .then_with(|| left.0.to_string().cmp(&right.0.to_string()))
-            });
-            let ordered_ids: Vec<RecordId> = doc_ids.iter().map(|(id, _)| id.clone()).collect();
-            let doc_scores: HashMap<RecordId, f64> = doc_ids.iter().cloned().collect();
-
-            let docs = self
-                .doc_repo
-                .get_by_ids(&space_id, &ordered_ids, include_deleted)
-                .await
-                .map_err(|e| McpError::ExecutionError(e.to_string()))?;
-
-            let mut doc_map: HashMap<RecordId, Doc> = docs
-                .into_iter()
-                .map(|doc| (doc.base.id.clone(), doc))
-                .collect();
-            let docs: Vec<Doc> = ordered_ids
-                .into_iter()
-                .filter_map(|id| doc_map.remove(&id))
-                .collect();
-
-            let docs = crate::current_read::filter(ctx, docs, "read:doc:metadata").await?;
-
-            // Without a settled check a partition that keeps filling its
-            // candidate window (every large one does, since nearest-neighbour
-            // search always returns the full window) doubled the window until
-            // it had read the whole partition.
-            let kth_visible_score = input
-                .k
-                .checked_sub(1)
-                .and_then(|index| docs.get(index))
-                .and_then(|doc| doc_scores.get(&doc.base.id).copied());
-            if !may_have_more
-                || elephant_storage::semantic_window_settled(
-                    docs.len(),
-                    input.k,
-                    kth_visible_score,
-                    full_partition_floor,
-                )
-            {
-                let semantic_total = docs.len();
-                let (docs, total_results, blended_lexical) = blend_semantic_with_lexical_results(
-                    &self.doc_repo,
-                    ctx,
-                    &space_id,
-                    &input.query,
-                    input.k,
-                    include_deleted,
-                    collection,
-                    docs,
-                    semantic_total,
-                )
-                .await?;
-                let items =
-                    ranked_doc_results(&ctx.principal, docs.into_iter().take(input.k).collect());
-
-                let output = SearchDocsOutput {
-                    total: total_results,
-                    items,
-                    mode: if blended_lexical {
-                        "semantic+lexical".to_string()
-                    } else {
-                        "semantic".to_string()
-                    },
-                };
-
-                let response = ToolResponse::success(output);
-                return serde_json::to_value(response)
-                    .map_err(|e| McpError::ExecutionError(e.to_string()));
-            }
-
-            let next_candidate_limit = candidate_limit.saturating_mul(2);
-            if next_candidate_limit == candidate_limit {
-                let semantic_total = docs.len();
-                let (docs, total_results, blended_lexical) = blend_semantic_with_lexical_results(
-                    &self.doc_repo,
-                    ctx,
-                    &space_id,
-                    &input.query,
-                    input.k,
-                    include_deleted,
-                    collection,
-                    docs,
-                    semantic_total,
-                )
-                .await?;
-                let items =
-                    ranked_doc_results(&ctx.principal, docs.into_iter().take(input.k).collect());
-
-                let output = SearchDocsOutput {
-                    total: total_results,
-                    items,
-                    mode: if blended_lexical {
-                        "semantic+lexical".to_string()
-                    } else {
-                        "semantic".to_string()
-                    },
-                };
-
-                let response = ToolResponse::success(output);
-                return serde_json::to_value(response)
-                    .map_err(|e| McpError::ExecutionError(e.to_string()));
-            }
-            candidate_limit = next_candidate_limit;
         }
+
+        if best_scores.is_empty() {
+            return Ok(SemanticCandidates::Empty {
+                partition_error: had_partition_error,
+            });
+        }
+
+        if had_partition_error {
+            return Err(McpError::ExecutionError(
+                "Semantic search is temporarily unavailable; one or more vector partitions failed"
+                    .to_string(),
+            ));
+        }
+
+        let mut doc_ids: Vec<(RecordId, f64)> = best_scores.into_iter().collect();
+        doc_ids.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.to_string().cmp(&right.0.to_string()))
+        });
+        let ordered_ids: Vec<RecordId> = doc_ids.iter().map(|(id, _)| id.clone()).collect();
+        let doc_scores: HashMap<RecordId, f64> = doc_ids.iter().cloned().collect();
+
+        let docs = doc_repo
+            .get_by_ids(space_id, &ordered_ids, include_deleted)
+            .await
+            .map_err(|e| McpError::ExecutionError(e.to_string()))?;
+
+        let mut doc_map: HashMap<RecordId, Doc> = docs
+            .into_iter()
+            .map(|doc| (doc.base.id.clone(), doc))
+            .collect();
+        let docs: Vec<Doc> = ordered_ids
+            .into_iter()
+            .filter_map(|id| doc_map.remove(&id))
+            .collect();
+
+        let docs = crate::current_read::filter(ctx, docs, "read:doc:metadata").await?;
+
+        // Without a settled check a partition that keeps filling its
+        // candidate window (every large one does, since nearest-neighbour
+        // search always returns the full window) doubled the window until
+        // it had read the whole partition.
+        let kth_visible_score = k
+            .checked_sub(1)
+            .and_then(|index| docs.get(index))
+            .and_then(|doc| doc_scores.get(&doc.base.id).copied());
+        passes.push(SemanticPass {
+            limit: candidate_limit,
+            full_partitions,
+            visible: docs.len(),
+            ms: pass_started.elapsed().as_millis(),
+        });
+        let settled = !may_have_more
+            || elephant_storage::semantic_window_settled(
+                docs.len(),
+                k,
+                kth_visible_score,
+                full_partition_floor,
+            );
+        let next_candidate_limit = candidate_limit.saturating_mul(2);
+        let capped = !settled && passes.len() > SEMANTIC_MAX_DOUBLINGS;
+        if settled || capped || next_candidate_limit == candidate_limit {
+            return Ok(SemanticCandidates::Ranked {
+                docs,
+                passes,
+                capped,
+            });
+        }
+        candidate_limit = next_candidate_limit;
+    }
+}
+
+/// One line per semantic search: counts and timings only, never the query,
+/// the collection or any document. Slow searches are warnings, so a
+/// warn-level deployment records them.
+fn log_semantic_search(
+    partitions: usize,
+    passes: &[SemanticPass],
+    capped: bool,
+    collection_filtered: bool,
+    elapsed: std::time::Duration,
+) {
+    let total_ms = elapsed.as_millis();
+    let final_limit = passes.last().map_or(0, |pass| pass.limit);
+    let per_pass = passes
+        .iter()
+        .map(|pass| {
+            format!(
+                "{}/{}/{}/{}",
+                pass.limit, pass.full_partitions, pass.visible, pass.ms
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    if total_ms > SLOW_SEMANTIC_SEARCH_MS {
+        warn!(
+            partitions,
+            passes = passes.len(),
+            final_limit,
+            capped,
+            collection_filtered,
+            per_pass = %per_pass,
+            total_ms,
+            "slow semantic search_docs (per pass: limit/full partitions/visible/ms)"
+        );
+    } else {
+        tracing::info!(
+            partitions,
+            passes = passes.len(),
+            final_limit,
+            capped,
+            collection_filtered,
+            per_pass = %per_pass,
+            total_ms,
+            "semantic search_docs (per pass: limit/full partitions/visible/ms)"
+        );
     }
 }
 
@@ -1358,9 +1498,8 @@ async fn blend_semantic_with_lexical_results(
     include_deleted: bool,
     collection: Option<&str>,
     semantic_docs: Vec<Doc>,
-    semantic_total: usize,
-) -> McpResult<(Vec<Doc>, usize, bool)> {
-    let (lexical_docs, lexical_total) = collect_visible_text_search_results(
+) -> McpResult<(Vec<Doc>, usize, bool, bool)> {
+    let (lexical_docs, _, lexical_more) = collect_visible_text_search_results(
         doc_repo,
         ctx,
         space_id,
@@ -1373,7 +1512,14 @@ async fn blend_semantic_with_lexical_results(
 
     let blended = !lexical_docs.is_empty();
     let docs = merge_lexical_and_semantic_docs(lexical_docs, semantic_docs, k);
-    Ok((docs, lexical_total.max(semantic_total), blended))
+    // Like the lexical flag, decided by visible results only.
+    let more_may_exist = lexical_more || (k > 0 && docs.len() >= k);
+    // The total is the visible answer's size, at most k. The semantic window
+    // grows past k while hidden candidates keep the k-th visible score
+    // unsettled, so counting every visible document in it made the total
+    // depend on how many hidden documents matched.
+    let total = docs.len();
+    Ok((docs, total, blended, more_may_exist))
 }
 
 /// Reciprocal-rank-fusion constant: a document's score from one ranking is
@@ -1422,6 +1568,20 @@ fn merge_lexical_and_semantic_docs(
     fused.into_iter().take(k).map(|(_, _, doc)| doc).collect()
 }
 
+/// Where the next projection pass over `page` starts. A pass that returned
+/// fewer than `wanted` projected the rest of the page; a full pass stopped at
+/// its last visible document, so the page continues just after it. A missing
+/// id ends the page: fewer results, never an unvalidated one.
+fn next_unprojected(page: &[Doc], start: usize, projected: &[Doc], wanted: usize) -> usize {
+    match projected.last() {
+        Some(last) if projected.len() == wanted => page[start..]
+            .iter()
+            .position(|doc| doc.base.id == last.base.id)
+            .map_or(page.len(), |index| start + index + 1),
+        _ => page.len(),
+    }
+}
+
 async fn collect_visible_text_search_results(
     doc_repo: &DocRepository,
     ctx: &ToolContext,
@@ -1430,13 +1590,14 @@ async fn collect_visible_text_search_results(
     k: usize,
     include_deleted: bool,
     collection: Option<&str>,
-) -> McpResult<(Vec<Doc>, usize)> {
+) -> McpResult<(Vec<Doc>, usize, bool)> {
     let page_limit = k.max(25);
     let mut visible_docs = Vec::new();
     let mut visible_total = 0usize;
     let mut cursor = None;
     let mut seen_cursors = std::collections::HashSet::new();
     let mut pages = 0usize;
+    let more_may_exist;
 
     loop {
         pages = pages.saturating_add(1);
@@ -1456,6 +1617,15 @@ async fn collect_visible_text_search_results(
         if let Some(current_cursor) = cursor.clone() {
             criteria = criteria.with_cursor(current_cursor);
         }
+        // The repository ranks, pages and counts only this collection's
+        // documents (filter_docs_by_collection below then keeps nothing out).
+        // Filtering only here walked every match of the space, page by page,
+        // until the collection's k documents turned up.
+        if let Some(collection) = collection {
+            criteria = criteria.with_collection(collection);
+        }
+        #[cfg(test)]
+        TEXT_SEARCH_PAGES.with(|pages| pages.set(pages.get() + 1));
 
         let result = doc_repo
             .search(&criteria)
@@ -1463,26 +1633,50 @@ async fn collect_visible_text_search_results(
             .map_err(|e| McpError::ExecutionError(e.to_string()))?;
 
         let next_cursor = result.cursor.clone();
-        let docs = filter_docs_by_collection(
-            crate::current_read::filter(ctx, result.results, "read:doc:metadata").await?,
-            collection,
-        );
-
-        for doc in docs {
-            visible_total += 1;
-            if visible_docs.len() < k {
-                visible_docs.push(doc);
-            }
+        // Validate the ranked page in rank order in one projection pass that
+        // stops once k are visible. Every candidate is validated before it can
+        // be returned, and the visible documents come out in rank order
+        // exactly as validating the whole page and keeping its first k would
+        // give; candidates after the k-th visible one are never projected.
+        // Validating the whole page cost a full eligibility projection per
+        // candidate (about 25-50 for k = 5), which multiplied every concurrent
+        // storage load into seconds. One pass per page also keeps one fence
+        // verification per page: each pass ends in a fresh read of everything
+        // the request observed, and a source change in between re-runs the
+        // whole read, so several small passes per page kept long reads
+        // re-running under concurrent publication.
+        let page = result.results;
+        let mut start = 0;
+        while visible_docs.len() < k && start < page.len() {
+            let wanted = k - visible_docs.len();
+            let projected = crate::current_read::filter_first(
+                ctx,
+                page[start..].to_vec(),
+                "read:doc:metadata",
+                wanted,
+            )
+            .await?;
+            start = next_unprojected(&page, start, &projected, wanted);
+            let docs = filter_docs_by_collection(projected, collection);
+            visible_total += docs.len();
+            visible_docs.extend(docs);
         }
 
         // Stop as soon as the caller's k visible documents are in hand. Every
         // page re-runs the ranked BM25 query at a growing offset plus a count
         // query, so walking every match only to count it was quadratic in the
         // match count: a common term over the production corpus took 30-70 s.
-        // The reported total is therefore the visible count seen so far, a
-        // lower bound once more pages remain. The repository count is not used
-        // instead because it is taken before authorization filtering.
+        // The reported total is therefore the visible count validated so far:
+        // a lower bound whenever candidates remain unvalidated. The repository
+        // count is not used instead because it is taken before authorization
+        // filtering.
         if !result.has_more || visible_docs.len() >= k {
+            // Decided by the visible results alone: unvalidated candidates or
+            // further pages may hold only documents hidden from this caller,
+            // and saying so would reveal that hidden matches exist. Stopping
+            // at k visible means more may exist; fewer means every match of
+            // every page was examined.
+            more_may_exist = k > 0 && visible_docs.len() >= k;
             break;
         }
 
@@ -1499,7 +1693,7 @@ async fn collect_visible_text_search_results(
         cursor = Some(next_cursor);
     }
 
-    Ok((visible_docs, visible_total))
+    Ok((visible_docs, visible_total, more_may_exist))
 }
 
 const fn semantic_candidate_limit(k: usize) -> usize {
@@ -6857,7 +7051,7 @@ mod tests {
         }
         let ctx = restamp_ctx(&storage);
 
-        let (docs, total) = collect_visible_text_search_results(
+        let (docs, total, more_may_exist) = collect_visible_text_search_results(
             &doc_repo,
             &ctx,
             "test_space",
@@ -6870,9 +7064,13 @@ mod tests {
         .expect("lexical search");
 
         assert_eq!(docs.len(), 5);
-        assert_eq!(total, 25, "counting stopped after the first page");
+        assert_eq!(total, 5, "only the candidates validated are counted");
+        assert!(
+            more_may_exist,
+            "unvalidated candidates and more pages remain"
+        );
 
-        let (docs, total) = collect_visible_text_search_results(
+        let (docs, total, more_may_exist) = collect_visible_text_search_results(
             &doc_repo,
             &ctx,
             "test_space",
@@ -6885,8 +7083,12 @@ mod tests {
         .expect("lexical search with a larger k");
         assert_eq!(docs.len(), 40, "the page size follows k");
         assert_eq!(total, 40);
+        assert!(
+            more_may_exist,
+            "the full page of 40 had more pages behind it"
+        );
 
-        let (docs, total) = collect_visible_text_search_results(
+        let (docs, total, more_may_exist) = collect_visible_text_search_results(
             &doc_repo,
             &ctx,
             "test_space",
@@ -6899,6 +7101,348 @@ mod tests {
         .expect("lexical search past the last match");
         assert_eq!(docs.len(), 60, "every match when k exceeds them");
         assert_eq!(total, 60);
+        assert!(!more_may_exist, "every match was examined");
+    }
+
+    /// The next pass starts after the last visible document of a full pass,
+    /// ends the page after a short pass, and ends it when the id is missing.
+    #[test]
+    fn next_unprojected_resumes_only_after_a_full_pass() {
+        let page: Vec<Doc> = (0..6)
+            .map(|index| restamp_doc(&format!("page {index}"), json!({})))
+            .collect();
+        let pick = |indices: &[usize]| indices.iter().map(|i| page[*i].clone()).collect::<Vec<_>>();
+        // A full pass of 2 from 1 stopped at index 3: resume at 4.
+        assert_eq!(next_unprojected(&page, 1, &pick(&[2, 3]), 2), 4);
+        // A short pass projected the rest.
+        assert_eq!(next_unprojected(&page, 1, &pick(&[2]), 2), page.len());
+        assert_eq!(next_unprojected(&page, 0, &[], 3), page.len());
+        // A document not on the page ends it.
+        let stranger = restamp_doc("not on the page", json!({}));
+        assert_eq!(next_unprojected(&page, 0, &[stranger], 1), page.len());
+    }
+
+    /// The response says when more visible matches may exist, so a lower-bound
+    /// `total` is never read as exact.
+    #[test]
+    fn search_docs_output_carries_more_may_exist() {
+        let output = SearchDocsOutput {
+            items: Vec::new(),
+            total: 5,
+            mode: "lexical".into(),
+            more_may_exist: true,
+        };
+        let value = serde_json::to_value(&output).expect("serialize");
+        assert_eq!(value["total"], 5);
+        assert_eq!(value["more_may_exist"], true);
+        let older: SearchDocsOutput =
+            serde_json::from_value(json!({"items": [], "total": 2, "mode": "lexical"}))
+                .expect("a response without the field still decodes");
+        assert!(!older.more_may_exist);
+    }
+
+    /// Candidates are validated in rank order only until k are visible. The
+    /// visible documents and their order are exactly those of validating the
+    /// whole ranked page and keeping its first k, including when better-ranked
+    /// candidates are hidden from the caller.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage through the assertions."
+    )]
+    async fn lexical_search_validates_only_until_k_are_visible() {
+        let storage = StorageClient::new_memory().await.expect("storage");
+        crate::retrieval_test_support::initialize_source_support(&storage)
+            .await
+            .expect("source-support schema");
+        let doc_repo = DocRepository::new(storage.clone());
+        // Hidden documents repeat the query word, so they rank first.
+        for index in 0..3 {
+            let mut doc = restamp_doc(&format!("parsnip parsnip hidden {index}"), json!({}));
+            doc.text = format!("parsnip parsnip parsnip hidden {index}");
+            doc.base.security.level = 5;
+            doc_repo.create(doc).await.expect("create hidden doc");
+        }
+        for index in 0..20 {
+            let mut doc = restamp_doc(&format!("visible {index}"), json!({}));
+            doc.text = format!("one parsnip among rutabaga words {index}");
+            doc_repo.create(doc).await.expect("create visible doc");
+        }
+        // Hidden documents that rank below every visible one for "rutabaga":
+        // one mention in a long text.
+        for index in 0..5 {
+            let mut doc = restamp_doc(&format!("late hidden {index}"), json!({}));
+            doc.text = format!(
+                "rutabaga {} {index}",
+                "filler text that dilutes the single mention ".repeat(20)
+            );
+            doc.base.security.level = 5;
+            doc_repo.create(doc).await.expect("create late hidden doc");
+        }
+        let mut principal = make_test_principal("test_space");
+        principal.scopes.insert("read:doc:metadata".into());
+        principal.clearances.push(elephant_policy::Clearance {
+            policy_id: "default".into(),
+            max_level: 0,
+            labels: HashSet::new(),
+            handling_allow: HashSet::new(),
+        });
+        let ctx =
+            ToolContext::with_authz(storage.clone(), Arc::new(AuthzService::new()), principal);
+
+        // The whole first page, validated, then its first k: the old answer.
+        let page = doc_repo
+            .search(
+                &SearchCriteria::new()
+                    .with_query("parsnip")
+                    .with_space_id("test_space".to_string())
+                    .with_limit(25),
+            )
+            .await
+            .expect("ranked page");
+        assert!(
+            page.results
+                .iter()
+                .take(3)
+                .all(|doc| doc.base.security.level == 5),
+            "the hidden documents rank first"
+        );
+        let mut expected = crate::current_read::filter(&ctx, page.results, "read:doc:metadata")
+            .await
+            .expect("whole-page validation");
+        expected.truncate(4);
+
+        let projected = || crate::current_read::PROJECTED.with(std::cell::Cell::get);
+        let passes = || crate::current_read::PASSES.with(std::cell::Cell::get);
+        let before = projected();
+        let passes_before = passes();
+        let (docs, total, more_may_exist) = collect_visible_text_search_results(
+            &doc_repo,
+            &ctx,
+            "test_space",
+            "parsnip",
+            4,
+            false,
+            None,
+        )
+        .await
+        .expect("lexical search");
+        let validated = projected() - before;
+
+        let ids = |docs: &[Doc]| {
+            docs.iter()
+                .map(|doc| doc.base.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&docs), ids(&expected), "same documents, same order");
+        assert!(
+            docs.iter().all(|doc| doc.base.security.level == 0),
+            "only visible ones"
+        );
+        assert_eq!(total, 4);
+        assert!(more_may_exist, "visible candidates remain unvalidated");
+        assert_eq!(
+            validated, 7,
+            "three hidden, then four visible; nothing after them"
+        );
+        // One pass over the page, so one fresh fence verification: every
+        // extra pass is another point where a concurrent source change re-runs
+        // the whole read.
+        assert_eq!(
+            passes() - passes_before,
+            1,
+            "one projection pass for the page"
+        );
+
+        // Exactly k visible and nothing left unvalidated: the answer is complete.
+        let (docs, total, more_may_exist) = collect_visible_text_search_results(
+            &doc_repo,
+            &ctx,
+            "test_space",
+            "parsnip",
+            20,
+            false,
+            None,
+        )
+        .await
+        .expect("lexical search for every visible match");
+        assert_eq!((docs.len(), total), (20, 20));
+        assert!(
+            more_may_exist,
+            "k visible in hand: more may exist, whatever the unvalidated rest holds"
+        );
+
+        // The flag never depends on hidden documents: the same visible
+        // answer gives the same flag whether hidden matches exist or not.
+        for k in [20, 21] {
+            let with_hidden = collect_visible_text_search_results(
+                &doc_repo,
+                &ctx,
+                "test_space",
+                "rutabaga",
+                k,
+                false,
+                None,
+            )
+            .await
+            .expect("search whose hidden matches rank after the visible ones");
+            let visible_only = collect_visible_text_search_results(
+                &doc_repo,
+                &ctx,
+                "test_space",
+                "words",
+                k,
+                false,
+                None,
+            )
+            .await
+            .expect("search matching only the visible documents");
+            assert_eq!(with_hidden.0.len(), visible_only.0.len());
+            assert_eq!(
+                with_hidden.2, visible_only.2,
+                "k = {k}: hidden matches must not change more_may_exist"
+            );
+        }
+    }
+
+    /// One collection among many matches: the repository ranks, pages and
+    /// counts only that collection, so k of its documents take one page,
+    /// however many better matches other collections hold. (Filtering after
+    /// each page walked every other match first: 9 pages here. The other
+    /// collection's documents match both query words, the requested one's
+    /// only one, so they rank first on both backends.)
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage through the assertions."
+    )]
+    async fn one_collection_reads_one_page(storage: StorageClient) {
+        let doc_repo = DocRepository::new(storage.clone());
+        for index in 0..200 {
+            let mut doc = restamp_doc(
+                &format!("rabbit rabbit {index}"),
+                json!({"collection": "big"}),
+            );
+            doc.text = format!("rabbit rabbit rabbit {index}");
+            doc_repo.create(doc).await.expect("create big doc");
+        }
+        // Documents without the query words keep them below half the corpus,
+        // so their BM25 weight is positive and repeating them ranks higher.
+        for index in 0..300 {
+            doc_repo
+                .create(restamp_doc(
+                    &format!("filler {index}"),
+                    json!({"collection": "big"}),
+                ))
+                .await
+                .expect("create filler doc");
+        }
+        for index in 0..7 {
+            let mut doc = restamp_doc(&format!("note {index}"), json!({"collection": "small"}));
+            doc.text =
+                format!("a long note {index} that mentions a rabbit once among many other words");
+            doc_repo.create(doc).await.expect("create small doc");
+        }
+        let mut other = restamp_doc("rabbit elsewhere", json!({}));
+        other.text = "rabbit".into();
+        doc_repo
+            .create(other)
+            .await
+            .expect("create doc without collection");
+        let ctx = restamp_ctx(&storage);
+
+        TEXT_SEARCH_PAGES.with(|pages| pages.set(0));
+        let (docs, total, more_may_exist) = collect_visible_text_search_results(
+            &doc_repo,
+            &ctx,
+            "test_space",
+            "rabbit carrot",
+            5,
+            false,
+            Some("small"),
+        )
+        .await
+        .expect("one-collection lexical search");
+        assert_eq!(TEXT_SEARCH_PAGES.with(std::cell::Cell::get), 1, "one page");
+        assert_eq!(docs.len(), 5);
+        assert!(docs.iter().all(|doc| doc.metadata["collection"] == "small"));
+        assert_eq!(
+            total, 5,
+            "the total counts only the candidates validated, here the first five"
+        );
+        assert!(
+            more_may_exist,
+            "two of the collection's matches were not validated"
+        );
+
+        let page = doc_repo
+            .search(
+                &SearchCriteria::new()
+                    .with_query("rabbit")
+                    .with_space_id("test_space".to_string())
+                    .with_limit(3)
+                    .with_collection("small"),
+            )
+            .await
+            .expect("repository page");
+        assert_eq!(
+            (page.results.len(), page.total, page.has_more),
+            (3, 7, true)
+        );
+        let rest = doc_repo
+            .search(
+                &SearchCriteria::new()
+                    .with_query("rabbit")
+                    .with_space_id("test_space".to_string())
+                    .with_limit(10)
+                    .with_collection("small")
+                    .with_cursor(page.cursor.expect("next page")),
+            )
+            .await
+            .expect("repository second page");
+        assert_eq!((rest.results.len(), rest.has_more), (4, false));
+        let listed = doc_repo
+            .search(
+                &SearchCriteria::new()
+                    .with_space_id("test_space".to_string())
+                    .with_limit(100)
+                    .with_collection("small"),
+            )
+            .await
+            .expect("collection listing");
+        assert_eq!((listed.results.len(), listed.total), (7, 7));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage through the assertions."
+    )]
+    async fn test_one_collection_lexical_search_reads_one_page_native() {
+        let storage = StorageClient::new_memory().await.expect("storage");
+        crate::retrieval_test_support::initialize_source_support(&storage)
+            .await
+            .expect("source-support schema");
+        // The ranked BM25 path (without these indexes the repository uses its
+        // unindexed fallback).
+        storage
+            .query_checked(concat!(
+                "DEFINE ANALYZER simple TOKENIZERS blank, class FILTERS lowercase, ascii;\n",
+                include_str!("../../../migrations/sql/011_doc_search.surql")
+            ))
+            .await
+            .expect("doc search indexes");
+        one_collection_reads_one_page(storage).await;
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage through the assertions."
+    )]
+    async fn test_one_collection_lexical_search_reads_one_page_embedded() {
+        let storage = StorageClient::new_embedded().await.expect("storage");
+        register_restamp_space(&storage).await;
+        one_collection_reads_one_page(storage).await;
     }
 
     fn restamp_ctx(storage: &StorageClient) -> ToolContext {
@@ -7534,5 +8078,142 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A semantic answer's total is the size of the visible answer, never the
+    /// visible documents its candidate window happened to reach: the window
+    /// grows past k while hidden candidates keep the k-th visible score
+    /// unsettled, so counting the window told how many hidden documents
+    /// matched.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage through the assertions."
+    )]
+    async fn semantic_total_counts_the_visible_answer_only() {
+        let storage = StorageClient::new_memory().await.expect("storage");
+        crate::retrieval_test_support::initialize_source_support(&storage)
+            .await
+            .expect("source-support schema");
+        let doc_repo = DocRepository::new(storage.clone());
+        let mut semantic = Vec::new();
+        for index in 0..20 {
+            semantic.push(
+                doc_repo
+                    .create(restamp_doc(&format!("turnip {index}"), json!({})))
+                    .await
+                    .expect("create doc"),
+            );
+        }
+        for index in 0..3 {
+            doc_repo
+                .create(restamp_doc(&format!("radish {index}"), json!({})))
+                .await
+                .expect("create doc");
+        }
+        let ctx = restamp_ctx(&storage);
+        for (query, k) in [("beetroot", 5), ("radish", 10)] {
+            let mut answers = Vec::new();
+            for window in [k, semantic.len()] {
+                let (docs, total, _, more_may_exist) = blend_semantic_with_lexical_results(
+                    &doc_repo,
+                    &ctx,
+                    "test_space",
+                    query,
+                    k,
+                    false,
+                    None,
+                    semantic[..window].to_vec(),
+                )
+                .await
+                .expect("blend");
+                assert_eq!(total, docs.len(), "{query}: the total is the answer's size");
+                assert_eq!(total, k, "{query}");
+                assert!(more_may_exist, "{query}: k visible documents are in hand");
+                answers.push((
+                    docs.iter()
+                        .map(|doc| doc.base.id.clone())
+                        .collect::<Vec<_>>(),
+                    total,
+                ));
+            }
+            assert_eq!(
+                answers[0], answers[1],
+                "{query}: a wider window with the same visible answer reports the same total"
+            );
+        }
+    }
+
+    fn semantic_window(
+        hits: Vec<(RecordId, f64)>,
+        limit: usize,
+    ) -> Vec<(
+        String,
+        elephant_storage::StorageResult<elephant_storage::PartitionWindow>,
+    )> {
+        let hits: Vec<_> = hits.into_iter().take(limit).collect();
+        let full = hits.len() >= limit;
+        let floor = hits.last().map(|(_, score)| *score);
+        vec![(
+            "emb_fixture".to_string(),
+            Ok(elephant_storage::PartitionWindow {
+                hits: hits
+                    .into_iter()
+                    .map(|(doc_id, score)| elephant_storage::NodeEmbeddingVectorHit {
+                        node_id: RecordId::new_v4(TableName::DocNode),
+                        doc_id,
+                        score,
+                    })
+                    .collect(),
+                full,
+                floor,
+            }),
+        )]
+    }
+
+    /// A window that never settles widens at most three times: four passes,
+    /// then the visible documents in hand (none here) are the answer.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage through the assertions."
+    )]
+    async fn semantic_widening_stops_after_three_doublings() {
+        let storage = StorageClient::new_memory().await.expect("storage");
+        crate::retrieval_test_support::initialize_source_support(&storage)
+            .await
+            .expect("source-support schema");
+        let doc_repo = DocRepository::new(storage.clone());
+        let ctx = restamp_ctx(&storage);
+        // Every window is full of chunks whose documents are gone.
+        let orphans: Vec<(RecordId, f64)> = (0..10_000)
+            .map(|index| {
+                (
+                    RecordId::new_v4(TableName::Doc),
+                    f64::from(index).mul_add(-1e-5, 1.0),
+                )
+            })
+            .collect();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let outcome =
+            collect_semantic_candidates(&doc_repo, &ctx, "test_space", 5, false, |limit| {
+                asked.lock().expect("asked").push(limit);
+                let window = semantic_window(orphans.clone(), limit);
+                async move { window }
+            })
+            .await
+            .expect("semantic candidates");
+        let SemanticCandidates::Ranked {
+            docs,
+            passes,
+            capped,
+        } = outcome
+        else {
+            panic!("ranked candidates expected");
+        };
+        assert!(docs.is_empty());
+        assert!(capped);
+        assert_eq!(*asked.lock().expect("asked"), [40, 80, 160, 320]);
+        assert_eq!(passes.len(), 4);
     }
 }

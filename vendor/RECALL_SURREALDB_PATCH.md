@@ -545,6 +545,68 @@ holds the exclusive gate while cancelling all five periodic workers. These
 source tests require runtime qualification; source provenance alone is not a
 passing test result. Original upstream manifests and archive hashes stay intact.
 
+## Escaped string runs
+
+`src/sql/escape.rs` writes each run of characters that need no escape with one
+`write_str` call instead of one formatter call per character. Every escaped
+character still goes through the unchanged `write_char`, so the output is
+byte-identical. `type::string` of large rows, and therefore every
+`crypto::sha256(type::string($this))` fingerprint, spent most of its time in
+the per-character path. The added `recall_escape_tests` module compares the
+run writer with the per-character reference for controls, quotes, backslashes
+and multi-byte text under each quote character.
+
+## Hardware SHA-256 for bulk digests
+
+`crypto::sha256` and the RocksDB physical checkpoint's whole-store
+fingerprints (`src/fnc/crypto.rs`, `src/kvs/rocksdb/physical_checkpoint.rs`)
+use `ring`'s SHA-256, which uses the CPU's SHA-256 instructions. The `sha2`
+crate's default aarch64 build is the portable software implementation and was
+the dominant cost of checkpoint verification and row fingerprints. `ring` is
+already in the lockfile through `jsonwebtoken`; the core crate now declares it
+for all targets. Digests and their lowercase hexadecimal form are unchanged.
+
+## Batched full-text initial build
+
+The index builder's initial pass (`src/kvs/index.rs`) indexes each batch of
+records into one `FtIndex` and persists it once with `finish`, instead of
+loading and persisting the full-text index for every record. The per-record
+`index_document`/`remove_document` calls and their order are unchanged, as in
+the upstream full-text tests that index several documents before `finish`.
+Bulk transfers rebuild their SEARCH indexes through this path.
+
+## Cached norms for cosine distance
+
+HNSW construction and search spent most of their time in
+`Vector::cosine_distance`, recomputing both L2 norms (a sequential sum of
+squares) for every pair while the dot product itself is unrolled. A
+`SharedVector` (`src/idx/trees/vector.rs`) now also holds its F32 norm,
+computed once with the same `norm_l2` call, and the HNSW element distances
+(`src/idx/trees/hnsw/elements.rs`) use `Distance::calculate_shared`, which for
+F32 cosine performs the same operations in the same order as
+`cosine_distance_f32` with the cached norms. Distances are bit-identical (a
+debug assertion compares every one with the original computation); other
+distance kinds and vector types are unchanged.
+
+## Stable generation listing after promotion
+
+`complete_pending` records the payload generations of the promoted native
+directory right after it is reopened. RocksDB can still purge obsolete files
+of that generation in the background, so a file listed by `read_dir` could be
+gone before its metadata was read and the checkpoint failed with "No such file
+or directory". `generations` (`src/kvs/rocksdb/physical_checkpoint.rs`) now
+discards a listing in which any entry vanished and takes it again, so the
+recorded set is one complete listing in which every entry existed. Each
+attempt lists both payload directories afresh under the caller's deadline; a
+partial listing is never returned or carried into the next attempt, the
+deadline is not reset, and every other error (including a non-NotFound
+metadata error) fails as before. Every other check of the listing (file kind,
+payload or metadata name, unknown directory) is unchanged; the control
+`a_vanished_entry_restarts_the_whole_listing_and_keeps_every_check` covers the
+restart, the propagated error, the exhausted deadline and the kept checks. The failure became frequent once
+the live fingerprints used hardware SHA-256 and finished sooner after the
+reopen.
+
 ## Historical physical source checkpoint hashes
 
 The explicit allowlist covers 866 original upstream files. The following
@@ -574,7 +636,7 @@ source provenance; it does not claim compilation or runtime qualification.
 | `vendor/surrealdb-2.6.5/src/api/method/recall_physical_history_checkpoint.rs` | `fbf8a475ba0b326c9c2af45726eb36e609f0e7693c6166351e2d50b9a739d362` |
 | `vendor/surrealdb-2.6.5/src/api/method/tests/server.rs` | `a37d0b7be81de61dbbdee99f8e43182c47566765c724080c4326590c5940fa48` |
 | `vendor/surrealdb-2.6.5/src/lib.rs` | `256b5cb692026cb2f46563be225ae6d45678335803b62ae177aad12f98a4d4b6` |
-| `vendor/surrealdb-core-2.6.5/Cargo.toml` | `4b0658836dfc1b4da1f3c4156fae87ded574e665e18a2d65e1a35664c67c37a6` |
+| `vendor/surrealdb-core-2.6.5/Cargo.toml` | `a4d3dbf2375858c5057aa0f9a31ed5ad254368f4449fe77ccc6ef33bc1fde733` |
 | `vendor/surrealdb-core-2.6.5/RECALL_PROVENANCE.json` | `ef2b80584e11a9925959cdd94703eabf3e979e56bdc5e349b7eec190f271e11a` |
 | `vendor/surrealdb-core-2.6.5/src/ctx/context.rs` | `e286a123d31375dc1e091f74b15b7f6ae389d8304332c0a2988d902b8bd8321e` |
 | `vendor/surrealdb-core-2.6.5/src/dbs/iterator.rs` | `f33ad12ade2fd0eac9e0ccdf3230654431b2b2789c1e6c3638ae6fc2a9d1233d` |
@@ -582,16 +644,19 @@ source provenance; it does not claim compilation or runtime qualification.
 | `vendor/surrealdb-core-2.6.5/src/doc/field.rs` | `d684c77809b55dbf71383fd94983117c47916419cc72d13ba5198338c0546fce` |
 | `vendor/surrealdb-core-2.6.5/src/doc/process.rs` | `df6f13823cb110984add3d7ee27eb0893427ecfaf44796f05c1d0f2159cd6be9` |
 | `vendor/surrealdb-core-2.6.5/src/fnc/array.rs` | `2a7674beb8afd260b34265c78029e75ea938ef65f651310f7ab98c5fbd94d105` |
+| `vendor/surrealdb-core-2.6.5/src/fnc/crypto.rs` | `eddb4d0fba90cd24fa9f3b3bb33a4c0f6aacaadaa44d0e80e7c3de58acf87d28` |
 | `vendor/surrealdb-core-2.6.5/src/fnc/mod.rs` | `5cfbb39b5c8e74060cf349c14a27a658280ea712b9966ac0b3bbf043a9887fc1` |
 | `vendor/surrealdb-core-2.6.5/src/fnc/object.rs` | `c3e8faaf1c8a3ec3cf322e64d893512213eee5c3a42022d1fd2426ae29a8c3e4` |
 | `vendor/surrealdb-core-2.6.5/src/fnc/recall.rs` | `9491071b934b425a73ada8a3c86d603ad65dc42a37ee5b2d31570fbc59af07c0` |
 | `vendor/surrealdb-core-2.6.5/src/fnc/recall_hmac_tests.rs` | `6887f5b2aee1cf124d6245fd1e54ac78afce905419a14df7e3151ec1453d484b` |
 | `vendor/surrealdb-core-2.6.5/src/idx/index.rs` | `a180c9479bdda4add4c6cfefb73e97b042065fd6c2d8fea997447bc1bf8429e3` |
+| `vendor/surrealdb-core-2.6.5/src/idx/trees/hnsw/elements.rs` | `ee7e6440e13bedb3847bcb2140b8620641f3c5ccef0a135e9cb73dccb92d671a` |
 | `vendor/surrealdb-core-2.6.5/src/idx/trees/store/hnsw.rs` | `f02f77cf036fffaabf4e48f55e47fa4b4981bf4f6f18c28fd89d76df72ab85e4` |
 | `vendor/surrealdb-core-2.6.5/src/idx/trees/store/mod.rs` | `a3f760d9b5eb4917d3813d0ca7e2016aa6f8f9ee0b9356924a5115e034d1464d` |
+| `vendor/surrealdb-core-2.6.5/src/idx/trees/vector.rs` | `1d5af021fa49145ad534e3334e2416d5f43a10176157c9667da3c41376e0efd0` |
 | `vendor/surrealdb-core-2.6.5/src/key/debug.rs` | `23c3efcd76d8dd56473b517c858ed53b225acf22c875644942612bea024469f3` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/ds.rs` | `432b264087e374c50ea1294f1ab5af6ee58891b81594c75603d47ad414c7f9d5` |
-| `vendor/surrealdb-core-2.6.5/src/kvs/index.rs` | `42fb8e0fd0e94f69cbfd1ed857ce22fc59597db9f2e18f6456183e7f8c87e660` |
+| `vendor/surrealdb-core-2.6.5/src/kvs/index.rs` | `d1d51fd54babdeabbd482a890f0e7c6a977c6b8ce578db581e13165871403bbe` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/mod.rs` | `dc2e46c74f4b012748a6be745f391dcdf7381b92ae1477cc0e248e06c3ca96be` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/physical_generation.rs` | `8f9695ab0cbb6774e8cf9be5c925c0decfc68c6c59cf55ce72ac0bad2f4c2a84` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/recall_history.rs` | `a98d012e81edd5fb377f1748a66eefa903e659ae5d1ef2173f2f39f94e984d8a` |
@@ -605,8 +670,8 @@ source provenance; it does not claim compilation or runtime qualification.
 | `vendor/surrealdb-core-2.6.5/src/kvs/recall_scalar_projection.rs` | `04d486d9825cd3480915c324764550c63f05a55cfb2515b326b5030bfbd19ad4` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/recall_scalar_projection_tests.rs` | `3a6ed847170bb455e8f5eeb976ff36e9aa5424d9ce76b289b32f4bbfde841fdf` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/rocksdb/mod.rs` | `a929c7777205a652adf1aee963ad816ff3bd4f4b58cae859bc02aa00871ab2f3` |
-| `vendor/surrealdb-core-2.6.5/src/kvs/rocksdb/physical_checkpoint.rs` | `778dae3de7f51c474d2035fa884956fe78b01762d32bb38d95c524547d6d1610` |
-| `vendor/surrealdb-core-2.6.5/src/kvs/rocksdb/physical_checkpoint_tests.rs` | `ddf7e6a6206b9a552127c04d79cbc79e750fb80b8193c2720727873d2a4bae11` |
+| `vendor/surrealdb-core-2.6.5/src/kvs/rocksdb/physical_checkpoint.rs` | `c3dea694ef77d62736ffb5f3d38e10f3eded297a5bd04beff85291d3a0084354` |
+| `vendor/surrealdb-core-2.6.5/src/kvs/rocksdb/physical_checkpoint_tests.rs` | `064656ec98b71fcc8280f7950e06f286a2bf3261159747d5d1b801a973dab2b6` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/rocksdb/source_erasure.rs` | `89634b7930bb10d819f6924602881a4bf9a2c8e59d775eb52eb4f6417f32d2bc` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/surrealkv/mod.rs` | `242c70d736317c662bb26ec95a3ba7800786f481698265f054d8b4f407436bb6` |
 | `vendor/surrealdb-core-2.6.5/src/kvs/surrealkv/physical_checkpoint.rs` | `f8958f0133964181b75a1dbb71b314a77aaf0b7170919cdffc20dea7ea03d8e6` |
@@ -625,6 +690,7 @@ source provenance; it does not claim compilation or runtime qualification.
 | `vendor/surrealdb-core-2.6.5/src/rpc/response.rs` | `32f4cda5c8922c5da05b3ca8604bc783455474ae47a4bb522fdd627f33df882e` |
 | `vendor/surrealdb-core-2.6.5/src/sql/array.rs` | `5667fc31d4482443ded2de98dc4b6559f6aec0e5ed9199f19351dd25e1783f7a` |
 | `vendor/surrealdb-core-2.6.5/src/sql/closure.rs` | `62b4d56be4acbcb195f29fc8cdd25242543f0a1bc517a5e3b7c437e012879d16` |
+| `vendor/surrealdb-core-2.6.5/src/sql/escape.rs` | `d69fe145a228521c7c45e9fa11aef8f37c0d1e1ca7559d5ad9f25cfb9392de70` |
 | `vendor/surrealdb-core-2.6.5/src/sql/idiom.rs` | `f9d33c97a4c7ed56c4399400b313c08dac0844b35cb2ecd93a867ba13876e94e` |
 | `vendor/surrealdb-core-2.6.5/src/sql/object.rs` | `cadcb7ba4f573c97a24f3366f26ee67dc8a978299a2ae507ea83d6c20033a052` |
 | `vendor/surrealdb-core-2.6.5/src/sql/statements/foreach.rs` | `407cb4e448f65e05773b0c91310c7e812e084a566d167310c9674b4f3a90991e` |
@@ -651,7 +717,7 @@ same HMAC encoding and shared depth, node and decoded-byte limits, including
 references nested inside composite physical keys. SQL and wire contracts and
 the capability version remain unchanged.
 
-Native lifecycle membership uses this helper. This removes
+Native lifecycle membership and memo extraction use this helper. This removes
 a full temporary native tree and its destruction on those paths; the original
 inventory, token caches, parser and allocator remain. It is an allocation
 reduction, not evidence that existing heap corruption is repaired. Differential

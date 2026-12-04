@@ -261,6 +261,115 @@ mod tests {
         assert_eq!(response.status(), StatusCode::ACCEPTED);
     }
 
+    /// The withheld listing is readable exactly when the source is: for every
+    /// caller and source state it answers GET /v1/sources/{id}'s status, and
+    /// a readable source lists ids and reasons only.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage and route state through every comparison"
+    )]
+    async fn test_withheld_listing_follows_source_read() {
+        let authz = Arc::new(AuthzService::new());
+        let storage = configured_storage().await;
+        let state = Arc::new(SourcesState::new(storage.clone(), authz));
+        let full = source_routes()
+            .layer(middleware::from_fn(mock_auth))
+            .with_state(state.clone());
+        let write_only = source_routes()
+            .layer(middleware::from_fn(mock_write_only_auth))
+            .with_state(state);
+        let get = |app: Router, uri: String| async move {
+            let response = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).ok(),
+            )
+        };
+        let post = |app: Router, source: &Source| {
+            let body = serde_json::to_string(source).unwrap();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/sources")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        let repository = elephant_storage::SourceRepository::new(storage.clone());
+        // Readable: an intrinsic source without an accepted revision.
+        let intrinsic = create_test_source("withheldintrinsic");
+        Repository::create(&repository, intrinsic.clone())
+            .await
+            .unwrap();
+        // Hidden by its envelope: a label this caller does not hold.
+        let mut labelled = create_test_source("withheldlabelled");
+        labelled.base.security.labels = vec!["restricted".into()];
+        Repository::create(&repository, labelled.clone())
+            .await
+            .unwrap();
+        // Accepted through the route, and accepted then retracted.
+        let accepted = create_test_source("withheldaccepted");
+        assert_eq!(post(full.clone(), &accepted).await, StatusCode::ACCEPTED);
+        let retracted = create_test_source("withheldretracted");
+        assert_eq!(post(full.clone(), &retracted).await, StatusCode::ACCEPTED);
+        let retracted_id = retracted.base.id.to_string();
+        let removed = full
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/v1/sources/{retracted_id}?expected_generation={}&idempotency_key=delete",
+                        generation(&storage, &retracted_id).await
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(removed.status().is_success());
+        let unknown = RecordId::new_v4(TableName::Source).to_string();
+        let mut statuses = Vec::new();
+        for (app, id) in [
+            (full.clone(), intrinsic.base.id.to_string()),
+            (full.clone(), labelled.base.id.to_string()),
+            (full.clone(), accepted.base.id.to_string()),
+            (full.clone(), retracted_id.clone()),
+            (full.clone(), unknown),
+            (write_only.clone(), intrinsic.base.id.to_string()),
+        ] {
+            let (source_status, _) = get(app.clone(), format!("/v1/sources/{id}")).await;
+            let (listed_status, listed) = get(app, format!("/v1/sources/{id}/withheld")).await;
+            assert_eq!(listed_status, source_status, "{id}");
+            if listed_status == StatusCode::OK {
+                let listed = listed.expect("listing body");
+                assert_eq!(listed["source_id"], serde_json::json!(id));
+                assert_eq!(listed["count"], 0);
+                assert_eq!(listed["withheld"], serde_json::json!([]));
+            }
+            statuses.push(source_status);
+        }
+        // The cases cover a readable source and both refusal kinds.
+        assert_eq!(statuses[0], StatusCode::OK);
+        assert_eq!(statuses[1], StatusCode::FORBIDDEN);
+        assert_eq!(statuses[4], StatusCode::NOT_FOUND);
+        assert_eq!(statuses[5], StatusCode::FORBIDDEN);
+    }
+
     #[tokio::test]
     async fn test_republish_admits_only_a_terminally_failed_source() {
         use elephant_types::publication::{OperationState, PublicationFence};

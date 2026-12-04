@@ -777,14 +777,17 @@ async fn create_relationship(
     };
     match result {
         Ok(created) => Ok((StatusCode::CREATED, Json(created))),
-        Err(StorageError::Conflict(msg)) => Err((
-            StatusCode::CONFLICT,
-            Json(ApiError {
-                code: "CONFLICT".to_string(),
-                message: msg,
-                details: None,
-            }),
-        )),
+        Err(StorageError::Conflict(msg)) => {
+            crate::public_error::log_conflict(&msg);
+            Err((
+                StatusCode::CONFLICT,
+                Json(ApiError {
+                    code: "CONFLICT".to_string(),
+                    message: msg,
+                    details: None,
+                }),
+            ))
+        }
         Err(e) => Err(ApiError::storage(&e)),
     }
 }
@@ -841,6 +844,7 @@ fn relationship_storage_error(error: StorageError) -> (StatusCode, Json<ApiError
         return ApiError::storage(&error);
     }
     if let StorageError::Conflict(message) = error {
+        crate::public_error::log_conflict(&message);
         (
             StatusCode::CONFLICT,
             Json(ApiError {
@@ -1092,14 +1096,17 @@ async fn restore_relationship(
             };
             match result {
                 Ok(restored) => Ok(Json(restored)),
-                Err(elephant_storage::StorageError::Conflict(_)) => Err((
-                    StatusCode::CONFLICT,
-                    Json(ApiError {
-                        code: "CONFLICT".to_string(),
-                        message: "record changed since it was authorized; retry".to_string(),
-                        details: None,
-                    }),
-                )),
+                Err(elephant_storage::StorageError::Conflict(code)) => {
+                    crate::public_error::log_conflict(&code);
+                    Err((
+                        StatusCode::CONFLICT,
+                        Json(ApiError {
+                            code: "CONFLICT".to_string(),
+                            message: "record changed since it was authorized; retry".to_string(),
+                            details: None,
+                        }),
+                    ))
+                }
                 Err(e) => Err(ApiError::storage(&e)),
             }
         }

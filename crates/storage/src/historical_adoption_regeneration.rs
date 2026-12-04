@@ -977,6 +977,7 @@ impl PreparedHistoricalAuthority {
                 source: source_id,
                 dependencies: &[CanonicalRecord::Source(Box::new(source))],
                 effects: &[],
+                source_pairs: &[],
                 controls: &controls,
                 control_before: &before,
                 epoch: epoch.map(str::to_owned),
@@ -1642,20 +1643,21 @@ impl PreparedHistoricalAuthority {
         }
         let native = crate::surreal::thing_from_record_id(&config);
         ids.insert(native.to_string(), native);
-        let expected_effects: BTreeSet<_> = proof
-            .documents
-            .keys()
-            .cloned()
-            .chain(std::iter::once(source.clone()))
-            .collect();
-        if original.effect_ids.iter().cloned().collect::<BTreeSet<_>>() != expected_effects
-            || original.effect_ids.len() != expected_effects.len()
-        {
+        // A group that converted legacy quote hashes also counts each converted
+        // graph row among its effects (recorded in the proof), and an S1
+        // document's migration-derived revision when this commit created it.
+        if !proof.commit_effects_match(&manifest, source, &original.effect_ids) {
             return Err(integrity("historical replay canonical effects differ"));
         }
         for id in &original.effect_ids {
             let native = crate::surreal::thing_from_record_id(id);
             ids.insert(native.to_string(), native);
+        }
+        for id in
+            crate::historical_source_pair::replay_projection_identities(&self.client, original)
+                .await?
+        {
+            ids.insert(id.to_string(), id);
         }
         Ok(())
     }

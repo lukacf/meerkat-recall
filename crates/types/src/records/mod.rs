@@ -8,6 +8,25 @@
 
 // Base types
 pub mod base;
+
+/// Serialize a `HashMap` field with its keys in sorted order.
+///
+/// Typed rows are hashed and compared by their serialized bytes (the historical
+/// runtime row fingerprint). A `HashMap` iterates in a per-instance random
+/// order, so two decodes of the same row could serialize differently.
+pub(crate) mod sorted_map {
+    use serde::{Serialize, Serializer};
+    use std::collections::{BTreeMap, HashMap};
+
+    pub fn serialize<S, K, V>(map: &HashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        K: Ord + Serialize,
+        V: Serialize,
+    {
+        map.iter().collect::<BTreeMap<_, _>>().serialize(serializer)
+    }
+}
 pub mod entity;
 pub mod space;
 
@@ -132,3 +151,50 @@ pub use knowledge_view::{
     StatementDerivation, StatementVerification, ValidationReceipt, ViewBlockKind,
 };
 pub use reprocess::{ReprocessJob, SelectionCriteria};
+
+#[cfg(test)]
+mod sorted_map_tests {
+    #![allow(clippy::unwrap_used, clippy::cast_precision_loss)]
+    use serde::de::DeserializeOwned;
+    use serde::Serialize;
+
+    /// Every separate decode of the same row serializes to the same bytes, with
+    /// the map keys in sorted order. With a `HashMap` iterated directly, a dozen
+    /// keys over sixteen decodes practically never agree.
+    fn assert_stable<T: DeserializeOwned + Serialize>(
+        field: &str,
+        value: impl Fn(usize) -> serde_json::Value,
+    ) {
+        let keys: Vec<String> = (0..12).rev().map(|i| format!("k{i:02}")).collect();
+        let map: serde_json::Map<String, serde_json::Value> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.clone(), value(i)))
+            .collect();
+        let input = serde_json::json!({ field: map });
+        let first =
+            serde_json::to_vec(&serde_json::from_value::<T>(input.clone()).unwrap()).unwrap();
+        for _ in 0..16 {
+            let again =
+                serde_json::to_vec(&serde_json::from_value::<T>(input.clone()).unwrap()).unwrap();
+            assert_eq!(again, first);
+        }
+        let text = String::from_utf8(first).unwrap();
+        let positions: Vec<usize> = (0..12)
+            .map(|i| text.find(&format!("\"k{i:02}\"")).unwrap())
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "keys not sorted"
+        );
+    }
+
+    #[test]
+    fn hash_map_fields_serialize_deterministically_in_key_order() {
+        assert_stable::<super::freshness::FreshnessFactors>("custom", |i| {
+            serde_json::json!(i as f64 / 4.0)
+        });
+        assert_stable::<super::work::WorkRunMetrics>("custom", |i| serde_json::json!({ "n": i }));
+        assert_stable::<super::ingest::Budget>("concurrent_workers", |i| serde_json::json!(i));
+    }
+}

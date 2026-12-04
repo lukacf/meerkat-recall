@@ -1653,29 +1653,51 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn changed_text_is_staged_receipted_and_enqueued() {
-        Box::pin(changed_text_contract(false, false, false)).await;
+    /// The contact replacement path nests a lifecycle plan under the watch
+    /// check; its unoptimized frames need more than a test thread's 2 MiB
+    /// (as the governed extraction fixtures do, run on a 16 MiB thread).
+    fn run_on_large_stack<F, Fut>(test: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()>,
+    {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(test());
+            })
+            .expect("test thread")
+            .join()
+            .expect("test thread result");
     }
 
-    #[tokio::test]
-    async fn changed_text_preserves_original_admitted_contact_capability() {
-        Box::pin(changed_text_contract(true, false, false)).await;
+    #[test]
+    fn changed_text_is_staged_receipted_and_enqueued() {
+        run_on_large_stack(|| changed_text_contract(false, false, false));
     }
 
-    #[tokio::test]
-    async fn queued_watch_retries_return_original_receipt_without_new_observation() {
-        Box::pin(changed_text_contract(false, true, false)).await;
+    #[test]
+    fn changed_text_preserves_original_admitted_contact_capability() {
+        run_on_large_stack(|| changed_text_contract(true, false, false));
     }
 
-    #[tokio::test]
-    async fn queued_contact_watch_unavailable_plan_is_terminal_without_check_mutation() {
-        Box::pin(changed_text_contract(true, true, false)).await;
+    #[test]
+    fn queued_watch_retries_return_original_receipt_without_new_observation() {
+        run_on_large_stack(|| changed_text_contract(false, true, false));
     }
 
-    #[tokio::test]
-    async fn new_watch_claim_observes_accepted_bytes_without_superseding_pending_head() {
-        Box::pin(changed_text_contract(false, true, true)).await;
+    #[test]
+    fn queued_contact_watch_unavailable_plan_is_terminal_without_check_mutation() {
+        run_on_large_stack(|| changed_text_contract(true, true, false));
+    }
+
+    #[test]
+    fn new_watch_claim_observes_accepted_bytes_without_superseding_pending_head() {
+        run_on_large_stack(|| changed_text_contract(false, true, true));
     }
 
     #[tokio::test]

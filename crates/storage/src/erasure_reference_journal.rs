@@ -461,6 +461,29 @@ impl ErasureJournal {
         Ok(membership.tokens)
     }
 
+    /// Withdraw an intent whose reserved purge was refused before it persisted
+    /// any reference membership (the planner refused): nothing was purged and
+    /// no fence names it, so it leaves the journal instead of being replayed
+    /// (and refused) on every recovery. Refused once the intent has a
+    /// membership or an acknowledged index entry.
+    pub(crate) fn release_unpersisted_intent(&self, intent: &ErasureIntent) -> StorageResult<()> {
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| io_error("journal lock poisoned"))?;
+        self.validate_intent(intent)?;
+        let index = validate_index(&self.root, &self.identity, self.reference_key_fingerprint())?;
+        if index.intents.contains(&intent.intent_id) || entry_exists(&self.membership_path(intent))?
+        {
+            return Err(StorageError::DataIntegrityError(
+                "a planned erasure intent cannot be released".into(),
+            ));
+        }
+        let directory = self.root.join("erasures");
+        fs::remove_file(directory.join(format!("{}.json", intent.intent_id))).map_err(io_error)?;
+        crate::durability_io::sync_directory(&directory)
+    }
+
     pub(super) fn validate_intent(&self, intent: &ErasureIntent) -> StorageResult<()> {
         if !canonical_uuid(&intent.intent_id) || !self.intents()?.iter().any(|row| row == intent) {
             return Err(io_error(

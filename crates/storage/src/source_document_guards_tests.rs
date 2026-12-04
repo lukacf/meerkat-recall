@@ -170,18 +170,10 @@ async fn caller_and_current_documents(embedded: bool) {
     );
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_source_acceptance_guards_both_documents() {
     caller_and_current_documents(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_source_acceptance_guards_both_documents() {
     caller_and_current_documents(false).await;
 }
@@ -286,18 +278,10 @@ async fn absent_and_sourceless_documents(embedded: bool) {
         .unwrap();
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_source_acceptance_guards_absent_and_sourceless_documents() {
     absent_and_sourceless_documents(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_source_acceptance_guards_absent_and_sourceless_documents() {
     absent_and_sourceless_documents(false).await;
 }
@@ -422,18 +406,10 @@ async fn actual_manifest_observation_guard(embedded: bool) {
     );
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_document_guards_fence_original_manifest_presence_and_payload() {
     actual_manifest_observation_guard(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_document_guards_fence_original_manifest_presence_and_payload() {
     actual_manifest_observation_guard(false).await;
 }
@@ -497,18 +473,10 @@ async fn absent_document_identity_is_global(embedded: bool) {
     );
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_document_absence_refuses_foreign_physical_identity() {
     absent_document_identity_is_global(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_document_absence_refuses_foreign_physical_identity() {
     absent_document_identity_is_global(false).await;
 }

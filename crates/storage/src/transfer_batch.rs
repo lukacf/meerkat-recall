@@ -50,12 +50,82 @@ use surrealdb::sql::{Object, Value};
 mod legacy_literal;
 pub use legacy_literal::historical_record_projection;
 
+#[path = "transfer_batch_diagnostics.rs"]
+mod diagnostics;
+pub use diagnostics::{
+    inspect_transfer_row, TransferFailureStage, TransferInspection, TransferMismatchKind,
+};
+
+#[path = "transfer_batch_source_pair.rs"]
+mod source_pair;
+pub use source_pair::{
+    import_paired_batch, import_paired_batch_counted, import_paired_embedding_batch,
+    import_paired_embedding_batch_counted, PairedEmbedding, PairedTransferRecord,
+};
+
+#[path = "transfer_batch_preparation.rs"]
+mod preparation;
+pub use preparation::{
+    inspect_paired_preparation, EntityVectorState, PairedPreparationContext,
+    PairedPreparationInspection, PreparationDisposition, PreparationStageState,
+};
+
 /// Maximum rows in one transaction, independent of caller configuration.
 pub const MAX_BATCH_ROWS: usize = 256;
 /// Maximum encoded payload per transaction (both original and native forms).
 pub const MAX_BATCH_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum single original lexical row accepted by the shared planner.
 pub const MAX_ROW_BYTES: usize = 64 * 1024 * 1024;
+
+/// Native rows written by transfer transactions, keyed by table and space.
+///
+/// A bulk transfer defers table events while it loads and replays their effects
+/// from this census. Only creates have a replay rule; anything else is counted
+/// separately so the replay can refuse it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteCensus {
+    /// Created native rows per `(table, space_id)`.
+    pub created: BTreeMap<(String, String), u64>,
+    /// Updates or deletes of existing native rows.
+    pub other: u64,
+}
+
+impl WriteCensus {
+    fn create(&mut self, table: &str, space: &str) {
+        *self
+            .created
+            .entry((table.to_owned(), space.to_owned()))
+            .or_default() += 1;
+    }
+
+    fn pairs(&mut self, space: &str, pairs: &[crate::historical_source_pair::PairTransition]) {
+        for effect in pairs.iter().flat_map(|pair| &pair.effects) {
+            if effect.before.is_none() && effect.after.is_some() {
+                self.create(&effect.id.tb, space);
+            } else {
+                self.other += 1;
+            }
+        }
+    }
+
+    /// Adds every count of `other` to this census.
+    pub fn merge(&mut self, other: Self) {
+        for (key, count) in other.created {
+            *self.created.entry(key).or_default() += count;
+        }
+        self.other += other.other;
+    }
+}
+
+/// Whether a new vector partition receives its approximate-search index now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionIndex {
+    /// Define the HNSW index with the table, maintained on every insert.
+    Build,
+    /// Define only the table. The caller records the partition and builds the
+    /// index from the stored vectors after loading.
+    Defer,
+}
 
 fn invalid(message: impl Into<String>) -> StorageError {
     StorageError::DataIntegrityError(message.into())
@@ -136,39 +206,7 @@ impl TransferRecord {
         }
         // Keep lexical source authority outside this typed compatibility view.
         let original = historical_record_projection(table, &strict_json(raw)?)?;
-        let record = match table {
-            "audit_log" => Self::AuditLog(decode_original(&original)?),
-            "cost_ledger_daily" => Self::CostLedgerDaily(decode_original(&original)?),
-            "doc" => Self::Doc(decode_original(&original)?),
-            "doc_revision" => Self::DocRevision(decode_original(&original)?),
-            "doc_node" => Self::DocNode(decode_original(&original)?),
-            "media_asset" => Self::MediaAsset(decode_original(&original)?),
-            "entity" => Self::Entity(decode_original(&original)?),
-            "source" => Self::Source(decode_original(&original)?),
-            "entity_identity_key" => Self::EntityIdentityKey(decode_original(&original)?),
-            "identity_candidate" => Self::IdentityCandidate(decode_original(&original)?),
-            "entity_merge" => Self::EntityMerge(decode_original(&original)?),
-            "predicate_registry" => Self::PredicateRegistry(decode_original(&original)?),
-            "predicate_alias" => Self::PredicateAlias(decode_original(&original)?),
-            "assertion" => Self::Assertion(decode_original(&original)?),
-            "attribute" => Self::Attribute(decode_original(&original)?),
-            "rel" => Self::Rel(decode_original(&original)?),
-            "conflict_group" => Self::ConflictGroup(decode_original(&original)?),
-            "truth_slot" => Self::TruthSlot(decode_original(&original)?),
-            "event" => Self::Event(decode_original(&original)?),
-            "freshness" => Self::Freshness(decode_original(&original)?),
-            "reprocess_job" => Self::ReprocessJob(decode_original(&original)?),
-            "work_item" => Self::WorkItem(decode_original(&original)?),
-            "work_edge" => Self::WorkEdge(decode_original(&original)?),
-            "work_run" => Self::WorkRun(decode_original(&original)?),
-            "work_artifact" => Self::WorkArtifact(decode_original(&original)?),
-            "work_deadletter" => Self::WorkDeadletter(decode_original(&original)?),
-            "system_event" => Self::SystemEvent(decode_original(&original)?),
-            "ingest_decision" => Self::IngestDecision(decode_original(&original)?),
-            "work_item_archive" => Self::WorkItemArchive(decode_original(&original)?),
-            "work_run_archive" => Self::WorkRunArchive(decode_original(&original)?),
-            _ => return Err(invalid("table requires a distinct explicit transfer path")),
-        };
+        let record = Self::decode_projected(table, &original)?;
         validate_original_representation(table, &original, &record.json()?)?;
         if record.base().id.table().as_str() != table || record.base().space_id.is_empty() {
             return Err(invalid("transfer record identity/space mismatch"));
@@ -176,6 +214,44 @@ impl TransferRecord {
         // Reuse strict native conversion before target admission as well.
         record.native()?;
         Ok(record)
+    }
+
+    // Shared by strict import and read-only diagnostics. Callers must first use
+    // strict_json and historical_record_projection on the authoritative row.
+    fn decode_projected(table: &str, original: &serde_json::Value) -> StorageResult<Self> {
+        Ok(match table {
+            "audit_log" => Self::AuditLog(decode_original(original)?),
+            "cost_ledger_daily" => Self::CostLedgerDaily(decode_original(original)?),
+            "doc" => Self::Doc(decode_original(original)?),
+            "doc_revision" => Self::DocRevision(decode_original(original)?),
+            "doc_node" => Self::DocNode(decode_original(original)?),
+            "media_asset" => Self::MediaAsset(decode_original(original)?),
+            "entity" => Self::Entity(decode_original(original)?),
+            "source" => Self::Source(decode_original(original)?),
+            "entity_identity_key" => Self::EntityIdentityKey(decode_original(original)?),
+            "identity_candidate" => Self::IdentityCandidate(decode_original(original)?),
+            "entity_merge" => Self::EntityMerge(decode_original(original)?),
+            "predicate_registry" => Self::PredicateRegistry(decode_original(original)?),
+            "predicate_alias" => Self::PredicateAlias(decode_original(original)?),
+            "assertion" => Self::Assertion(decode_original(original)?),
+            "attribute" => Self::Attribute(decode_original(original)?),
+            "rel" => Self::Rel(decode_original(original)?),
+            "conflict_group" => Self::ConflictGroup(decode_original(original)?),
+            "truth_slot" => Self::TruthSlot(decode_original(original)?),
+            "event" => Self::Event(decode_original(original)?),
+            "freshness" => Self::Freshness(decode_original(original)?),
+            "reprocess_job" => Self::ReprocessJob(decode_original(original)?),
+            "work_item" => Self::WorkItem(decode_original(original)?),
+            "work_edge" => Self::WorkEdge(decode_original(original)?),
+            "work_run" => Self::WorkRun(decode_original(original)?),
+            "work_artifact" => Self::WorkArtifact(decode_original(original)?),
+            "work_deadletter" => Self::WorkDeadletter(decode_original(original)?),
+            "system_event" => Self::SystemEvent(decode_original(original)?),
+            "ingest_decision" => Self::IngestDecision(decode_original(original)?),
+            "work_item_archive" => Self::WorkItemArchive(decode_original(original)?),
+            "work_run_archive" => Self::WorkRunArchive(decode_original(original)?),
+            _ => return Err(invalid("table requires a distinct explicit transfer path")),
+        })
     }
 
     /// Exact storage table for the typed variant.
@@ -573,91 +649,152 @@ pub fn validate_original_representation(
     original: &serde_json::Value,
     typed: &serde_json::Value,
 ) -> StorageResult<()> {
-    fn defaults(value: &mut serde_json::Value, fields: &[(&str, serde_json::Value)]) {
-        if let Some(object) = value.as_object_mut() {
-            for (name, default) in fields {
-                object
-                    .entry((*name).to_owned())
-                    .or_insert_with(|| default.clone());
+    if !representation_equal(&normalized_original_representation(table, original), typed) {
+        return Err(invalid("typed transfer would change or omit source fields"));
+    }
+    Ok(())
+}
+
+// Both strict import and diagnostics use this exact compatibility allowance.
+// It is schema-bound; arbitrary payloads and unknown fields remain unchanged.
+fn representation_equal(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    use serde_json::Value as Json;
+    match (left, right) {
+        (Json::Number(a), Json::Number(b)) if a.is_f64() && b.is_f64() => {
+            a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+        }
+        (Json::Number(a), Json::Number(b)) => a.is_f64() == b.is_f64() && a == b,
+        (Json::Array(a), Json::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| representation_equal(a, b))
+        }
+        (Json::Object(a), Json::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| representation_equal(a, b)))
+        }
+        _ => left == right,
+    }
+}
+
+fn representation_defaults(value: &mut serde_json::Value, fields: &[(&str, serde_json::Value)]) {
+    if let Some(object) = value.as_object_mut() {
+        for (name, default) in fields {
+            object
+                .entry((*name).to_owned())
+                .or_insert_with(|| default.clone());
+        }
+    }
+}
+fn representation_absent_nulls(value: &mut serde_json::Value, fields: &[&str]) {
+    if let Some(object) = value.as_object_mut() {
+        for name in fields {
+            if object.get(*name).is_some_and(serde_json::Value::is_null) {
+                object.remove(*name);
             }
         }
     }
-    fn absent_nulls(value: &mut serde_json::Value, fields: &[&str]) {
-        if let Some(object) = value.as_object_mut() {
-            for name in fields {
-                if object.get(*name).is_some_and(serde_json::Value::is_null) {
-                    object.remove(*name);
-                }
-            }
-        }
-    }
-    fn base(value: &mut serde_json::Value) {
-        defaults(
-            value,
+}
+fn normalize_base_representation(value: &mut serde_json::Value) {
+    representation_defaults(
+        value,
+        &[
+            ("subjects", serde_json::json!([])),
+            ("subjects_state", serde_json::json!("unknown")),
+        ],
+    );
+    representation_absent_nulls(value, &["deleted_at"]);
+    if let Some(security) = value.get_mut("security") {
+        representation_defaults(
+            security,
             &[
-                ("subjects", serde_json::json!([])),
-                ("subjects_state", serde_json::json!("unknown")),
+                ("labels", serde_json::json!([])),
+                ("handling", serde_json::json!([])),
             ],
         );
-        absent_nulls(value, &["deleted_at"]);
-        if let Some(security) = value.get_mut("security") {
-            defaults(
-                security,
-                &[
-                    ("labels", serde_json::json!([])),
-                    ("handling", serde_json::json!([])),
-                ],
-            );
-        }
-        if let Some(provenance) = value.get_mut("provenance") {
-            defaults(
-                provenance,
-                &[
-                    ("sources", serde_json::json!([])),
-                    ("chain", serde_json::json!([])),
-                ],
-            );
-            absent_nulls(
-                provenance,
-                &[
-                    "extractor",
-                    "work_run_id",
-                    "run_id",
-                    "prompt_id",
-                    "config_id",
-                ],
-            );
-            if let Some(extractor) = provenance.get_mut("extractor") {
-                absent_nulls(extractor, &["name", "version", "model"]);
-            }
+    }
+    if let Some(provenance) = value.get_mut("provenance") {
+        representation_defaults(
+            provenance,
+            &[
+                ("sources", serde_json::json!([])),
+                ("chain", serde_json::json!([])),
+            ],
+        );
+        representation_absent_nulls(
+            provenance,
+            &[
+                "extractor",
+                "work_run_id",
+                "run_id",
+                "prompt_id",
+                "config_id",
+            ],
+        );
+        if let Some(extractor) = provenance.get_mut("extractor") {
+            representation_absent_nulls(extractor, &["name", "version", "model"]);
         }
     }
+}
+
+fn normalized_original_representation(
+    table: &str,
+    original: &serde_json::Value,
+) -> serde_json::Value {
     let mut expected = original.clone();
-    base(&mut expected);
+    normalize_base_representation(&mut expected);
     if matches!(table, "work_item_archive" | "work_run_archive") {
         if let Some(record) = expected.get_mut("record") {
-            base(record);
+            normalize_base_representation(record);
         }
     }
     if table == "doc" {
-        defaults(
+        representation_defaults(
             &mut expected,
             &[
                 ("source", serde_json::Value::Null),
                 ("metadata", serde_json::json!({})),
             ],
         );
-        absent_nulls(&mut expected, &["sidecar_text"]);
+        representation_absent_nulls(&mut expected, &["sidecar_text"]);
         if let Some(object) = expected.as_object_mut() {
             if object.get("media_attachments") == Some(&serde_json::json!([])) {
                 object.remove("media_attachments");
             }
         }
     }
-    if &expected != typed {
-        return Err(invalid("typed transfer would change or omit source fields"));
+    // These are optional fields in the current domain serializer. An absent
+    // source member has the typed meaning None; no present value is overwritten.
+    let null_fields: &[&str] = match table {
+        "source" => &[
+            "current_ingest_mode",
+            "latest_ingest_decision",
+            "external_id",
+            "uri",
+            "path",
+            "parent",
+            "range",
+            "timestamp",
+            "author",
+            "channel",
+        ],
+        "entity" => &["summary", "risk_level", "trust_level", "redirect_to"],
+        "identity_candidate" => &["decided_at", "decided_by"],
+        "audit_log" => &["before"],
+        _ => &[],
+    };
+    if let Some(object) = expected.as_object_mut() {
+        for field in null_fields {
+            object
+                .entry((*field).to_owned())
+                .or_insert(serde_json::Value::Null);
+        }
     }
-    Ok(())
+    if table == "doc_revision" {
+        if let Some(renderer) = expected.get_mut("renderer") {
+            representation_defaults(renderer, &[("config_hash", serde_json::Value::Null)]);
+        }
+    }
+    expected
 }
 
 fn archive_native(
@@ -741,7 +878,11 @@ fn decode_transfer_rows(
 fn transfer_statement(
     rows: &[TransferRecord],
     native: Vec<Value>,
+    pairs: &[crate::historical_source_pair::PairTransition],
 ) -> StorageResult<(String, BTreeMap<String, Value>)> {
+    if !pairs.is_empty() && pairs.len() != rows.len() {
+        return Err(invalid("incomplete historical pairing"));
+    }
     let mut sql = String::from(
         "BEGIN TRANSACTION;
 ",
@@ -787,7 +928,17 @@ fn transfer_statement(
                     crate::surreal::thing_from_record_id(subject.id()).into(),
                 );
                 bindings.insert(format!("space_{i}"), event.base.space_id.clone().into());
-                writeln!(sql, "IF (SELECT VALUE id FROM ONLY $subject_{i}_{j} WHERE space_id = $space_{i} AND deleted_at IS NONE) = NONE {{ THROW 'transfer_event_subject'; }};").map_err(|e| invalid(e.to_string()))?;
+                if subject.id().table() != elephant_types::TableName::Entity {
+                    return Err(invalid("non-entity event subject"));
+                }
+                // Only exact source-paired migration can establish historical
+                // references. Ordinary transfer/create remains live-only.
+                let lifecycle = if pairs.is_empty() {
+                    " AND deleted_at IS NONE"
+                } else {
+                    ""
+                };
+                writeln!(sql, "IF array::len((SELECT VALUE id FROM $subject_{i}_{j} WHERE space_id = $space_{i}{lifecycle})) != 1 {{ THROW 'transfer_event_subject'; }};").map_err(|e| invalid(e.to_string()))?;
             }
         }
         if let TransferRecord::Rel(rel) = row {
@@ -805,6 +956,20 @@ fn transfer_statement(
                 .map_err(|e| invalid(e.to_string()))?;
         }
         writeln!(sql, "IF (SELECT * FROM ONLY $id_{i}) != $expected_{i} {{ THROW 'transfer_native_payload_changed'; }};").map_err(|e| invalid(e.to_string()))?;
+    }
+    if !pairs.is_empty() {
+        let space = rows
+            .first()
+            .ok_or_else(|| invalid("missing paired row"))?
+            .base()
+            .space_id
+            .as_str();
+        crate::historical_source_pair::append_transitions_sql(
+            &mut sql,
+            &mut bindings,
+            space,
+            pairs,
+        )?;
     }
     // Select-backs are last, so indexing is independent of extra per-row guards.
     for (i, row) in rows.iter().enumerate() {
@@ -838,7 +1003,7 @@ pub async fn import_batch(
         return Err(invalid("typed transfer batch requires native destination"));
     }
     let (native, bytes) = prepare_transfer_rows(rows)?;
-    let (sql, bindings) = transfer_statement(rows, native)?;
+    let (sql, bindings) = transfer_statement(rows, native, &[])?;
     let prepare_seconds = batch_started.elapsed().as_secs_f64();
     let query_started = std::time::Instant::now();
     let mut response = client.query_bind_checked(&sql, bindings).await?;
@@ -971,7 +1136,7 @@ pub fn strict_json(raw: &str) -> StorageResult<serde_json::Value> {
         .map_err(|e| invalid(format!("strict transfer JSON: {e}")))
 }
 
-type PreparedEmbeddingRow = (
+pub(crate) type PreparedEmbeddingRow = (
     elephant_embeddings::PartitionKey,
     surrealdb::sql::Thing,
     Value,
@@ -980,52 +1145,17 @@ type PreparedEmbeddingRow = (
 fn prepare_embedding_rows(
     rows: &[NodeEmbedding],
 ) -> StorageResult<(Vec<PreparedEmbeddingRow>, usize)> {
-    use elephant_embeddings::{level_bucket, PartitionKey};
     let mut prepared = Vec::new();
     let mut bytes = 0usize;
     let mut unique = Vec::new();
     for row in rows {
-        if row.dims <= 0
-            || usize::try_from(row.dims).ok() != Some(row.vector.len())
-            || row.model.trim().is_empty()
-            || !row.vector.iter().all(|v| v.is_finite())
-        {
-            return Err(invalid("invalid original embedding"));
-        }
-        let norm = row.vector.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if !norm.is_finite() {
-            return Err(invalid("embedding norm overflow"));
-        }
-        let key = PartitionKey::new(
-            row.base.security.policy_id.clone(),
-            level_bucket(row.base.security.level),
-            row.model.clone(),
-            row.vector.len(),
-        )
-        .map_err(|e| invalid(e.to_string()))?;
-        let table = key.table_name();
-        let mut id = crate::surreal::thing_from_record_id(row.node.id());
-        id.tb = table;
+        let (key, id, native) = prepare_embedding_row(row)?;
         // The batch has at most 256 entries. Preserve native Ord equivalence
         // without using an interior-mutable native value as a tree key.
         match unique.binary_search(&id) {
             Ok(_) => return Err(invalid("duplicate embedding destination")),
             Err(position) => unique.insert(position, id.clone()),
         }
-        let mut obj = crate::surreal::base_fields_to_object(&row.base)?;
-        obj.insert("id".into(), id.clone().into());
-        obj.insert(
-            "node".into(),
-            crate::surreal::thing_from_record_id(row.node.id()).into(),
-        );
-        obj.insert("model".into(), row.model.clone().into());
-        obj.insert("dims".into(), row.dims.into());
-        obj.insert("vector_norm".into(), f64::from(norm).into());
-        obj.insert(
-            "vector".into(),
-            Value::Array(surrealdb::sql::Array::from(row.vector.clone())),
-        );
-        let native = Value::Object(obj);
         bytes = bytes
             .checked_add(native.to_string().len())
             .ok_or_else(|| invalid("embedding bytes overflow"))?;
@@ -1037,6 +1167,48 @@ fn prepare_embedding_rows(
     Ok((prepared, bytes))
 }
 
+/// Validate one embedding and build its partition, identity and native row.
+/// A single row is within the batch byte bound by `MAX_ROW_BYTES`; only
+/// [`prepare_embedding_rows`] renders rows to count batch bytes.
+fn prepare_embedding_row(row: &NodeEmbedding) -> StorageResult<PreparedEmbeddingRow> {
+    use elephant_embeddings::{level_bucket, PartitionKey};
+    if row.dims <= 0
+        || usize::try_from(row.dims).ok() != Some(row.vector.len())
+        || row.model.trim().is_empty()
+        || !row.vector.iter().all(|v| v.is_finite())
+    {
+        return Err(invalid("invalid original embedding"));
+    }
+    let norm = row.vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if !norm.is_finite() {
+        return Err(invalid("embedding norm overflow"));
+    }
+    let key = PartitionKey::new(
+        row.base.security.policy_id.clone(),
+        level_bucket(row.base.security.level),
+        row.model.clone(),
+        row.vector.len(),
+    )
+    .map_err(|e| invalid(e.to_string()))?;
+    let table = key.table_name();
+    let mut id = crate::surreal::thing_from_record_id(row.node.id());
+    id.tb = table;
+    let mut obj = crate::surreal::base_fields_to_object(&row.base)?;
+    obj.insert("id".into(), id.clone().into());
+    obj.insert(
+        "node".into(),
+        crate::surreal::thing_from_record_id(row.node.id()).into(),
+    );
+    obj.insert("model".into(), row.model.clone().into());
+    obj.insert("dims".into(), row.dims.into());
+    obj.insert("vector_norm".into(), f64::from(norm).into());
+    obj.insert(
+        "vector".into(),
+        Value::Array(surrealdb::sql::Array::from(row.vector.clone())),
+    );
+    Ok((key, id, Value::Object(obj)))
+}
+
 /// Preserve partitioned vectors in one create-only transaction, including
 /// original timestamps. This does not claim model/profile compatibility.
 pub async fn import_embedding_batch(
@@ -1045,6 +1217,55 @@ pub async fn import_embedding_batch(
     manager: &elephant_embeddings::PartitionManager,
     rows: &[NodeEmbedding],
 ) -> StorageResult<Vec<String>> {
+    import_embedding_batch_with_pairs(
+        client,
+        source_sha256,
+        manager,
+        rows,
+        None,
+        &[],
+        PartitionIndex::Build,
+    )
+    .await
+    .map(|(partitions, _)| partitions)
+}
+
+/// Create derived serving vectors (a different model partition of preserved
+/// vectors) in one create-only transaction with the same row encoding and
+/// readback as [`import_embedding_batch`]. The partition is created without
+/// its HNSW index, which the caller builds once the partition is complete.
+pub(crate) async fn import_derived_embedding_batch(
+    client: &StorageClient,
+    source_sha256: &str,
+    manager: &elephant_embeddings::PartitionManager,
+    rows: &[NodeEmbedding],
+) -> StorageResult<Vec<String>> {
+    import_embedding_batch_with_pairs(
+        client,
+        source_sha256,
+        manager,
+        rows,
+        None,
+        &[],
+        PartitionIndex::Defer,
+    )
+    .await
+    .map(|(partitions, _)| partitions)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep paired row writes, source transitions and census in the same import transaction."
+)]
+async fn import_embedding_batch_with_pairs(
+    client: &StorageClient,
+    source_sha256: &str,
+    manager: &elephant_embeddings::PartitionManager,
+    rows: &[NodeEmbedding],
+    prepared: Option<(Vec<PreparedEmbeddingRow>, usize)>,
+    pairs: &[crate::historical_source_pair::PairTransition],
+    index: PartitionIndex,
+) -> StorageResult<(Vec<String>, WriteCensus)> {
     let batch_started = std::time::Instant::now();
     client.require_transfer_custody()?;
     let marker = client
@@ -1054,13 +1275,23 @@ pub async fn import_embedding_batch(
     if marker.source_sha256 != source_sha256 || rows.is_empty() || rows.len() > MAX_BATCH_ROWS {
         return Err(invalid("embedding transfer binding/bound"));
     }
-    let (prepared, bytes) = prepare_embedding_rows(rows)?;
+    let (prepared, bytes) = match prepared {
+        Some(prepared) if prepared.0.len() == rows.len() => prepared,
+        Some(_) => return Err(invalid("prepared embedding rows differ")),
+        None => prepare_embedding_rows(rows)?,
+    };
     // Validate entire payload before DDL; failed DDL leaves transfer unready.
     for (key, _, _) in &prepared {
         manager
             .ensure_partition(key, {
                 let client = client.clone();
+                let table_only =
+                    elephant_embeddings::PartitionManager::create_partition_table_ddl(key);
                 move |ddl| async move {
+                    let ddl = match index {
+                        PartitionIndex::Build => ddl,
+                        PartitionIndex::Defer => table_only,
+                    };
                     client
                         .query_checked(&ddl)
                         .await
@@ -1081,6 +1312,19 @@ pub async fn import_embedding_batch(
             crate::surreal::stored_native_value(value.clone()),
         );
         writeln!(sql,"CREATE $id_{i} CONTENT $value_{i} RETURN NONE; IF (SELECT * FROM ONLY $id_{i}) != $expected_{i} {{ THROW 'embedding_transfer_payload_changed'; }};").map_err(|e|invalid(e.to_string()))?;
+    }
+    if !pairs.is_empty() {
+        let space = &rows
+            .first()
+            .ok_or_else(|| invalid("missing paired embedding"))?
+            .base
+            .space_id;
+        crate::historical_source_pair::append_transitions_sql(
+            &mut sql,
+            &mut bindings,
+            space,
+            pairs,
+        )?;
     }
     for i in 0..rows.len() {
         writeln!(sql,"SELECT id,space_id,created_at,updated_at,created_by,deleted_at,security,provenance,subjects,subjects_state,node,model,dims,vector FROM $id_{i};").map_err(|e|invalid(e.to_string()))?;
@@ -1122,7 +1366,17 @@ pub async fn import_embedding_batch(
         total_seconds = batch_started.elapsed().as_secs_f64(),
         "typed transfer batch completed"
     );
-    Ok(prepared.into_iter().map(|(_, id, _)| id.tb).collect())
+    let mut census = WriteCensus::default();
+    for (row, (_, id, _)) in rows.iter().zip(&prepared) {
+        census.create(&id.tb, &row.base.space_id);
+    }
+    if let Some(row) = rows.first() {
+        census.pairs(&row.base.space_id, pairs);
+    }
+    Ok((
+        prepared.into_iter().map(|(_, id, _)| id.tb).collect(),
+        census,
+    ))
 }
 
 #[cfg(test)]
@@ -1132,3 +1386,11 @@ mod tests;
 #[cfg(test)]
 #[path = "transfer_batch_legacy_literal_tests.rs"]
 mod legacy_literal_tests;
+
+#[cfg(test)]
+#[path = "transfer_batch_compatibility_tests.rs"]
+mod compatibility_tests;
+
+#[cfg(test)]
+#[path = "historical_source_pair_native_tests.rs"]
+mod source_pair_native_tests;

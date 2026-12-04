@@ -90,10 +90,14 @@ pub struct RuntimeSection {
     /// Server budget of one covered read: handler plus final fence.
     #[serde(default)]
     pub read_deadline_secs: ReadDeadlineSecs,
+    /// While the read warm-up runs, answer reads with a fast retryable
+    /// not-ready instead of running them cold (R-O01). Off by default.
+    #[serde(default)]
+    pub reads_wait_for_warmup: bool,
 }
 
-/// Default read deadline. Admission, queueing and transport are outside the
-/// timed interval, so a client's own request budget needs margin above it.
+/// Default read deadline: under the 45 s budget of the main client, with
+/// margin for admission, queueing and transport outside the timed interval.
 pub const DEFAULT_READ_DEADLINE_SECS: u64 = 30;
 /// Largest accepted read deadline.
 pub const MAX_READ_DEADLINE_SECS: u64 = 300;
@@ -201,6 +205,7 @@ impl Default for ElephantConfig {
                 mode: RuntimeMode::LocalMemory,
                 ingest_enabled: true,
                 read_deadline_secs: ReadDeadlineSecs::default(),
+                reads_wait_for_warmup: false,
             },
             storage: StorageSection {
                 backend: StorageBackendKind::ElephantDb,
@@ -539,6 +544,8 @@ pub struct RuntimeManager {
     shutting_down: AtomicBool,
     workers_drained: AtomicBool,
     snapshot_paused: AtomicBool,
+    /// The warm-up before readiness (R-O01) and its outcome.
+    warmup: StdArc<StdMutex<crate::warmup::WarmupReport>>,
 }
 
 /// How long a computed conveyor status is reused.
@@ -626,6 +633,7 @@ impl RuntimeManager {
             shutting_down: AtomicBool::new(false),
             workers_drained: AtomicBool::new(false),
             snapshot_paused: AtomicBool::new(false),
+            warmup: StdArc::new(StdMutex::new(crate::warmup::WarmupReport::not_required())),
         })
     }
 
@@ -641,6 +649,7 @@ impl RuntimeManager {
                         mode: RuntimeMode::LocalMemory,
                         ingest_enabled: false,
                         read_deadline_secs: ReadDeadlineSecs::default(),
+                        reads_wait_for_warmup: false,
                     },
                     storage: StorageSection {
                         backend: storage.backend(),
@@ -694,6 +703,7 @@ impl RuntimeManager {
             shutting_down: AtomicBool::new(false),
             workers_drained: AtomicBool::new(false),
             snapshot_paused: AtomicBool::new(false),
+            warmup: StdArc::new(StdMutex::new(crate::warmup::WarmupReport::not_required())),
         }
     }
 
@@ -745,6 +755,75 @@ impl RuntimeManager {
         status
     }
 
+    /// The warm-up's state and per-space outcomes (R-O01).
+    #[must_use]
+    pub fn warmup_report(&self) -> crate::warmup::WarmupReport {
+        self.warmup.lock().map_or_else(
+            |_| crate::warmup::WarmupReport::not_required(),
+            |report| report.clone(),
+        )
+    }
+
+    /// Whether reads answer a fast retryable not-ready while the warm-up runs.
+    pub async fn reads_wait_for_warmup(&self) -> bool {
+        self.inner
+            .read()
+            .await
+            .config
+            .as_ref()
+            .is_some_and(|config| config.runtime.reads_wait_for_warmup)
+    }
+
+    /// The refusal a read gets while the warm-up runs, when
+    /// [`RuntimeSection::reads_wait_for_warmup`] is set.
+    pub async fn warming_refusal(&self) -> Option<elephant_types::public_error::PublicError> {
+        (self.reads_wait_for_warmup().await && !self.warmup_report().allows_ready()).then(|| {
+            elephant_types::public_error::PublicError::new(
+                elephant_types::public_error::ErrorCode::NotReady,
+                "Recall is warming up after a restart; retry shortly",
+            )
+        })
+    }
+
+    /// Marks this runtime as warming up before readiness: until
+    /// [`Self::start_warmup`] finishes, readiness reports not ready.
+    pub fn require_warmup(&self) {
+        if let Ok(mut report) = self.warmup.lock() {
+            *report = crate::warmup::WarmupReport {
+                state: crate::warmup::WarmupState::Pending,
+                warmup_capped: false,
+                elapsed_ms: 0,
+                spaces: Vec::new(),
+            };
+        }
+    }
+
+    /// Runs the warm-up in the background over the current storage, within
+    /// [`crate::warmup::WARMUP_CAP`]. Without storage there is nothing to warm.
+    pub fn start_warmup(self: &StdArc<Self>) -> tokio::task::JoinHandle<()> {
+        let runtime = StdArc::clone(self);
+        tokio::spawn(async move {
+            let Some(storage) = runtime.current_storage().await else {
+                if let Ok(mut report) = runtime.warmup.lock() {
+                    *report = crate::warmup::WarmupReport::not_required();
+                }
+                return;
+            };
+            if let Ok(mut report) = runtime.warmup.lock() {
+                report.state = crate::warmup::WarmupState::Warming;
+            }
+            crate::warmup::warm(&storage, crate::warmup::WARMUP_CAP, &runtime.warmup).await;
+            let report = runtime.warmup_report();
+            tracing::info!(
+                state = ?report.state,
+                warmup_capped = report.warmup_capped,
+                elapsed_ms = report.elapsed_ms,
+                spaces = report.spaces.len(),
+                "Read warm-up finished"
+            );
+        })
+    }
+
     pub(crate) async fn record_listener_address(&self, address: std::net::SocketAddr) {
         *self.listener_address.write().await = Some(address);
     }
@@ -782,6 +861,14 @@ impl RuntimeManager {
         if let Some(config) = &mut inner.config {
             config.runtime.read_deadline_secs =
                 ReadDeadlineSecs::try_from(secs).expect("valid test read deadline");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_reads_wait_for_warmup_for_tests(&self, wait: bool) {
+        let mut inner = self.inner.write().await;
+        if let Some(config) = &mut inner.config {
+            config.runtime.reads_wait_for_warmup = wait;
         }
     }
 
@@ -1617,6 +1704,10 @@ impl RuntimeManager {
 }
 
 impl ElephantConfig {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the environment-to-config mapping together with its existing defaults."
+    )]
     fn from_env() -> Self {
         let backend = env::var("ELEPHANT_DB")
             .ok()
@@ -1632,6 +1723,7 @@ impl ElephantConfig {
                 ingest_enabled: env::var("PIPELINE_DISABLED")
                     .map_or(true, |v| !(v == "true" || v == "1")),
                 read_deadline_secs: ReadDeadlineSecs::default(),
+                reads_wait_for_warmup: false,
             },
             storage: StorageSection {
                 backend,
@@ -1974,6 +2066,9 @@ fn start_pipeline(
             let result = runtime.block_on(async move {
                 run_pipeline_with_shutdown(pipeline_config, pipeline_storage, shutdown_rx).await
             });
+            // Dropping the runtime waits for its blocking work without a
+            // bound; the stop must finish within the serving runtime's wait.
+            runtime.shutdown_timeout(PIPELINE_RUNTIME_TEARDOWN);
             if let Err(err) = &result {
                 if let Ok(mut guard) = thread_error.lock() {
                     *guard = Some(err.to_string());
@@ -2064,10 +2159,31 @@ const fn agentic_extractor_supported() -> bool {
     false
 }
 
-async fn stop_pipeline_handle(pipeline: Option<ManagedPipeline>) -> Result<()> {
-    stop_pipeline_handle_with_timeout(pipeline, Duration::from_secs(30)).await
+/// Bound on tearing down the managed pipeline's own runtime after its workers
+/// returned (their drain is bounded separately).
+const PIPELINE_RUNTIME_TEARDOWN: Duration = Duration::from_secs(5);
+
+/// How much longer than the worker drain the serving runtime waits for the
+/// pipeline thread: its runtime teardown and the abort joins.
+const PIPELINE_STOP_MARGIN: Duration = Duration::from_secs(10);
+
+/// 30 s with the default 20 s drain; longer when the serving process
+/// configured a longer shutdown, so the drain is never cut short here.
+fn pipeline_stop_timeout() -> Duration {
+    elephant_pipeline_bin::worker_drain_deadline() + PIPELINE_STOP_MARGIN
 }
 
+async fn stop_pipeline_handle(pipeline: Option<ManagedPipeline>) -> Result<()> {
+    stop_pipeline_handle_with_timeout(pipeline, pipeline_stop_timeout()).await
+}
+
+/// Request the stop and wait, bounded, for the pipeline thread to finish.
+///
+/// The wait polls the thread instead of joining it on a blocking-pool thread:
+/// a join started there cannot be cancelled by a timeout, and the serving
+/// runtime's teardown would then wait for it without a bound. On timeout the
+/// thread is detached (it may still be running) and the stop is an error;
+/// only a finished thread is joined, so its result, error and panic are kept.
 async fn stop_pipeline_handle_with_timeout(
     pipeline: Option<ManagedPipeline>,
     timeout: Duration,
@@ -2075,10 +2191,19 @@ async fn stop_pipeline_handle_with_timeout(
     if let Some(pipeline) = pipeline {
         let _ = pipeline.shutdown_tx.send(true);
         let handle = pipeline.handle;
-        tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || handle.join()))
-            .await
-            .context("worker drain timed out; snapshot is unsafe")?
-            .context("worker join failed")?
+        let deadline = tokio::time::Instant::now() + timeout;
+        while !handle.is_finished() {
+            if tokio::time::Instant::now() >= deadline {
+                drop(handle);
+                anyhow::bail!(
+                    "worker drain timed out; snapshot is unsafe: the managed pipeline did not \
+                     finish within {timeout:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle
+            .join()
             .map_err(|_| anyhow!("worker thread panicked"))??;
     }
     Ok(())
@@ -2260,6 +2385,17 @@ fn redact_config(mut config: ElephantConfig) -> ElephantConfig {
 mod tests {
 
     #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    /// The serving runtime waits for the pipeline thread for the configured
+    /// worker drain plus its margin, never a fixed bound below the drain.
+    #[test]
+    fn the_pipeline_stop_waits_for_the_configured_drain_plus_the_margin() {
+        assert_eq!(
+            super::pipeline_stop_timeout(),
+            elephant_pipeline_bin::worker_drain_deadline() + super::PIPELINE_STOP_MARGIN
+        );
+        assert!(super::pipeline_stop_timeout() >= Duration::from_secs(30));
+    }
 
     #[tokio::test]
     async fn effective_budget_projection_matches_managed_optional_defaults() -> Result<()> {
@@ -2500,6 +2636,89 @@ timeout_secs = 30
                     .is_err());
             }
         }
+        Ok(())
+    }
+
+    fn fixture_pipeline(
+        handle: thread::JoinHandle<anyhow::Result<()>>,
+    ) -> (ManagedPipeline, watch::Receiver<bool>) {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        (
+            ManagedPipeline {
+                recipe: None,
+                shutdown_tx,
+                handle,
+                stopped: StdArc::new(AtomicBool::new(false)),
+                last_error: StdArc::new(StdMutex::new(None)),
+            },
+            shutdown_rx,
+        )
+    }
+
+    /// A pipeline thread that never finishes makes the stop fail within its
+    /// timeout, and no join is left behind: the runtime that waited still
+    /// tears down at once (a pending blocking-pool join used to hold it).
+    #[test]
+    fn a_pipeline_thread_that_never_finishes_is_detached_and_the_runtime_still_exits() -> Result<()>
+    {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || -> anyhow::Result<()> {
+            let _ = wait.recv();
+            Ok(())
+        });
+        // Watchdog: without the fix the teardown below waits for this thread,
+        // so release it after a while and let the elapsed-time check fail.
+        let watchdog = release.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(5));
+            let _ = watchdog.send(());
+        });
+        let (pipeline, shutdown_rx) = fixture_pipeline(handle);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let error = runtime
+            .block_on(stop_pipeline_handle_with_timeout(
+                Some(pipeline),
+                Duration::from_millis(100),
+            ))
+            .expect_err("a thread that never finishes is not a drain")
+            .to_string();
+        assert!(
+            error.contains("worker drain timed out; snapshot is unsafe"),
+            "{error}"
+        );
+        assert!(*shutdown_rx.borrow(), "the stop was requested");
+        let started = std::time::Instant::now();
+        drop(runtime);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = release.send(());
+        Ok(())
+    }
+
+    /// A pipeline thread that finishes is joined: its error and its panic are
+    /// the stop's result.
+    #[tokio::test]
+    async fn a_finished_pipeline_thread_keeps_its_error_and_panic() -> Result<()> {
+        let (pipeline, _rx) = fixture_pipeline(thread::spawn(|| -> anyhow::Result<()> {
+            Err(anyhow!("PIPELINE CLEANUP ERROR"))
+        }));
+        let error = stop_pipeline_handle_with_timeout(Some(pipeline), Duration::from_secs(5))
+            .await
+            .expect_err("worker error")
+            .to_string();
+        assert!(error.contains("PIPELINE CLEANUP ERROR"), "{error}");
+        let (pipeline, _rx) = fixture_pipeline(thread::spawn(|| -> anyhow::Result<()> {
+            std::panic::resume_unwind(Box::new("PIPELINE PANIC"))
+        }));
+        let error = stop_pipeline_handle_with_timeout(Some(pipeline), Duration::from_secs(5))
+            .await
+            .expect_err("worker panic")
+            .to_string();
+        assert!(error.contains("worker thread panicked"), "{error}");
+        let (pipeline, _rx) = fixture_pipeline(thread::spawn(|| -> anyhow::Result<()> { Ok(()) }));
+        stop_pipeline_handle_with_timeout(Some(pipeline), Duration::from_secs(5)).await?;
         Ok(())
     }
 
@@ -2749,6 +2968,7 @@ timeout_secs = 30
             shutting_down: AtomicBool::new(false),
             workers_drained: AtomicBool::new(false),
             snapshot_paused: AtomicBool::new(false),
+            warmup: StdArc::new(StdMutex::new(crate::warmup::WarmupReport::not_required())),
         };
         env::set_var("SURREALDB_QUERY_TIMEOUT_SECS", "31");
         let patch: RuntimeConfigPatch = serde_json::from_value(serde_json::json!({
@@ -3118,6 +3338,7 @@ timeout_secs = 30
             shutting_down: AtomicBool::new(false),
             workers_drained: AtomicBool::new(false),
             snapshot_paused: AtomicBool::new(false),
+            warmup: StdArc::new(StdMutex::new(crate::warmup::WarmupReport::not_required())),
         };
 
         runtime
@@ -3247,6 +3468,7 @@ timeout_secs = 30
             shutting_down: AtomicBool::new(false),
             workers_drained: AtomicBool::new(false),
             snapshot_paused: AtomicBool::new(false),
+            warmup: StdArc::new(StdMutex::new(crate::warmup::WarmupReport::not_required())),
         };
 
         let attempts = StdArc::new(AtomicUsize::new(0));
@@ -3316,6 +3538,7 @@ timeout_secs = 30
             shutting_down: AtomicBool::new(false),
             workers_drained: AtomicBool::new(false),
             snapshot_paused: AtomicBool::new(false),
+            warmup: StdArc::new(StdMutex::new(crate::warmup::WarmupReport::not_required())),
         };
 
         let attempts = StdArc::new(AtomicUsize::new(0));
@@ -3338,6 +3561,9 @@ timeout_secs = 30
 
     #[cfg(not(feature = "meerkat-extraction"))]
     #[tokio::test]
+    // Its default store path is relative to the working directory, which the
+    // bootstrap tests in the cwd_env group move into their own fixtures.
+    #[serial_test::serial(cwd_env)]
     async fn test_prepare_runtime_reports_feature_unavailable_without_meerkat_extraction() {
         let config = ElephantConfig::default();
 
@@ -3397,6 +3623,7 @@ timeout_secs = 30
             shutting_down: AtomicBool::new(false),
             workers_drained: AtomicBool::new(false),
             snapshot_paused: AtomicBool::new(false),
+            warmup: StdArc::new(StdMutex::new(crate::warmup::WarmupReport::not_required())),
         };
 
         let refreshed = runtime
@@ -3885,6 +4112,7 @@ timeout_secs = 30
             shutting_down: AtomicBool::new(false),
             workers_drained: AtomicBool::new(false),
             snapshot_paused: AtomicBool::new(false),
+            warmup: StdArc::new(StdMutex::new(crate::warmup::WarmupReport::not_required())),
         }
     }
 

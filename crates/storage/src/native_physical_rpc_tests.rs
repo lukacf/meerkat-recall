@@ -98,7 +98,7 @@ fn expected(complete: bool) -> Value {
     fields.insert("protocol".into(), PROTOCOL.into());
     fields.insert("namespace".into(), "checkpoint-ns".into());
     fields.insert("database".into(), "checkpoint-db".into());
-    fields.insert("max_timeout_ms".into(), 300_000_i64.into());
+    fields.insert("max_timeout_ms".into(), 3_600_000_i64.into());
     if complete {
         fields.insert("complete".into(), true.into());
     }
@@ -281,7 +281,7 @@ async fn native_physical_rpc_rejects_protocol_type_arity_and_timeout_without_fal
         extra,
         checkpoint(0_i64.into()),
         checkpoint((-1_i64).into()),
-        checkpoint(300_001_i64.into()),
+        checkpoint(3_600_001_i64.into()),
         checkpoint(1.0_f64.into()),
         checkpoint("1000".into()),
         checkpoint(Value::None),
@@ -324,7 +324,7 @@ async fn native_physical_rpc_rejects_protocol_type_arity_and_timeout_without_fal
                 &ctx,
                 version,
                 "recall_physical_checkpoint",
-                checkpoint(300_000_i64.into())
+                checkpoint(3_600_000_i64.into())
             )
             .await
             .expect("inclusive upper bound"),
@@ -371,7 +371,7 @@ async fn native_physical_sdk_uses_same_scope_protocol_and_refuses_invalid_bounds
         .into_owned()
         .await
         .expect("native SDK completion");
-    for timeout in [0, 300_001, u64::MAX] {
+    for timeout in [0, 3_600_001, u64::MAX] {
         assert!(db.recall_physical_checkpoint(timeout).await.is_err());
     }
     db.query("CREATE retained:one SET value = 'unchanged';")

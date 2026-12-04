@@ -40,6 +40,12 @@ if [[ "$(uname -s)" = Linux ]]; then
   export ORT_LIB_PATH ORT_PREFER_DYNAMIC_LINK=0
   chrt --idle 0 ionice -c3 ./scripts/repo-cargo build --locked --profile deploy -p meerkat-recall-bin --features rocksdb,fastembed
 else
+  if [[ "${CARGO_NET_OFFLINE:-false}" = true ]]; then
+    [[ "$target" = aarch64-apple-darwin && "$(uname -s)" = Darwin ]] || { echo 'unsupported offline native host' >&2; exit 1; }
+    [[ -n "${ORT_CACHE_DIR:-}" ]] || { echo 'offline Mac release requires the pinned ORT_CACHE_DIR' >&2; exit 1; }
+    ORT_LIB_PATH="$(python3 scripts/release/macos_static_ort.py --cache-root "$ORT_CACHE_DIR")"
+    export ORT_LIB_PATH ORT_PREFER_DYNAMIC_LINK=0
+  fi
   nice -n 20 ./scripts/repo-cargo build --locked --profile deploy -p meerkat-recall-bin --features rocksdb,fastembed
 fi
 python3 scripts/release/artifact.py source-identity > "$scratch/source-after.json"

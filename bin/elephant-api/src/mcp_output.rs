@@ -35,14 +35,23 @@ fn strip_vectors(value: &mut Value) {
     clippy::redundant_pub_crate,
     reason = "Keep the explicit internal visibility boundary."
 )]
-pub(crate) fn bounded_response(mut value: Value) -> Result<Value, PublicError> {
+/// A refusal carries the encoded response size when there is one, for the
+/// caller's error log.
+pub(crate) fn bounded_response(mut value: Value) -> Result<Value, (PublicError, Option<usize>)> {
     strip_vectors(&mut value);
-    let bytes = serde_json::to_vec(&value)
-        .map_err(|_| PublicError::new(ErrorCode::Unavailable, "Cannot encode tool response"))?;
+    let bytes = serde_json::to_vec(&value).map_err(|_| {
+        (
+            PublicError::new(ErrorCode::Unavailable, "Cannot encode tool response"),
+            None,
+        )
+    })?;
     if bytes.len() > MAX_TOOL_RESPONSE_BYTES {
-        return Err(PublicError::new(
-            ErrorCode::PayloadTooLarge,
-            "Tool response exceeds 262144 bytes; reduce the requested limit or use a narrower query.",
+        return Err((
+            PublicError::new(
+                ErrorCode::PayloadTooLarge,
+                "Tool response exceeds 262144 bytes; reduce the requested limit or use a narrower query.",
+            ),
+            Some(bytes.len()),
         ));
     }
     Ok(value)
@@ -74,10 +83,13 @@ mod tests {
         let result = bounded_response(json!({"quote":"x".repeat(MAX_TOOL_RESPONSE_BYTES)}));
         assert!(matches!(
             result,
-            Err(PublicError {
-                error_code: ErrorCode::PayloadTooLarge,
-                ..
-            })
+            Err((
+                PublicError {
+                    error_code: ErrorCode::PayloadTooLarge,
+                    ..
+                },
+                Some(bytes)
+            )) if bytes > MAX_TOOL_RESPONSE_BYTES
         ));
     }
 }

@@ -35,6 +35,8 @@ use crate::{EmbeddedMutation, StorageResult};
 
 #[path = "source_lifecycle_archive.rs"]
 mod operational_archive;
+#[path = "source_lifecycle_restore.rs"]
+mod restore;
 
 /// Deliberate failures at durable erasure boundaries. They exercise the active path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +58,20 @@ pub enum ErasureFault {
     AfterPurge,
     /// Purged local state persisted; the complete receipt has not been committed.
     AfterPersistence,
+    /// The reserved purge's plan refuses cleanly (as a closure refusal does),
+    /// after the reservation and intent are durable.
+    RefusedPlan,
+}
+
+/// Control table of each erasure reservation's pre-reservation state, so a
+/// purge the planner refuses after the reservation releases it exactly.
+const RELEASE_TABLE: &str = "source_erasure_release";
+
+/// The head and prior operation an erasure reservation replaced.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ErasureRelease {
+    before: SourceHead,
+    prior_operation: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +215,77 @@ impl InventoryRow {
     }
 }
 
+/// Closure refusals an erasure returns before reserving: a data condition
+/// that refuses the same request again until data or a decision changes, or a
+/// stale observation the caller retries. Everything else (integrity faults
+/// such as a corrupted survivor proof or a journal disagreeing with the
+/// inventory) keeps the reserved, fail-closed purge.
+const CLEAN_ERASURE_REFUSALS: &[&str] = &[
+    "source_erasure_shared_semantic_reference",
+    "source_erasure_requires_shared_aggregate_reconciliation",
+    "source_erasure_unresolved_shared_support",
+    "source_erasure_historical_baseline_unresolved",
+    "source_erasure_historical_lineage_unresolved",
+    "source_pair_erasure_ownership_unresolved",
+    "source_erasure_survivor_references_erased_identity",
+    "source_support_continuation_references_erased_identity",
+    "source_continuation_references_erased_identity",
+    "source_support_fingerprint_changed",
+    "canonical_epoch_changed",
+    "conflict_generation",
+];
+
+fn refuses_before_reservation(error: &crate::StorageError) -> bool {
+    match error {
+        crate::StorageError::SourceHasDependents(_) => true,
+        crate::StorageError::Conflict(code) => CLEAN_ERASURE_REFUSALS.contains(&code.as_str()),
+        _ => false,
+    }
+}
+
+/// How the closure treats another source row it reached.
+enum ReachedSource {
+    /// Refuse, naming these sources.
+    Dependents(Vec<String>),
+    /// Select it like any row naming what the plan removes.
+    Select,
+    /// Leave it alone; it only mentions a removed id (retraction only).
+    Skip,
+}
+
+/// Document ids a headless original source names as its own document: its
+/// external id and `_manual_doc.doc_id` (doc-keyed manual intake).
+fn original_document_ids(value: &serde_json::Value) -> BTreeSet<Uuid> {
+    [
+        value.get("external_id"),
+        value.pointer("/metadata/_manual_doc/doc_id"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .filter_map(|text| {
+        RecordId::from_str(text)
+            .ok()
+            .filter(|id| id.table() == TableName::Doc)
+            .map(|id| id.id())
+    })
+    .collect()
+}
+
+/// The source a publication manifest row belongs to.
+fn manifest_owner(value: &serde_json::Value) -> Option<String> {
+    let payload = value
+        .get("payload")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok());
+    payload
+        .as_ref()
+        .unwrap_or(value)
+        .pointer("/publication/source_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
 #[derive(Default)]
 struct LifecyclePlan {
     observed_epoch: String,
@@ -218,10 +305,42 @@ struct LifecyclePlan {
     support_continuations: Option<crate::source_contact_lineage::PreparedSupportContinuations>,
     contact_survival: Option<crate::source_contact_survival_proof::PreparedContactSurvival>,
     event_records: Vec<RecordId>,
+    /// What a retraction changed, recorded so a restore can reverse it exactly
+    /// (non-physical plans only).
+    inverse: Vec<crate::source_retraction_inverse::InverseEntry>,
 }
 
+tokio::task_local! {
+    static REPLACEMENT_REUSE: std::cell::RefCell<Option<(String, PublicationFence, SourceReplacementPlan)>>;
+}
+
+static REPLACEMENT_REUSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many source replacement plans this process has reused (see
+/// [`with_replacement_reuse`]).
+#[must_use]
+pub fn replacement_plan_reuses() -> usize {
+    REPLACEMENT_REUSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `work` so that its first source replacement plan can be reused once by
+/// the commit that publishes it (see `prepare_source_replacement`).
+pub async fn with_replacement_reuse<F: std::future::Future>(work: F) -> F::Output {
+    REPLACEMENT_REUSE
+        .scope(std::cell::RefCell::new(None), work)
+        .await
+}
+
+/// A lifecycle plan holds a whole-space inventory until it returns. Finalizer
+/// claims, their canonical commits and erasures each build one, so concurrent
+/// plans multiplied the largest allocation in the process. One at a time.
+static LIFECYCLE_INVENTORY_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Shortest all-float array treated as a vector payload (embeddings).
+const SEARCH_VECTOR_MIN_LEN: usize = 8;
+
 /// Control authority survives payload erasure and contains no source document.
-/// Whether `table` is control authority that survives payload erasure.
+/// Whether the closure never selects rows of `table` (retained lifecycle control).
 pub(crate) fn retained_control_table(table: &str) -> bool {
     RETAINED_CONTROL_TABLES.contains(&table)
 }
@@ -291,7 +410,47 @@ impl SourcePublicationRepository {
     /// Prepares the retirement prefix for replacing support without withdrawing
     /// the source head. The canonical authority validates and applies this prefix
     /// together with the new revision's complete effects.
+    ///
+    /// Inside [`with_replacement_reuse`], the plan prepared first is handed once to
+    /// the next preparation of the same space and source (the canonical commit's
+    /// recheck) when the space's canonical epoch has not moved. Every table the
+    /// plan depends on advances that epoch when written, so an unchanged epoch
+    /// means a fresh preparation would read the same state. The commit still
+    /// fences on that epoch and every row's before-image.
     pub(crate) async fn prepare_source_replacement(
+        &self,
+        space: &str,
+        source: &PublicationFence,
+    ) -> StorageResult<SourceReplacementPlan> {
+        let reusable = REPLACEMENT_REUSE
+            .try_with(|reuse| reuse.borrow_mut().take())
+            .ok()
+            .flatten()
+            .filter(|(reused_space, reused_source, _)| {
+                reused_space == space && reused_source == source
+            });
+        if let Some((_, _, plan)) = reusable {
+            if CanonicalRepository::new(self.client.clone())
+                .epoch(space)
+                .await?
+                == plan.plan.observed_epoch
+            {
+                tracing::info!(
+                    space,
+                    "source replacement plan reused at an unchanged epoch"
+                );
+                REPLACEMENT_REUSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(plan);
+            }
+        }
+        let plan = self.prepare_source_replacement_fresh(space, source).await?;
+        let _ = REPLACEMENT_REUSE.try_with(|reuse| {
+            *reuse.borrow_mut() = Some((space.to_owned(), source.clone(), plan.clone()));
+        });
+        Ok(plan)
+    }
+
+    async fn prepare_source_replacement_fresh(
         &self,
         space: &str,
         source: &PublicationFence,
@@ -490,6 +649,22 @@ impl SourcePublicationRepository {
                     let reservation = self
                         .prepare_lifecycle(&request, MutationKind::Erase)
                         .await?;
+                    // The purge runs after a durable reservation and intent. A
+                    // deterministic or stale closure refusal is returned first with
+                    // nothing written. Integrity faults stay with the reserved purge,
+                    // which keeps the intent and fails closed until repaired.
+                    if let Err(error) = Box::pin(self.prepare_lifecycle_plan_mode(
+                        &request.space_id,
+                        &request.source_id,
+                        true,
+                        true,
+                    ))
+                    .await
+                    {
+                        if refuses_before_reservation(&error) {
+                            return Err(error);
+                        }
+                    }
                     self.commit_lifecycle_reservation(&request, &reservation, None, None)
                         .await?;
                     Ok(reservation.operation.receipt)
@@ -505,6 +680,9 @@ impl SourcePublicationRepository {
                     ),
                 }
             };
+        if let Some(refusal) = refused_erasure(&receipt) {
+            return Err(refusal);
+        }
         if receipt.state == OperationState::Erased || already_reserved {
             // The first owned task or startup recovery owns outstanding cleanup.
             // An identical concurrent request returns its durable pending receipt
@@ -544,6 +722,7 @@ impl SourcePublicationRepository {
                 }),
         )
         .await
+        .and_then(|receipt| refused_erasure(&receipt).map_or(Ok(receipt), Err))
     }
 
     /// Recovers the durable reservation-to-journal gap before storage becomes ready.
@@ -803,6 +982,79 @@ impl SourcePublicationRepository {
     }
 }
 
+/// What this retraction records for its restore (see
+/// [`crate::source_retraction_inverse`]). A first retraction of an active
+/// publication records its whole inverse; a repeated one keeps it when it
+/// changed nothing and drops it otherwise.
+fn retraction_inverse(
+    request: &SourceMutation,
+    reservation: &LifecycleReservation,
+    plan: &LifecyclePlan,
+    source_row: Option<crate::canonical_commit::CanonicalRecord>,
+) -> StorageResult<crate::source_retraction_inverse::InverseWrite> {
+    use crate::source_retraction_inverse::{rows, Envelope, InverseEntry, InverseWrite};
+    let publication = reservation
+        .operation
+        .predecessor_publication
+        .as_ref()
+        .ok_or_else(|| integrity("retraction lacks its publication"))?
+        .operation_id
+        .clone();
+    if reservation.before.lifecycle != SourceVisibility::Active {
+        return Ok(if plan.inverse.is_empty() {
+            InverseWrite::Keep
+        } else {
+            InverseWrite::Invalidate { publication }
+        });
+    }
+    let prior_operation = reservation
+        .observed_operations
+        .first()
+        .map(|(_, payload)| payload.clone())
+        .ok_or_else(|| integrity("retraction lacks its prior operation"))?;
+    let mut entries = Vec::with_capacity(plan.inverse.len() + 1);
+    entries.push(InverseEntry::Header {
+        head: reservation.before.clone(),
+        source: source_row,
+        prior_operation,
+    });
+    entries.extend(plan.inverse.iter().cloned());
+    let rows = rows(
+        &request.space_id,
+        &request.source_id,
+        &publication,
+        &Envelope::from(&request.authorized.envelope),
+        &entries,
+        Utc::now(),
+    )?;
+    Ok(InverseWrite::Record { publication, rows })
+}
+
+/// The typed refusal a released erasure ended with, if it was refused.
+fn refused_erasure(receipt: &OperationReceipt) -> Option<crate::StorageError> {
+    (receipt.state == OperationState::FailedTerminal)
+        .then(|| receipt.error_code.clone())
+        .flatten()
+        .map(crate::StorageError::Conflict)
+}
+
+/// The pre-reservation state an erasure reservation records (see
+/// [`RELEASE_TABLE`]); `None` for a retraction.
+fn erasure_release(reservation: &LifecycleReservation) -> StorageResult<Option<ErasureRelease>> {
+    if reservation.after.lifecycle != SourceVisibility::Erasing {
+        return Ok(None);
+    }
+    let prior_operation = reservation
+        .observed_operations
+        .first()
+        .map(|(_, payload)| payload.clone())
+        .ok_or_else(|| integrity("erasure reservation lacks its prior operation"))?;
+    Ok(Some(ErasureRelease {
+        before: reservation.before.clone(),
+        prior_operation,
+    }))
+}
+
 fn lifecycle_operation_payload_tx(
     tx: &EmbeddedMutation<'_>,
     space: &str,
@@ -970,21 +1222,34 @@ impl SourcePublicationRepository {
             .collect())
     }
 
-    /// Every row of `space`. Without `physical_tables`, the tables only
-    /// physical erasure changes are left out (see [`physical_only_table`]) and
-    /// embedding vectors are not loaded (see [`inventory_vector_fields`]).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Both backends' inventory reads and their table filter stay in one place so the projections cannot drift."
-    )]
+    /// Every row of `space` (see [`Self::inventory_at`]).
     async fn inventory(
         &self,
         space: &str,
         physical_tables: bool,
     ) -> StorageResult<Vec<InventoryRow>> {
+        Ok(self.inventory_at(space, physical_tables).await?.0)
+    }
+
+    /// Every row of `space` and the canonical epoch, read in ONE storage
+    /// transaction, so the rows are one consistent snapshot at that epoch
+    /// (SurrealDB's RocksDB transactions read from a single snapshot; the
+    /// embedded store reads inside one mutation). Without `physical_tables`, the
+    /// tables only physical erasure changes are left out (see
+    /// [`physical_only_table`]).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Both backends' snapshot reads and their table filter stay in one place so the projections cannot drift."
+    )]
+    async fn inventory_at(
+        &self,
+        space: &str,
+        physical_tables: bool,
+    ) -> StorageResult<(Vec<InventoryRow>, Option<String>)> {
         if let Some(store) = self.client.embedded_store() {
             return store
                 .mutate(|tx| {
+                    let epoch = crate::canonical_commit::epoch_tx(tx, space)?;
                     let mut rows = Vec::new();
                     for table in RECORD_TABLES {
                         if !physical_tables && physical_only_table(table.as_str()) {
@@ -1035,11 +1300,11 @@ impl SourcePublicationRepository {
                             });
                         }
                     }
-                    Ok(rows)
+                    Ok((rows, epoch))
                 })
                 .await;
         }
-        let mut rows = Vec::new();
+        let mut tables = Vec::new();
         for table in self.client.list_tables().await? {
             if !physical_tables && physical_only_table(&table) {
                 continue;
@@ -1056,79 +1321,784 @@ impl SourcePublicationRepository {
             {
                 return Err(integrity("unsupported erasure inventory table identifier"));
             }
-            // A physical plan deletes by key and compares native rows, so it
-            // keeps every field; other plans only search for references.
-            let omit = if physical_tables {
-                &[][..]
-            } else {
-                inventory_vector_fields(&table)
-            };
+            tables.push(table);
+        }
+        let mut sql = String::from(
+            "BEGIN TRANSACTION;\nLET $inventory_epoch = (SELECT VALUE epoch FROM $epoch_id)[0];\n",
+        );
+        for (index, table) in tables.iter().enumerate() {
+            let omit = inventory_vector_fields(table);
             let omit = if omit.is_empty() {
                 String::new()
             } else {
                 format!(" OMIT {}", omit.join(", "))
             };
-            let mut response = self
-                .client
-                .query_bind_checked(
-                    &format!("SELECT *{omit} FROM {table} WHERE space_id = $space"),
-                    crate::bindings! { "space" => space },
-                )
-                .await?;
-            let value: surrealdb::Value = response
-                .take(0)
-                .map_err(|error| integrity(&error.to_string()))?;
-            let Value::Array(values) = value.into_inner() else {
+            let _ = writeln!(
+                sql,
+                "LET $inventory_{index} = (SELECT *{omit} FROM {table} WHERE space_id = $space);"
+            );
+        }
+        let _ = writeln!(
+            sql,
+            "RETURN {{ epoch: $inventory_epoch, tables: [{}] }};\nCOMMIT TRANSACTION;",
+            (0..tables.len())
+                .map(|index| format!("$inventory_{index}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut response = self
+            .client
+            .query_bind_checked(
+                &sql,
+                crate::bindings! {
+                    "space" => space,
+                    "epoch_id" => control_thing("canonical_epoch", space),
+                },
+            )
+            .await?;
+        let value: surrealdb::Value = response
+            .take(0)
+            .map_err(|error| integrity(&error.to_string()))?;
+        let Value::Object(mut snapshot) = value.into_inner() else {
+            return Err(integrity(
+                "source erasure inventory snapshot is not an object",
+            ));
+        };
+        let epoch = match snapshot.remove("epoch") {
+            Some(Value::Strand(epoch)) => Some(epoch.0),
+            Some(Value::None | Value::Null) | None => None,
+            Some(_) => return Err(integrity("canonical epoch is not a string")),
+        };
+        let Some(Value::Array(results)) = snapshot.remove("tables") else {
+            return Err(integrity("source erasure inventory is not an array"));
+        };
+        if results.len() != tables.len() {
+            return Err(integrity("source erasure inventory table count changed"));
+        }
+        let mut rows = Vec::new();
+        for (table, values) in tables.into_iter().zip(results.0) {
+            let Value::Array(values) = values else {
                 return Err(integrity("source erasure inventory is not an array"));
             };
             for value in values.0 {
-                let Value::Object(object) = &value else {
-                    return Err(integrity("source erasure row is not an object"));
-                };
-                let Some(Value::Thing(id)) = object.get("id") else {
-                    return Err(integrity("source erasure row has no native identity"));
-                };
-                let id = id.clone();
-                let record_id = crate::surreal::record_id_from_thing(&id).ok();
-                rows.push(InventoryRow {
-                    table: table.clone(),
-                    key: normalized_native_key(&id),
-                    native_id: Some(id),
-                    record_id,
-                    value: inventory_json(value.clone()),
-                    native_value: Some(value),
-                });
+                rows.push(native_inventory_row(&table, value)?);
             }
         }
-        Ok(rows)
+        Ok((rows, epoch))
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "The erasure plan derives canonical inverses, references, and dependent work from a single ordered observation; splitting its shared overlays risks changing deletion and survival precedence."
-    )]
+    /// The lifecycle plan from the closure `RECALL_FINALIZE_CLOSURE` selects.
+    /// Physical erasure, the embedded backend and scan mode read the whole
+    /// space inventory. Indexed reads only referencing rows, and keeps its
+    /// result only when the index state and the reference-guard revision are
+    /// identical before its first read and after its last; otherwise, or on
+    /// any indexed error, it scans. Shadow runs both and keeps the scan plan.
     async fn prepare_lifecycle_plan(
         &self,
         space: &str,
         source: &RecordId,
         physical: bool,
     ) -> StorageResult<LifecyclePlan> {
-        // Scan mode leaves no reverse index behind an earlier shadow or indexed
-        // run (once per process, best-effort).
-        if crate::reference_targets::closure_mode() == crate::reference_targets::ClosureMode::Scan {
+        use crate::reference_targets::{closure_mode, ClosureMode};
+        let mode = closure_mode();
+        if mode == ClosureMode::Scan {
             crate::reference_targets::disable_once(&self.client).await;
         }
+        if physical || mode == ClosureMode::Scan {
+            return self
+                .plan_rows_boxed(space, source, physical, false, false)
+                .await;
+        }
+        if mode == ClosureMode::Shadow {
+            let before =
+                crate::reference_fence::reference_guard_revision(&self.client, space).await?;
+            let scan = self
+                .plan_rows_boxed(space, source, false, false, false)
+                .await?;
+            let started = std::time::Instant::now();
+            let indexed = self.indexed_attempt_boxed(space, source).await;
+            let moved = crate::reference_fence::reference_guard_revision(&self.client, space)
+                .await?
+                != before;
+            match indexed {
+                Ok(Some(_)) if moved => {
+                    tracing::info!(space, "lifecycle shadow skipped: writes during comparison");
+                }
+                Ok(Some(indexed)) => {
+                    compare_shadow_plans(space, &scan, &indexed, started.elapsed());
+                }
+                Ok(None) => tracing::info!(
+                    space,
+                    "lifecycle shadow skipped: index not current or writes during comparison"
+                ),
+                Err(error) if indexed_too_large(&error).is_some() => {
+                    record_indexed_fallback(space, indexed_too_large(&error).unwrap_or_default());
+                }
+                Err(error) => {
+                    SHADOW_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    #[cfg(test)]
+                    tests::shadow_tally::failure();
+                    tracing::warn!(space, %error, "lifecycle shadow indexed closure failed");
+                }
+            }
+            return Ok(scan);
+        }
+        for _ in 0..3 {
+            match self.indexed_attempt_boxed(space, source).await {
+                Ok(Some(plan)) => return Ok(plan),
+                Ok(None) => {}
+                Err(error) if indexed_too_large(&error).is_some() => {
+                    record_indexed_fallback(space, indexed_too_large(&error).unwrap_or_default());
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(space, %error, "lifecycle indexed closure failed; using scan");
+                    break;
+                }
+            }
+        }
+        self.plan_rows_boxed(space, source, false, false, false)
+            .await
+    }
+
+    /// [`Self::prepare_lifecycle_plan_rows`] behind a plain function: the
+    /// future is built in this small frame, not in every caller's async frame
+    /// (an unoptimized build otherwise reserves room for it at each call site,
+    /// which put a debug test thread over its 2 MiB stack).
+    fn plan_rows_boxed<'a>(
+        &'a self,
+        space: &'a str,
+        source: &'a RecordId,
+        physical: bool,
+        dry: bool,
+        indexed: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = StorageResult<LifecyclePlan>> + Send + 'a>,
+    > {
+        Box::pin(self.prepare_lifecycle_plan_rows(space, source, physical, dry, indexed))
+    }
+
+    /// [`Self::indexed_plan_attempt`] behind a plain function (see
+    /// [`Self::plan_rows_boxed`]).
+    fn indexed_attempt_boxed<'a>(
+        &'a self,
+        space: &'a str,
+        source: &'a RecordId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = StorageResult<Option<LifecyclePlan>>> + Send + 'a>,
+    > {
+        Box::pin(self.indexed_plan_attempt(space, source))
+    }
+
+    /// One indexed plan, kept only under an unchanged usable index state and
+    /// reference-guard revision. Several reads replace the one-snapshot
+    /// inventory: any payload write between them advances the guard revision,
+    /// and any index change (rebuild, restore, new table, removal) moves the
+    /// index state. `None` when the index is not current or anything moved.
+    async fn indexed_plan_attempt(
+        &self,
+        space: &str,
+        source: &RecordId,
+    ) -> StorageResult<Option<LifecyclePlan>> {
+        let Some(index) = crate::reference_targets::ready(&self.client).await? else {
+            return Ok(None);
+        };
+        let revision =
+            crate::reference_fence::reference_guard_revision(&self.client, space).await?;
+        let plan = self
+            .plan_rows_boxed(space, source, false, false, true)
+            .await?;
+        if crate::reference_fence::reference_guard_revision(&self.client, space).await? != revision
+            || crate::reference_targets::snapshot(&self.client).await? != index
+        {
+            return Ok(None);
+        }
+        Ok(Some(plan))
+    }
+
+    /// The rows of the whole inventory the indexed closure needs regardless of
+    /// references: all source supports and operations, erased-completion
+    /// events, and every row named by the invalidation, in one transaction.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep complete indexed inventory loading and validation together."
+    )]
+    async fn indexed_base_inventory(
+        &self,
+        space: &str,
+        invalidation: &crate::source_decision::SourceDecisionInvalidation,
+    ) -> StorageResult<(Vec<InventoryRow>, Option<String>)> {
+        let mut point_ids = Vec::new();
+        for effect in &invalidation.effects {
+            for record in effect.before.iter().chain(effect.after.iter()) {
+                point_ids.push(crate::surreal::thing_from_record_id(&record.base().id));
+            }
+        }
+        point_ids.extend(
+            invalidation
+                .extension_effects
+                .iter()
+                .map(|effect| effect.id.clone()),
+        );
+        point_ids.extend(
+            invalidation
+                .decision_keys
+                .iter()
+                .map(|key| Thing::from(("source_decision_receipt", key.as_str()))),
+        );
+        point_ids.extend(
+            invalidation
+                .receipt_keys
+                .iter()
+                .map(|key| Thing::from(("source_commit_receipt", key.as_str()))),
+        );
+        point_ids.extend(
+            invalidation
+                .outbox_ids
+                .iter()
+                .map(crate::surreal::thing_from_record_id),
+        );
+        let mut response = self
+            .client
+            .query_bind_checked(
+                "BEGIN TRANSACTION;\nLET $inventory_epoch = (SELECT VALUE epoch FROM $epoch_id)[0];\nLET $supports = (SELECT * FROM source_effect_support WHERE space_id = $space);\nLET $operations = (SELECT * FROM source_operation WHERE space_id = $space);\nLET $points = IF array::len($point_ids) = 0 THEN [] ELSE (SELECT * FROM $point_ids WHERE space_id = $space) END;\nRETURN { epoch: $inventory_epoch, rows: array::concat($supports, $operations, $points) };\nCOMMIT TRANSACTION;",
+                crate::bindings! {
+                    "space" => space,
+                    "epoch_id" => control_thing("canonical_epoch", space),
+                    "point_ids" => Value::Array(point_ids.into_iter().map(Value::Thing).collect::<Vec<_>>().into()),
+                },
+            )
+            .await?;
+        let value: surrealdb::Value = response
+            .take(0)
+            .map_err(|error| integrity(&error.to_string()))?;
+        let Value::Object(mut snapshot) = value.into_inner() else {
+            return Err(integrity("indexed lifecycle inventory is not an object"));
+        };
+        let epoch = match snapshot.remove("epoch") {
+            Some(Value::Strand(epoch)) => Some(epoch.0),
+            Some(Value::None | Value::Null) | None => None,
+            Some(_) => return Err(integrity("canonical epoch is not a string")),
+        };
+        let Some(Value::Array(values)) = snapshot.remove("rows") else {
+            return Err(integrity("indexed lifecycle inventory is not an array"));
+        };
+        let mut rows = Vec::new();
+        let mut present = BTreeSet::new();
+        for value in values.0 {
+            let row = native_row_from_value(value)?;
+            if present.insert(row.physical_key()) {
+                rows.push(row);
+            }
+        }
+        // Erased-completion events have identities derived from operations.
+        let completion_ids = rows
+            .iter()
+            .filter(|row| row.table == OPERATION_TABLE)
+            .filter_map(|row| {
+                let payload = row.value.get("payload")?.as_str()?;
+                let operation: StoredOperation = decode_payload(payload).ok()?;
+                Some(Value::Thing(crate::surreal::thing_from_record_id(
+                    &RecordId::new(
+                        TableName::SystemEvent,
+                        Uuid::new_v5(
+                            &Uuid::NAMESPACE_OID,
+                            format!("{}:source.erased", operation.receipt.operation_id).as_bytes(),
+                        ),
+                    ),
+                )))
+            })
+            .collect::<Vec<_>>();
+        if !completion_ids.is_empty() {
+            let mut response = self
+                .client
+                .query_bind_checked(
+                    "SELECT * FROM $ids WHERE space_id = $space",
+                    crate::bindings! {
+                        "ids" => Value::Array(completion_ids.into()),
+                        "space" => space,
+                    },
+                )
+                .await?;
+            let value: surrealdb::Value = response
+                .take(0)
+                .map_err(|error| integrity(&error.to_string()))?;
+            if let Value::Array(values) = value.into_inner() {
+                for value in values.0 {
+                    let row = native_row_from_value(value)?;
+                    if present.insert(row.physical_key()) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        Ok((rows, epoch))
+    }
+
+    /// Adds every row whose targets meet what the plan removes so far, then the
+    /// owners of every managed asset any loaded row names, repeating for the
+    /// owners' own assets until nothing new loads. Owners must be present
+    /// before the pass that may select their asset's referencing row, or the
+    /// shared-owner check would miss them. True when rows were added.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep closure expansion and bounded dependency accounting together."
+    )]
+    async fn extend_indexed_rows(
+        &self,
+        space: &str,
+        frontier: &mut IndexedFrontier,
+        plan: &LifecyclePlan,
+        rows: &mut Vec<InventoryRow>,
+    ) -> StorageResult<bool> {
+        let journal = self.client.erasure_journal()?;
+        let key = journal.reference_key_bytes();
+        let target_error = |_| integrity("private reference target normalization failed");
+        let mut wanted = BTreeSet::new();
+        for id in &plan.removed {
+            wanted.insert(
+                surrealdb::recall_reference_uuid_target(journal.identity(), space, key, id)
+                    .map_err(target_error)?,
+            );
+        }
+        for removed_key in &plan.removed_keys {
+            wanted.insert(
+                surrealdb::recall_reference_key_target(journal.identity(), space, key, removed_key)
+                    .map_err(target_error)?,
+            );
+        }
+        wanted.extend(plan.removed_identity_tokens.iter().cloned());
+        let mut added = false;
+        loop {
+            for row in &rows[frontier.asset_rows..] {
+                // Only selected rows' assets matter, and the closure reports their
+                // malformed references itself; never fail a row it may skip.
+                let Ok(assets) = managed_asset_references(&row.value) else {
+                    continue;
+                };
+                for asset in assets {
+                    let thing = crate::surreal::thing_from_record_id(&asset);
+                    wanted.insert(
+                        surrealdb::recall_reference_uuid_target(
+                            journal.identity(),
+                            space,
+                            key,
+                            &asset.id(),
+                        )
+                        .map_err(target_error)?,
+                    );
+                    for spelling in [asset.to_string(), normalized_native_key(&thing)] {
+                        wanted.insert(
+                            surrealdb::recall_reference_key_target(
+                                journal.identity(),
+                                space,
+                                key,
+                                &spelling,
+                            )
+                            .map_err(target_error)?,
+                        );
+                    }
+                    wanted.insert(crate::reference_fence::reference_identity_token(
+                        journal.identity(),
+                        space,
+                        key,
+                        &thing,
+                    )?);
+                }
+            }
+            frontier.asset_rows = rows.len();
+            let new_targets = std::mem::take(&mut wanted)
+                .into_iter()
+                .filter(|target| frontier.queried.insert(target.clone()))
+                .collect::<Vec<_>>();
+            let first = !frontier.incomplete_read;
+            if new_targets.is_empty() && !first {
+                return Ok(added);
+            }
+            if frontier.queried.len() > max_indexed_targets() {
+                return Err(crate::StorageError::Conflict(format!(
+                    "{INDEXED_TOO_LARGE}:{}",
+                    frontier.queried.len()
+                )));
+            }
+            frontier.incomplete_read = true;
+            let ids = crate::reference_targets::candidates(
+                &self.client,
+                &new_targets,
+                first.then_some(space),
+            )
+            .await?
+            .into_iter()
+            .filter(|id| !physical_only_table(&id.tb))
+            .map(Value::Thing)
+            .collect::<Vec<_>>();
+            let mut loaded = false;
+            if !ids.is_empty() {
+                let mut response = self
+                    .client
+                    .query_bind_checked(
+                        "SELECT * FROM $ids WHERE space_id = $space",
+                        crate::bindings! {
+                            "ids" => Value::Array(ids.into()),
+                            "space" => space,
+                        },
+                    )
+                    .await?;
+                let value: surrealdb::Value = response
+                    .take(0)
+                    .map_err(|error| integrity(&error.to_string()))?;
+                let Value::Array(values) = value.into_inner() else {
+                    return Err(integrity("indexed lifecycle candidates are not an array"));
+                };
+                for value in values.0 {
+                    let row = native_row_from_value(value)?;
+                    let physical_key = row.physical_key();
+                    if frontier.excluded.contains(&physical_key)
+                        || !frontier.present.insert(physical_key)
+                    {
+                        continue;
+                    }
+                    rows.push(row);
+                    loaded = true;
+                }
+            }
+            added |= loaded;
+            // New rows may name further assets whose owners must load first.
+            if !loaded {
+                return Ok(added);
+            }
+        }
+    }
+
+    /// The revision this source last published, as it stood before a
+    /// retraction or an erasure reservation changed its head: the head's own
+    /// published revision while active; the retracted head recorded by the
+    /// retraction's inverse (or its predecessor fence) while retracted; the
+    /// reservation's recorded head while erasing.
+    async fn last_published_revision(
+        &self,
+        space: &str,
+        source: &RecordId,
+    ) -> StorageResult<Option<String>> {
+        let Some(mut head) = self.head(space, source).await? else {
+            return Ok(None);
+        };
+        if head.lifecycle == SourceVisibility::Erasing {
+            let Some(release) = self
+                .read_control::<ErasureRelease>(RELEASE_TABLE, &head.operation_id, space)
+                .await?
+            else {
+                return Ok(None);
+            };
+            head = release.before;
+        }
+        match head.lifecycle {
+            SourceVisibility::Active => Ok(head.published_revision),
+            SourceVisibility::Retracted => {
+                let Some(publication) = self.recorded_retraction_fence(space, &head).await? else {
+                    return Ok(None);
+                };
+                let recorded = crate::source_retraction_inverse::load(
+                    &self.client,
+                    space,
+                    &publication.operation_id,
+                )
+                .await?;
+                Ok(match recorded.first().map(|stored| &stored.entry) {
+                    Some(crate::source_retraction_inverse::InverseEntry::Header {
+                        head, ..
+                    }) => head.published_revision.clone(),
+                    _ => Some(publication.revision_id),
+                })
+            }
+            SourceVisibility::Erasing | SourceVisibility::Erased => Ok(None),
+        }
+    }
+
+    /// The publication a retracted head's retraction withdrew, read from the
+    /// retraction's own operation. Unlike `publication_before_retraction` it
+    /// does not require that head to be current (an erasure reservation has
+    /// replaced it with the Erasing head).
+    async fn recorded_retraction_fence(
+        &self,
+        space: &str,
+        retracted: &SourceHead,
+    ) -> StorageResult<Option<PublicationFence>> {
+        if retracted.lifecycle != SourceVisibility::Retracted {
+            return Ok(None);
+        }
+        Ok(self
+            .read_control::<StoredOperation>(OPERATION_TABLE, &retracted.operation_id, space)
+            .await?
+            .filter(|operation| {
+                operation.receipt.state == OperationState::Retracted
+                    && operation.receipt.source_id == retracted.source_id
+            })
+            .and_then(|operation| operation.predecessor_publication))
+    }
+
+    /// The own supports a recorded retraction of this source deleted (see
+    /// [`crate::source_retraction_inverse`]), while the source is retracted or
+    /// reserved for erasure after a retraction; empty otherwise.
+    async fn retracted_own_supports(
+        &self,
+        space: &str,
+        source: &RecordId,
+    ) -> StorageResult<Vec<SourceEffectSupport>> {
+        let Some(mut head) = self.head(space, source).await? else {
+            return Ok(Vec::new());
+        };
+        if head.lifecycle == SourceVisibility::Erasing {
+            let Some(release) = self
+                .read_control::<ErasureRelease>(RELEASE_TABLE, &head.operation_id, space)
+                .await?
+            else {
+                return Ok(Vec::new());
+            };
+            head = release.before;
+        }
+        let Some(publication) = self.recorded_retraction_fence(space, &head).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(
+            crate::source_retraction_inverse::load(&self.client, space, &publication.operation_id)
+                .await?
+                .into_iter()
+                .filter_map(|stored| match stored.entry {
+                    crate::source_retraction_inverse::InverseEntry::OwnSupport { support } => {
+                        Some(support)
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Release an erasure reservation whose purge the planner refused before
+    /// anything was purged or fenced (R-A16): the reference guard is released,
+    /// the journal intent withdrawn, then the head and prior operation return
+    /// to their recorded pre-reservation state and the erasure operation ends
+    /// FailedTerminal with the refusal code. Each step is safe to repeat: a
+    /// crash between them leaves an Erasing head that recovery reserves, plans
+    /// and releases again.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The three ordered release steps on both backends stay together so their crash-safe order is visible."
+    )]
+    async fn release_refused_erasure(
+        &self,
+        space: &str,
+        source: &RecordId,
+        intent: &ErasureIntent,
+        code: &str,
+    ) -> StorageResult<()> {
+        let head = self
+            .head(space, source)
+            .await?
+            .filter(|head| head.lifecycle == SourceVisibility::Erasing)
+            .ok_or_else(|| integrity("a refused erasure has no Erasing head"))?;
+        let release = self
+            .read_control::<ErasureRelease>(RELEASE_TABLE, &head.operation_id, space)
+            .await?
+            .ok_or_else(|| integrity("a refused erasure has no recorded release"))?;
+        let mut operation = self
+            .read_control::<StoredOperation>(OPERATION_TABLE, &head.operation_id, space)
+            .await?
+            .ok_or_else(|| integrity("a refused erasure has no operation"))?;
+        let prior: StoredOperation = decode_payload(&release.prior_operation)?;
+        let now = Utc::now();
+        operation.receipt.state = OperationState::FailedTerminal;
+        operation.receipt.error_code = Some(code.chars().take(96).collect());
+        operation.receipt.completed_at = Some(now);
+        let mut before = release.before.clone();
+        before.updated_at = now;
+        tracing::warn!(space, source = %source, code, "erasure refused after its reservation; released");
+        // 1. The reference guard, so recovery never finds a reservation
+        //    without its intent.
+        if let Some(store) = self.client.embedded_store() {
+            store
+                .mutate(|tx| {
+                    crate::reference_fence::release_reference_guard_tx(tx, space, &intent.intent_id)
+                })
+                .await?;
+        } else {
+            let mut bindings = crate::bindings! {};
+            let mut sql = String::from("BEGIN TRANSACTION;\n");
+            crate::reference_fence::append_release_reference_guard_sql(
+                &mut sql,
+                &mut bindings,
+                space,
+                &intent.intent_id,
+            )?;
+            sql.push_str("COMMIT TRANSACTION;");
+            self.client
+                .query_bind_checked(&sql, bindings)
+                .await
+                .map_err(publication_error)?;
+        }
+        // 2. The intent, so recovery never purges a source after its release.
+        self.client
+            .erasure_journal()?
+            .release_unpersisted_intent(intent)?;
+        // 3. The head, the prior operation and the refused operation.
+        if let Some(store) = self.client.embedded_store() {
+            return store
+                .mutate(|tx| {
+                    let current: Option<SourceHead> =
+                        read_control_tx(tx, HEAD_TABLE, &head_key(space, source), space)?;
+                    if current.as_ref() != Some(&head) {
+                        return Err(conflict("conflict_generation"));
+                    }
+                    write_control_tx(
+                        tx,
+                        HEAD_TABLE,
+                        &head_key(space, source),
+                        space,
+                        source,
+                        &before,
+                    )?;
+                    write_control_tx(
+                        tx,
+                        OPERATION_TABLE,
+                        &before.operation_id,
+                        space,
+                        source,
+                        &prior,
+                    )?;
+                    write_control_tx(
+                        tx,
+                        OPERATION_TABLE,
+                        &head.operation_id,
+                        space,
+                        source,
+                        &operation,
+                    )?;
+                    tx.hard_delete_extension_row(
+                        RELEASE_TABLE,
+                        &format!("{RELEASE_TABLE}:{}", head.operation_id),
+                        space,
+                    )?;
+                    Ok(())
+                })
+                .await;
+        }
+        let bindings = crate::bindings! {
+            "head" => control_thing(HEAD_TABLE, &head_key(space, source)),
+            "old_head_payload" => encode_payload(&head)?,
+            "head_record" => control_value(space, source, &before)?,
+            "prior_operation" => control_thing(OPERATION_TABLE, &before.operation_id),
+            "prior_record" => control_value(space, source, &prior)?,
+            "operation" => control_thing(OPERATION_TABLE, &head.operation_id),
+            "operation_record" => control_value(space, source, &operation)?,
+            "release" => control_thing(RELEASE_TABLE, &head.operation_id),
+        };
+        self.client
+            .query_bind_checked(
+                "BEGIN TRANSACTION;\nIF (SELECT VALUE payload FROM ONLY $head) != $old_head_payload { THROW 'publication:conflict_generation'; };\nUPDATE $head CONTENT $head_record;\nUPDATE $prior_operation CONTENT $prior_record;\nUPDATE $operation CONTENT $operation_record;\nDELETE $release;\nCOMMIT TRANSACTION;",
+                bindings,
+            )
+            .await
+            .map_err(publication_error)?;
+        Ok(())
+    }
+
+    /// A source row the closure reached through a removed id. A source with its
+    /// own head owns its lifecycle: it is a dependent. A headless row is a
+    /// historical original kept for provenance (no head, identity, revision or
+    /// operation of its own): it is selected when its original document link
+    /// names a document this plan removes and no other source's publication
+    /// manifest names it, and a dependent of those other sources otherwise.
+    /// One that only mentions a removed id is skipped by retraction; erasure
+    /// refuses naming it, since a surviving reference to an erased id fails
+    /// the history authority (severing such links is a separate decision).
+    async fn classify_reached_source(
+        &self,
+        space: &str,
+        source: &RecordId,
+        row: &InventoryRow,
+        plan: &LifecyclePlan,
+        rows: &[InventoryRow],
+        physical: bool,
+    ) -> StorageResult<ReachedSource> {
+        let Some(id) = row.record_id.clone() else {
+            return Ok(ReachedSource::Dependents(vec![row.reference_key()]));
+        };
+        if self.head(space, &id).await?.is_some() {
+            return Ok(ReachedSource::Dependents(vec![id.to_string()]));
+        }
+        if !original_document_ids(&row.value)
+            .iter()
+            .any(|document| plan.removed.contains(document))
+        {
+            return Ok(if physical {
+                ReachedSource::Dependents(vec![id.to_string()])
+            } else {
+                ReachedSource::Skip
+            });
+        }
+        let named = BTreeSet::from([id.id()]);
+        let owners = rows
+            .iter()
+            .filter(|candidate| candidate.table == "source_publication_manifest")
+            .filter(|candidate| candidate.contains(&named))
+            .filter_map(|manifest| manifest_owner(&manifest.value))
+            .filter(|owner| *owner != source.to_string())
+            .collect::<BTreeSet<_>>();
+        if owners.is_empty() {
+            Ok(ReachedSource::Select)
+        } else {
+            Ok(ReachedSource::Dependents(owners.into_iter().collect()))
+        }
+    }
+
+    /// A plan with `dry` set: an erasure preflight (always a scan, like every
+    /// physical plan).
+    async fn prepare_lifecycle_plan_mode(
+        &self,
+        space: &str,
+        source: &RecordId,
+        physical: bool,
+        dry: bool,
+    ) -> StorageResult<LifecyclePlan> {
+        self.plan_rows_boxed(space, source, physical, dry, false)
+            .await
+    }
+
+    /// `dry`: an erasure preflight before any reservation or intent exists. The
+    /// physical closure then has no recorded historical membership yet; it
+    /// only decides whether other sources depend on this one, and writes
+    /// nothing.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The erasure plan derives canonical inverses, references, and dependent work from a single ordered observation; splitting its shared overlays risks changing deletion and survival precedence."
+    )]
+    async fn prepare_lifecycle_plan_rows(
+        &self,
+        space: &str,
+        source: &RecordId,
+        physical: bool,
+        dry: bool,
+        indexed: bool,
+    ) -> StorageResult<LifecyclePlan> {
         let historical_membership = if physical {
             let journal = self.client.erasure_journal()?;
             let intent = journal
                 .intents()?
                 .into_iter()
-                .find(|intent| intent.space_id == space && intent.source_id == *source)
-                .ok_or_else(|| integrity("physical closure has no durable intent"))?;
-            journal.reference_membership(&intent)?
+                .find(|intent| intent.space_id == space && intent.source_id == *source);
+            match intent {
+                Some(intent) => journal.reference_membership(&intent)?,
+                None if dry => BTreeSet::new(),
+                None => return Err(integrity("physical closure has no durable intent")),
+            }
         } else {
             BTreeSet::new()
         };
+        let _inventory_permit = LIFECYCLE_INVENTORY_GATE
+            .acquire()
+            .await
+            .map_err(|_| integrity("lifecycle inventory gate closed"))?;
+        let invalidation_started = std::time::Instant::now();
         let observed_epoch = CanonicalRepository::new(self.client.clone())
             .epoch(space)
             .await?;
@@ -1136,11 +2106,54 @@ impl SourcePublicationRepository {
             crate::source_decision::SourceDecisionRepository::new(self.client.clone())
                 .invalidation(space, source)
                 .await?;
+        tracing::info!(
+            space,
+            elapsed_ms = invalidation_started.elapsed().as_millis(),
+            "lifecycle invalidation loaded"
+        );
         if invalidation.observed_epoch != observed_epoch {
             return Err(conflict("canonical_epoch_changed"));
         }
-        let mut rows = self.inventory(space, physical).await?;
-        let original_rows = rows.clone();
+        let inventory_started = std::time::Instant::now();
+        let (mut rows, inventory_epoch) = if indexed {
+            Box::pin(self.indexed_base_inventory(space, &invalidation)).await?
+        } else {
+            self.inventory_at(space, physical).await?
+        };
+        // The inventory is one snapshot; it must be the snapshot of the epoch
+        // this plan observed, or a commit landed in between.
+        if inventory_epoch.is_some_and(|epoch| epoch != observed_epoch) {
+            return Err(conflict("canonical_epoch_changed"));
+        }
+        tracing::info!(
+            space,
+            rows = rows.len(),
+            elapsed_ms = inventory_started.elapsed().as_millis(),
+            indexed,
+            "lifecycle inventory loaded"
+        );
+        // Rows the overlay below removes must never return through the index.
+        let loaded_keys = if indexed {
+            rows.iter()
+                .map(InventoryRow::physical_key)
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        // Keep only what the original-inventory checks below read, not a
+        // second copy of the whole space.
+        let original_record_ids = if physical {
+            rows.iter()
+                .filter_map(|row| row.record_id.clone())
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        let original_support_rows = rows
+            .iter()
+            .filter(|row| row.table == "source_effect_support")
+            .cloned()
+            .collect::<Vec<_>>();
         let retained_completions = retained_erasure_completions(space, &rows)?;
         // Build the physical dependency closure over the surviving causal state,
         // not the invalidated decision output. Otherwise erasing source B could
@@ -1223,7 +2236,7 @@ impl SourcePublicationRepository {
             }
             !invalid
         });
-        let supports: Vec<SourceEffectSupport> = rows
+        let mut supports: Vec<SourceEffectSupport> = rows
             .iter()
             .filter(|row| row.table == "source_effect_support")
             .map(|row| {
@@ -1234,6 +2247,17 @@ impl SourcePublicationRepository {
                     .and_then(decode_payload)
             })
             .collect::<StorageResult<_>>()?;
+        if physical {
+            // A retraction deleted this source's own supports and recorded them
+            // in its inverse; erasure still owes every row they carried (an
+            // imported row's lineage lives only in its support, not in its
+            // provenance), so the closure starts from the recorded supports too.
+            for support in self.retracted_own_supports(space, source).await? {
+                if !supports.contains(&support) {
+                    supports.push(support);
+                }
+            }
+        }
         for effect in &invalidation.effects {
             if let Some(before) = &effect.before {
                 let fingerprint = before.fingerprint()?;
@@ -1316,9 +2340,15 @@ impl SourcePublicationRepository {
                 inverse_survivors.insert(record.base().id.clone());
             }
         }
+        // The erased source's own supports all go with it; imported ones only
+        // need a resolvable lineage: a revision the source last published. That
+        // publication is judged as it stood before the request (an erasure's
+        // reservation has already moved the head to Erasing; a retraction has
+        // withdrawn it), not by the head the request itself wrote (R-A16).
         if supports
             .iter()
             .any(|support| support.source_id == *source && support.historical_unknown.is_some())
+            && self.last_published_revision(space, source).await?.is_none()
         {
             return Err(conflict("source_erasure_historical_baseline_unresolved"));
         }
@@ -1354,14 +2384,88 @@ impl SourcePublicationRepository {
                 plan.removed.insert(support.record_id.id());
             }
         }
+        // A non-physical closure only ever adds keys of these rows, of the
+        // invalidated rows and of extension effects, so each row's references
+        // can be read once instead of re-walking every row on every pass. That
+        // memo is an operator opt-in (see [`reference_memo_enabled`]); without
+        // it every pass searches the rows directly.
+        let references = if physical || indexed || !reference_memo_enabled() {
+            None
+        } else {
+            let possible_keys = rows
+                .iter()
+                .chain(&plan.invalidation_deletes)
+                .map(InventoryRow::reference_key)
+                .chain(
+                    plan.extension_effects
+                        .iter()
+                        .map(|effect| normalized_native_key(&effect.id)),
+                )
+                .collect::<PossibleKeys>();
+            Some(RowReferenceMemo::prepared(
+                &rows,
+                possible_keys,
+                self.client.erasure_journal()?,
+                space,
+            ))
+        };
+        let references_removed = |index: usize, row: &InventoryRow, plan: &LifecyclePlan| {
+            let journal = self.client.erasure_journal()?;
+            match &references {
+                Some(memo) => memo.references_removed(index, row, journal, space, plan),
+                None => Ok(row.contains(&plan.removed)
+                    || row.contains_key_reference(
+                        journal,
+                        space,
+                        &plan.removed_keys,
+                        &plan.removed_identity_tokens,
+                    )?),
+            }
+        };
+        let closure_started = std::time::Instant::now();
+        // Other sources the closure reaches are classified once their pass
+        // completes: a source with its own head is a dependent and the request
+        // is refused naming every one; a headless historical original is
+        // selected or skipped (see classify_reached_source).
+        let mut dependents = BTreeSet::new();
+        let mut reached_sources = Vec::new();
+        let mut skipped_sources = BTreeSet::new();
+        let mut frontier = indexed.then(|| {
+            let present = rows
+                .iter()
+                .map(InventoryRow::physical_key)
+                .collect::<BTreeSet<_>>();
+            IndexedFrontier {
+                excluded: loaded_keys
+                    .difference(&present)
+                    .cloned()
+                    .chain(
+                        plan.invalidation_deletes
+                            .iter()
+                            .map(InventoryRow::physical_key),
+                    )
+                    .collect(),
+                present,
+                ..IndexedFrontier::default()
+            }
+        });
         // IDs belonging to a source are discovered to a fixed point. This includes
         // reverse refs from hot/cold work, revisions, views, and dynamic vectors.
         loop {
+            // The indexed closure reads exactly the rows that reference what is
+            // removed so far, and the owners of their managed assets.
+            let fetched = match frontier.as_mut() {
+                Some(frontier) => {
+                    Box::pin(self.extend_indexed_rows(space, frontier, &plan, &mut rows)).await?
+                }
+                None => false,
+            };
             let mut changed = false;
-            for row in &rows {
+            for (index, row) in rows.iter().enumerate() {
                 if RETAINED_CONTROL_TABLES.contains(&row.table.as_str())
                     || retained_completions.contains(&row.physical_key())
                     || row.table == "source_effect_support"
+                    || row.table == crate::source_retraction_inverse::INVERSE_TABLE
                 {
                     continue;
                 }
@@ -1369,16 +2473,12 @@ impl SourcePublicationRepository {
                     continue;
                 }
                 let own_id = row.record_id.as_ref().map(RecordId::id);
-                if own_id.is_some_and(|id| shared.contains_key(&id)) {
+                let follows_endpoint =
+                    row.table == "rel" && rel_follows_removed_endpoint(&row.value, &plan.removed);
+                if !follows_endpoint && own_id.is_some_and(|id| shared.contains_key(&id)) {
                     continue;
                 }
-                if !row.contains(&plan.removed)
-                    && !row.contains_key_reference(
-                        self.client.erasure_journal()?,
-                        space,
-                        &plan.removed_keys,
-                        &plan.removed_identity_tokens,
-                    )?
+                if !references_removed(index, row, &plan)?
                     && (!physical
                         || !row.intersects_membership(
                             self.client.erasure_journal()?,
@@ -1394,11 +2494,19 @@ impl SourcePublicationRepository {
                     ));
                 }
                 // A second source owns its own lifecycle. A provenance-bearing
-                // source cannot be destroyed through an unrelated source request.
+                // source cannot be destroyed through an unrelated source request;
+                // classified after this pass.
                 if row.table == "source" && own_id != Some(source.id()) {
-                    return Err(conflict("source_erasure_cross_source_dependency"));
+                    if !skipped_sources.contains(&row.physical_key()) {
+                        reached_sources.push(index);
+                    }
+                    continue;
                 }
-                if is_shared_graph_table(&row.table) {
+                if follows_endpoint {
+                    if let Some(id) = own_id {
+                        shared.remove(&id);
+                    }
+                } else if is_shared_graph_table(&row.table) {
                     let Some(id) = row.record_id.as_ref() else {
                         return Err(integrity("canonical graph row missing typed identity"));
                     };
@@ -1440,19 +2548,16 @@ impl SourcePublicationRepository {
                 for asset in managed_asset_references(&row.value)? {
                     let asset_tokens = BTreeSet::from([asset.id()]);
                     let mut shared_owner = false;
-                    for owner in &rows {
+                    for (owner_index, owner) in rows.iter().enumerate() {
                         if owner.physical_key() != row.physical_key()
                             && !selected.contains(&owner.physical_key())
                             && owner.record_id.as_ref() != Some(&asset)
                             && !RETAINED_CONTROL_TABLES.contains(&owner.table.as_str())
-                            && owner.contains(&asset_tokens)
-                            && !owner.contains(&plan.removed)
-                            && !owner.contains_key_reference(
-                                self.client.erasure_journal()?,
-                                space,
-                                &plan.removed_keys,
-                                &plan.removed_identity_tokens,
-                            )?
+                            && references.as_ref().map_or_else(
+                                || owner.contains(&asset_tokens),
+                                |memo| memo.contains_id(owner_index, owner, asset.id()),
+                            )
+                            && !references_removed(owner_index, owner, &plan)?
                         {
                             shared_owner = true;
                             break;
@@ -1463,6 +2568,33 @@ impl SourcePublicationRepository {
                         changed |= plan.removed.insert(asset.id());
                     }
                 }
+            }
+            for index in std::mem::take(&mut reached_sources) {
+                let row = &rows[index];
+                match self
+                    .classify_reached_source(space, source, row, &plan, &rows, physical)
+                    .await?
+                {
+                    ReachedSource::Dependents(ids) => dependents.extend(ids),
+                    ReachedSource::Skip => {
+                        skipped_sources.insert(row.physical_key());
+                    }
+                    ReachedSource::Select => {
+                        selected.insert(row.physical_key());
+                        plan.removed_keys.insert(row.reference_key());
+                        plan.removed_identity_tokens
+                            .insert(identity_token(&row.physical_identity()?)?);
+                        if let Some(id) = row.record_id.as_ref() {
+                            plan.removed.insert(id.id());
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if !dependents.is_empty() {
+                return Err(crate::StorageError::SourceHasDependents(
+                    dependents.into_iter().collect(),
+                ));
             }
             // Both inventories participate in the same fixed point. An archived
             // run selected from a source can select a native document on the next
@@ -1476,10 +2608,18 @@ impl SourcePublicationRepository {
                     &mut plan,
                 )?;
             }
-            if !changed {
+            if !changed && !fetched {
                 break;
             }
         }
+        tracing::info!(
+            space,
+            selected = selected.len(),
+            shared = shared.len(),
+            elapsed_ms = closure_started.elapsed().as_millis(),
+            "lifecycle closure settled"
+        );
+        let shared_started = std::time::Instant::now();
         for id in shared.values() {
             let original = CanonicalRecord::load(&self.client, space, id)
                 .await?
@@ -1506,9 +2646,26 @@ impl SourcePublicationRepository {
                     .ok_or_else(|| integrity("shared support points to missing canonical row"))?
             };
             if scrub_source_lineage(&mut record, &plan.removed)? {
+                if !physical {
+                    plan.inverse
+                        .push(crate::source_retraction_inverse::InverseEntry::SharedRow {
+                            before: original.clone(),
+                            after_fingerprint: record.fingerprint()?,
+                        });
+                }
                 plan.replacements.push(record);
             }
         }
+        tracing::info!(
+            space,
+            replacements = plan.replacements.len(),
+            elapsed_ms = shared_started.elapsed().as_millis(),
+            "lifecycle shared rows reloaded"
+        );
+        if physical {
+            validate_source_pair_sanitization(&rows, &plan, &selected)?;
+        }
+        let mut retired_support_keys = BTreeSet::new();
         for support in &supports {
             if support.source_id == *source || removed_inverse_ids.contains(&support.record_id) {
                 continue;
@@ -1524,18 +2681,87 @@ impl SourcePublicationRepository {
                         .find(|row| row.base().id == support.record_id)
                 });
             if let Some(replacement) = replacement {
+                if !physical {
+                    plan.inverse.push(
+                        crate::source_retraction_inverse::InverseEntry::OtherSupport {
+                            before: support.clone(),
+                        },
+                    );
+                }
                 let mut support = support.clone();
+                // A rewritten row's other historical supports are retired with
+                // the rewrite, never refreshed in place (that fails their proof).
+                if support.historical_unknown.is_some() {
+                    use crate::canonical_commit::HistoricalRetirement;
+                    match crate::canonical_commit::classify_historical_support(
+                        &self.client,
+                        &support,
+                    )
+                    .await?
+                    {
+                        HistoricalRetirement::Convert => {
+                            crate::canonical_commit::retire_historical_ownership(&mut support);
+                        }
+                        HistoricalRetirement::Delete => {
+                            let (table, key) = crate::canonical_commit::support_control(&support);
+                            if let Some(bare) = key.strip_prefix(&format!("{table}:")) {
+                                retired_support_keys.insert(bare.to_owned());
+                            }
+                            retired_support_keys.insert(key);
+                            continue;
+                        }
+                        HistoricalRetirement::Unresolved => {
+                            return Err(conflict("source_erasure_historical_lineage_unresolved"));
+                        }
+                    }
+                }
                 support.record_fingerprint = replacement.fingerprint()?;
                 plan.support_updates.push(support);
             }
         }
+        // An erasure removes every recorded retraction inverse that names this
+        // source or copies anything it removes, whole: a restore never applies
+        // part of one. Only a physical inventory loads these rows.
+        let mut erased_inverses = BTreeSet::new();
+        for row in rows
+            .iter()
+            .filter(|row| row.table == crate::source_retraction_inverse::INVERSE_TABLE)
+        {
+            let copied = row
+                .value
+                .get("payload")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok());
+            if row.contains(&BTreeSet::from([source.id()]))
+                || copied.is_none_or(|copied| contains_reference(&copied, &plan.removed))
+            {
+                if let Some(publication) = row
+                    .value
+                    .get("operation_id")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    erased_inverses.insert(publication.to_owned());
+                }
+            }
+        }
         for row in rows {
-            if row.table == "source_effect_support"
-                && row
+            if row.table == crate::source_retraction_inverse::INVERSE_TABLE {
+                if physical
+                    && row
+                        .value
+                        .get("operation_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|publication| erased_inverses.contains(publication))
+                {
+                    plan.deletes.push(row);
+                }
+            } else if row.table == "source_effect_support"
+                && (row
                     .value
                     .get("source_id")
                     .and_then(serde_json::Value::as_str)
                     == Some(source.to_string().as_str())
+                    || retired_support_keys.contains(&row.key))
             {
                 plan.support_deletes.push(row);
             } else if selected.contains(&row.physical_key()) {
@@ -1546,8 +2772,15 @@ impl SourcePublicationRepository {
                         if let Some(mut record) =
                             CanonicalRecord::load(&self.client, space, id).await?
                         {
+                            let before = record.clone();
                             record.base_mut().deleted_at = Some(Utc::now());
                             record.base_mut().updated_at = Utc::now();
+                            plan.inverse.push(
+                                crate::source_retraction_inverse::InverseEntry::ExclusiveRow {
+                                    before,
+                                    after_fingerprint: record.fingerprint()?,
+                                },
+                            );
                             plan.replacements.push(record);
                         }
                     }
@@ -1561,6 +2794,40 @@ impl SourcePublicationRepository {
         // every support identity naming that audit must physically disappear.
         // Retraction keeps ordinary payload rows, so only actual inverse deletes
         // contribute in that case.
+        if !physical {
+            use crate::source_retraction_inverse::InverseEntry;
+            for support in supports
+                .iter()
+                .filter(|support| support.source_id == *source)
+            {
+                plan.inverse.push(InverseEntry::OwnSupport {
+                    support: support.clone(),
+                });
+            }
+            for effect in &plan.inverse_effects {
+                plan.inverse.push(InverseEntry::Effect {
+                    effect: effect.clone(),
+                });
+            }
+            for effect in &plan.extension_effects {
+                plan.inverse.push(InverseEntry::Extension {
+                    effect: effect.clone(),
+                });
+            }
+            for row in plan
+                .invalidation_deletes
+                .iter()
+                .filter(|row| row.record_id.is_none())
+            {
+                plan.inverse.push(InverseEntry::InvalidatedRow {
+                    table: row.table.clone(),
+                    key: row.key.clone(),
+                    value: row.value.clone(),
+                    native_id: row.native_id.clone(),
+                    native: row.native_value.clone(),
+                });
+            }
+        }
         let mut deleted_support_records = removed_inverse_ids
             .into_iter()
             .chain(
@@ -1583,9 +2850,7 @@ impl SourcePublicationRepository {
                 if historical_membership.contains(&token) {
                     let record = support.record_id.to_string();
                     if !deleted_support_records.contains(&record)
-                        && original_rows
-                            .iter()
-                            .any(|row| row.record_id.as_ref() == Some(&support.record_id))
+                        && original_record_ids.contains(&support.record_id)
                     {
                         // Deleted-identity membership is distinct from historical
                         // version commitments. Never discard a retained fact's
@@ -1598,13 +2863,12 @@ impl SourcePublicationRepository {
         }
         // Inverse preparation removed rows from the overlay. Read support from
         // the original inventory so inverse, closure and replay are covered.
-        for row in original_rows {
-            if row.table == "source_effect_support"
-                && row
-                    .value
-                    .get("record_id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|id| deleted_support_records.contains(id))
+        for row in original_support_rows {
+            if row
+                .value
+                .get("record_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| deleted_support_records.contains(id))
                 && !plan
                     .support_deletes
                     .iter()
@@ -1856,51 +3120,554 @@ fn erased_reference_targets(
     Ok(targets.into_iter().collect())
 }
 
-/// Native ids of every row a physical purge deletes: plan, support and
-/// invalidation deletes, inverses and extension effects without a postimage.
-/// Their own reverse-index rows go with them, even when a walk bound left a row
-/// incomplete without its own target (the candidate clause cannot see it).
-/// Surviving rows are excluded: a re-related edge's fresh target row stays.
-fn purged_native_ids(plan: &LifecyclePlan) -> Vec<Thing> {
-    let mut ids = plan
-        .deletes
+/// Native inventory row of `table`, exactly as the scan inventory builds it.
+fn native_inventory_row(table: &str, value: Value) -> StorageResult<InventoryRow> {
+    let Value::Object(object) = &value else {
+        return Err(integrity("source erasure row is not an object"));
+    };
+    let Some(Value::Thing(id)) = object.get("id") else {
+        return Err(integrity("source erasure row has no native identity"));
+    };
+    let id = id.clone();
+    let record_id = crate::surreal::record_id_from_thing(&id).ok();
+    let mut value = value;
+    if !exact_image_table(table) {
+        drop_search_vectors(&mut value);
+    }
+    Ok(InventoryRow {
+        table: table.to_owned(),
+        key: normalized_native_key(&id),
+        native_id: Some(id),
+        record_id,
+        value: inventory_json(value.clone()),
+        native_value: Some(value),
+    })
+}
+
+/// A native row read by identity; its table is its identity's table.
+fn native_row_from_value(value: Value) -> StorageResult<InventoryRow> {
+    let table = match &value {
+        Value::Object(object) => match object.get("id") {
+            Some(Value::Thing(id)) => id.tb.clone(),
+            _ => return Err(integrity("source erasure row has no native identity")),
+        },
+        _ => return Err(integrity("source erasure row is not an object")),
+    };
+    native_inventory_row(&table, value)
+}
+
+/// What the indexed closure has read and asked for so far.
+#[derive(Default)]
+struct IndexedFrontier {
+    /// Targets already looked up.
+    queried: BTreeSet<String>,
+    /// Rows loaded, by physical key.
+    present: BTreeSet<(String, String)>,
+    /// Rows the invalidation overlay removed; never reloaded.
+    excluded: BTreeSet<(String, String)>,
+    /// Loaded rows whose managed-asset owners are already requested.
+    asset_rows: usize,
+    /// Rows indexed as incomplete were read on the first lookup.
+    incomplete_read: bool,
+}
+
+/// Referenced targets an indexed closure may look up before it gives way to
+/// the scan. With chunked lookups the indexed cost is linear, about 0.1 ms
+/// per target (about 6 s at 30k targets), while the scan costs about 20 s on a
+/// production-sized space whatever the closure (profiled 11-05).
+const DEFAULT_MAX_INDEXED_TARGETS: usize = 30_000;
+const MAX_INDEXED_TARGETS_ENV: &str = "RECALL_FINALIZE_CLOSURE_MAX_TARGETS";
+const INDEXED_TOO_LARGE: &str = "indexed_closure_too_large";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MAX_INDEXED_TARGETS_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn max_indexed_targets() -> usize {
+    #[cfg(test)]
+    if let Some(max) = MAX_INDEXED_TARGETS_OVERRIDE.with(std::cell::Cell::get) {
+        return max;
+    }
+    std::env::var(MAX_INDEXED_TARGETS_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|max| *max > 0)
+        .unwrap_or(DEFAULT_MAX_INDEXED_TARGETS)
+}
+
+/// The looked-up target count of an indexed closure that gave way to the scan.
+fn indexed_too_large(error: &crate::StorageError) -> Option<usize> {
+    match error {
+        crate::StorageError::Conflict(reason) => reason
+            .strip_prefix(INDEXED_TOO_LARGE)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .and_then(|count| count.parse().ok()),
+        _ => None,
+    }
+}
+
+static INDEXED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Indexed closures that gave way to the scan in this process (too many targets).
+#[must_use]
+pub fn indexed_fallbacks() -> u64 {
+    INDEXED_FALLBACKS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn record_indexed_fallback(space: &str, targets: usize) {
+    INDEXED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    tests::shadow_tally::fallback();
+    tracing::info!(
+        space,
+        targets,
+        max = max_indexed_targets(),
+        "lifecycle indexed closure too large; using scan"
+    );
+}
+
+static SHADOW_COMPARISONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHADOW_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHADOW_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (comparisons, mismatches, indexed failures) of shadow mode in this process.
+#[must_use]
+pub fn shadow_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    (
+        SHADOW_COMPARISONS.load(SeqCst),
+        SHADOW_MISMATCHES.load(SeqCst),
+        SHADOW_FAILURES.load(SeqCst),
+    )
+}
+
+/// Every selection-dependent part of a plan, as comparable sets.
+fn plan_shape(plan: &LifecyclePlan) -> BTreeMap<&'static str, BTreeSet<String>> {
+    let keys = |rows: &[InventoryRow]| {
+        rows.iter()
+            .map(|row| format!("{}|{}", row.table, row.key))
+            .collect::<BTreeSet<_>>()
+    };
+    BTreeMap::from([
+        (
+            "removed",
+            plan.removed.iter().map(ToString::to_string).collect(),
+        ),
+        ("removed_keys", plan.removed_keys.clone()),
+        (
+            "removed_identity_tokens",
+            plan.removed_identity_tokens.clone(),
+        ),
+        (
+            "media_assets",
+            plan.media_assets.iter().map(ToString::to_string).collect(),
+        ),
+        (
+            "replacements",
+            plan.replacements
+                .iter()
+                .map(|record| record.base().id.to_string())
+                .collect(),
+        ),
+        ("deletes", keys(&plan.deletes)),
+        ("support_deletes", keys(&plan.support_deletes)),
+        ("invalidation_deletes", keys(&plan.invalidation_deletes)),
+        (
+            "support_updates",
+            plan.support_updates
+                .iter()
+                .map(|support| format!("{}|{}", support.source_id, support.record_id))
+                .collect(),
+        ),
+        (
+            "event_records",
+            plan.event_records.iter().map(ToString::to_string).collect(),
+        ),
+    ])
+}
+
+/// Logs only field names and counts; identities stay out of the log.
+fn compare_shadow_plans(
+    space: &str,
+    scan: &LifecyclePlan,
+    indexed: &LifecyclePlan,
+    elapsed: std::time::Duration,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    SHADOW_COMPARISONS.fetch_add(1, SeqCst);
+    let (scan, indexed) = (plan_shape(scan), plan_shape(indexed));
+    let differing = scan
         .iter()
-        .chain(&plan.support_deletes)
-        .chain(&plan.invalidation_deletes)
-        .filter_map(|row| row.native_id.clone())
+        .filter_map(|(field, values)| {
+            let other = &indexed[field];
+            (values != other).then(|| {
+                format!(
+                    "{field}(scan_only={},indexed_only={})",
+                    values.difference(other).count(),
+                    other.difference(values).count()
+                )
+            })
+        })
         .collect::<Vec<_>>();
-    ids.extend(
-        plan.inverse_effects
-            .iter()
-            .filter(|effect| effect.after.is_none())
-            .filter_map(|effect| effect.before.as_ref())
-            .map(|row| crate::surreal::thing_from_record_id(&row.base().id)),
-    );
-    ids.extend(
-        plan.extension_effects
-            .iter()
-            .filter(|effect| effect.after.is_none())
-            .map(|effect| effect.id.clone()),
-    );
-    ids.sort_by_key(ToString::to_string);
-    ids.dedup();
-    ids
+    #[cfg(test)]
+    tests::shadow_tally::record(!differing.is_empty());
+    if differing.is_empty() {
+        tracing::info!(
+            space,
+            indexed_ms = elapsed.as_millis(),
+            "lifecycle shadow closure matched"
+        );
+    } else {
+        SHADOW_MISMATCHES.fetch_add(1, SeqCst);
+        tracing::warn!(
+            space,
+            indexed_ms = elapsed.as_millis(),
+            fields = differing.join(","),
+            "lifecycle shadow closure MISMATCH"
+        );
+    }
+}
+
+/// Operator opt-in for the per-plan reference memo of the scan closure
+/// (`1` or `true`). Unset or anything else leaves it off: the closure then
+/// searches each row directly on the planning task, with no extraction threads.
+const REFERENCE_MEMO_ENV: &str = "RECALL_LIFECYCLE_REFERENCE_MEMO";
+
+fn parse_reference_memo(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true"))
+}
+
+/// Whether scan closures use [`RowReferenceMemo`]; read once per process.
+fn reference_memo_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| parse_reference_memo(std::env::var(REFERENCE_MEMO_ENV).ok().as_deref()))
+}
+
+/// Per-row references for a non-physical closure, each extracted on first use.
+struct RowReferenceMemo {
+    /// Every key a non-physical plan can add to `removed_keys`.
+    possible_keys: PossibleKeys,
+    rows: Vec<RowReferences>,
+}
+
+#[derive(Default)]
+struct RowReferences {
+    /// Exactly the IDs and keys [`contains_reference`] and
+    /// [`contains_key_reference`] compare, keys limited to possible ones.
+    search: std::sync::OnceLock<(BTreeSet<Uuid>, BTreeSet<String>)>,
+    /// [`InventoryRow::intersects_membership`] tokens of a native row.
+    tokens: std::sync::OnceLock<BTreeSet<String>>,
+}
+
+/// Operator cap on the threads that extract closure references (1 runs them on
+/// one worker). Unset or invalid keeps the default: the machine's parallelism, at
+/// most 8.
+const EXTRACTION_THREADS_ENV: &str = "PIPELINE_FINALIZE_EXTRACTION_THREADS";
+
+fn extraction_workers(cap: Option<&str>, parallelism: usize) -> usize {
+    let default = parallelism.clamp(1, 8);
+    cap.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|threads| (1..=64).contains(threads))
+        .unwrap_or(default)
+}
+
+impl RowReferenceMemo {
+    /// Extracts every row's references on several threads. Extraction is pure;
+    /// a row whose tokens fail is left to the lazy path, which reports the
+    /// error only where the closure needs that row's tokens.
+    fn prepared(
+        rows: &[InventoryRow],
+        possible_keys: PossibleKeys,
+        journal: &crate::erasure_journal::ErasureJournal,
+        space: &str,
+    ) -> Self {
+        let memo = Self {
+            possible_keys,
+            rows: (0..rows.len()).map(|_| RowReferences::default()).collect(),
+        };
+        let workers = extraction_workers(
+            std::env::var(EXTRACTION_THREADS_ENV).ok().as_deref(),
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        );
+        let chunk = rows.len().div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            for (offset, rows) in rows.chunks(chunk).enumerate() {
+                let memo = &memo;
+                scope.spawn(move || {
+                    for (index, row) in rows.iter().enumerate() {
+                        let index = offset * chunk + index;
+                        memo.search(index, row);
+                        if let Ok(Some(tokens)) = Self::native_tokens(row, journal, space) {
+                            let _ = memo.rows[index].tokens.set(tokens);
+                        }
+                    }
+                });
+            }
+        });
+        memo
+    }
+
+    /// [`InventoryRow::intersects_membership`] tokens, `None` without a native value.
+    fn native_tokens(
+        row: &InventoryRow,
+        journal: &crate::erasure_journal::ErasureJournal,
+        space: &str,
+    ) -> StorageResult<Option<BTreeSet<String>>> {
+        let Some(native) = &row.native_value else {
+            return Ok(None);
+        };
+        crate::reference_fence::reference_row_tokens(
+            journal.identity(),
+            space,
+            journal.reference_key_bytes(),
+            &row.physical_identity()?,
+            native,
+        )
+        .map(Some)
+    }
+
+    fn search(&self, index: usize, row: &InventoryRow) -> &(BTreeSet<Uuid>, BTreeSet<String>) {
+        self.rows[index].search.get_or_init(|| {
+            let mut ids = BTreeSet::new();
+            let mut keys = BTreeSet::new();
+            collect_reference_ids(&row.value, &mut ids);
+            collect_reference_keys(&row.value, &self.possible_keys, &mut keys);
+            (ids, keys)
+        })
+    }
+
+    fn contains_id(&self, index: usize, row: &InventoryRow, id: Uuid) -> bool {
+        self.search(index, row).0.contains(&id)
+    }
+
+    /// Same answer as `row.contains(removed) || row.contains_key_reference(..)`.
+    fn references_removed(
+        &self,
+        index: usize,
+        row: &InventoryRow,
+        journal: &crate::erasure_journal::ErasureJournal,
+        space: &str,
+        plan: &LifecyclePlan,
+    ) -> StorageResult<bool> {
+        let (ids, keys) = self.search(index, row);
+        if ids.iter().any(|id| plan.removed.contains(id))
+            || keys.iter().any(|key| plan.removed_keys.contains(key))
+        {
+            return Ok(true);
+        }
+        if row.native_value.is_none() || plan.removed_identity_tokens.is_empty() {
+            return Ok(false);
+        }
+        let tokens = if let Some(tokens) = self.rows[index].tokens.get() {
+            tokens
+        } else {
+            let tokens = Self::native_tokens(row, journal, space)?.unwrap_or_default();
+            self.rows[index].tokens.get_or_init(|| tokens)
+        };
+        Ok(!tokens.is_disjoint(&plan.removed_identity_tokens))
+    }
+}
+
+/// Whether `value` can parse as a [`RecordId`] or render back as a canonical
+/// SurrealQL thing: both need `table:` with a plain ASCII identifier, or an
+/// escaped (backtick or angle bracket) table. Failed thing parses render a
+/// syntax error, so skipping datetimes, prose and URLs avoids most of them.
+fn may_be_record_reference(value: &str) -> bool {
+    let Some((table, _)) = value.split_once(':') else {
+        return false;
+    };
+    value.starts_with(['`', '⟨'])
+        || (!table.is_empty()
+            && table
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+}
+
+/// Keys a non-physical closure can remove, hashed, with their longest length
+/// so long text never needs hashing.
+#[derive(Default)]
+struct PossibleKeys {
+    keys: std::collections::HashSet<String>,
+    longest: usize,
+}
+
+impl PossibleKeys {
+    fn contains(&self, value: &str) -> bool {
+        value.len() <= self.longest && self.keys.contains(value)
+    }
+}
+
+impl FromIterator<String> for PossibleKeys {
+    fn from_iter<I: IntoIterator<Item = String>>(keys: I) -> Self {
+        let keys = keys.into_iter().collect::<std::collections::HashSet<_>>();
+        let longest = keys.iter().map(String::len).max().unwrap_or(0);
+        Self { keys, longest }
+    }
+}
+
+/// Every ID whose membership in `removed` makes [`contains_reference`] true.
+fn collect_reference_ids(value: &serde_json::Value, out: &mut BTreeSet<Uuid>) {
+    fn string_ids(value: &str, out: &mut BTreeSet<Uuid>) {
+        if let Ok(id) = Uuid::parse_str(value) {
+            out.insert(id);
+        }
+        if let Some(uuid) = value
+            .strip_prefix("u'")
+            .and_then(|value| value.strip_suffix("'"))
+        {
+            if let Ok(id) = Uuid::parse_str(uuid) {
+                out.insert(id);
+            }
+        }
+        // Neither a record id nor a canonical thing otherwise; only JSON remains.
+        if may_be_record_reference(value) {
+            if let Ok(id) = RecordId::from_str(value) {
+                out.insert(id.id());
+            }
+            if let Ok(id) = surrealdb::sql::thing(value) {
+                if id.to_string() == value {
+                    match &id.id {
+                        surrealdb::sql::Id::Array(values) => {
+                            collect_reference_ids(
+                                &inventory_json(Value::Array(values.clone())),
+                                out,
+                            );
+                            return;
+                        }
+                        surrealdb::sql::Id::Object(values) => {
+                            collect_reference_ids(
+                                &inventory_json(Value::Object(values.clone())),
+                                out,
+                            );
+                            return;
+                        }
+                        _ if crate::canonical_extension::validate_extension_table(&id.tb)
+                            .is_err() =>
+                        {
+                            if let Some(uuid) = uuid_from_key(value) {
+                                out.insert(uuid);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let first = value.trim_start().as_bytes().first().copied();
+        if matches!(first, Some(b'{' | b'[' | b'"')) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(value) {
+                collect_reference_ids(&value, out);
+            }
+        }
+    }
+    match value {
+        serde_json::Value::String(value) => string_ids(value, out),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_reference_ids(value, out);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            let declared = values
+                .get("tb")
+                .or_else(|| values.get("table"))
+                .and_then(serde_json::Value::as_str);
+            let opaque_identity = declared.is_some_and(|table| {
+                crate::canonical_extension::validate_extension_table(table).is_ok()
+            });
+            for (key, value) in values {
+                string_ids(key, out);
+                if !(opaque_identity && key == "id" && value.is_string()) {
+                    collect_reference_ids(value, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every string of `possible` whose membership in `keys` makes
+/// [`contains_key_reference`] true.
+fn collect_reference_keys(
+    value: &serde_json::Value,
+    possible: &PossibleKeys,
+    out: &mut BTreeSet<String>,
+) {
+    fn string_keys(value: &str, possible: &PossibleKeys, out: &mut BTreeSet<String>) {
+        if possible.contains(value) {
+            out.insert(value.to_owned());
+        }
+        if may_be_record_reference(value) {
+            if let Ok(id) = surrealdb::sql::thing(value) {
+                let key = normalized_native_key(&id);
+                if id.to_string() == *value && possible.contains(&key) {
+                    out.insert(key);
+                }
+            }
+        }
+    }
+    match value {
+        serde_json::Value::String(value) => {
+            string_keys(value, possible, out);
+            if value.trim_start().starts_with('{')
+                || value.trim_start().starts_with('[')
+                || value.trim_start().starts_with('"')
+            {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(value) {
+                    collect_reference_keys(&value, possible, out);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_reference_keys(value, possible, out);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            let native = values
+                .get("tb")
+                .or_else(|| values.get("table"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|_| values.contains_key("id"))
+                .and_then(|table| {
+                    crate::canonical_extension::embedded_extension_identity(table, value).ok()
+                });
+            if let Some(key) = native.map(|id| normalized_native_key(&id)) {
+                if possible.contains(&key) {
+                    out.insert(key);
+                }
+            }
+            for (key, value) in values {
+                string_keys(key, possible, out);
+                collect_reference_keys(value, possible, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Tables a replacement or retraction plan never changes: node embeddings
-/// (legacy and serving partitions).
+/// (legacy and serving partitions) and historical source pair custody.
 ///
 /// Those plans retire shared graph rows only and delete nothing, and no graph
 /// row cites one of these rows, so their selection cannot reach a graph row.
-/// Physical erasure deletes them and still reads them. On a large space they
-/// are most of the rows (one wide float vector each, decoded in full even when
-/// the query omits the vector), so loading them dominates one inventory.
+/// Physical erasure deletes them and still reads them. On production they are
+/// most of the space: about 450k 3072-float vector rows (decoded in full even
+/// when the query omits the vector) and about 1M source pair rows, which made
+/// one inventory take minutes and tens of GB.
 pub(crate) fn physical_only_table(table: &str) -> bool {
-    table == "chunk_embedding" || elephant_embeddings::PartitionKey::from_table_name(table).is_ok()
+    table == "chunk_embedding"
+        || table == crate::source_retraction_inverse::INVERSE_TABLE
+        || table == RELEASE_TABLE
+        || table == crate::historical_source_pair::TABLE
+        || elephant_embeddings::PartitionKey::from_table_name(table).is_ok()
 }
 
-/// Embedding fields a non-physical inventory never loads. Each is an array of
-/// floats, never a reference, so it only costs memory inside the query result.
+/// Embedding fields the inventory never loads. Each is an array of floats
+/// (3072 per row in production, about 1.2 billion over the node and serving
+/// vector tables), so one inventory held tens of GB inside the query result.
 fn inventory_vector_fields(table: &str) -> &'static [&'static str] {
     match table {
         "chunk_embedding" => &["vector"],
@@ -1908,6 +3675,39 @@ fn inventory_vector_fields(table: &str) -> &'static [&'static str] {
         "doc_chunk" => &["embedding"],
         table if elephant_embeddings::PartitionKey::from_table_name(table).is_ok() => &["vector"],
         _ => &[],
+    }
+}
+
+/// Control tables whose inventory row is not only searched: a retraction keeps
+/// an invalidated decision or commit receipt as the exact image a restore
+/// writes back (`InverseEntry::InvalidatedRow`). Such a row holds its receipt
+/// twice, as a payload string and as structured state, and the state carries
+/// complete effect records with arbitrary metadata. These rows therefore keep
+/// every field of the row the inventory snapshot read.
+fn exact_image_table(table: &str) -> bool {
+    matches!(table, "source_decision_receipt" | "source_commit_receipt")
+}
+
+/// Empty every all-float array of at least [`SEARCH_VECTOR_MIN_LEN`] items.
+///
+/// Inventory values are only searched for references and identities, and
+/// deletes use the physical key. Floats are never references, so embedding
+/// vectors only cost memory (one inventory held several times their size).
+fn drop_search_vectors(value: &mut Value) {
+    match value {
+        Value::Array(values) => {
+            if values.len() >= SEARCH_VECTOR_MIN_LEN
+                && values
+                    .iter()
+                    .all(|item| matches!(item, Value::Number(surrealdb::sql::Number::Float(_))))
+            {
+                values.0 = Vec::new();
+            } else {
+                values.iter_mut().for_each(drop_search_vectors);
+            }
+        }
+        Value::Object(values) => values.values_mut().for_each(drop_search_vectors),
+        _ => {}
     }
 }
 
@@ -2226,8 +4026,62 @@ fn managed_asset_references(value: &serde_json::Value) -> StorageResult<BTreeSet
     Ok(output)
 }
 
+/// Field paths (array positions collapsed, counts only) whose own value names
+/// a removed id. No values are reported.
+fn reference_field_paths(
+    value: &serde_json::Value,
+    removed: &BTreeSet<Uuid>,
+    path: &str,
+    out: &mut BTreeMap<String, usize>,
+) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, child) in fields {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                reference_field_paths(child, removed, &child_path, out);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                reference_field_paths(child, removed, &format!("{path}[]"), out);
+            }
+        }
+        leaf if contains_reference(leaf, removed) => {
+            *out.entry(path.to_owned()).or_default() += 1;
+        }
+        _ => {}
+    }
+}
+
 /// Remove only source lineage from a shared semantic row. Unsupported residual
 /// references fail the transaction instead of discarding independent fields.
+/// A relationship whose endpoint the plan removes and that carries no evidence
+/// beyond what the plan removes (a snapshot anchor's evidence-less edge, for
+/// example) means nothing without that endpoint: it follows the endpoint,
+/// retracted or erased with it (and restored with it by a recorded inverse),
+/// instead of blocking the request as shared content. A relationship with
+/// other evidence stays shared, and its scrub refuses the request.
+fn rel_follows_removed_endpoint(value: &serde_json::Value, removed: &BTreeSet<Uuid>) -> bool {
+    let endpoint_removed = ["in", "out"].iter().any(|field| {
+        value
+            .get(*field)
+            .is_some_and(|end| contains_reference(end, removed))
+    });
+    let other_evidence = value
+        .get("evidence")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|evidence| {
+            evidence
+                .iter()
+                .any(|entry| !contains_reference(entry, removed))
+        });
+    endpoint_removed && !other_evidence
+}
+
 pub(crate) fn scrub_source_lineage(
     record: &mut CanonicalRecord,
     removed: &BTreeSet<Uuid>,
@@ -2262,6 +4116,15 @@ pub(crate) fn scrub_source_lineage(
         }
     }
     if contains_reference(&value, removed) {
+        // Which fields still name what the erasure removes decides whether the
+        // scrubbable set is missing a field or the content is genuinely shared.
+        let mut fields = BTreeMap::new();
+        reference_field_paths(&value, removed, "", &mut fields);
+        tracing::warn!(
+            table = %record.base().id.table(),
+            fields = ?fields,
+            "source erasure shared semantic reference remains"
+        );
         return Err(conflict("source_erasure_shared_semantic_reference"));
     }
     if value == original {
@@ -2327,7 +4190,16 @@ impl SourcePublicationRepository {
                     if let Some(plan) = plan {
                         check_epoch(tx, space, &plan.observed_epoch)?;
                         crate::event_sequence::preserve_tx(tx, space)?;
+                        let inverse = retraction_inverse(
+                            request,
+                            reservation,
+                            plan,
+                            tx.get::<Source>(space, source, true)?.map(|row| {
+                                crate::canonical_commit::CanonicalRecord::Source(Box::new(row))
+                            }),
+                        )?;
                         apply_plan_tx(tx, space, plan, false, ErasureFault::None)?;
+                        crate::source_retraction_inverse::write_tx(tx, space, inverse)?;
                         if let Some(mut row) = tx.get::<Source>(space, source, true)? {
                             row.base.deleted_at = Some(Utc::now());
                             row.base.updated_at = Utc::now();
@@ -2343,6 +4215,16 @@ impl SourcePublicationRepository {
                                 "source.retracted",
                                 &plan.event_records,
                             ),
+                        )?;
+                    }
+                    if let Some(release) = erasure_release(reservation)? {
+                        write_control_tx(
+                            tx,
+                            RELEASE_TABLE,
+                            &reservation.after.operation_id,
+                            space,
+                            source,
+                            &release,
                         )?;
                     }
                     write_control_tx(
@@ -2438,6 +4320,16 @@ impl SourcePublicationRepository {
                 false,
                 ErasureFault::None,
             )?;
+            // The source row's before-image is read ahead of the transaction;
+            // the authorized-source guard above fences any change to it since.
+            let source_row =
+                crate::canonical_commit::CanonicalRecord::load(&self.client, space, source).await?;
+            crate::source_retraction_inverse::append_sql(
+                &mut sql,
+                &mut bindings,
+                retraction_inverse(request, reservation, plan, source_row)?,
+                Utc::now(),
+            )?;
             sql.push_str(
                 "UPDATE $source SET deleted_at = time::now(), updated_at = time::now();\n",
             );
@@ -2453,6 +4345,17 @@ impl SourcePublicationRepository {
                     &plan.event_records,
                 ),
             )?;
+        }
+        if let Some(release) = erasure_release(reservation)? {
+            bindings.insert(
+                "erasure_release".into(),
+                control_thing(RELEASE_TABLE, &reservation.after.operation_id).into(),
+            );
+            bindings.insert(
+                "erasure_release_record".into(),
+                control_value(space, source, &release)?,
+            );
+            sql.push_str("UPSERT $erasure_release CONTENT $erasure_release_record;\n");
         }
         sql.push_str("UPDATE $prior_operation CONTENT $prior_record;\nUPDATE $head CONTENT $head_record;\nUPSERT $authorization CONTENT $authorization_record;\nCREATE $operation CONTENT $operation_record;\nCOMMIT TRANSACTION;");
         self.client
@@ -2573,6 +4476,10 @@ impl SourcePublicationRepository {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the source purge and its publication fences in one ordered path."
+    )]
     async fn purge_reserved_source_scoped(
         &self,
         space: &str,
@@ -2619,17 +4526,39 @@ impl SourcePublicationRepository {
                 .await?;
             return Ok(None);
         }
-        let mut plan = self.prepare_lifecycle_plan(space, source, true).await?;
-        // The durable original intent also identifies replay from backups that
-        // predate the lifecycle reservation or the source itself.
-        self.prepare_lifecycle_support_continuations(
-            space,
-            source,
-            &intent.intent_id,
-            &mut plan,
-            true,
-        )
-        .await?;
+        let planned: StorageResult<LifecyclePlan> = async {
+            if fault == ErasureFault::RefusedPlan {
+                return Err(conflict("source_erasure_shared_semantic_reference"));
+            }
+            let mut plan = self.prepare_lifecycle_plan(space, source, true).await?;
+            // The durable original intent also identifies replay from backups that
+            // predate the lifecycle reservation or the source itself.
+            self.prepare_lifecycle_support_continuations(
+                space,
+                source,
+                &intent.intent_id,
+                &mut plan,
+                true,
+            )
+            .await?;
+            Ok(plan)
+        }
+        .await;
+        // A clean planner refusal after the reservation releases it instead of
+        // wedging the space (R-A16); integrity faults stay fail-closed.
+        let plan = match planned {
+            Err(crate::StorageError::Conflict(code))
+                if refuses_before_reservation(&crate::StorageError::Conflict(code.clone()))
+                    && head
+                        .as_ref()
+                        .is_some_and(|head| head.lifecycle == SourceVisibility::Erasing) =>
+            {
+                self.release_refused_erasure(space, source, intent, &code)
+                    .await?;
+                return Ok(None);
+            }
+            planned => planned?,
+        };
         // Persist the exact identities before any destructive write. A backup
         // predating every deleted row still has an independent late-write fence.
         let memberships = self.persist_plan_reference_membership(intent, &plan)?;
@@ -2964,8 +4893,7 @@ impl SourcePublicationRepository {
             "purge_retired_events",
         )?;
         // The reverse index holds the purged rows' own links and erased-identity
-        // targets of earlier deletes; both go in this same transaction. The
-        // statements delete nothing when no index exists.
+        // targets of earlier deletes; both go in this same transaction.
         let erased_targets = erased_reference_targets(journal, space, plan)?;
         crate::reference_targets::append_purge_prelude_sql(
             &mut sql,
@@ -3261,6 +5189,37 @@ fn apply_plan_tx(
         }
     }
     Ok(())
+}
+
+/// Native ids of every row a physical purge deletes: plan, support and
+/// invalidation deletes, inverses and extension effects without a postimage.
+/// Their own reverse-index rows go with them, even when a walk bound left a row
+/// incomplete without its own target (the candidate clause cannot see it).
+/// Surviving rows are excluded: a re-related edge's fresh target row stays.
+fn purged_native_ids(plan: &LifecyclePlan) -> Vec<Thing> {
+    let mut ids = plan
+        .deletes
+        .iter()
+        .chain(&plan.support_deletes)
+        .chain(&plan.invalidation_deletes)
+        .filter_map(|row| row.native_id.clone())
+        .collect::<Vec<_>>();
+    ids.extend(
+        plan.inverse_effects
+            .iter()
+            .filter(|effect| effect.after.is_none())
+            .filter_map(|effect| effect.before.as_ref())
+            .map(|row| crate::surreal::thing_from_record_id(&row.base().id)),
+    );
+    ids.extend(
+        plan.extension_effects
+            .iter()
+            .filter(|effect| effect.after.is_none())
+            .map(|effect| effect.id.clone()),
+    );
+    ids.sort_by_key(ToString::to_string);
+    ids.dedup();
+    ids
 }
 
 #[allow(
@@ -3563,4 +5522,56 @@ pub(crate) fn verify_archive_erasure_access(
     archive: &crate::historical_operational_archive::VerifiedArchive,
 ) -> StorageResult<()> {
     operational_archive::verify_erasure_access(journal, archive)
+}
+
+#[cfg(test)]
+#[path = "source_lifecycle_source_pair_tests.rs"]
+mod source_pair_tests;
+
+// Shared membership is not payload ownership. Only actual before/after changes
+// enter this check. Explicit erased references are already selected by the
+// existing closure; ambiguous unselected historical payload is never deleted
+// merely because its current logical record is shared or was invalidated.
+fn validate_source_pair_sanitization(
+    rows: &[InventoryRow],
+    plan: &LifecyclePlan,
+    selected: &BTreeSet<(String, String)>,
+) -> StorageResult<()> {
+    let mut changed = plan
+        .replacements
+        .iter()
+        .map(|record| record.base().id.clone())
+        .collect::<BTreeSet<_>>();
+    for effect in &plan.inverse_effects {
+        if let (Some(before), Some(after)) = (&effect.before, &effect.after) {
+            if before.fingerprint()? != after.fingerprint()? {
+                changed.insert(after.base().id.clone());
+            }
+        }
+    }
+    for row in rows {
+        if row.table != crate::historical_source_pair::TABLE
+            || row.value.get("kind").and_then(serde_json::Value::as_str) != Some("version")
+            || selected.contains(&row.physical_key())
+        {
+            continue;
+        }
+        let logical = source_pair_logical_record(row)?;
+        if changed.contains(&logical) {
+            return Err(conflict("source_pair_erasure_ownership_unresolved"));
+        }
+    }
+    Ok(())
+}
+
+fn source_pair_logical_record(row: &InventoryRow) -> StorageResult<RecordId> {
+    let logical = row
+        .value
+        .get("logical_record")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| integrity("source pair lacks logical erasure identity"))?;
+    let native = surrealdb::sql::thing(logical)
+        .map_err(|_| integrity("source pair has invalid native logical erasure identity"))?;
+    crate::surreal::record_id_from_thing(&native)
+        .map_err(|_| integrity("source pair has unsupported logical erasure identity"))
 }

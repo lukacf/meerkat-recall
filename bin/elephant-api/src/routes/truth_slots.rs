@@ -15,9 +15,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use elephant_storage::{
-    parse_id, ConflictGroupRepository, Repository, StorageClient, TruthSlotRepository,
+    parse_id, AttributeRepository, ConflictGroupRepository, EventRepository, RelRepository,
+    Repository, StorageClient, TruthSlotRepository,
 };
-use elephant_types::ids::TableName;
+use elephant_types::ids::{RecordId, TableName};
 use elephant_types::records::truth::{ConflictGroup, TruthSlot};
 
 use crate::auth::Principal as AuthPrincipal;
@@ -27,6 +28,7 @@ use crate::routes::entities::ApiError;
 /// Shared state for truth slot handlers.
 #[derive(Clone)]
 pub struct TruthSlotsState {
+    storage: StorageClient,
     truth_slot_repo: TruthSlotRepository,
     conflict_group_repo: ConflictGroupRepository,
     authz: AuthzState,
@@ -37,6 +39,7 @@ impl TruthSlotsState {
     #[must_use]
     pub fn new(client: StorageClient, authz: AuthzState) -> Self {
         Self {
+            storage: client.clone(),
             truth_slot_repo: TruthSlotRepository::new(client.clone()),
             conflict_group_repo: ConflictGroupRepository::new(client),
             authz,
@@ -148,7 +151,16 @@ async fn list_truth_slots(
         slots
     };
 
-    let filtered = state.authz.filter_records(&principal, slots, "read:entity");
+    // Slot projection drops the current values whose claims are withdrawn or
+    // unreadable and then clears the rationale, which may quote them.
+    let filtered = super::current_read::filter(
+        Some(&state.storage),
+        &state.authz,
+        &principal,
+        slots,
+        "read:entity",
+    )
+    .await?;
 
     Ok(Json(TruthSlotListResponse {
         total: filtered.len(),
@@ -194,19 +206,14 @@ async fn get_truth_slot_history(
             )
         })?;
 
-    state
-        .authz
-        .authorize_record_read(&principal, &slot, "read:entity")
-        .map_err(|e| {
-            (
-                StatusCode::FORBIDDEN,
-                Json(ApiError {
-                    code: e.code,
-                    message: e.message,
-                    details: None,
-                }),
-            )
-        })?;
+    let slot = super::current_read::require(
+        Some(&state.storage),
+        &state.authz,
+        &principal,
+        slot,
+        "read:entity",
+    )
+    .await?;
 
     let conflict_group = state
         .conflict_group_repo
@@ -219,10 +226,83 @@ async fn get_truth_slot_history(
             )
         })?;
 
+    let conflict_group = match conflict_group {
+        Some(group) => project_conflict_group(&state, &principal, group).await?,
+        None => None,
+    };
+
     Ok(Json(TruthSlotHistoryResponse {
         slot,
         conflict_group,
     }))
+}
+
+/// Keep only the competing claims the reader may see, and drop the resolution
+/// rationale when any was left out, since it may quote one.
+async fn project_conflict_group(
+    state: &TruthSlotsState,
+    principal: &AuthPrincipal,
+    mut group: ConflictGroup,
+) -> Result<Option<ConflictGroup>, (StatusCode, Json<ApiError>)> {
+    if !super::current_read::authorized(&state.authz, principal, &group.base, "read:entity") {
+        return Ok(None);
+    }
+    let mut visible = Vec::with_capacity(group.claim_ids.len());
+    for claim_id in &group.claim_ids {
+        if claim_visible(state, principal, &group.base.space_id, claim_id).await? {
+            visible.push(claim_id.clone());
+        }
+    }
+    if visible.len() != group.claim_ids.len() {
+        group.resolution_rationale = None;
+    }
+    group.claim_ids = visible;
+    Ok(Some(group))
+}
+
+/// A claim counts as visible on the same terms as a truth slot's current value.
+async fn claim_visible(
+    state: &TruthSlotsState,
+    principal: &AuthPrincipal,
+    space_id: &str,
+    claim_id: &str,
+) -> Result<bool, (StatusCode, Json<ApiError>)> {
+    use std::str::FromStr;
+    let Ok(id) = RecordId::from_str(claim_id) else {
+        return Ok(false);
+    };
+    let internal = |e: elephant_storage::StorageError| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError::internal(e.to_string())),
+        )
+    };
+    macro_rules! visible {
+        ($repo:ident) => {
+            match $repo::new(state.storage.clone())
+                .get(space_id, &id)
+                .await
+                .map_err(internal)?
+            {
+                Some(claim) => !super::current_read::filter(
+                    Some(&state.storage),
+                    &state.authz,
+                    principal,
+                    vec![claim],
+                    "read:entity",
+                )
+                .await?
+                .is_empty(),
+                None => false,
+            }
+        };
+    }
+    Ok(match id.table() {
+        TableName::Rel => visible!(RelRepository),
+        TableName::Attribute => visible!(AttributeRepository),
+        TableName::Event => visible!(EventRepository),
+        _ => false,
+    })
 }
 
 /// Returns truth slot routes.
@@ -271,3 +351,7 @@ mod tests {
         assert!(json.contains("\"total\":0"));
     }
 }
+
+#[cfg(test)]
+#[path = "truth_slots_read_tests.rs"]
+mod read_tests;

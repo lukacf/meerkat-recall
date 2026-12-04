@@ -83,7 +83,7 @@ impl HnswElements {
 	}
 
 	pub(super) fn distance(&self, a: &SharedVector, b: &SharedVector) -> f64 {
-		self.dist.calculate(a, b)
+		self.dist.calculate_shared(a, b)
 	}
 
 	pub(super) async fn get_distance(
@@ -92,7 +92,7 @@ impl HnswElements {
 		q: &SharedVector,
 		e_id: &ElementId,
 	) -> Result<Option<f64>, Error> {
-		Ok(self.get_vector(tx, e_id).await?.map(|r| self.dist.calculate(&r, q)))
+		Ok(self.get_vector(tx, e_id).await?.map(|r| self.dist.calculate_shared(&r, q)))
 	}
 
 	pub(super) async fn remove(&mut self, tx: &Transaction, e_id: ElementId) -> Result<(), Error> {

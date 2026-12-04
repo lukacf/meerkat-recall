@@ -51,14 +51,20 @@ pub struct EntityViewLimits {
     pub events: usize,
 }
 
+impl EntityViewLimits {
+    /// The only bounds an entity view is published with. Every reader shares
+    /// the published view, so no caller's own limit may change it.
+    pub const PUBLICATION: Self = Self {
+        outgoing_relations: 25,
+        incoming_relations: 25,
+        attributes: 50,
+        events: 25,
+    };
+}
+
 impl Default for EntityViewLimits {
     fn default() -> Self {
-        Self {
-            outgoing_relations: 25,
-            incoming_relations: 25,
-            attributes: 50,
-            events: 25,
-        }
+        Self::PUBLICATION
     }
 }
 
@@ -126,6 +132,28 @@ pub async fn projection_is_current(
         })
         .await?
         .is_some())
+}
+
+#[cfg(test)]
+type CompileTestHook = std::sync::Arc<
+    std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Run once between an entity compile's reads and its publication.
+    static COMPILE_TEST_HOOK: CompileTestHook;
+}
+
+#[cfg(test)]
+async fn compile_test_hook() {
+    let hook = COMPILE_TEST_HOOK
+        .try_with(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    if let Some(hook) = hook {
+        hook.await;
+    }
 }
 
 /// Fence read-only preparation/cache returns against the original read epoch.
@@ -215,6 +243,8 @@ impl EntityViewCompiler {
         // grounding future returns before publication is constructed. Their
         // compiled poll frames are never retained beneath one another.
         let inputs = Box::pin(self.prepare_material(space_id, entity_id, limits)).await?;
+        #[cfg(test)]
+        compile_test_hook().await;
         let prepared =
             Box::pin(self.prepare_revision(space_id, entity_id, force, &observed_epoch, inputs))
                 .await?;
@@ -1228,6 +1258,34 @@ fn supported_block(
     }
 }
 
+/// A copy of a published revision, cut to a caller's limit for one response.
+///
+/// Each block whose markdown is its statements keeps at most `limit`
+/// statements, and the page is rendered again when any block was cut. The
+/// published revision is never changed: a caller's limit bounds only what it
+/// gets back.
+#[must_use]
+pub fn trimmed_for_response(
+    title: &str,
+    revision: &KnowledgeViewRevision,
+    limit: usize,
+) -> KnowledgeViewRevision {
+    let mut trimmed = revision.clone();
+    let mut cut = false;
+    for block in &mut trimmed.blocks {
+        if block.statements.len() > limit && block.markdown == render_statements(&block.statements)
+        {
+            block.statements.truncate(limit);
+            block.markdown = render_statements(&block.statements);
+            cut = true;
+        }
+    }
+    if cut {
+        trimmed.rendered_markdown = render_page(title, &trimmed.blocks, &trimmed.citations);
+    }
+    trimmed
+}
+
 fn render_statements(statements: &[KnowledgeStatement]) -> String {
     statements
         .iter()
@@ -2165,6 +2223,57 @@ mod tests {
         let receipt = validate_projection(&[block], &[citation], &[dependency], 0);
 
         assert!(!receipt.statements_supported);
+    }
+
+    /// A compile on the read path (MCP `get_knowledge_view`, REST /evidence)
+    /// publishes at the epoch it observed before its first read, so a write
+    /// landing between its reads and its publication refuses the publication:
+    /// no view built from mixed inputs is ever published, whatever the read
+    /// fence around it decides.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the client and compiler alive through both raced and clean publication checks."
+    )]
+    async fn an_unrelated_write_during_a_compile_on_read_publishes_nothing() {
+        let storage = StorageClient::new_embedded()
+            .await
+            .expect("embedded storage");
+        register_space(&storage).await;
+        let ada = entity("Ada Lovelace");
+        let ada_id = ada.base.id.clone();
+        EntityRepository::new(storage.clone())
+            .create(ada)
+            .await
+            .expect("create Ada");
+        let compiler = EntityViewCompiler::new(storage.clone());
+        let writer = storage.clone();
+        let hook: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+            Box::pin(async move {
+                EntityRepository::new(writer)
+                    .create(entity("Unrelated household write"))
+                    .await
+                    .expect("unrelated write");
+            });
+        let raced_result = COMPILE_TEST_HOOK
+            .scope(
+                std::sync::Arc::new(std::sync::Mutex::new(Some(hook))),
+                elephant_storage::read_eligibility::with_read_fence(
+                    storage.clone(),
+                    compiler.compile("space", &ada_id, EntityViewLimits::default(), false),
+                ),
+            )
+            .await;
+        assert!(
+            !matches!(raced_result, Ok(Ok(_))),
+            "a compile whose inputs moved published a view"
+        );
+        let clean = compiler
+            .compile("space", &ada_id, EntityViewLimits::default(), false)
+            .await
+            .expect("compile after the write");
+        assert!(clean.changed, "an earlier revision was published");
+        assert_eq!(clean.revision.revision, 1);
     }
 
     #[tokio::test]

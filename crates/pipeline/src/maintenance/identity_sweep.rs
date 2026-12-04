@@ -154,6 +154,11 @@ pub(crate) async fn prepare_identity_sweep(
         ));
     }
     let mut result = IdentitySweepResult::default();
+    // A pair that is not deterministically identical needs the approved
+    // identity model; without one it is skipped. Know that before building its
+    // dossier, which scans the space's relationships (the household sweep spent
+    // ~9 of ~11 minutes building dossiers it then skipped).
+    let mut model_available = None;
     let mut pending = read_rows(
         planning,
         &IdentityCandidateRepository::new(storage.clone()),
@@ -188,13 +193,18 @@ pub(crate) async fn prepare_identity_sweep(
             result.skipped += 1;
             continue;
         };
-        Box::pin(evaluate_pair(
+        if !same_policy_domain(&pair.entity_a.base, &pair.entity_b.base) {
+            result.cross_domain_pairs += 1;
+            continue;
+        }
+        Box::pin(evaluate_pair_isolated(
             planning,
             storage,
             space_id,
             config,
             pair,
             Some(candidate),
+            &mut model_available,
             &mut result,
         ))
         .await?;
@@ -205,7 +215,9 @@ pub(crate) async fn prepare_identity_sweep(
     if remaining == 0 {
         return Ok(result);
     }
-    let candidates = find_candidate_pairs_in_plan(planning, storage, space_id, remaining).await?;
+    let (candidates, cross_domain) =
+        find_candidate_pairs_in_plan(planning, storage, space_id, remaining).await?;
+    result.cross_domain_pairs += cross_domain;
     for selected in candidates {
         // Prior pairs and preceding maintenance phases may have redirected or
         // enriched either side. Never reuse the discovery-time entity clone.
@@ -220,18 +232,130 @@ pub(crate) async fn prepare_identity_sweep(
             result.skipped += 1;
             continue;
         };
-        Box::pin(evaluate_pair(
+        if !same_policy_domain(&pair.entity_a.base, &pair.entity_b.base) {
+            result.cross_domain_pairs += 1;
+            continue;
+        }
+        Box::pin(evaluate_pair_isolated(
             planning,
             storage,
             space_id,
             config,
             pair,
             None,
+            &mut model_available,
             &mut result,
         ))
         .await?;
     }
+    if result.cross_domain_pairs > 0 || result.skipped_incompatible > 0 {
+        // Visible even when a later phase fails the sweep.
+        tracing::warn!(
+            space = space_id,
+            cross_domain_pairs = result.cross_domain_pairs,
+            skipped_incompatible = result.skipped_incompatible,
+            "identity sweep left pairs it cannot merge"
+        );
+    }
     Ok(result)
+}
+
+/// Records that can be joined into one derived envelope: the same space and
+/// the same security policy domain (see `inherit_public_envelope`).
+fn same_policy_domain(left: &BaseFields, right: &BaseFields) -> bool {
+    left.space_id == right.space_id && left.security.policy_id == right.security.policy_id
+}
+
+/// A pair's preparation refused by the pair itself rather than by the store
+/// or a concurrent commit: its effects are dropped and the sweep continues.
+fn pair_refusal(error: &PipelineError) -> bool {
+    // An evidence-authorization refusal is the sweep's, not the pair's: it
+    // stops the sweep, which then idles until the canonical epoch moves.
+    // Skipping it per pair re-sent every refused dossier to the model on
+    // every poll.
+    !crate::maintenance::lost_to_concurrent_commit(error)
+        && !crate::maintenance::control::is_evidence_authorization_failure(error)
+        && matches!(
+            error,
+            PipelineError::InvalidState(_)
+                | PipelineError::StorageError(elephant_storage::StorageError::Conflict(_))
+        )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test control: fail the preparation of pairs with this entity with an
+    /// `InvalidState` of this message.
+    pub(crate) static REFUSE_PAIR_WITH: std::cell::RefCell<Option<(RecordId, &'static str)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Evaluate one pair on a fork of the overlay. Its effects join the overlay
+/// only when the whole preparation succeeds; a pair refusal ([`pair_refusal`])
+/// drops the fork, counts the pair as `skipped_incompatible` and lets the
+/// sweep continue with the next pair.
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_pair_isolated(
+    planning: &PlanningTruthMaintenanceStorage,
+    storage: &StorageClient,
+    space: &str,
+    config: &MaintenanceConfig,
+    pair: CandidatePair,
+    existing: Option<IdentityCandidate>,
+    model_available: &mut Option<bool>,
+    result: &mut IdentitySweepResult,
+) -> Result<(), PipelineError> {
+    let before = planning.prepared_plan()?;
+    let branch = planning.fork()?;
+    let mut counted = result.clone();
+    let ids = (pair.entity_a.base.id.clone(), pair.entity_b.base.id.clone());
+    let policies = (
+        pair.entity_a.base.security.policy_id.clone(),
+        pair.entity_b.base.security.policy_id.clone(),
+    );
+    #[cfg(test)]
+    let refused_by_test = REFUSE_PAIR_WITH
+        .with(|refuse| refuse.borrow().clone())
+        .filter(|(id, _)| *id == ids.0 || *id == ids.1)
+        .map(|(_, message)| message);
+    #[cfg(not(test))]
+    let refused_by_test: Option<&str> = None;
+    let outcome = if let Some(message) = refused_by_test {
+        Err(PipelineError::InvalidState(message.into()))
+    } else {
+        Box::pin(evaluate_pair(
+            &branch,
+            storage,
+            space,
+            config,
+            pair,
+            existing,
+            model_available,
+            &mut counted,
+        ))
+        .await
+    };
+    match outcome {
+        Ok(()) => {
+            planning.adopt_plan(&before, branch.prepared_plan()?)?;
+            *result = counted;
+            Ok(())
+        }
+        Err(error) if pair_refusal(&error) => {
+            tracing::warn!(
+                space,
+                entity_a = %ids.0,
+                entity_b = %ids.1,
+                policy_a = %policies.0,
+                policy_b = %policies.1,
+                %error,
+                "identity pair skipped: its preparation was refused"
+            );
+            result.skipped_incompatible += 1;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn current_pair(
@@ -269,6 +393,10 @@ async fn current_pair(
     }))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the pair, current candidate, planning state and shared sweep result explicit."
+)]
 async fn evaluate_pair(
     planning: &PlanningTruthMaintenanceStorage,
     storage: &StorageClient,
@@ -276,6 +404,7 @@ async fn evaluate_pair(
     config: &MaintenanceConfig,
     pair: CandidatePair,
     existing: Option<IdentityCandidate>,
+    model_available: &mut Option<bool>,
     result: &mut IdentitySweepResult,
 ) -> Result<(), PipelineError> {
     let mut context = Vec::new();
@@ -289,6 +418,19 @@ async fn evaluate_pair(
             canonical_display_name:pair.entity_a.display_name.clone(),
             reasoning:"identical display name and type without a distinguishing summary, alias or handle; deterministic identity decision".into() }
     } else {
+        // Resolved once per sweep, on the first pair that needs the model.
+        let available = match *model_available {
+            Some(available) => available,
+            None => {
+                let available = identity_model_available(storage, space).await?;
+                *model_available = Some(available);
+                available
+            }
+        };
+        if !available {
+            result.skipped += 1;
+            return Ok(());
+        }
         let (dossier, contributors) =
             build_dossier_in_plan(planning, storage, space, &pair).await?;
         context = contributors;
@@ -431,7 +573,11 @@ pub async fn find_candidate_pairs(
     max_pairs: usize,
 ) -> Result<Vec<CandidatePair>, PipelineError> {
     let planning = PlanningTruthMaintenanceStorage::new(storage.clone(), space_id, None).await?;
-    find_candidate_pairs_in_plan(&planning, storage, space_id, max_pairs).await
+    Ok(
+        find_candidate_pairs_in_plan(&planning, storage, space_id, max_pairs)
+            .await?
+            .0,
+    )
 }
 
 async fn find_candidate_pairs_in_plan(
@@ -439,16 +585,17 @@ async fn find_candidate_pairs_in_plan(
     storage: &StorageClient,
     space_id: &str,
     max_pairs: usize,
-) -> Result<Vec<CandidatePair>, PipelineError> {
+) -> Result<(Vec<CandidatePair>, usize), PipelineError> {
     if max_pairs == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let mut entities =
         read_rows(planning, &EntityRepository::new(storage.clone()), space_id).await?;
     entities.retain(|entity| entity.status == EntityStatus::Active && entity.redirect_to.is_none());
     if entities.len() < 2 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
+    let mut cross_domain = 0usize;
 
     // Build token → entity index. Candidate discovery should not depend on
     // extractors pre-splitting identity keys perfectly: email-shaped keys,
@@ -485,6 +632,12 @@ async fn find_candidate_pairs_in_plan(
 
                 // Skip if same identity keys (already handled by inline promotion)
                 if entities[a].identity_keys == entities[b].identity_keys {
+                    continue;
+                }
+                // Different policy domains can never share one envelope, so
+                // such a pair can never merge: count it, never evaluate it.
+                if !same_policy_domain(&entities[a].base, &entities[b].base) {
+                    cross_domain += 1;
                     continue;
                 }
 
@@ -537,7 +690,7 @@ async fn find_candidate_pairs_in_plan(
         }
     }
 
-    Ok(selected)
+    Ok((selected, cross_domain))
 }
 
 fn candidate_log_pair_key(pair: &CandidatePair) -> (String, String) {
@@ -551,6 +704,26 @@ fn ordered_pair_key(left: &RecordId, right: &RecordId) -> (String, String) {
         (a, b)
     } else {
         (b, a)
+    }
+}
+
+/// Whether the space approves a model for identity disambiguation.
+async fn identity_model_available(
+    storage: &StorageClient,
+    space_id: &str,
+) -> Result<bool, PipelineError> {
+    use elephant_storage::space_config_repository::SpaceResolutionError;
+    match elephant_storage::SpaceConfigRepository::new(storage.clone())
+        .authorize_model_operation(
+            space_id,
+            elephant_types::provider_binding::ModelOperation::IdentityDisambiguation,
+            None,
+        )
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(SpaceResolutionError::Storage(error)) => Err(PipelineError::StorageError(error)),
+        Err(_) => Ok(false),
     }
 }
 
@@ -672,6 +845,10 @@ async fn build_dossier_in_plan(
 ) -> Result<(MergeDossier, Vec<BaseFields>), PipelineError> {
     let rel_repo = RelRepository::new(storage.clone());
     let assertion_repo = AssertionRepository::new(storage.clone());
+    // The decision joins every contributor's envelope, and records of another
+    // space or policy domain cannot be joined: they never reach the dossier,
+    // so neither their content nor a refused join reaches the model or the plan.
+    let domain = &pair.entity_a.base;
     let mut context = Vec::new();
     let mut a_relationships = Vec::new();
     let mut b_relationships = Vec::new();
@@ -685,6 +862,9 @@ async fn build_dossier_in_plan(
         let Some(rel) = current_record(planning, &rel_repo, space, &selected.base.id).await? else {
             continue;
         };
+        if !same_policy_domain(domain, &rel.base) {
+            continue;
+        }
         for (id, summaries) in [
             (&pair.entity_a.base.id, &mut a_relationships),
             (&pair.entity_b.base.id, &mut b_relationships),
@@ -703,10 +883,11 @@ async fn build_dossier_in_plan(
                     continue;
                 };
                 let name = match planning.get_entity(space, counterpart).await? {
-                    Some(entity) => {
+                    Some(entity) if same_policy_domain(domain, &entity.base) => {
                         context.push(entity.base.clone());
                         entity.display_name
                     }
+                    Some(_) => continue,
                     None => counterpart.to_string(),
                 };
                 context.push(rel.base.clone());
@@ -742,6 +923,9 @@ async fn build_dossier_in_plan(
         else {
             continue;
         };
+        if !same_policy_domain(domain, &assertion.base) {
+            continue;
+        }
         if a_assertions.len() < 10 && mentions(&assertion, &pair.entity_a.base.id) {
             context.push(assertion.base.clone());
             a_assertions.push(assertion.clone());
@@ -806,6 +990,9 @@ async fn load_source_context_for_entity(
             continue;
         }
         if let Some(source) = current_record(planning, &repository, space, id).await? {
+            if !same_policy_domain(&entity.base, &source.base) {
+                continue;
+            }
             summaries.push(format_source_context(&source));
             context.push(source.base);
         }
@@ -2253,7 +2440,7 @@ mod tests {
         )
         .unwrap();
 
-        let pairs = find_candidate_pairs_in_plan(&planning, &storage, "test_space", 50)
+        let (pairs, _) = find_candidate_pairs_in_plan(&planning, &storage, "test_space", 50)
             .await
             .unwrap();
 
@@ -2627,6 +2814,306 @@ mod tests {
             Some(&third_party.base.id)
         );
     }
+    /// Without an approved identity model a distinguishable pair is skipped
+    /// before its dossier is built: no relationship of the space is read into
+    /// the plan (the household sweep spent ~9 minutes on such dossiers).
+    #[tokio::test]
+    async fn a_pair_needing_the_model_is_skipped_before_its_dossier_without_one() {
+        use elephant_types::records::rel::{ClaimStatus, Rel};
+        for embedded in [false, true] {
+            let storage = fixture_storage(embedded).await;
+            let repository = EntityRepository::new(storage.clone());
+            let mut a = make_entity("Morgan Vale", EntityType::new("person"));
+            a.identity_keys = vec!["morgan first".into()];
+            a.summary = Some("teacher".into());
+            let a = repository.create(a).await.unwrap();
+            let mut b = make_entity("Morgan Vale", EntityType::new("person"));
+            b.identity_keys = vec!["morgan second".into()];
+            b.summary = Some("plumber".into());
+            let b = repository.create(b).await.unwrap();
+            let mut rel_base = make_entity("unused", EntityType::new("person")).base;
+            rel_base.id = RecordId::new_v4(TableName::Rel);
+            let rel = RelRepository::new(storage.clone())
+                .create(Rel {
+                    base: rel_base,
+                    subject: Link::new(a.base.id.clone()),
+                    object: Link::new(b.base.id.clone()),
+                    rel_type: "knows".into(),
+                    status: ClaimStatus::Approved,
+                    confidence: 1.0,
+                    validity_window: None,
+                    evidence: vec![],
+                    temporal_audit: None,
+                })
+                .await
+                .unwrap();
+            let planning =
+                PlanningTruthMaintenanceStorage::new(storage.clone(), "test_space", None)
+                    .await
+                    .unwrap();
+            let result = prepare_identity_sweep(
+                &planning,
+                &storage,
+                "test_space",
+                &MaintenanceConfig::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.candidates_evaluated, 0, "{embedded}");
+            assert!(result.skipped >= 1, "{embedded}: {result:?}");
+            assert!(
+                !planning
+                    .prepared_plan()
+                    .unwrap()
+                    .dependencies
+                    .iter()
+                    .any(|row| row.base().id == rel.base.id),
+                "{embedded}: a dossier was built for a pair the sweep skips"
+            );
+        }
+    }
+
+    /// Pairs across policy domains can never merge: they are counted and never
+    /// evaluated, so no model call is made for them.
+    #[tokio::test]
+    async fn cross_domain_pairs_are_counted_and_never_evaluated() {
+        for embedded in [false, true] {
+            let storage = fixture_storage(embedded).await;
+            let repository = EntityRepository::new(storage.clone());
+            // Indistinguishable twins would merge without a model; distinct
+            // names sharing a token would need one.
+            let mut twin_a = make_entity("Morgan Vale", EntityType::new("person"));
+            twin_a.identity_keys = vec!["morgan first".into()];
+            repository.create(twin_a).await.unwrap();
+            let mut twin_b = make_entity("Morgan Vale", EntityType::new("person"));
+            twin_b.identity_keys = vec!["morgan second".into()];
+            twin_b.base.security.policy_id = "other-domain".into();
+            repository.create(twin_b).await.unwrap();
+            let mut pat = make_entity("Pat Example", EntityType::new("person"));
+            pat.base.security.policy_id = "other-domain".into();
+            repository.create(pat).await.unwrap();
+            repository
+                .create(make_entity("Pat Exampleson", EntityType::new("person")))
+                .await
+                .unwrap();
+            let planning =
+                PlanningTruthMaintenanceStorage::new(storage.clone(), "test_space", None)
+                    .await
+                    .unwrap();
+            let result = prepare_identity_sweep(
+                &planning,
+                &storage,
+                "test_space",
+                &MaintenanceConfig::default(),
+            )
+            .await
+            .unwrap();
+            assert!(result.cross_domain_pairs >= 2, "{result:?}");
+            assert_eq!(result.candidates_evaluated, 0, "{result:?}");
+            assert_eq!(result.auto_merged, 0, "{result:?}");
+            assert_eq!(
+                result.skipped, 0,
+                "never reached the model-availability check: {result:?}"
+            );
+            assert_eq!(result.skipped_incompatible, 0, "{result:?}");
+        }
+    }
+
+    /// A pending candidate whose entities sit in different policy domains is
+    /// counted and never re-evaluated.
+    #[tokio::test]
+    async fn a_pending_cross_domain_candidate_is_never_evaluated() {
+        for embedded in [false, true] {
+            let storage = fixture_storage(embedded).await;
+            let repository = EntityRepository::new(storage.clone());
+            let mut left = make_entity("Robin Field", EntityType::new("person"));
+            left.identity_keys = vec!["robinone".into()];
+            let left = repository.create(left).await.unwrap();
+            let mut right = make_entity("Robin Fieldsson", EntityType::new("person"));
+            right.identity_keys = vec!["robintwo".into()];
+            right.base.security.policy_id = "other-domain".into();
+            let right = repository.create(right).await.unwrap();
+            IdentityCandidateRepository::new(storage.clone())
+                .create(IdentityCandidate {
+                    base: BaseFields::new(
+                        RecordId::new_v4(TableName::IdentityCandidate),
+                        "test_space".into(),
+                        "test".into(),
+                    ),
+                    entity_a: Link::new(left.base.id.clone()),
+                    entity_b: Link::new(right.base.id.clone()),
+                    signals: serde_json::json!({}),
+                    confidence: 0.75,
+                    status: IdentityCandidateStatus::Pending,
+                    proposed_by: "test".into(),
+                    decided_by: None,
+                    decided_at: None,
+                })
+                .await
+                .unwrap();
+            let planning =
+                PlanningTruthMaintenanceStorage::new(storage.clone(), "test_space", None)
+                    .await
+                    .unwrap();
+            let result = prepare_identity_sweep(
+                &planning,
+                &storage,
+                "test_space",
+                &MaintenanceConfig::default(),
+            )
+            .await
+            .unwrap();
+            assert!(result.cross_domain_pairs >= 1, "{result:?}");
+            assert_eq!(result.candidates_evaluated, 0, "{result:?}");
+            assert_eq!(
+                result.skipped, 0,
+                "never reached the model-availability check: {result:?}"
+            );
+        }
+    }
+
+    /// Cross-domain pairs are dropped at discovery, so they never take the
+    /// per-sweep budget from pairs that can merge.
+    #[tokio::test]
+    async fn cross_domain_pairs_do_not_take_the_sweep_budget() {
+        for embedded in [false, true] {
+            let storage = fixture_storage(embedded).await;
+            let repository = EntityRepository::new(storage.clone());
+            // "Aaron Cross" sorts before "Zed Same", so without the discovery
+            // filter the cross-domain twins would fill the budget of one.
+            for (name, key, policy) in [
+                ("Aaron Cross", "aaronone", None),
+                ("Aaron Cross", "aarontwo", Some("other-domain")),
+                ("Zed Same", "zedone", None),
+                ("Zed Same", "zedtwo", None),
+            ] {
+                let mut entity = make_entity(name, EntityType::new("person"));
+                entity.identity_keys = vec![key.into()];
+                if let Some(policy) = policy {
+                    entity.base.security.policy_id = policy.into();
+                }
+                repository.create(entity).await.unwrap();
+            }
+            let planning =
+                PlanningTruthMaintenanceStorage::new(storage.clone(), "test_space", None)
+                    .await
+                    .unwrap();
+            let result = prepare_identity_sweep(
+                &planning,
+                &storage,
+                "test_space",
+                &MaintenanceConfig {
+                    max_candidates_per_sweep: 1,
+                    ..MaintenanceConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.cross_domain_pairs, 1, "{result:?}");
+            assert_eq!(
+                result.auto_merged, 1,
+                "the same-domain twins merged: {result:?}"
+            );
+        }
+    }
+
+    /// A pair whose preparation is refused is skipped with its effects
+    /// dropped, and the sweep continues with the next pair.
+    #[tokio::test]
+    async fn a_refused_pair_is_skipped_and_the_sweep_continues() {
+        for embedded in [false, true] {
+            let storage = fixture_storage(embedded).await;
+            let repository = EntityRepository::new(storage.clone());
+            let mut refused = Vec::new();
+            // Keys share no token across the two names, so each name is exactly
+            // one candidate pair.
+            for (name, keys) in [
+                ("Morgan Vale", ["morganone", "morgantwo"]),
+                ("Alex Example", ["alexone", "alextwo"]),
+            ] {
+                for key in keys {
+                    let mut entity = make_entity(name, EntityType::new("person"));
+                    entity.identity_keys = vec![key.into()];
+                    let entity = repository.create(entity).await.unwrap();
+                    if name == "Morgan Vale" {
+                        refused.push(entity.base.id.clone());
+                    }
+                }
+            }
+            let planning =
+                PlanningTruthMaintenanceStorage::new(storage.clone(), "test_space", None)
+                    .await
+                    .unwrap();
+            REFUSE_PAIR_WITH
+                .with(|refuse| *refuse.borrow_mut() = Some((refused[0].clone(), "test refusal")));
+            let outcome = prepare_identity_sweep(
+                &planning,
+                &storage,
+                "test_space",
+                &MaintenanceConfig::default(),
+            )
+            .await;
+            REFUSE_PAIR_WITH.with(|refuse| *refuse.borrow_mut() = None);
+            let result = outcome.expect("a refused pair does not fail the sweep");
+            assert_eq!(result.skipped_incompatible, 1, "{result:?}");
+            assert_eq!(
+                result.auto_merged, 1,
+                "the other pair still merged: {result:?}"
+            );
+            let plan = planning.prepared_plan().unwrap();
+            let touched = plan
+                .effects
+                .iter()
+                .filter_map(|effect| effect.after.as_ref().or(effect.before.as_ref()))
+                .map(|row| row.base().id.clone())
+                .collect::<Vec<_>>();
+            assert!(
+                refused.iter().all(|id| !touched.contains(id)),
+                "nothing of the refused pair reached the plan"
+            );
+        }
+    }
+
+    /// An evidence-authorization refusal inside one pair is not a pair
+    /// refusal: it ends the identity sweep, so the maintenance sweep stops and
+    /// idles instead of re-sending the dossier on every poll.
+    #[tokio::test]
+    async fn an_evidence_authorization_failure_in_a_pair_ends_the_sweep() {
+        for embedded in [false, true] {
+            let storage = fixture_storage(embedded).await;
+            let repository = EntityRepository::new(storage.clone());
+            let mut first = None;
+            for key in ["morganone", "morgantwo"] {
+                let mut entity = make_entity("Morgan Vale", EntityType::new("person"));
+                entity.identity_keys = vec![key.into()];
+                let entity = repository.create(entity).await.unwrap();
+                first.get_or_insert(entity.base.id);
+            }
+            let planning =
+                PlanningTruthMaintenanceStorage::new(storage.clone(), "test_space", None)
+                    .await
+                    .unwrap();
+            REFUSE_PAIR_WITH.with(|refuse| {
+                *refuse.borrow_mut() = Some((
+                    first.clone().unwrap(),
+                    crate::maintenance::control::EVIDENCE_AUTHORIZATION_CHANGED,
+                ));
+            });
+            let outcome = prepare_identity_sweep(
+                &planning,
+                &storage,
+                "test_space",
+                &MaintenanceConfig::default(),
+            )
+            .await;
+            REFUSE_PAIR_WITH.with(|refuse| *refuse.borrow_mut() = None);
+            assert!(
+                matches!(&outcome, Err(error) if crate::maintenance::control::is_evidence_authorization_failure(error)),
+                "the sweep stops on evidence authorization: {outcome:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn sweep_preparation_reads_current_overlay_without_committing() {
         for embedded in [false, true] {
@@ -3053,6 +3540,138 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty());
+        }
+    }
+
+    /// Contributors of another policy domain never reach the dossier: not a
+    /// relationship, a counterpart, an assertion or a source, neither in the
+    /// prompt nor in the context the candidate envelope is joined from.
+    #[tokio::test]
+    async fn dossiers_leave_out_contributors_of_another_policy_domain() {
+        use elephant_types::records::rel::{ClaimStatus, Rel};
+        for embedded in [false, true] {
+            let storage = fixture_storage(embedded).await;
+            let sources = SourceRepository::new(storage.clone());
+            let mut source_ids = Vec::new();
+            for (policy, uri) in [
+                ("default", "kept-source"),
+                ("other-domain", "hidden-source"),
+            ] {
+                let mut base = make_entity("unused", EntityType::new("person")).base;
+                base.id = RecordId::new_v4(TableName::Source);
+                base.security.policy_id = policy.into();
+                let mut source = elephant_types::records::Source::new(
+                    base,
+                    elephant_types::records::SourceType::Manual,
+                    format!("{uri} hash"),
+                );
+                source.uri = Some(uri.into());
+                source_ids.push(sources.create(source).await.unwrap().base.id);
+            }
+            let repository = EntityRepository::new(storage.clone());
+            let mut a = make_entity("Alice", EntityType::new("person"));
+            a.base.provenance.sources = source_ids;
+            let a = repository.create(a).await.unwrap();
+            let b = repository
+                .create(make_entity("Alice Example", EntityType::new("person")))
+                .await
+                .unwrap();
+            let kept_counterpart = repository
+                .create(make_entity("Kept Counterpart", EntityType::new("person")))
+                .await
+                .unwrap();
+            let mut hidden_counterpart =
+                make_entity("Hidden Counterpart", EntityType::new("person"));
+            hidden_counterpart.base.security.policy_id = "other-domain".into();
+            let hidden_counterpart = repository.create(hidden_counterpart).await.unwrap();
+            let rels = RelRepository::new(storage.clone());
+            for (policy, object, rel_type) in [
+                ("default", &kept_counterpart, "kept relation"),
+                ("other-domain", &kept_counterpart, "hidden relation"),
+                (
+                    "default",
+                    &hidden_counterpart,
+                    "relation to a hidden counterpart",
+                ),
+            ] {
+                let mut base = make_entity("unused", EntityType::new("person")).base;
+                base.id = RecordId::new_v4(TableName::Rel);
+                base.security.policy_id = policy.into();
+                rels.create(Rel {
+                    base,
+                    subject: Link::new(a.base.id.clone()),
+                    object: Link::new(object.base.id.clone()),
+                    rel_type: rel_type.into(),
+                    status: ClaimStatus::Approved,
+                    confidence: 1.0,
+                    validity_window: None,
+                    evidence: vec![],
+                    temporal_audit: None,
+                })
+                .await
+                .unwrap();
+            }
+            let evidence = immutable_assertion_evidence(&storage).await;
+            let planning =
+                PlanningTruthMaintenanceStorage::new(storage.clone(), "test_space", None)
+                    .await
+                    .unwrap();
+            let mut kept = make_assertion("test_space", &a.base.id, &b.base.id, evidence.clone());
+            kept.subject_text = "Riley".into();
+            planning.stage(None, kept).unwrap();
+            let mut hidden = make_assertion("test_space", &a.base.id, &b.base.id, evidence);
+            hidden.subject_text = "Hidden Person".into();
+            hidden.base.security.policy_id = "other-domain".into();
+            planning.stage(None, hidden).unwrap();
+            let pair = CandidatePair {
+                entity_a: a,
+                entity_b: b,
+                shared_tokens: vec![],
+                same_source_doc: false,
+            };
+            let (dossier, context) =
+                build_dossier_in_plan(&planning, &storage, "test_space", &pair)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                dossier.a_relationships.len(),
+                1,
+                "{:?}",
+                dossier.a_relationships
+            );
+            assert_eq!(dossier.a_relationships[0].rel_type, "kept relation");
+            assert_eq!(
+                dossier.a_relationships[0].counterpart_name,
+                "Kept Counterpart"
+            );
+            assert_eq!(dossier.a_excerpts, ["Riley is partner of Alex"]);
+            assert_eq!(dossier.b_excerpts, ["Riley is partner of Alex"]);
+            assert_eq!(dossier.a_sources.len(), 1, "{:?}", dossier.a_sources);
+            assert!(dossier.a_sources[0].contains("uri=kept-source"));
+            let prompt = format_dossier_prompt(&dossier);
+            assert!(prompt.contains("Kept Counterpart") && prompt.contains("kept-source"));
+            assert!(!prompt.to_lowercase().contains("hidden"), "{prompt}");
+            for table in [
+                TableName::Rel,
+                TableName::Assertion,
+                TableName::Source,
+                TableName::Entity,
+            ] {
+                assert!(
+                    context.iter().any(|base| base.id.table() == table),
+                    "{table:?} missing from context"
+                );
+            }
+            assert!(
+                context
+                    .iter()
+                    .all(|base| base.security.policy_id == "default"),
+                "{:?}",
+                context
+                    .iter()
+                    .map(|base| (base.id.to_string(), base.security.policy_id.clone()))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 }

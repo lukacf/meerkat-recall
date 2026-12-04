@@ -63,6 +63,8 @@ enum Commands {
     },
     /// One-time data migration: embedded snapshot -> `SurrealDB` backend.
     DataMigrate(data_migrate::DataMigrateArgs),
+    /// Diagnose every bound original spool row without opening a target.
+    DataMigrateValidate(data_migrate::typed_validate::ValidateArgs),
     /// Apply a verified S0/S1 historical delta to an adopted native target.
     DataMigrateDelta(data_migrate::historical_delta::DataMigrateDeltaArgs),
     /// Inspect or export current journal-managed operational history.
@@ -76,6 +78,8 @@ enum Commands {
     CertifyHistorical(certify_historical::CertifyHistoricalArgs),
     /// Explicitly erase a partial target left by a failed data-migrate command.
     DataMigrateDiscard(data_migrate::DataMigrateDiscardArgs),
+    /// Build the vector indexes a bulk data-migrate deferred, from stored vectors.
+    DataMigrateAnn(data_migrate::ann_rebuild::DataMigrateAnnArgs),
     /// Show health and managed runtime status for a running Meerkat Recall API.
     Status(StatusArgs),
     /// Provision local signing secrets and explicitly scoped service tokens.
@@ -133,8 +137,53 @@ struct DemoWikiArgs {
     processing_config: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> Result<std::process::ExitCode> {
+fn main() -> Result<std::process::ExitCode> {
+    // Diagnostics must not initialize tracing, Tokio, configuration or providers.
+    if let Some(code) = data_migrate::typed_validate::dispatch(std::env::args_os().collect()) {
+        return Ok(code);
+    }
+    transfer_engine_defaults();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build the Tokio runtime")?;
+    let code = runtime.block_on(run_cli());
+    // Dropping the runtime would wait without a bound for every blocking task;
+    // after a failed stop one may never finish. The exit code already reports
+    // the outcome; bound the teardown instead.
+    runtime.shutdown_timeout(PROCESS_RUNTIME_TEARDOWN);
+    code
+}
+
+/// Bound on the process runtime's teardown after the command returned.
+const PROCESS_RUNTIME_TEARDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Engine defaults for one-shot transfer commands, unless the operator set
+/// them. They read the whole store several times, so the `RocksDB` default block
+/// cache (half of physical memory) only retains those scans. Their index
+/// rebuilds index larger batches per transaction. This runs before the Tokio
+/// runtime or any other thread exists.
+fn transfer_engine_defaults() {
+    let transfer = std::env::args_os()
+        .nth(1)
+        .is_some_and(|command| command == "data-migrate" || command == "data-migrate-ann");
+    if !transfer {
+        return;
+    }
+    for (key, value) in [
+        (
+            "SURREAL_ROCKSDB_BLOCK_CACHE_SIZE",
+            (2_u64 << 30).to_string(),
+        ),
+        ("SURREAL_INDEXING_BATCH_SIZE", "1000".to_owned()),
+    ] {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, value);
+        }
+    }
+}
+
+async fn run_cli() -> Result<std::process::ExitCode> {
     init_tracing()?;
 
     let cli = Cli::parse();
@@ -146,11 +195,17 @@ async fn main() -> Result<std::process::ExitCode> {
         Commands::Status(args) => status::run(&cli.api, args).await,
         Commands::ServiceToken { command } => service_token::run(command),
         Commands::DataMigrate(args) => data_migrate::run(args).await,
-        Commands::DataMigrateDelta(args) => data_migrate::historical_delta::run(args).await,
+        Commands::DataMigrateValidate(_) => {
+            anyhow::bail!("diagnostic command requires isolated dispatch")
+        }
+        Commands::DataMigrateDelta(args) => {
+            Box::pin(data_migrate::historical_delta::run(args)).await
+        }
         Commands::MigrationArchive { command } => migration_archive::run(command).await,
-        Commands::ReindexContinue(args) => reindex_continue::run(args).await,
+        Commands::ReindexContinue(args) => Box::pin(reindex_continue::run(args)).await,
         Commands::CertifyHistorical(args) => Box::pin(certify_historical::run(args)).await,
         Commands::DataMigrateDiscard(args) => data_migrate::discard(args).await,
+        Commands::DataMigrateAnn(args) => data_migrate::ann_rebuild::run(args).await,
         Commands::DemoWiki(args) => {
             Box::pin(wiki_demo::run(args.port, args.processing_config)).await
         }
@@ -185,6 +240,19 @@ fn init_tracing() -> Result<()> {
     Ok(())
 }
 
+/// The managed workers may use the configured shutdown deadline, minus the
+/// reserve for the API drain and the shutdown snapshot, to finish.
+fn configure_shutdown_bounds(args: &ServeArgs) {
+    elephant_pipeline_bin::configure_shutdown_timeout(std::time::Duration::from_secs(
+        args.shutdown_timeout_seconds,
+    ));
+    info!(
+        shutdown_timeout_seconds = args.shutdown_timeout_seconds,
+        worker_drain_seconds = elephant_pipeline_bin::worker_drain_deadline().as_secs(),
+        "Shutdown bounds"
+    );
+}
+
 #[expect(
     clippy::significant_drop_tightening,
     clippy::single_match_else,
@@ -192,6 +260,7 @@ fn init_tracing() -> Result<()> {
 )]
 async fn run_serve(args: ServeArgs) -> Result<()> {
     let mut signals = ShutdownSignals::install()?;
+    configure_shutdown_bounds(&args);
     validate_backend_env()?;
     let config = ApiConfig::from_env()?;
     let auth_config = AuthConfig::from_env()?;
@@ -492,6 +561,34 @@ mod tests {
         Cli::try_parse_from(["elephant", "snapshot", "export", "state.json"]).unwrap();
         Cli::try_parse_from(["elephant", "snapshot", "import", "state.json"]).unwrap();
         Cli::try_parse_from(["elephant", "status", "--json"]).unwrap();
+    }
+
+    /// The serve flag reaches the managed worker drain: the default keeps
+    /// 20 s, a longer shutdown lengthens the drain, never past the outer bound.
+    #[test]
+    #[expect(clippy::panic, reason = "Only `serve` is parsed here.")]
+    fn the_shutdown_flag_sets_the_worker_drain_bound() {
+        for (argv, drain) in [
+            (vec!["elephant", "serve"], 20),
+            (
+                vec!["elephant", "serve", "--shutdown-timeout-seconds", "300"],
+                260,
+            ),
+            (
+                vec!["elephant", "serve", "--shutdown-timeout-seconds", "120"],
+                80,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Commands::Serve(args) = cli.command else {
+                panic!("serve");
+            };
+            configure_shutdown_bounds(&args);
+            assert_eq!(
+                elephant_pipeline_bin::worker_drain_deadline(),
+                std::time::Duration::from_secs(drain)
+            );
+        }
     }
 
     #[test]

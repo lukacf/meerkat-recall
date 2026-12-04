@@ -58,10 +58,6 @@ async fn request(f: &Fixture, commit_id: &str, before: &Doc, after: &Doc) -> Can
 }
 
 #[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
-#[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."
 )]

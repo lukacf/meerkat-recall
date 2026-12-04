@@ -1395,6 +1395,10 @@ pub struct DetectConflictsResult {
 // Keep preparation, deterministic application and commit futures behind their
 // own heap allocations. They are composed inside the normal queue/scenario
 // runtime stack; boxing only the outer worker does not bound nested poll frames.
+/// How often one tm_detect_conflicts execution re-plans after losing its
+/// commit to a concurrent one before the attempt fails.
+const TM_DETECTION_TRIES: usize = 6;
+
 /// Executes the tm_detect_conflicts work kind.
 ///
 /// Per spec §11: detects conflicts when new claims arrive for existing slots.
@@ -1407,10 +1411,12 @@ pub async fn execute_tm_detect_conflicts<S: TruthMaintenanceStorage>(
     space_id: &str,
     storage: &S,
 ) -> Result<DetectConflictsResult, PipelineError> {
-    if let Some(planning) =
+    let mut tries = 0;
+    while let Some(planning) =
         crate::maintenance_commit::PlanningTruthMaintenanceStorage::for_storage(storage, space_id)
             .await?
     {
+        tries += 1;
         let request = serde_json::json!({"events": events});
         if let Some(previous) = planning
             .replay("execute_tm_detect_conflicts", "detection", &request)
@@ -1428,15 +1434,30 @@ pub async fn execute_tm_detect_conflicts<S: TruthMaintenanceStorage>(
             &planning,
         ))
         .await?;
-        Box::pin(planning.commit(
+        match Box::pin(planning.commit(
             "execute_tm_detect_conflicts",
             "detection",
             &request,
             &result,
         ))
-        .await?;
-        Ok(result)
-    } else {
+        .await
+        {
+            Ok(()) => return Ok(result),
+            // Live ingest moves the space's canonical epoch; re-plan the
+            // detection from current state rather than fail the attempt.
+            Err(error)
+                if tries < TM_DETECTION_TRIES
+                    && crate::maintenance::lost_to_concurrent_commit(&error) =>
+            {
+                tracing::debug!(
+                    tries,
+                    "tm detection lost its commit to a concurrent one; re-planning"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    {
         Box::pin(execute_tm_detect_conflicts_prepared(
             events, space_id, storage,
         ))

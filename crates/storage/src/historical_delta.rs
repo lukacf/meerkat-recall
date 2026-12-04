@@ -141,6 +141,19 @@ pub struct HistoricalDeltaBatch {
     #[serde(default)]
     /// Source-global evidence transitions retained without target control writes.
     pub retained_controls: Vec<HistoricalRetainedControlDelta>,
+    /// V2 exact-source transitions. Includes every ordinary V2 effect; a
+    /// distinct source-only declaration may retain equal typed fingerprints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_rows: Vec<crate::historical_source_pair_delta::HistoricalSourceDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// V2 exact chunk-embedding originals, including typed-equal transitions.
+    pub source_embeddings: Vec<crate::historical_source_pair_delta::HistoricalSourceDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// V2 exact source-global receipt transition, without a target control write.
+    pub source_control: Option<crate::historical_source_global::HistoricalSourceControlDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Stable initial import identity required by all V2 source transitions.
+    pub source_lineage: Option<crate::historical_source_pair_delta::SourceLineage>,
 }
 
 /// Validated input only. Source-owned authority must still prove journal,
@@ -149,6 +162,10 @@ pub struct HistoricalDeltaBatch {
 pub struct PreparedDeltaBatch {
     pub(crate) input: HistoricalDeltaBatch,
     pub(crate) digest: String,
+    pub(crate) native_rows: Vec<HistoricalDeltaRow>,
+    pub(crate) source_rows: Vec<crate::historical_source_pair_delta::PreparedSourceDelta>,
+    pub(crate) source_embeddings:
+        Vec<crate::historical_source_embedding_delta::PreparedSourceEmbedding>,
 }
 
 fn refused(code: &str) -> StorageError {
@@ -181,7 +198,7 @@ pub fn runtime_row_fingerprint(row: &TransferRecord) -> StorageResult<String> {
 }
 
 impl HistoricalDeltaRow {
-    fn validate(&self, space: &str) -> StorageResult<()> {
+    pub(crate) fn validate(&self, space: &str) -> StorageResult<()> {
         if self.before.is_none() && self.after.is_none() {
             return Err(refused("empty_effect"));
         }
@@ -248,7 +265,122 @@ impl HistoricalDeltaBatch {
     /// # Errors
     /// Refuses malformed identity, unbound ordering, duplicates and altered rows.
     pub fn prepare(self) -> StorageResult<PreparedDeltaBatch> {
-        if self.version != 1
+        let mut seen = self.validate_declared_rows()?;
+        let bytes = self.bounded_source_declarations()?;
+        let mut source_rows = Vec::new();
+        let mut native_rows = self.rows.clone();
+        let mut source_seen = BTreeSet::new();
+        for original in &self.source_rows {
+            if !source_seen.insert(original.id.clone()) {
+                return Err(refused("duplicate_source_identity"));
+            }
+            let source = original.prepare(&self.source_space_id)?;
+            if source.typed_equal {
+                if !seen.insert(&original.id) {
+                    return Err(refused("source_only_identity_collision"));
+                }
+                native_rows.push(source.typed.clone());
+            } else {
+                let typed = self
+                    .rows
+                    .iter()
+                    .find(|row| row.id == original.id)
+                    .ok_or_else(|| refused("source_typed_effect_missing"))?;
+                if serde_json::to_vec(typed).map_err(|_| refused("source_typed_serialization"))?
+                    != serde_json::to_vec(&source.typed)
+                        .map_err(|_| refused("source_typed_serialization"))?
+                {
+                    return Err(refused("source_typed_effect_changed"));
+                }
+            }
+            source_rows.push(source);
+        }
+        if self.version == 2 && self.rows.iter().any(|row| !source_seen.contains(&row.id)) {
+            return Err(refused("source_coverage_incomplete"));
+        }
+        let mut source_embeddings = Vec::new();
+        for original in &self.source_embeddings {
+            if !source_seen.insert(original.id.clone()) {
+                return Err(refused("duplicate_source_identity"));
+            }
+            let source =
+                crate::historical_source_embedding_delta::prepare(original, &self.source_space_id)?;
+            if source.typed_equal {
+                if !seen.insert(&original.id) {
+                    return Err(refused("source_embedding_identity_collision"));
+                }
+            } else {
+                let typed = self
+                    .embeddings
+                    .iter()
+                    .find(|row| row.id == original.id)
+                    .ok_or_else(|| refused("source_embedding_effect_missing"))?;
+                if serde_json::to_vec(typed)
+                    .map_err(|_| refused("source_embedding_serialization"))?
+                    != serde_json::to_vec(&source.typed)
+                        .map_err(|_| refused("source_embedding_serialization"))?
+                {
+                    return Err(refused("source_embedding_effect_changed"));
+                }
+            }
+            source_embeddings.push(source);
+        }
+        if self.version == 2
+            && self
+                .embeddings
+                .iter()
+                .any(|row| !source_seen.contains(&row.id))
+        {
+            return Err(refused("source_embedding_coverage_incomplete"));
+        }
+        if native_rows
+            .len()
+            .saturating_add(self.embeddings.len())
+            .saturating_add(
+                source_embeddings
+                    .iter()
+                    .filter(|row| row.typed_equal)
+                    .count(),
+            )
+            .saturating_add(
+                self.retained_controls
+                    .len()
+                    .max(usize::from(self.source_control.is_some())),
+            )
+            > MAX_BATCH_ROWS
+        {
+            return Err(refused("source_batch_rows"));
+        }
+        let digest = self.canonical_digest(&bytes);
+        Ok(PreparedDeltaBatch {
+            input: self,
+            digest,
+            native_rows,
+            source_rows,
+            source_embeddings,
+        })
+    }
+
+    fn canonical_digest(&self, bytes: &[u8]) -> String {
+        let mut hash = Sha256::new();
+        hash.update(if self.version == 1 {
+            b"recall-historical-runtime-batch/v1\0"
+        } else {
+            b"recall-historical-runtime-batch/v2\0"
+        });
+        hash.update(bytes);
+        hex::encode(hash.finalize())
+    }
+
+    // Identity/count checks precede every lexical decode or native image preparation.
+    fn validate_declared_rows(&self) -> StorageResult<BTreeSet<&RecordId>> {
+        if !matches!(self.version, 1 | 2)
+            || (self.version == 1
+                && (!self.source_rows.is_empty()
+                    || !self.source_embeddings.is_empty()
+                    || self.source_control.is_some()
+                    || self.source_lineage.is_some()))
+            || (self.version == 2 && self.source_lineage.is_none())
             || !valid_digest(&self.migration_id)
             || self.source_space_id.is_empty()
             || self.space_id.is_empty()
@@ -263,7 +395,10 @@ impl HistoricalDeltaBatch {
             .all(|value| valid_digest(value))
             || (self.rows.is_empty()
                 && self.embeddings.is_empty()
-                && self.retained_controls.is_empty())
+                && self.retained_controls.is_empty()
+                && self.source_rows.is_empty()
+                && self.source_embeddings.is_empty()
+                && self.source_control.is_none())
             || self
                 .rows
                 .len()
@@ -271,6 +406,11 @@ impl HistoricalDeltaBatch {
                 .saturating_add(self.retained_controls.len())
                 > MAX_BATCH_ROWS
             || self.retained_controls.len() > 1
+            || self
+                .source_rows
+                .len()
+                .saturating_add(self.source_embeddings.len())
+                > MAX_BATCH_ROWS
             || (self.batch_ordinal == 0) != self.previous_batch_receipt.is_none()
             || self
                 .previous_batch_receipt
@@ -304,20 +444,111 @@ impl HistoricalDeltaBatch {
             }
             row.validate(&self.source_space_id)?;
         }
-        let bytes = serde_json::to_vec(&self).map_err(|_| refused("batch_serialization"))?;
-        if bytes.len() > MAX_BATCH_BYTES {
-            return Err(refused("batch_bytes"));
+        if let Some(lineage) = &self.source_lineage {
+            lineage.validate()?;
         }
-        let mut hash = Sha256::new();
-        hash.update(b"recall-historical-runtime-batch/v1\0");
-        hash.update(bytes);
-        Ok(PreparedDeltaBatch {
-            input: self,
-            digest: hex::encode(hash.finalize()),
-        })
+        Ok(seen)
+    }
+
+    // Preserve the original raw/capped serialization and global coverage check order.
+    fn bounded_source_declarations(&self) -> StorageResult<Vec<u8>> {
+        // Bound both the new lexical input and its serialized declaration before
+        // any paired decoding or native-image preparation can multiply memory.
+        let mut raw_bytes = 0_usize;
+        for raw in self
+            .source_rows
+            .iter()
+            .chain(&self.source_embeddings)
+            .flat_map(|row| row.before.iter().chain(&row.after))
+        {
+            raw_bytes = raw_bytes
+                .checked_add(raw.len())
+                .ok_or_else(|| refused("source_byte_overflow"))?;
+            if raw.len() > MAX_ROW_BYTES || raw_bytes > MAX_BATCH_BYTES {
+                return Err(refused("source_batch_bytes"));
+            }
+        }
+        if let Some(control) = &self.source_control {
+            for raw in control.before.iter().chain(&control.after) {
+                raw_bytes = raw_bytes
+                    .checked_add(raw.len())
+                    .ok_or_else(|| refused("source_byte_overflow"))?;
+                if raw.len() > MAX_ROW_BYTES || raw_bytes > MAX_BATCH_BYTES {
+                    return Err(refused("source_batch_bytes"));
+                }
+            }
+        }
+        let bytes = bounded_batch_bytes(self)?;
+        if let Some(control) = &self.source_control {
+            control.validate()?;
+            let before = control
+                .before
+                .as_deref()
+                .map(crate::transfer_batch::strict_json)
+                .transpose()?;
+            let after = control
+                .after
+                .as_deref()
+                .map(crate::transfer_batch::strict_json)
+                .transpose()?;
+            if before != after {
+                let typed = self
+                    .retained_controls
+                    .first()
+                    .ok_or_else(|| refused("source_control_missing"))?;
+                if typed.before != before || typed.after != after {
+                    return Err(refused("source_control_changed"));
+                }
+            } else if !self.retained_controls.is_empty() {
+                return Err(refused("source_control_unchanged_typed"));
+            }
+        } else if self.version == 2 && !self.retained_controls.is_empty() {
+            return Err(refused("source_control_coverage_incomplete"));
+        }
+        Ok(bytes)
     }
 }
 
 #[cfg(test)]
 #[path = "historical_delta_tests.rs"]
 mod tests;
+
+// serde writes directly into a capped buffer; rejection does not first allocate
+// an arbitrarily large serialized Vec. The byte sequence is unchanged for V1.
+fn bounded_batch_bytes(batch: &HistoricalDeltaBatch) -> StorageResult<Vec<u8>> {
+    bounded_batch_bytes_with_limit(batch, MAX_BATCH_BYTES)
+}
+
+fn bounded_batch_bytes_with_limit(
+    batch: &HistoricalDeltaBatch,
+    limit: usize,
+) -> StorageResult<Vec<u8>> {
+    struct Buffer {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self
+                .bytes
+                .len()
+                .checked_add(bytes.len())
+                .is_none_or(|size| size > self.limit)
+            {
+                return Err(std::io::Error::other("historical batch byte bound"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Buffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut bytes, batch)
+        .map_err(|_| refused("batch_serialization_or_bound"))?;
+    Ok(bytes.bytes)
+}

@@ -16,6 +16,8 @@ pub enum ReindexAction {
     Start,
     /// Read the current active profile and staged coverage.
     Status,
+    /// Read a fully authorized population/key summary without writes or dispatch.
+    Plan,
     /// Activate a fully covered current target under its configuration fence.
     Activate,
     /// Withdraw the staged target while preserving the active profile.
@@ -44,9 +46,28 @@ struct Input {
     reindex_id: Option<String>,
     #[serde(default)]
     rebuild_current_profile: bool,
+    #[serde(default)]
+    keep_adopted_vectors: bool,
+    plan_limits: Option<elephant_pipeline::embedding_reindex_plan::PlanLimits>,
+    plan_seconds: Option<u64>,
 }
 fn public(code: ErrorCode, message: &str) -> McpError {
     McpError::Public(PublicError::new(code, message))
+}
+// Map to established public capabilities, never invent table-name scopes.
+// Unrepresented dependency kinds refuse the complete plan.
+const fn plan_read_scope(table: elephant_types::TableName) -> Option<&'static str> {
+    use elephant_types::TableName;
+    match table {
+        TableName::SpaceConfig => Some("read:space_config"),
+        TableName::Doc | TableName::DocRevision | TableName::DocNode => Some("read:doc:raw"),
+        TableName::Entity => Some("read:entity"),
+        TableName::Source => Some("read:source"),
+        TableName::Assertion => Some("read:assertion"),
+        TableName::Event => Some("read:event"),
+        TableName::Rel => Some("read:relationship"),
+        _ => None,
+    }
 }
 fn storage_error(error: elephant_storage::StorageError) -> McpError {
     match error {
@@ -74,20 +95,22 @@ impl ToolHandler for ReindexHandler {
         match self.action {
             ReindexAction::Start => "start_embedding_reindex",
             ReindexAction::Status => "get_embedding_reindex",
+            ReindexAction::Plan => "plan_embedding_reindex",
             ReindexAction::Activate => "activate_embedding_reindex",
             ReindexAction::Cancel => "cancel_embedding_reindex",
         }
     }
     fn description(&self) -> &'static str {
         match self.action {
-            ReindexAction::Start => "Start staged embedding reindex for an approved target profile in the selected space. The old profile stays active. Use rebuild_current_profile:true only to explicitly rebuild the active profile; existing vectors keep their original identity. Requires read/write:space_config, explicit manage:provider, and the current processing generation.\n\nExample:\n{\"space_id\":\"home\",\"expected_processing_generation\":1,\"target_profile_id\":\"local-384-v2\"}",
+            ReindexAction::Start => "Start staged embedding reindex for an approved target profile in the selected space. The old profile stays active. Use rebuild_current_profile:true only to explicitly rebuild the active profile; existing vectors keep their original identity. With keep_adopted_vectors:true the rebuild keeps each node's verified preserved-vector adoption row and embeds only the other nodes; activation records embedded, kept and skipped counts. Requires read/write:space_config, explicit manage:provider, and the current processing generation.\n\nExample:\n{\"space_id\":\"home\",\"expected_processing_generation\":1,\"target_profile_id\":\"local-384-v2\"}",
+            ReindexAction::Plan => "Read a complete, bounded population and exact destination-key collision summary for an existing configured profile. Requires explicit manage:provider, readable space configuration, and authorization for every record and dependency. No configuration, provider, queue, index or vector writes. Supply target_profile_id, expected_processing_generation, plan_seconds and finite plan_limits. Full input/key identities stay private; this summary is not authorization, reservation or coverage.\n\nExample:\n{\"space_id\":\"home\",\"expected_processing_generation\":1,\"target_profile_id\":\"local-384-v2\",\"plan_seconds\":60,\"plan_limits\":{\"rows\":200000,\"input_bytes\":536870912,\"inventory_bytes\":67108864,\"page_rows\":256}}",
             ReindexAction::Status => "Read the selected space's active embedding profile, processing generation, and pending reindex status. Requires read:space_config.\n\nExample:\n{\"space_id\":\"home\"}",
             ReindexAction::Activate => "Activate the pending embedding reindex only after complete coverage. Use the reindex_id and current processing generation returned by get_embedding_reindex. Requires read/write:space_config and explicit manage:provider.\n\nExample:\n{\"space_id\":\"home\",\"expected_processing_generation\":2,\"reindex_id\":\"reindex-from-status\"}",
             ReindexAction::Cancel => "Cancel the selected space's pending embedding reindex while retaining the active profile. Use the reindex_id and current processing generation returned by get_embedding_reindex. Requires read/write:space_config and explicit manage:provider.\n\nExample:\n{\"space_id\":\"home\",\"expected_processing_generation\":2,\"reindex_id\":\"reindex-from-status\"}",
         }
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","required":["space_id"],"properties":{"space_id":{"type":"string"},"expected_processing_generation":{"type":"integer","minimum":0},"target_profile_id":{"type":"string"},"reindex_id":{"type":"string"},"rebuild_current_profile":{"type":"boolean","default":false}}})
+        json!({"type":"object","required":["space_id"],"properties":{"space_id":{"type":"string"},"expected_processing_generation":{"type":"integer","minimum":0},"target_profile_id":{"type":"string"},"reindex_id":{"type":"string"},"rebuild_current_profile":{"type":"boolean","default":false},"keep_adopted_vectors":{"type":"boolean","default":false},"plan_seconds":{"type":"integer","minimum":1,"maximum":3600},"plan_limits":{"type":"object","additionalProperties":false,"required":["rows","input_bytes","inventory_bytes","page_rows"],"properties":{"rows":{"type":"integer","minimum":1},"input_bytes":{"type":"integer","minimum":1},"inventory_bytes":{"type":"integer","minimum":1},"page_rows":{"type":"integer","minimum":1,"maximum":256}}}}})
     }
     #[expect(
         clippy::significant_drop_tightening,
@@ -109,11 +132,25 @@ impl ToolHandler for ReindexHandler {
                 "rebuild_current_profile applies only to start",
             ));
         }
-        let write = !matches!(self.action, ReindexAction::Status);
+        if input.keep_adopted_vectors && !input.rebuild_current_profile {
+            return Err(public(
+                ErrorCode::InvalidRequest,
+                "keep_adopted_vectors applies only to a rebuild_current_profile start",
+            ));
+        }
+        let planning = matches!(self.action, ReindexAction::Plan);
+        let write = !matches!(self.action, ReindexAction::Status | ReindexAction::Plan);
+        if !planning && (input.plan_limits.is_some() || input.plan_seconds.is_some()) {
+            return Err(public(
+                ErrorCode::InvalidRequest,
+                "Planning limits apply only to plan",
+            ));
+        }
         let has = |scope: &str| {
             ctx.principal.scopes.contains(scope) || ctx.principal.scopes.contains("*")
         };
-        if !has("read:space_config")
+        if (planning && !ctx.principal.scopes.contains("manage:provider"))
+            || !has("read:space_config")
             || (write
                 && (!has("write:space_config")
                     || !ctx.principal.scopes.contains("manage:provider")))
@@ -153,7 +190,9 @@ impl ToolHandler for ReindexHandler {
                 "Space processing is not approved",
             )
         })?;
-        if write && input.expected_processing_generation != Some(processing.generation) {
+        if (write || planning)
+            && input.expected_processing_generation != Some(processing.generation)
+        {
             return Err(public(
                 ErrorCode::ConflictGeneration,
                 "Expected processing generation is required and must match",
@@ -171,8 +210,64 @@ impl ToolHandler for ReindexHandler {
                 "Reindex identity changed",
             ));
         }
+        if planning {
+            let profile = input
+                .target_profile_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    public(ErrorCode::InvalidRequest, "target_profile_id is required")
+                })?;
+            let limits = input.plan_limits.as_ref().ok_or_else(|| {
+                public(ErrorCode::InvalidRequest, "Finite plan_limits are required")
+            })?;
+            let seconds = input
+                .plan_seconds
+                .filter(|seconds| (1..=3600).contains(seconds))
+                .ok_or_else(|| {
+                    public(ErrorCode::InvalidRequest, "Finite plan_seconds is required")
+                })?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            let denied = std::sync::atomic::AtomicBool::new(false);
+            let authorize = |base: &elephant_types::records::BaseFields| {
+                let allowed = base.space_id == input.space_id
+                    && plan_read_scope(base.id.table()).is_some_and(|scope| {
+                        ctx.authz
+                            .authorize_record_read(&ctx.principal, base, scope)
+                            .is_ok()
+                    });
+                if !allowed {
+                    denied.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                allowed
+            };
+            let plan = elephant_pipeline::embedding_reindex_plan::plan_until(
+                &self.storage,
+                &config,
+                profile,
+                &authorize,
+                limits,
+                deadline,
+                &mut |_| Ok(()),
+            )
+            .await;
+            if denied.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(public(
+                    ErrorCode::ForbiddenSpace,
+                    "Complete population is not readable",
+                ));
+            }
+            let summary = plan.map_err(|_| {
+                public(
+                    ErrorCode::NotReady,
+                    "Complete unchanged population plan unavailable within selected bounds",
+                )
+            })?;
+            return serde_json::to_value(ToolResponse::success(summary))
+                .map_err(|_| public(ErrorCode::Unavailable, "Planning response unavailable"));
+        }
         let config = match self.action {
-            ReindexAction::Status => config,
+            ReindexAction::Status | ReindexAction::Plan => config,
             ReindexAction::Start => {
                 let target = input
                     .target_profile_id
@@ -181,7 +276,11 @@ impl ToolHandler for ReindexHandler {
                     .ok_or_else(|| {
                         public(ErrorCode::InvalidRequest, "target_profile_id is required")
                     })?;
-                if input.rebuild_current_profile {
+                if input.keep_adopted_vectors {
+                    repository
+                        .rebuild_active_embedding_profile_keeping_adopted(&config, target)
+                        .await
+                } else if input.rebuild_current_profile {
                     repository
                         .rebuild_active_embedding_profile(&config, target)
                         .await
@@ -320,3 +419,7 @@ mod erasure_error_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "processing_plan_tests.rs"]
+mod plan_tests;

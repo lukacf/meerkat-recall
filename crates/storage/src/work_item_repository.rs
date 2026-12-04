@@ -308,6 +308,24 @@ impl Repository<WorkItem> for WorkItemRepository {
     }
 }
 
+/// One page of Running work whose lease expired (or was never set), in id order.
+///
+/// The first page carries NO cursor condition, later pages a plain
+/// `id > $cursor`. A single query with `($cursor = NONE OR id > $cursor)` made
+/// SurrealDB 2.6.5 iterate the whole work_item table, finished history
+/// included, on every claim poll (measured: 76-98 ms for 0 rows on 20k
+/// rows); these shapes stay on the (status, lease_expires_at) index.
+pub(crate) fn expired_lease_page_sql(after_cursor: bool) -> String {
+    let cursor = if after_cursor {
+        " AND id > $cursor"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {WORK_ITEM_PROJECTION} FROM work_item WHERE status = 'running' AND deleted_at IS NONE AND array::any([lease_expires_at IS NONE, lease_expires_at <= time::now()]){cursor} ORDER BY id LIMIT 256;"
+    )
+}
+
 /// Additional work-item-specific operations.
 impl WorkItemRepository {
     fn is_runnable_now(item: &WorkItem, now: DateTime<Utc>) -> bool {
@@ -1420,10 +1438,11 @@ impl WorkItemRepository {
     /// unchanged. Missing expiry is recoverable only for known producers.
     pub async fn recover_expired_leases_all_spaces(&self) -> StorageResult<usize> {
         if let Some(store) = self.client.embedded_store() {
-            return store
+            let (recovered, originals) = store
                 .mutate(|mutation| {
                     let now = Utc::now();
                     let mut recovered = 0;
+                    let mut originals = Vec::new();
                     for item in mutation.scan::<WorkItem>()? {
                         if item.base.deleted_at.is_some()
                             || item.status != WorkItemStatus::Running
@@ -1436,27 +1455,34 @@ impl WorkItemRepository {
                         )? {
                             continue;
                         }
+                        originals.push(item.clone());
                         crate::work_attempt_repository::recover_embedded(mutation, item, now)?;
                         recovered += 1;
                     }
-                    Ok(recovered)
+                    Ok((recovered, originals))
                 })
-                .await;
+                .await?;
+            self.close_expired_attempts(&originals).await?;
+            return Ok(recovered);
         }
-        let mut cursor = surrealdb::sql::Value::None;
+        let mut cursor: Option<surrealdb::sql::Value> = None;
         let mut recovered = 0;
         loop {
-            let mut response = self.client.query_bind_checked(
-                &format!("SELECT {WORK_ITEM_PROJECTION} FROM work_item WHERE status = 'running' AND deleted_at IS NONE AND array::any([lease_expires_at IS NONE, lease_expires_at <= time::now()]) AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT 256;"),
-                crate::bindings! { "cursor" => cursor.clone() },
-            ).await?;
+            let bindings = cursor.as_ref().map_or_else(
+                || crate::bindings! {},
+                |after| crate::bindings! { "cursor" => after.clone() },
+            );
+            let mut response = self
+                .client
+                .query_bind_checked(&expired_lease_page_sql(cursor.is_some()), bindings)
+                .await?;
             let rows: Vec<WorkItemDb> = response.take(0)?;
             if rows.is_empty() {
                 break;
             }
             for row in rows {
                 let item = WorkItem::try_from(row)?;
-                cursor = crate::surreal::thing_from_record_id(&item.base.id).into();
+                cursor = Some(crate::surreal::thing_from_record_id(&item.base.id).into());
                 if self
                     .release_expired_lease(&item.base.space_id, &item.base.id)
                     .await?
@@ -1478,7 +1504,7 @@ impl WorkItemRepository {
         id: &RecordId,
     ) -> StorageResult<Option<WorkItem>> {
         if let Some(store) = self.client.embedded_store() {
-            return store
+            let recovered = store
                 .mutate(|mutation| {
                     let Some(item) = mutation.get::<WorkItem>(space_id, id, false)? else {
                         return Ok(None);
@@ -1493,13 +1519,21 @@ impl WorkItemRepository {
                         return Ok(None);
                     }
 
-                    Ok(Some(crate::work_attempt_repository::recover_embedded(
+                    let original = item.clone();
+                    let recovered = crate::work_attempt_repository::recover_embedded(
                         mutation,
                         item,
                         Utc::now(),
-                    )?))
+                    )?;
+                    Ok(Some((recovered, original)))
                 })
-                .await;
+                .await?;
+            let Some((recovered, original)) = recovered else {
+                return Ok(None);
+            };
+            self.close_expired_attempts(std::slice::from_ref(&original))
+                .await?;
+            return Ok(Some(recovered));
         }
 
         let Some(original) = self.get(space_id, id).await? else {
@@ -1539,8 +1573,24 @@ impl WorkItemRepository {
         let item_db = items.into_iter().next().ok_or_else(|| {
             StorageError::QueryError("Empty result after successful update".to_string())
         })?;
+        self.close_expired_attempts(std::slice::from_ref(&original))
+            .await?;
 
         Ok(Some(WorkItem::try_from(item_db)?))
+    }
+
+    /// The runs of recovered expired attempts end at their recorded lease
+    /// expiry, so the execution-time allowance charges only the leased time.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the original client and guard lifetime through this operation and its teardown."
+    )]
+    async fn close_expired_attempts(&self, originals: &[WorkItem]) -> StorageResult<()> {
+        let runs = crate::WorkRunRepository::new(self.client.clone());
+        for original in originals {
+            runs.close_expired_attempt(original).await?;
+        }
+        Ok(())
     }
 }
 
@@ -1988,6 +2038,98 @@ mod tests {
             .as_deref()
             .is_some_and(|token| token.starts_with("worker-1:")));
         assert!(fetched.lease_expires_at.is_some());
+    }
+
+    /// The per-poll lease recovery reads only Running rows: both page shapes plan
+    /// on the (status, lease_expires_at) index, never a table iteration, with or
+    /// without finished history in the table. A `($cursor = NONE OR id > $cursor)`
+    /// condition made every claim poll iterate the whole table.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the repository alive through all page and recovery comparisons."
+    )]
+    async fn expired_lease_pages_plan_on_the_index_regardless_of_history() {
+        let repo = setup_test_repo().await;
+        repo.client
+            .query_checked(
+                "DEFINE INDEX IF NOT EXISTS work_item_expired_lease ON work_item FIELDS status, lease_expires_at;",
+            )
+            .await
+            .expect("032 index");
+        let plans = || async {
+            let mut out = Vec::new();
+            for after_cursor in [false, true] {
+                let mut response = repo
+                    .client
+                    .query_bind_checked(
+                        &format!("{} EXPLAIN FULL", expired_lease_page_sql(after_cursor).trim_end_matches(';')),
+                        crate::bindings! { "cursor" => surrealdb::sql::Value::from(surrealdb::sql::Thing::from(("work_item", "00000000"))) },
+                    )
+                    .await
+                    .expect("explain");
+                let plan: Vec<serde_json::Value> = response.take(0).expect("plan");
+                out.push(serde_json::to_string(&plan).expect("plan text"));
+            }
+            out
+        };
+        for plan in plans().await {
+            assert!(
+                plan.contains("Iterate Index") && plan.contains("work_item_expired_lease"),
+                "{plan}"
+            );
+            assert!(!plan.contains("Iterate Table"), "{plan}");
+        }
+        for index in 0..300 {
+            let mut item = create_test_work_item("history");
+            item.status = WorkItemStatus::Done;
+            item.priority = index;
+            repo.create(item).await.expect("history");
+        }
+        for plan in plans().await {
+            assert!(
+                plan.contains("Iterate Index") && !plan.contains("Iterate Table"),
+                "{plan}"
+            );
+        }
+    }
+
+    /// More than one page of expired leases is recovered (the second page uses
+    /// the plain id cursor).
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the repository alive through all page and recovery comparisons."
+    )]
+    async fn expired_leases_are_recovered_across_pages() {
+        let repo = setup_test_repo().await;
+        let mut ids = Vec::new();
+        for _ in 0..300 {
+            let mut item = create_test_work_item("lease");
+            item.status = WorkItemStatus::Runnable;
+            let created = repo.create(item).await.expect("create");
+            assert!(repo
+                .acquire_lease("test_space", &created.base.id, "worker-1", 1)
+                .await
+                .expect("lease"));
+            ids.push(created.base.id);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+        let recovered = repo
+            .recover_expired_leases_all_spaces()
+            .await
+            .expect("recover");
+
+        assert_eq!(recovered, 300);
+        for id in ids {
+            let item = repo
+                .get("test_space", &id)
+                .await
+                .expect("get")
+                .expect("item");
+            assert_eq!(item.status, WorkItemStatus::Runnable);
+        }
     }
 
     #[tokio::test]

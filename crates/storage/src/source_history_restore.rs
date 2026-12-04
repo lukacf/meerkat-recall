@@ -342,7 +342,7 @@ pub async fn inventory(
         .as_millis();
     let millis =
         u64::try_from(millis).map_err(|_| io_error("backup origin deadline exceeds bound"))?;
-    if millis == 0 || millis > 300_000 {
+    if millis == 0 || millis > crate::client::PHYSICAL_MAX_MS {
         return Err(io_error(
             "backup origin original deadline expired or exceeds bound",
         ));

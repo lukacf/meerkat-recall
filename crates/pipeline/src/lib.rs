@@ -33,6 +33,8 @@
 
 pub mod embed;
 pub mod embedding_reindex;
+mod embedding_reindex_inputs;
+pub mod embedding_reindex_plan;
 pub mod entity_type_consolidation;
 pub mod error;
 pub mod extraction;

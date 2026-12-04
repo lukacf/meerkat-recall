@@ -524,7 +524,9 @@ async fn overlapping_graph_progress(backend: provider_spy::Backend) {
             Some((item, result)) = running.next(), if !running.is_empty() => {
                 match result.unwrap_or_else(|error| {
                     trace.work(&item, "bookkeeping_error", safe_failure(&error));
-                    panic!("original bookkeeping failed {}; diagnostics={}", item.base.id, trace.snapshot());
+                    // This fixture has synthetic inputs only. Retain the actual
+                    // bookkeeping cause without changing its failure disposition.
+                    panic!("original bookkeeping failed {}: {error:#}; diagnostics={}", item.base.id, trace.snapshot());
                 }) {
                     FinalizerOutcome::Completed => {
                         trace.work(&item, "completed", serde_json::Value::Null);

@@ -1,0 +1,57 @@
+{
+  "method": "POST",
+  "path": "/v1/spaces",
+  "headers": {
+    "X-Space-Id": "tombstone-smoke-target"
+  },
+  "body": {
+    "name": "tombstone-smoke-target",
+    "security": {
+      "policy_id": "default",
+      "level": 0
+    },
+    "embedding_provider": "openai",
+    "embedding_model": "fixture",
+    "embedding_dims": 3,
+    "processing": {
+      "generation": 1,
+      "index_generation": 0,
+      "policy_id": "default",
+      "connections": {
+        "fixture": {
+          "id": "fixture",
+          "provider": "openai",
+          "account_id": "unused",
+          "endpoint": "https://example.test/v1",
+          "credential_ref": "UNUSED",
+          "credential_generation": 1,
+          "revoked": false
+        }
+      },
+      "profiles": {
+        "embedding": {
+          "id": "embedding",
+          "connection_id": "fixture",
+          "model": "fixture",
+          "model_version": "fixture-v1",
+          "dimensions": 3,
+          "preprocessing": "text-full-v2"
+        }
+      },
+      "bindings": {
+        "document_embedding": {
+          "id": "document",
+          "profile_id": "embedding",
+          "revoked": false
+        },
+        "query_embedding": {
+          "id": "query",
+          "profile_id": "embedding",
+          "revoked": false
+        }
+      },
+      "active_embedding_profile_id": "embedding",
+      "pending_reindex": null
+    }
+  }
+}

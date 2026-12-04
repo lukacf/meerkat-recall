@@ -553,6 +553,13 @@ impl Fixture {
     }
 
     pub(super) async fn advance_to(&self, kind: &str) -> WorkItem {
+        let matching = Box::pin(self.advance_to_each(kind)).await;
+        assert_eq!(matching.len(), 1, "one small-document stage expected");
+        matching.into_iter().next().expect("one stage")
+    }
+
+    /// Every runnable item of `kind` once the stages before it have run.
+    pub(super) async fn advance_to_each(&self, kind: &str) -> Vec<WorkItem> {
         for _ in 0..12 {
             let runnable = WorkItemRepository::new(self.storage.clone())
                 .find_by_status(self.space(), WorkItemStatus::Runnable)
@@ -563,8 +570,7 @@ impl Fixture {
                 .filter(|item| item.kind == kind && item.status == WorkItemStatus::Runnable)
                 .collect();
             if !matching.is_empty() {
-                assert_eq!(matching.len(), 1, "one small-document stage expected");
-                return matching[0].clone();
+                return matching.into_iter().cloned().collect();
             }
             assert!(!runnable.is_empty(), "requested stage was never scheduled");
             for item in runnable {

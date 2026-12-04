@@ -90,7 +90,7 @@ tower-http = { version = "0.6", features = ["cors", "trace", "request-id"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 # Database
 surrealdb = { version = "2.1", features = ["kv-mem"] }
@@ -145,6 +145,8 @@ base64 = "0.22"
 # Hashing
 sha2 = "0.10"
 hex = "0.4"
+# Hardware SHA-256 for bulk digests; already in the graph through jsonwebtoken.
+ring = "0.17"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

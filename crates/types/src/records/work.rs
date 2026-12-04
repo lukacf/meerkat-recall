@@ -355,7 +355,7 @@ pub struct WorkRunMetrics {
     pub estimated_cost_euros: f64,
 
     /// Custom metrics from the worker.
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::sorted_map::serialize")]
     pub custom: HashMap<String, serde_json::Value>,
 }
 

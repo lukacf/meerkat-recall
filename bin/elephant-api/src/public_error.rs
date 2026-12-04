@@ -42,6 +42,15 @@ impl From<&StorageError> for ApiFailure {
                 "Source erasure is in progress; retry after cleanup",
             ),
             StorageError::NotFound(_) => Self::new(ErrorCode::NotFound, "Record not found"),
+            StorageError::SourceHasDependents(ids) => Self(dependents_refusal(ids)),
+            StorageError::RetractionNotReversible => Self::new(
+                ErrorCode::RetractionNotReversible,
+                "This source's publication is a historical import and its retraction recorded no inverse, so it cannot be restored.",
+            ),
+            StorageError::RestoreWindowExpired => Self::new(
+                ErrorCode::RestoreWindowExpired,
+                "This source was retracted longer ago than its restore window; it can no longer be restored.",
+            ),
             StorageError::Conflict(code) if code.starts_with("unknown_space") => {
                 Self::new(ErrorCode::UnknownSpace, "Unknown space")
             }
@@ -49,16 +58,74 @@ impl From<&StorageError> for ApiFailure {
                 ErrorCode::PayloadTooLarge,
                 "Source text exceeds 2000000 UTF-8 bytes",
             ),
-            StorageError::Conflict(_) => Self::new(
-                ErrorCode::ConflictGeneration,
-                "Source generation or immutable revision changed; fetch its head before retrying.",
-            ),
+            StorageError::Conflict(code) if error.lifecycle_refusal().is_some() => {
+                log_conflict(code);
+                Self(lifecycle_refusal(code))
+            }
+            StorageError::Conflict(code) if error.is_idempotency_conflict() => {
+                log_conflict(code);
+                Self::new(
+                    ErrorCode::IdempotencyConflict,
+                    "This idempotency key was already used for a different request; use a new key.",
+                )
+            }
+            StorageError::Conflict(code) => {
+                log_conflict(code);
+                Self::new(
+                    ErrorCode::ConflictGeneration,
+                    "Source generation or immutable revision changed; fetch its head before retrying.",
+                )
+            }
             other => {
                 tracing::warn!(error = %other, "Public storage operation failed");
                 Self::new(ErrorCode::Unavailable, "Storage operation unavailable")
             }
         }
     }
+}
+
+/// The fixed part of a storage conflict code, safe to log: the text before any
+/// ':' and before the first character other than an ASCII letter, '_', '-' or
+/// a space, so formatted ids, counts and provider text never reach the log.
+pub(crate) fn conflict_reason(code: &str) -> &str {
+    let head = code.split(':').next().unwrap_or_default();
+    let end = head
+        .find(|c: char| !(c.is_ascii_alphabetic() || matches!(c, '_' | '-' | ' ')))
+        .unwrap_or(head.len());
+    let reason = head[..end].trim_end();
+    &reason[..reason.len().min(96)]
+}
+
+/// Typed refusal for a source lifecycle request that re-reading and retrying
+/// cannot clear: never "retry", and the storage reason code in `details`.
+pub(crate) fn lifecycle_refusal(reason: &str) -> PublicError {
+    PublicError::new(
+        ErrorCode::LifecycleRefused,
+        "This source request is refused for the reason in details.reason. Re-reading the source or retrying unchanged will not succeed.",
+    )
+    .with_details(serde_json::json!({ "reason": reason }))
+}
+
+/// Typed refusal for a source request blocked by other live sources: never
+/// "retry", and the blocking source ids (ids only) in `details`.
+pub(crate) fn dependents_refusal(ids: &[String]) -> PublicError {
+    tracing::warn!(
+        reason = "source_erasure_cross_source_dependency",
+        dependents = ids.len(),
+        "Public storage conflict"
+    );
+    PublicError::new(
+        ErrorCode::SourceHasDependents,
+        "Other sources depend on this source (details.dependent_source_ids), so it cannot be retracted or erased while they exist. Retrying unchanged will not succeed.",
+    )
+    .with_details(serde_json::json!({ "dependent_source_ids": ids }))
+}
+
+/// Every storage conflict that becomes a public 409 logs its reason, because
+/// the public body is generic and a stale plan otherwise looks the same as a
+/// conflict that recurs on every attempt.
+pub(crate) fn log_conflict(code: &str) {
+    tracing::warn!(reason = conflict_reason(code), "Public storage conflict");
 }
 
 /// Preserve typed storage failures in routes retaining the legacy error envelope.
@@ -87,6 +154,11 @@ pub(crate) fn legacy_storage_failure_ref(
         ErrorCode::Unavailable => "STORAGE_ERROR",
         ErrorCode::CapabilityDisabled => "CAPABILITY_DISABLED",
         ErrorCode::ConflictGeneration => "CONFLICT",
+        ErrorCode::SourceHasDependents => "SOURCE_HAS_DEPENDENTS",
+        ErrorCode::RetractionNotReversible => "RETRACTION_NOT_REVERSIBLE",
+        ErrorCode::RestoreWindowExpired => "RESTORE_WINDOW_EXPIRED",
+        ErrorCode::LifecycleRefused => "LIFECYCLE_REFUSED",
+        ErrorCode::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
         ErrorCode::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
         ErrorCode::ProviderUnapproved => "PROVIDER_UNAPPROVED",
         ErrorCode::RateLimited => "RATE_LIMITED",
@@ -98,7 +170,7 @@ pub(crate) fn legacy_storage_failure_ref(
         Json(crate::routes::entities::ApiError {
             code: code.into(),
             message: public.message,
-            details: None,
+            details: public.details,
         }),
     )
 }
@@ -142,6 +214,37 @@ mod tests {
                 .contains("private"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn conflict_reason_keeps_only_the_fixed_code() {
+        assert_eq!(
+            conflict_reason("stale_source_publication"),
+            "stale_source_publication"
+        );
+        assert_eq!(
+            conflict_reason("standing_watch_missing_scope:read:entity"),
+            "standing_watch_missing_scope"
+        );
+        assert_eq!(
+            conflict_reason("Record already exists: entity:0f8c1d2e"),
+            "Record already exists"
+        );
+        assert_eq!(
+            conflict_reason("Duplicate system_event sequence 42 in space household"),
+            "Duplicate system_event sequence"
+        );
+        assert_eq!(
+            conflict_reason("source incarnation changed during document preflight"),
+            "source incarnation changed during document preflight"
+        );
+        assert_eq!(
+            conflict_reason("provider_authorization: \"private\" text"),
+            "provider_authorization"
+        );
+        assert_eq!(conflict_reason("caf\u{e9} private"), "caf");
+        assert_eq!(conflict_reason(&"x".repeat(200)).len(), 96);
+        assert_eq!(conflict_reason(""), "");
     }
 
     #[tokio::test]

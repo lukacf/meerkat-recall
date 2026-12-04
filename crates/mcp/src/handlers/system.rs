@@ -1169,6 +1169,9 @@ fn capability_scope_requirement(tool_name: &str) -> ScopeRequirement {
         | "validate_predicate_proposal"
         | "approve_predicate_proposal" => ScopeRequirement::All(&["write:predicate"]),
         "add_timeline_event" => ScopeRequirement::All(&["write:event"]),
+        "get_record_status" => ScopeRequirement::Any(&["write:event", "write:assertion"]),
+        "set_event_status" => ScopeRequirement::All(&["read:event", "write:event"]),
+        "set_assertion_resolution" => ScopeRequirement::All(&["read:assertion", "write:assertion"]),
         "search_events" | "get_event" | "list_recent_events" | "list_upcoming_events" => {
             ScopeRequirement::All(&["read:event"])
         }

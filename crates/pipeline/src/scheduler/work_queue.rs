@@ -60,12 +60,39 @@ impl Default for WorkQueueConfig {
     }
 }
 
+/// How often a queue's claims recover expired leases.
+///
+/// Leases last minutes, so recovering them on every claim poll (5 s) only
+/// re-reads the Running rows; a worker sets an interval, and every claim
+/// within it skips the recovery. Zero (the default) recovers on every claim.
+#[derive(Debug, Default)]
+struct LeaseRecoveryGate {
+    interval: std::time::Duration,
+    last: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl LeaseRecoveryGate {
+    fn due(&self) -> bool {
+        self.interval.is_zero()
+            || self.last.lock().map_or(true, |last| {
+                last.is_none_or(|at| at.elapsed() >= self.interval)
+            })
+    }
+
+    fn mark(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some(std::time::Instant::now());
+        }
+    }
+}
+
 /// Priority queue with lease semantics.
 #[derive(Debug, Clone)]
 pub struct WorkQueue {
     repo: WorkItemRepository,
     config: WorkQueueConfig,
     storage: StorageClient,
+    lease_recovery: std::sync::Arc<LeaseRecoveryGate>,
 }
 
 impl WorkQueue {
@@ -76,6 +103,37 @@ impl WorkQueue {
             repo: WorkItemRepository::new(storage.clone()),
             config,
             storage,
+            lease_recovery: std::sync::Arc::default(),
+        }
+    }
+
+    /// Claims recover expired leases at most once per `interval` (zero: on
+    /// every claim). Clones taken AFTER this call share the schedule; call it
+    /// before cloning the queue.
+    #[must_use]
+    pub fn with_lease_recovery_interval(mut self, interval: std::time::Duration) -> Self {
+        self.lease_recovery = std::sync::Arc::new(LeaseRecoveryGate {
+            interval,
+            last: std::sync::Mutex::new(None),
+        });
+        self
+    }
+
+    /// Recovers expired leases when the queue's lease-recovery interval allows.
+    /// A failed recovery is not recorded, so the next claim tries again.
+    async fn recover_expired_leases_when_due(&self) -> Result<(), PipelineError> {
+        if !self.lease_recovery.due() {
+            return Ok(());
+        }
+        self.recover_all_expired_leases().await?;
+        self.lease_recovery.mark();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn backdate_lease_recovery(&self, by: std::time::Duration) {
+        if let Ok(mut last) = self.lease_recovery.last.lock() {
+            *last = last.and_then(|at| at.checked_sub(by));
         }
     }
 
@@ -152,7 +210,7 @@ impl WorkQueue {
 
         // Recovery is independent of runnable candidates and the request space.
         // A quiet named space can contain only an expired Running item.
-        self.recover_all_expired_leases().await?;
+        self.recover_expired_leases_when_due().await?;
         let candidates = self.find_runnable(&now).await?;
 
         let mut claimed = Vec::new();
@@ -229,7 +287,7 @@ impl WorkQueue {
 
         let mut claimed: Vec<WorkItem> = Vec::new();
         let mut claimed_ids: std::collections::HashSet<RecordId> = std::collections::HashSet::new();
-        self.recover_all_expired_leases().await?;
+        self.recover_expired_leases_when_due().await?;
 
         // Phase 1: fill the scarce preferred lane from a cheap by-kind scan.
         if preferred_quota > 0 {
@@ -905,6 +963,77 @@ mod tests {
             .as_deref()
             .is_some_and(|owner| owner.starts_with("worker-2:")));
         assert!(reclaimed.lease_expires_at.is_some());
+    }
+
+    /// With a lease-recovery interval, claims within it skip the recovery; the
+    /// first claim after it recovers the expired lease. The worker sets 30 s
+    /// against a 5 s claim poll.
+    #[tokio::test]
+    async fn claims_recover_expired_leases_once_per_interval() {
+        let storage = StorageClient::new_memory().await.expect("storage");
+        let queue = WorkQueue::new(
+            storage.clone(),
+            WorkQueueConfig {
+                worker_id: "worker-1".to_string(),
+                ..WorkQueueConfig::default()
+            },
+        );
+        let enqueued = queue
+            .enqueue(make_work_item("expired_lease", 10))
+            .await
+            .expect("enqueue");
+        let claimed = queue.claim().await.expect("claim").expect("claimed item");
+        assert_eq!(claimed.base.id, enqueued.base.id);
+        let fence = elephant_storage::work_attempt_repository::fence_from_claim(&claimed)
+            .expect("original fence");
+
+        let interval = std::time::Duration::from_secs(30);
+        let queue2 = WorkQueue::new(
+            storage,
+            WorkQueueConfig {
+                worker_id: "worker-2".to_string(),
+                ..WorkQueueConfig::default()
+            },
+        )
+        .with_lease_recovery_interval(interval);
+        // The first claim recovers (nothing has expired yet) and starts the interval.
+        assert!(queue2.claim().await.expect("first claim").is_none());
+
+        queue
+            .repository()
+            .renew_lease(
+                TEST_SPACE,
+                &claimed.base.id,
+                &fence.lease_token,
+                Utc::now() + Duration::milliseconds(40),
+            )
+            .await
+            .expect("owner short renewal")
+            .expect("owned");
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        // Expired, but within the interval: not recovered.
+        assert!(queue2.claim().await.expect("claim within").is_none());
+        let still = queue2
+            .repository()
+            .get(TEST_SPACE, &claimed.base.id)
+            .await
+            .expect("get")
+            .expect("item");
+        assert_eq!(still.status, WorkItemStatus::Running);
+
+        // The interval has passed: recovered and reclaimed.
+        queue2.backdate_lease_recovery(interval);
+        let reclaimed = queue2
+            .claim()
+            .await
+            .expect("claim after")
+            .expect("reclaimed item");
+        assert_eq!(reclaimed.base.id, claimed.base.id);
+        assert!(reclaimed
+            .leased_by
+            .as_deref()
+            .is_some_and(|owner| owner.starts_with("worker-2:")));
     }
 
     #[tokio::test]

@@ -508,11 +508,13 @@ impl AssertionRepository {
             return store.get::<Assertion>(space_id, id, true).await;
         }
 
+        // Record access: `FROM assertion WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
                 &format!(
-                    "SELECT {ASSERTION_PROJECTION} FROM assertion WHERE id = $id AND space_id = $space_id"
+                    "SELECT {ASSERTION_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'assertion'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -744,11 +746,14 @@ impl Repository<Assertion> for AssertionRepository {
             return store.get::<Assertion>(space_id, id, false).await;
         }
 
+        // Record access, as in `get_with_deleted`: `FROM assertion WHERE id =
+        // $id` scanned the whole table on every lookup (issue #34); on a
+        // household store that was 0.25 s per call.
         let mut response = self
             .client
             .query_bind(
                 &format!(
-                    "SELECT {ASSERTION_PROJECTION} FROM assertion WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {ASSERTION_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'assertion'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -982,12 +987,6 @@ impl SearchRepository<Assertion> for AssertionRepository {
             );
         }
 
-        let where_prefix = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("{} AND ", conditions.join(" AND "))
-        };
-
         if let Some(ref query) = criteria.query {
             let tokens = lexical_query_tokens(query);
             if tokens.is_empty() {
@@ -1018,14 +1017,26 @@ impl SearchRepository<Assertion> for AssertionRepository {
 
             let search_predicate = predicate_parts.join(" OR ");
             let score_expression = score_parts.join(" + ");
-            // Parenthesised: AND binds tighter than OR, so without them every
-            // term after the first escaped the space and deleted filters.
-            let where_clause = format!("WHERE {where_prefix}({search_predicate})");
+            // The full-text matches alone, in a subquery: the planner answers
+            // a bare OR of matches from the three search indexes, but with the
+            // space and deleted conditions beside it, it iterated the whole
+            // table (or the space's index range) and evaluated every match per
+            // row; ~0.5 s per household search, and the timeout under load.
+            // The conditions apply to the matches outside, before the order
+            // and the page, so the same rows, scores and order come back.
+            let filter = if conditions.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", conditions.join(" AND "))
+            };
+            let matches = format!(
+                "SELECT *, ({score_expression}) AS lexical_score FROM assertion WHERE {search_predicate}"
+            );
             let offset = ranked_search_offset(criteria.cursor.as_deref())?;
 
             let query = format!(
-                "SELECT {ASSERTION_PROJECTION}, ({score_expression}) AS lexical_score \
-                 FROM assertion {where_clause} \
+                "SELECT {ASSERTION_PROJECTION}, lexical_score \
+                 FROM ({matches}) {filter} \
                  ORDER BY lexical_score DESC, id ASC START {offset} LIMIT {}",
                 criteria.limit + 1
             );
@@ -1049,14 +1060,19 @@ impl SearchRepository<Assertion> for AssertionRepository {
 
             let next_cursor = has_more.then(|| (offset + criteria.limit).to_string());
 
-            let count_query =
-                format!("SELECT count() as total FROM assertion {where_clause} GROUP ALL");
-            let mut count_response = self.client.query_bind(&count_query, bindings).await?;
-            let counts: Vec<CountResult> = crate::response::take_first(
-                &mut count_response,
-                "Failed to parse assertion count",
-            )?;
-            let total = counts.first().map_or(0, |count| count.total);
+            let total = if criteria.without_total {
+                assertions.len()
+            } else {
+                let count_query = format!(
+                    "SELECT count() as total FROM (SELECT space_id, deleted_at FROM assertion WHERE {search_predicate}) {filter} GROUP ALL"
+                );
+                let mut count_response = self.client.query_bind(&count_query, bindings).await?;
+                let counts: Vec<CountResult> = crate::response::take_first(
+                    &mut count_response,
+                    "Failed to parse assertion count",
+                )?;
+                counts.first().map_or(0, |count| count.total)
+            };
 
             return Ok(PaginatedResult::new(
                 assertions,
@@ -1709,6 +1725,83 @@ mod tests {
         }
     }
 
+    /// `get` by record access answers exactly as the replaced table query
+    /// (`FROM assertion WHERE id = $id ...`) for live, soft-deleted,
+    /// other-space, absent and non-assertion ids, and no longer iterates the
+    /// assertion table.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the repository alive through all query comparisons."
+    )]
+    async fn get_by_record_access_equals_the_table_query_without_a_table_scan() {
+        let repo = setup_test_repo().await;
+        let mut ids = Vec::new();
+        for (space, deleted) in [
+            ("test_space", false),
+            ("test_space", true),
+            ("other_space", false),
+        ] {
+            let mut item = create_test_assertion();
+            item.base.space_id = space.to_string();
+            let created = repo.create(item).await.unwrap();
+            if deleted {
+                repo.delete(space, &created.base.id).await.unwrap();
+            }
+            ids.push(created.base.id);
+        }
+        ids.push(RecordId::new_v4(TableName::Assertion));
+        ids.push(RecordId::new_v4(TableName::Entity));
+        const OLD: &str = "SELECT {ASSERTION_PROJECTION} FROM assertion WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE";
+        let old_sql = OLD.replace("{ASSERTION_PROJECTION}", ASSERTION_PROJECTION);
+        let mut found = 0;
+        for id in &ids {
+            for space in ["test_space", "other_space"] {
+                let got = repo.get(space, id).await.unwrap();
+                let mut response = repo
+                    .client
+                    .query_bind(
+                        &old_sql,
+                        crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space },
+                    )
+                    .await
+                    .unwrap();
+                let old: Vec<AssertionDb> = response.take(0).unwrap();
+                let old = old
+                    .into_iter()
+                    .next()
+                    .map(Assertion::try_from)
+                    .transpose()
+                    .unwrap();
+                assert_eq!(got, old, "{id} {space}");
+                found += usize::from(got.is_some());
+            }
+        }
+        assert_eq!(found, 2, "the live assertion in each space");
+        async fn plan(client: &StorageClient, sql: &str, id: &RecordId) -> String {
+            let mut response = client
+                .query_bind(
+                    &format!("{sql} EXPLAIN FULL"),
+                    crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => "test_space" },
+                )
+                .await
+                .unwrap();
+            let rows: surrealdb::Value = response.take(0).unwrap();
+            rows.to_string()
+        }
+        let old_plan = plan(&repo.client, &old_sql, &ids[0]).await;
+        let new_plan = plan(
+            &repo.client,
+            &format!(
+                "SELECT {ASSERTION_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'assertion'"
+            ),
+            &ids[0],
+        )
+        .await;
+        assert!(old_plan.contains("Iterate Table"), "{old_plan}");
+        assert!(!new_plan.contains("Iterate Table"), "{new_plan}");
+    }
+
     fn create_test_assertion_with_id(
         id: &str,
         subject_text: &str,
@@ -2035,6 +2128,166 @@ mod tests {
         assert!(repo.get("test_space", &id).await.unwrap().is_some());
     }
 
+    /// The ranked search with its matches in a subquery returns exactly what
+    /// the replaced single-WHERE query returned: the same ids in the same
+    /// order, has_more and total, for 1-3 term queries, page sizes and
+    /// offsets, over two spaces with deleted rows. The new inner query is
+    /// answered from the search indexes; the old one iterated the table.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        clippy::too_many_lines,
+        reason = "Keep the full ranked-search fixture and comparisons in one test scope."
+    )]
+    async fn ranked_search_by_index_subquery_equals_the_single_where_query() {
+        let repo = setup_test_repo().await;
+        let words = [
+            "alpha",
+            "beta",
+            "gamma",
+            "delta",
+            "alpha beta",
+            "beta gamma delta",
+        ];
+        for index in 0..60usize {
+            let mut item = create_test_assertion();
+            item.base.space_id = if index % 5 == 4 {
+                "other_space"
+            } else {
+                "test_space"
+            }
+            .to_string();
+            item.subject_text = format!("{} subject {index}", words[index % words.len()]);
+            item.predicate_raw = if index % 3 == 0 {
+                "alpha_link".into()
+            } else {
+                "relates".into()
+            };
+            item.object_text = Some(format!("{} object", words[(index * 7) % words.len()]));
+            let created = repo.create(item).await.unwrap();
+            if index % 11 == 0 {
+                repo.delete(&created.base.space_id.clone(), &created.base.id)
+                    .await
+                    .unwrap();
+            }
+        }
+        // The replaced query, built exactly as before.
+        async fn old_search(
+            repo: &AssertionRepository,
+            query: &str,
+            limit: usize,
+            offset: usize,
+        ) -> (Vec<String>, bool, usize) {
+            let tokens = lexical_query_tokens(query);
+            let mut bindings = std::collections::BTreeMap::new();
+            bindings.insert(
+                "space_id".to_string(),
+                surrealdb::sql::Value::from("test_space"),
+            );
+            let (mut predicate_parts, mut score_parts) = (Vec::new(), Vec::new());
+            for (index, token) in tokens.iter().enumerate() {
+                bindings.insert(
+                    format!("query_{index}"),
+                    surrealdb::sql::Value::from(token.as_str()),
+                );
+                let (s, p, o) = (index * 3, index * 3 + 1, index * 3 + 2);
+                predicate_parts.push(format!("(subject_text @{s}@ $query_{index} OR predicate_raw @{p}@ $query_{index} OR object_text @{o}@ $query_{index})"));
+                score_parts.push(format!("search::score({s}) * 1.0"));
+                score_parts.push(format!("search::score({p}) * 0.8"));
+                score_parts.push(format!("search::score({o}) * 1.0"));
+            }
+            let where_clause = format!(
+                "WHERE deleted_at IS NONE AND space_id = $space_id AND ({})",
+                predicate_parts.join(" OR ")
+            );
+            let sql = format!(
+                "SELECT {ASSERTION_PROJECTION}, ({}) AS lexical_score FROM assertion {where_clause} ORDER BY lexical_score DESC, id ASC START {offset} LIMIT {}",
+                score_parts.join(" + "),
+                limit + 1
+            );
+            let mut response = repo
+                .client
+                .query_bind(&sql, bindings.clone())
+                .await
+                .unwrap();
+            let rows: Vec<AssertionDb> = response.take(0).unwrap();
+            let mut ids: Vec<String> = rows
+                .into_iter()
+                .map(|row| Assertion::try_from(row).unwrap().base.id.to_string())
+                .collect();
+            let has_more = ids.len() > limit;
+            ids.truncate(limit);
+            let mut count = repo
+                .client
+                .query_bind(
+                    &format!("SELECT count() as total FROM assertion {where_clause} GROUP ALL"),
+                    bindings,
+                )
+                .await
+                .unwrap();
+            let total: Vec<serde_json::Value> = count.take(0).unwrap();
+            let total = total
+                .first()
+                .and_then(|row| row["total"].as_u64())
+                .unwrap_or(0);
+            let total = usize::try_from(total).unwrap();
+            (ids, has_more, total)
+        }
+        let mut compared = 0;
+        for query in [
+            "alpha",
+            "beta gamma",
+            "alpha delta beta",
+            "missing",
+            "alpha_link",
+        ] {
+            for limit in [1, 3, 50] {
+                for offset in [0, 2, 7] {
+                    let criteria = SearchCriteria::new()
+                        .with_space_id("test_space")
+                        .with_query(query)
+                        .with_limit(limit)
+                        .with_cursor(offset.to_string());
+                    let new = repo.search(&criteria).await.unwrap();
+                    let new_ids: Vec<String> =
+                        new.results.iter().map(|a| a.base.id.to_string()).collect();
+                    let old = old_search(&repo, query, limit, offset).await;
+                    assert_eq!(
+                        (new_ids.clone(), new.has_more, new.total),
+                        old,
+                        "{query} {limit} {offset}"
+                    );
+                    compared += new_ids.len();
+                }
+            }
+        }
+        assert!(compared > 50, "the fixture matches: {compared}");
+        // Plans: the old single WHERE iterates the table; the new inner query
+        // reads the search indexes.
+        let explain = |sql: String| {
+            let client = repo.client.clone();
+            async move {
+                let mut response = client
+                    .query_bind(
+                        &format!("{sql} EXPLAIN FULL"),
+                        crate::bindings! { "q" => "alpha", "space_id" => "test_space" },
+                    )
+                    .await
+                    .unwrap();
+                let plan: surrealdb::Value = response.take(0).unwrap();
+                plan.to_string()
+            }
+        };
+        let old_plan = explain("SELECT id FROM assertion WHERE deleted_at IS NONE AND space_id = $space_id AND (subject_text @0@ $q OR predicate_raw @1@ $q OR object_text @2@ $q)".into()).await;
+        let new_plan = explain("SELECT id FROM assertion WHERE subject_text @0@ $q OR predicate_raw @1@ $q OR object_text @2@ $q".into()).await;
+        assert!(old_plan.contains("Iterate Table"), "{old_plan}");
+        assert!(
+            new_plan.contains("assertion_subject_text_search")
+                && !new_plan.contains("Iterate Table"),
+            "{new_plan}"
+        );
+    }
+
     #[tokio::test]
     #[expect(
         clippy::significant_drop_tightening,
@@ -2161,6 +2414,84 @@ mod tests {
         assert_eq!(page_two.results.len(), 1);
         assert_eq!(page_two.results[0].base.id, full.results[1].base.id);
         assert_eq!(page_two.cursor.as_deref(), Some("2"));
+    }
+
+    /// Skipping the count query changes only `total`: the same rows, order,
+    /// cursor and `has_more`, page by page.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep repo in the original fixture scope through assertions and cleanup."
+    )]
+    async fn test_ranked_search_without_total_returns_the_same_pages() {
+        let repo = setup_test_repo().await;
+        for (id, subject, predicate, object) in [
+            (
+                "assertion:ffffffff-ffff-ffff-ffff-ffffffffffff",
+                "Alice",
+                "met_in",
+                "Wonderland white rabbit",
+            ),
+            (
+                "assertion:00000000-0000-0000-0000-000000000001",
+                "White Rabbit",
+                "appears_in",
+                "Wonderland",
+            ),
+            (
+                "assertion:00000000-0000-0000-0000-000000000002",
+                "Alice",
+                "saw",
+                "rabbit",
+            ),
+        ] {
+            repo.create(create_test_assertion_with_id(
+                id,
+                subject,
+                predicate,
+                Some(object),
+            ))
+            .await
+            .unwrap();
+        }
+        for (limit, cursor) in [
+            (10, None),
+            (1, None),
+            (1, Some("1")),
+            (1, Some("2")),
+            (2, Some("1")),
+        ] {
+            let criteria = |without_total: bool| {
+                let mut criteria = SearchCriteria::new()
+                    .with_space_id("test_space")
+                    .with_query("white rabbit wonderland")
+                    .with_limit(limit);
+                if let Some(cursor) = cursor {
+                    criteria = criteria.with_cursor(cursor);
+                }
+                if without_total {
+                    criteria = criteria.without_total();
+                }
+                criteria
+            };
+            let counted = repo.search(&criteria(false)).await.unwrap();
+            let uncounted = repo.search(&criteria(true)).await.unwrap();
+            let ids = |page: &PaginatedResult<Assertion>| {
+                page.results
+                    .iter()
+                    .map(|assertion| assertion.base.id.to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                ids(&uncounted),
+                ids(&counted),
+                "limit {limit} cursor {cursor:?}"
+            );
+            assert_eq!(uncounted.cursor, counted.cursor);
+            assert_eq!(uncounted.has_more, counted.has_more);
+            assert_eq!(counted.total, 3);
+            assert_eq!(uncounted.total, uncounted.results.len());
+        }
     }
 
     #[tokio::test]

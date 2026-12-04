@@ -101,6 +101,7 @@ async fn mutate(
         .0;
     let action = match action.as_str() {
         "start" => ReindexAction::Start,
+        "plan" => ReindexAction::Plan,
         "activate" => ReindexAction::Activate,
         "cancel" => ReindexAction::Cancel,
         _ => {

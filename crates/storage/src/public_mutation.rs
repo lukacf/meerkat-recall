@@ -26,6 +26,17 @@ use crate::{StorageClient, StorageError, StorageResult};
 pub fn inherit_public_envelope(output: &mut BaseFields, input: &BaseFields) -> StorageResult<()> {
     use elephant_types::records::base::SubjectsState;
     if output.space_id != input.space_id || output.security.policy_id != input.security.policy_id {
+        // The refusal names nothing, and in a maintenance sweep it aborts the
+        // whole pass: record which records met (ids and policy ids only).
+        tracing::warn!(
+            output = %output.id,
+            input = %input.id,
+            output_space = %output.space_id,
+            input_space = %input.space_id,
+            output_policy = %output.security.policy_id,
+            input_policy = %input.security.policy_id,
+            "derived record refused: its inputs span spaces or policy domains"
+        );
         return Err(conflict(
             "derived records require one selected space and policy domain",
         ));
@@ -201,7 +212,9 @@ pub struct PublicMutation {
     space_id: String,
     observed_epoch: String,
     dependencies: Vec<CanonicalRecord>,
+    event_participant_preimages: Vec<Entity>,
     additional_effects: Vec<CanonicalEffect>,
+    reason: Option<String>,
     #[cfg(test)]
     fault: Option<crate::canonical_commit::CanonicalFault>,
 }
@@ -217,15 +230,47 @@ impl PublicMutation {
             space_id: space_id.to_owned(),
             observed_epoch,
             dependencies: Vec::new(),
+            event_participant_preimages: Vec::new(),
             additional_effects: Vec::new(),
+            reason: None,
             #[cfg(test)]
             fault: None,
         })
     }
 
+    /// The client this mutation reads and commits through.
+    pub(crate) const fn storage(&self) -> &StorageClient {
+        &self.client
+    }
+
+    /// Record the caller's reason on the audit row. It is part of the request
+    /// identity, so a different reason is a different mutation.
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
     /// Include an additional exact record used for authorization or preparation.
     pub fn depend_on(&mut self, record: CanonicalRecord) {
         self.dependencies.push(record);
+    }
+
+    /// Resolve event participants after authorizing its observed preimage.
+    /// Return live inputs for ordinary authorization and retain exact private
+    /// tombstone snapshots for CAS without treating them as current evidence.
+    pub async fn live_event_participants(
+        &mut self,
+        observed: Option<&Event>,
+        proposed: &Event,
+    ) -> StorageResult<Vec<Entity>> {
+        let targets = crate::event_subjects::resolve(&self.client, proposed, observed).await?;
+        self.event_participant_preimages
+            .extend(targets.iter().cloned());
+        Ok(targets
+            .into_iter()
+            .filter(|entity| entity.base.deleted_at.is_none())
+            .collect())
     }
 
     /// Inspect an assertion staged by this request without treating it as a
@@ -501,7 +546,12 @@ impl PublicMutation {
         {
             return Err(conflict("record belongs to another space"));
         }
-        let input = serde_json::json!({"space": self.space_id, "actor": actor, "action": action, "before": &observed, "proposed": semantic_record(&proposed)?, "additional_effects": self.additional_effects.iter().map(|effect| Ok(serde_json::json!({"before":&effect.before,"after":effect.after.as_ref().map(record_value).transpose()?.as_ref().map(semantic_record).transpose()?}))).collect::<StorageResult<Vec<_>>>()?});
+        let mut input = serde_json::json!({"space": self.space_id, "actor": actor, "action": action, "before": &observed, "proposed": semantic_record(&proposed)?, "additional_effects": self.additional_effects.iter().map(|effect| Ok(serde_json::json!({"before":&effect.before,"after":effect.after.as_ref().map(record_value).transpose()?.as_ref().map(semantic_record).transpose()?}))).collect::<StorageResult<Vec<_>>>()?});
+        // Absent for every pre-existing caller, so their request identities
+        // and replay receipts are unchanged.
+        if let Some(reason) = &self.reason {
+            input["reason"] = serde_json::json!(reason);
+        }
         let fingerprint = fingerprint(&input)?;
         let commit_id = format!("public-mutation:{fingerprint}");
         // The support ledger binds observed rows, never proposed replacements.
@@ -621,7 +671,38 @@ impl PublicMutation {
                 supporting.push(record);
             }
         }
+        // A retained tombstone is an exact identity dependency, not live
+        // evidence. Derive its allowance from the observed event that the
+        // canonical commit compares atomically; never from caller link lists.
+        let observed_record = observed.as_ref().map(|row| row.clone().canonical());
+        let mut historical_subjects = Vec::new();
+        for output in &output_records {
+            if let CanonicalRecord::Event(event) = output {
+                let previous = match &observed_record {
+                    Some(CanonicalRecord::Event(previous)) if previous.base.id == event.base.id => {
+                        Some(previous.as_ref())
+                    }
+                    _ => None,
+                };
+                for entity in crate::event_subjects::resolve(&self.client, event, previous).await? {
+                    let deleted = entity.base.deleted_at.is_some();
+                    let dependency = CanonicalRecord::Entity(Box::new(entity));
+                    if deleted {
+                        historical_subjects.push(dependency);
+                    } else {
+                        supporting.push(dependency);
+                    }
+                }
+            }
+        }
         let mut dependencies = self.dependencies.clone();
+        dependencies.extend(historical_subjects);
+        dependencies.extend(
+            self.event_participant_preimages
+                .iter()
+                .cloned()
+                .map(|entity| CanonicalRecord::Entity(Box::new(entity))),
+        );
         for record in &supporting {
             if !dependencies
                 .iter()
@@ -680,7 +761,10 @@ impl PublicMutation {
                 .map_err(encoding_error)?,
             after: Some(serde_json::to_value(&proposed).map_err(encoding_error)?),
             timestamp: now,
-            reason: Some(commit_id.clone()),
+            reason: Some(self.reason.as_ref().map_or_else(
+                || commit_id.clone(),
+                |reason| format!("{commit_id}: {reason}"),
+            )),
         };
         let operation = match action {
             AuditAction::Create => "create",

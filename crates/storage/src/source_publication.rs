@@ -27,6 +27,8 @@ struct ControlPayloadDb {
 }
 
 pub(crate) const HEAD_TABLE: &str = "source_head";
+/// Control rows per batched fresh read.
+const CONTROL_READ_BATCH: usize = 512;
 pub(crate) const REVISION_TABLE: &str = "source_revision";
 pub(crate) const OPERATION_TABLE: &str = "source_operation";
 
@@ -304,9 +306,12 @@ impl SourcePublicationRepository {
 
     /// Atomically accepts immutable input, a desired head, and an operation.
     /// A pending newer desired head fences all work accepted under an older head.
-    pub async fn accept(&self, request: AcceptSourceRevision) -> StorageResult<OperationReceipt> {
-        self.accept_inner(request, None, None, None, None, None, None)
-            .await
+    pub fn accept(
+        &self,
+        request: AcceptSourceRevision,
+    ) -> impl std::future::Future<Output = StorageResult<OperationReceipt>> + '_ {
+        // Keep the owned request and acceptance state off the caller's future.
+        Box::pin(self.accept_inner(request, None, None, None, None, None, None))
     }
 
     /// Accepts the current revision of a source again as a new operation, after
@@ -452,7 +457,7 @@ impl SourcePublicationRepository {
         documents: Option<&crate::source_document_guards::PreparedDocGuards>,
         watch: Option<&crate::source_watch_producer::PreparedSourceWatchProducer>,
     ) -> StorageResult<OperationReceipt> {
-        self.accept_inner_outcome(
+        Box::pin(self.accept_inner_outcome(
             request,
             attempt,
             configuration,
@@ -460,7 +465,7 @@ impl SourcePublicationRepository {
             producer,
             documents,
             watch,
-        )
+        ))
         .await
         .map(SourceAcceptanceOutcome::into_receipt)
     }
@@ -947,7 +952,72 @@ COMMIT TRANSACTION;"
             .transpose()
     }
 
+    /// One control row's payload. Inside a fenced read request, commit
+    /// receipts and publication manifests are the request's first read of the
+    /// row, rechecked by its final fence (see [`crate::read_control_cache`]).
     pub(crate) async fn read_control_payload(
+        &self,
+        table: &str,
+        key: &str,
+        space: &str,
+    ) -> StorageResult<Option<String>> {
+        crate::read_eligibility::request_control_payload(
+            self.client.incarnation_id(),
+            table,
+            space,
+            key,
+            self.read_control_payload_fresh(table, key, space),
+        )
+        .await
+    }
+
+    /// The payloads of many control rows of one table in one space, always
+    /// read from the store, in `keys` order: for each key the answer of
+    /// [`Self::read_control_payload_fresh`], from one query per chunk of keys.
+    pub(crate) async fn read_control_payloads_fresh(
+        &self,
+        table: &str,
+        space: &str,
+        keys: &[String],
+    ) -> StorageResult<Vec<Option<String>>> {
+        #[derive(Deserialize)]
+        struct KeyedPayloadDb {
+            key: String,
+            payload: String,
+        }
+        if let Some(store) = self.client.embedded_store() {
+            let mut payloads = Vec::with_capacity(keys.len());
+            for key in keys {
+                payloads
+                    .push(crate::private_control_read::payload(&store, table, space, key).await?);
+            }
+            return Ok(payloads);
+        }
+        let mut found = std::collections::HashMap::new();
+        for chunk in keys.chunks(CONTROL_READ_BATCH) {
+            let rows: Vec<Value> = chunk
+                .iter()
+                .map(|key| Value::from(control_thing(table, key)))
+                .collect();
+            let mut response = self
+                .client
+                .query_bind_checked(
+                    "SELECT meta::id(id) AS key, payload FROM $rows WHERE space_id = $space",
+                    crate::bindings! { "rows" => rows, "space" => space },
+                )
+                .await?;
+            let rows: Vec<KeyedPayloadDb> = response
+                .take(0)
+                .map_err(|error| integrity(&error.to_string()))?;
+            for row in rows {
+                found.insert(row.key, row.payload);
+            }
+        }
+        Ok(keys.iter().map(|key| found.get(key).cloned()).collect())
+    }
+
+    /// One control row's payload, always read from the store.
+    pub(crate) async fn read_control_payload_fresh(
         &self,
         table: &str,
         key: &str,
@@ -1370,6 +1440,57 @@ pub(crate) fn publication_error(error: StorageError) -> StorageError {
     }
 }
 
+/// The stored operation states recovery still owes work for, as serialized.
+const RECOVERABLE_OPERATION_STATES: [&str; 4] =
+    ["accepted", "processing", "failed_retryable", "erasing"];
+
+/// Error codes of the historical import's operations (written by
+/// historical_adoption_transaction.rs, historical_adoption_catchup.rs and
+/// historical_snapshot_graph.rs). They stay Processing until their coverage is
+/// certified, and recovery never owes them work: it settles them at once, and
+/// republish refuses them. The recovery listing leaves them out (R-O11), so a
+/// sweep neither reads nor decodes them.
+const HISTORICAL_PENDING_CODES: [&str; 3] = [
+    "historical_embedding_coverage_pending",
+    "historical_delta_adoption_pending",
+    "historical_snapshot_graph_coverage_pending",
+];
+
+/// Operation counts across every space, grouped by stored state.
+///
+/// Also counts terminally failed operations still named by their source heads:
+/// dead publications which recovery settles instead of counting as failed work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperationStateCounts {
+    /// Operations per stored state; `<none>` for a row without a state object.
+    pub by_state: std::collections::BTreeMap<String, usize>,
+    /// FailedTerminal operations their source head still names.
+    pub failed_terminal_head_current: usize,
+}
+
+impl OperationStateCounts {
+    /// All operations counted.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.by_state.values().sum()
+    }
+
+    /// Operations in `state` (as serialized, e.g. `failed_terminal`).
+    #[must_use]
+    pub fn of(&self, state: &str) -> usize {
+        self.by_state.get(state).copied().unwrap_or(0)
+    }
+}
+
+/// Answer of [`SourcePublicationRepository::recoverable_operation_receipts`].
+#[derive(Debug, Clone)]
+pub struct RecoverableOperations {
+    /// Recoverable receipts, in operation order.
+    pub receipts: Vec<OperationReceipt>,
+    /// Rows the store answered (decoded, recoverable or not).
+    pub read: usize,
+}
+
 impl SourcePublicationRepository {
     /// Trusted all-space recovery discovery, including accepted-but-never-enqueued work.
     pub async fn recoverable_operations(
@@ -1385,24 +1506,176 @@ impl SourcePublicationRepository {
         limit: usize,
         after: Option<&str>,
     ) -> StorageResult<Vec<OperationReceipt>> {
-        let operations: Vec<StoredOperation> = self.list_controls(OPERATION_TABLE, None).await?;
-        let mut receipts = operations
-            .into_iter()
-            .map(|operation| operation.receipt)
-            .filter(|receipt| {
-                after.is_none_or(|after| receipt.operation_id.as_str() > after)
-                    && matches!(
-                        receipt.state,
-                        OperationState::Accepted
-                            | OperationState::Processing
-                            | OperationState::FailedRetryable
-                            | OperationState::Erasing
-                    )
-            })
-            .collect::<Vec<_>>();
-        receipts.sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
+        let mut receipts = self.recoverable_operation_receipts().await?.receipts;
+        receipts.retain(|receipt| after.is_none_or(|after| receipt.operation_id.as_str() > after));
         receipts.truncate(limit);
         Ok(receipts)
+    }
+
+    /// Operations per stored state, and how many FailedTerminal ones their
+    /// source head still names (R-C16). States are counted from the stored
+    /// state object without decoding payloads; only the FailedTerminal rows
+    /// (few) are decoded, to check their heads.
+    pub async fn operation_state_counts(&self) -> StorageResult<OperationStateCounts> {
+        #[derive(Deserialize)]
+        struct StateCountDb {
+            st: Option<String>,
+            n: usize,
+        }
+        #[derive(Deserialize)]
+        struct PayloadDb {
+            payload: String,
+        }
+        let mut counts = OperationStateCounts::default();
+        let failed: Vec<String> = if let Some(store) = self.client.embedded_store() {
+            let (by_state, failed) = store
+                .mutate(|tx| {
+                    let mut by_state = std::collections::BTreeMap::<String, usize>::new();
+                    let mut failed = Vec::new();
+                    for (_, row) in tx.scan_extension_rows(OPERATION_TABLE)? {
+                        let state = row
+                            .get("state")
+                            .and_then(|state| state.get("receipt"))
+                            .and_then(|receipt| receipt.get("state"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("<none>")
+                            .to_owned();
+                        if state == "failed_terminal" {
+                            failed.push(
+                                row.get("payload")
+                                    .and_then(serde_json::Value::as_str)
+                                    .ok_or_else(|| integrity("missing control payload"))?
+                                    .to_owned(),
+                            );
+                        }
+                        *by_state.entry(state).or_default() += 1;
+                    }
+                    Ok((by_state, failed))
+                })
+                .await?;
+            counts.by_state = by_state;
+            failed
+        } else {
+            let mut response = self
+                .client
+                .query_checked(
+                    "SELECT state.receipt.state AS st, count() AS n FROM source_operation GROUP BY st;\n\
+                     SELECT payload FROM source_operation WHERE state.receipt.state = 'failed_terminal';",
+                )
+                .await?;
+            let states: Vec<StateCountDb> = response
+                .take(0)
+                .map_err(|error| integrity(&error.to_string()))?;
+            for row in states {
+                *counts
+                    .by_state
+                    .entry(row.st.unwrap_or_else(|| "<none>".to_owned()))
+                    .or_default() += row.n;
+            }
+            let rows: Vec<PayloadDb> = response
+                .take(1)
+                .map_err(|error| integrity(&error.to_string()))?;
+            rows.into_iter().map(|row| row.payload).collect()
+        };
+        for payload in failed {
+            let receipt = decode_payload::<StoredOperation>(&payload)?.receipt;
+            if self
+                .head(&receipt.space_id, &receipt.source_id)
+                .await?
+                .is_some_and(|head| head.operation_id == receipt.operation_id)
+            {
+                counts.failed_terminal_head_current += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Every recoverable operation of every space, in operation order, from ONE
+    /// read of the operation table.
+    ///
+    /// The store answers only rows whose stored state is recoverable and whose
+    /// code is not a historical import's (or that carry no state object,
+    /// decoded to decide), so completed, superseded and imported operations
+    /// are never decoded. The decoded receipt is checked again and stays the
+    /// authority. One read, sorted here: paging with a key cursor
+    /// does not become a key range in the native engine (measured on 2.6.5:
+    /// every page iterated the whole table), and the recoverable set is what a
+    /// sweep holds anyway.
+    pub async fn recoverable_operation_receipts(&self) -> StorageResult<RecoverableOperations> {
+        #[derive(Deserialize)]
+        struct KeyedPayloadDb {
+            key: String,
+            payload: String,
+        }
+        let mut rows: Vec<(String, String)> = if let Some(store) = self.client.embedded_store() {
+            store
+                .mutate(|tx| {
+                    let prefix = format!("{OPERATION_TABLE}:");
+                    tx.scan_extension_rows(OPERATION_TABLE)?
+                        .into_iter()
+                        .filter(|(_, row)| {
+                            let receipt = row.get("state").and_then(|state| state.get("receipt"));
+                            let historical = receipt
+                                .and_then(|receipt| receipt.get("error_code"))
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|code| HISTORICAL_PENDING_CODES.contains(&code));
+                            receipt
+                                .and_then(|receipt| receipt.get("state"))
+                                .and_then(serde_json::Value::as_str)
+                                .is_none_or(|state| {
+                                    RECOVERABLE_OPERATION_STATES.contains(&state) && !historical
+                                })
+                        })
+                        .map(|(key, row)| {
+                            let key = key.strip_prefix(&prefix).unwrap_or(&key).to_owned();
+                            row.get("payload")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|payload| (key, payload.to_owned()))
+                                .ok_or_else(|| integrity("missing control payload"))
+                        })
+                        .collect::<StorageResult<Vec<_>>>()
+                })
+                .await?
+        } else {
+            let mut response = self
+                .client
+                .query_bind_checked(
+                    "SELECT meta::id(id) AS key, payload FROM source_operation \
+                     WHERE (state.receipt.state IN $states \
+                            AND state.receipt.error_code NOT IN $historical) \
+                        OR state.receipt.state = NONE",
+                    crate::bindings! {
+                        "states" => RECOVERABLE_OPERATION_STATES.iter().map(|state| Value::from(*state)).collect::<Vec<_>>(),
+                        "historical" => HISTORICAL_PENDING_CODES.iter().map(|code| Value::from(*code)).collect::<Vec<_>>(),
+                    },
+                )
+                .await?;
+            let rows: Vec<KeyedPayloadDb> = response
+                .take(0)
+                .map_err(|error| integrity(&error.to_string()))?;
+            rows.into_iter().map(|row| (row.key, row.payload)).collect()
+        };
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        let read = rows.len();
+        let mut receipts = Vec::with_capacity(read);
+        for (_, payload) in rows {
+            let receipt = decode_payload::<StoredOperation>(&payload)?.receipt;
+            if matches!(
+                receipt.state,
+                OperationState::Accepted
+                    | OperationState::Processing
+                    | OperationState::FailedRetryable
+                    | OperationState::Erasing
+            ) && !receipt
+                .error_code
+                .as_deref()
+                .is_some_and(|code| HISTORICAL_PENDING_CODES.contains(&code))
+            {
+                receipts.push(receipt);
+            }
+        }
+        receipts.sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
+        Ok(RecoverableOperations { receipts, read })
     }
 
     /// Rotates preparation fences after restore before ordinary readiness resumes.
@@ -1690,20 +1963,73 @@ mod tests {
             .is_none());
     }
 
-    #[tokio::test]
+    /// A revision's staged document title is immutable content: the same revision
+    /// re-accepted (fresh intent, current generation) with another title is
+    /// refused, and the stored revision keeps its first title.
     #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture and repository owners alive through the complete test scope."
     )]
+    async fn staged_title_is_immutable_revision_content(embedded: bool) {
+        let repo = SourcePublicationRepository::new(client(embedded).await);
+        let id = RecordId::new_v4(TableName::Source);
+        let titled = |title: &str, key: &str, expected: SourcePrecondition| {
+            let mut request = request(&id, "r1", expected);
+            request.source.metadata["_manual_doc"]["title"] = serde_json::json!(title);
+            request.idempotency_key = key.into();
+            request.request_fingerprint = format!("fingerprint-{key}");
+            request
+        };
+        let first = repo
+            .accept(titled(
+                "upstream-record",
+                "first",
+                SourcePrecondition::Absent,
+            ))
+            .await
+            .expect("accept");
+        let refused = repo
+            .accept(titled(
+                "Human title",
+                "retitled",
+                SourcePrecondition::Generation(first.source_generation.clone()),
+            ))
+            .await;
+        assert!(
+            matches!(&refused, Err(StorageError::Conflict(code)) if code == "immutable_revision_conflict"),
+            "{refused:?}"
+        );
+        let stored = repo
+            .revision("business-a", &id, "r1")
+            .await
+            .expect("revision")
+            .expect("stored");
+        assert_eq!(
+            stored.source.metadata["_manual_doc"]["title"],
+            "upstream-record"
+        );
+        let head = repo
+            .head("business-a", &id)
+            .await
+            .expect("head")
+            .expect("present");
+        assert_eq!(head.operation_id, first.operation_id);
+        assert_eq!(head.generation, first.source_generation);
+    }
+    #[tokio::test]
+    async fn embedded_staged_title_is_immutable_revision_content() {
+        staged_title_is_immutable_revision_content(true).await;
+    }
+    #[tokio::test]
+    async fn surreal_staged_title_is_immutable_revision_content() {
+        staged_title_is_immutable_revision_content(false).await;
+    }
+    #[tokio::test]
     async fn embedded_acceptance_has_immutable_input_and_desired_head_cas() {
         acceptance_contract(true).await;
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn surreal_acceptance_has_immutable_input_and_desired_head_cas() {
         acceptance_contract(false).await;
     }
@@ -1752,19 +2078,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn embedded_concurrent_replacements_have_one_winner() {
         competing_replacements(true).await;
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn surreal_concurrent_replacements_have_one_winner() {
         competing_replacements(false).await;
     }
@@ -1830,18 +2148,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn embedded_new_revision_reclassification_checks_authorized_prestate() {
         authorized_reclassification(true).await;
     }
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn surreal_new_revision_reclassification_checks_authorized_prestate() {
         authorized_reclassification(false).await;
     }
@@ -2373,9 +2683,8 @@ mod tests {
     /// A PUT of a new revision and a republish racing on one failed head: the
     /// generation precondition lets exactly one of them in.
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
-        reason = "Keep the conformance helper's original await and allocation shape."
+        reason = "Keep fixture and repository owners alive through the complete test scope."
     )]
     async fn republish_races_a_put(embedded: bool) {
         let client = client(embedded).await;
@@ -2554,18 +2863,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn embedded_aba_revision_reuse_is_a_fresh_explicit_cas_acceptance() {
         immutable_revision_can_be_reaccepted_only_as_a_fresh_cas_intent(true).await;
     }
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn surreal_aba_revision_reuse_is_a_fresh_explicit_cas_acceptance() {
         immutable_revision_can_be_reaccepted_only_as_a_fresh_cas_intent(false).await;
     }
@@ -2694,18 +2995,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn embedded_original_operation_identity_never_adopts_current_head() {
         original_operation_identity(true).await;
     }
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Keep the conformance helper's original await and allocation shape."
-    )]
     async fn surreal_original_operation_identity_never_adopts_current_head() {
         original_operation_identity(false).await;
     }
@@ -3164,6 +3457,10 @@ mod producer_tests;
 #[cfg(test)]
 #[path = "source_document_guards_tests.rs"]
 mod document_guard_tests;
+
+#[cfg(test)]
+#[path = "recoverable_listing_tests.rs"]
+mod recoverable_listing_tests;
 
 #[path = "source_publication_support.rs"]
 mod support;

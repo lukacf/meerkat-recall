@@ -74,6 +74,7 @@ async fn fixture(root: &Path) -> anyhow::Result<(ReindexContinueArgs, Value)> {
         .context("staged reindex absent")?;
     ensure!(pending.complete && pending.embedded_nodes == 0 && pending.embedded_entities == 0);
     let args = ReindexContinueArgs {
+        expected_content_generation: None,
         target,
         space: SPACE.into(),
         reindex_id: pending.id.clone(),

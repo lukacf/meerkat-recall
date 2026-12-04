@@ -763,6 +763,22 @@ impl OpenAIEmbeddingProvider {
         Ok(self)
     }
 
+    /// A governed provider over a shared redirect-free `client`, whose
+    /// connections outlive this handle (R-O04). Like [`Self::with_dispatch`],
+    /// every batch and HTTP retry checks current approval.
+    #[must_use]
+    pub const fn governed_over(
+        config: OpenAIConfig,
+        dispatch: crate::governed::EmbeddingDispatch,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            config,
+            client,
+            dispatch: Some(dispatch),
+        }
+    }
+
     /// Creates a new `OpenAI` embedding provider.
     #[must_use]
     pub fn new(config: OpenAIConfig) -> Self {

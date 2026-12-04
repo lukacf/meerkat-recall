@@ -559,3 +559,24 @@ pub fn inspect_snapshot(
 #[cfg(test)]
 #[path = "snapshot_inspection_tests.rs"]
 mod tests;
+
+/// Lossless one-row adapter reused by maintenance proof streaming. Its budget is
+/// per row; the caller separately accounts aggregate rows, nodes and output bytes.
+pub(crate) fn tag_physical_row(
+    value: &Value,
+    node_limit: usize,
+) -> StorageResult<(NativeInspectionValue, usize)> {
+    let limits = SnapshotInspectionLimits {
+        nodes: node_limit,
+        ..SnapshotInspectionLimits::default()
+    };
+    let mut budget = Budget {
+        limits: &limits,
+        nodes: 0,
+        references: 0,
+        parsed_rows: 0,
+        parsed_tables: 0,
+    };
+    let tagged = native::tagged(value, &mut budget, 0)?;
+    Ok((tagged, budget.nodes))
+}

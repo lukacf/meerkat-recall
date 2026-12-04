@@ -2095,7 +2095,19 @@ impl ToolHandler for RestoreSourceHandler {
 
         let rid = parse_id(&input.id, TableName::Source)
             .map_err(|e| McpError::InvalidParameters(e.to_string()))?;
-        match self.repo.get_with_deleted(&space_id, &rid).await {
+        // A source row retention removed after its retraction is authorized
+        // through the image the retraction recorded.
+        let found = match self.repo.get_with_deleted(&space_id, &rid).await {
+            Ok(None) => {
+                elephant_storage::source_publication::SourcePublicationRepository::new(
+                    ctx.storage.clone(),
+                )
+                .retracted_source_image(&space_id, &rid)
+                .await
+            }
+            other => other,
+        };
+        match found {
             Ok(Some(source)) => {
                 if let Err(reason) =
                     ctx.authz

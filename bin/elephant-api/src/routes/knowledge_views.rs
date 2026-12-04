@@ -404,7 +404,7 @@ async fn browse_evidence_view(
         .compile(
             &document.view.base.space_id,
             &source_id,
-            SourceViewLimits::default(),
+            SourceViewLimits::PUBLICATION,
             false,
         )
         .await

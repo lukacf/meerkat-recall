@@ -16,7 +16,7 @@ use elephant_types::publication::PublicationFence;
 use elephant_types::records::ingest::IngestMode;
 use elephant_types::RecordId;
 
-async fn put<T: Serialize + Sync>(
+pub(super) async fn put<T: Serialize + Sync>(
     client: &StorageClient,
     table: &str,
     key: &str,
@@ -52,7 +52,11 @@ async fn put<T: Serialize + Sync>(
     }
 }
 
-fn manifest(source: &RecordId, record: &RecordId, generation: &str) -> SourcePublicationManifest {
+pub(super) fn manifest(
+    source: &RecordId,
+    record: &RecordId,
+    generation: &str,
+) -> SourcePublicationManifest {
     let doc = RecordId::new_v4(TableName::Doc);
     let revision = RecordId::new_v4(TableName::DocRevision);
     let raw = "a".repeat(64);
@@ -108,11 +112,14 @@ fn manifest(source: &RecordId, record: &RecordId, generation: &str) -> SourcePub
                     original_text_sha256: "3".repeat(64),
                     doc_content_sha256: "4".repeat(64),
                     node_fingerprints: BTreeMap::new(),
+                    revision_selection: None,
                 },
             )]),
             graph_fingerprints: BTreeMap::from([(record.clone(), stable_key(&["graph"]))]),
             original_sources: BTreeMap::new(),
             vector_state: HistoricalVectorState::PreservedUnverified,
+            transformation: None,
+            quote_conversions: BTreeMap::new(),
         }),
     }
 }
@@ -168,6 +175,7 @@ async fn retained_old_support_requires_valid_current_and_retained_original_recei
                 independent: false,
                 record_fingerprint: stable_key(&["graph"]),
                 last_commit_id: Some(commit.clone()),
+                historical_origin: None,
                 historical_unknown: Some(HistoricalUnknownOwnership {
                     snapshot_sha256: proof.snapshot_sha256.clone(),
                     plan_id: proof.plan_id.clone(),

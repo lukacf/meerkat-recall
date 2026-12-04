@@ -153,7 +153,9 @@ async fn actual_import_vectors_activation_certification_and_exact_resume() {
     let client = initial_population_fixture(root).await;
     let (config, reindex) = activate(&client, root, true, false).await;
     let args = args(root, false, config, reindex, "certification");
-    run_inner(args.clone(), Some(client.clone())).await.unwrap();
+    Box::pin(run_inner(args.clone(), Some(client.clone())))
+        .await
+        .unwrap();
     let complete = std::fs::read(args.output.join("complete.json")).unwrap();
     let parsed: Value = serde_json::from_slice(&complete).unwrap();
     assert_eq!(
@@ -162,7 +164,9 @@ async fn actual_import_vectors_activation_certification_and_exact_resume() {
     );
     assert_eq!(parsed["completed"], 3); // two document groups and one zero-document snapshot group
     assert_eq!(parsed["empty_population"], false);
-    run_inner(args.clone(), Some(client.clone())).await.unwrap();
+    Box::pin(run_inner(args.clone(), Some(client.clone())))
+        .await
+        .unwrap();
     assert_eq!(
         std::fs::read(args.output.join("complete.json")).unwrap(),
         complete
@@ -170,14 +174,14 @@ async fn actual_import_vectors_activation_certification_and_exact_resume() {
     let mut wrong = args.clone();
     wrong.configuration_id = RecordId::new_v4(TableName::SpaceConfig).to_string();
     wrong.output = root.join("wrong-configuration");
-    assert!(run_inner(wrong.clone(), Some(client.clone()))
+    assert!(Box::pin(run_inner(wrong.clone(), Some(client.clone())))
         .await
         .is_err());
     assert!(!wrong.output.join("complete.json").exists());
     let mut wrong = args.clone();
     wrong.baseline_report_sha256 = "f".repeat(64);
     wrong.output = root.join("wrong-report");
-    assert!(run_inner(wrong.clone(), Some(client.clone()))
+    assert!(Box::pin(run_inner(wrong.clone(), Some(client.clone())))
         .await
         .is_err());
     assert!(!wrong.output.join("complete.json").exists());
@@ -185,7 +189,9 @@ async fn actual_import_vectors_activation_certification_and_exact_resume() {
     wrong.output = root.join("wrong-bindings");
     wrong.bindings = root.join("forged-bindings.jsonl");
     std::fs::write(&wrong.bindings, b"").unwrap();
-    assert!(run_inner(wrong.clone(), Some(client)).await.is_err());
+    assert!(Box::pin(run_inner(wrong.clone(), Some(client)))
+        .await
+        .is_err());
     assert!(!wrong.output.join("complete.json").exists());
 }
 
@@ -200,7 +206,9 @@ async fn certification_refuses_activated_counters_without_actual_current_vectors
     let client = initial_population_fixture(root).await;
     let (config, reindex) = activate(&client, root, false, false).await;
     let args = args(root, false, config, reindex, "missing-vectors");
-    assert!(run_inner(args.clone(), Some(client.clone())).await.is_err());
+    assert!(Box::pin(run_inner(args.clone(), Some(client.clone())))
+        .await
+        .is_err());
     assert!(!args.output.join("complete.json").exists());
     assert!(client.recovery_status().ready);
 }
@@ -290,7 +298,9 @@ async fn partial_certification_repairs_one_exact_vector_and_replays_prior_receip
         )
         .await
         .unwrap();
-    assert!(run_inner(args.clone(), Some(client.clone())).await.is_err());
+    assert!(Box::pin(run_inner(args.clone(), Some(client.clone())))
+        .await
+        .is_err());
     assert!(!args.output.join("complete.json").exists());
     let mut retained = Vec::new();
     let mut partial = None;
@@ -333,7 +343,9 @@ async fn partial_certification_repairs_one_exact_vector_and_replays_prior_receip
         configs.get_by_space_id("household").await.unwrap().unwrap(),
         active
     );
-    run_inner(args.clone(), Some(client.clone())).await.unwrap();
+    Box::pin(run_inner(args.clone(), Some(client.clone())))
+        .await
+        .unwrap();
     assert!(args.output.join("complete.json").exists());
     for (path, bytes) in retained {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
@@ -371,9 +383,13 @@ async fn delete_all_completed_certificate_survives_activation_but_forged_empty_r
     std::fs::write(&bad.baseline_report, &bytes).unwrap();
     bad.baseline_report_sha256 = hash(&bytes);
     bad.output = root.join("forged-empty-output");
-    assert!(run_inner(bad.clone(), Some(client.clone())).await.is_err());
+    assert!(Box::pin(run_inner(bad.clone(), Some(client.clone())))
+        .await
+        .is_err());
     assert!(!bad.output.join("complete.json").exists());
-    run_inner(args.clone(), Some(client.clone())).await.unwrap();
+    Box::pin(run_inner(args.clone(), Some(client.clone())))
+        .await
+        .unwrap();
     let complete: Value =
         serde_json::from_slice(&std::fs::read(args.output.join("complete.json")).unwrap()).unwrap();
     assert_eq!(complete["empty_population"], true);
@@ -382,5 +398,5 @@ async fn delete_all_completed_certificate_survives_activation_but_forged_empty_r
         complete["state"],
         "all_bound_current_imported_publications_certified"
     );
-    run_inner(args, Some(client)).await.unwrap();
+    Box::pin(run_inner(args, Some(client))).await.unwrap();
 }

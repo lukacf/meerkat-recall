@@ -25,6 +25,24 @@ pub enum StorageError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    /// Retracting or erasing a source would remove what other sources
+    /// reference (ids only). A retracted dependent still counts (its row and
+    /// reference remain), so an unchanged retry can never succeed.
+    #[error("Source has {} dependent source(s)", .0.len())]
+    SourceHasDependents(Vec<String>),
+
+    /// The retracted publication is a historical import (adoption or snapshot
+    /// manifest) with no recorded retraction inverse: re-accepting the source
+    /// row cannot bring back its document and graph support, so the restore
+    /// is refused.
+    #[error("This historical import's retraction cannot be undone: no inverse was recorded")]
+    RetractionNotReversible,
+
+    /// The retraction is older than its restore window (the retention period):
+    /// its recorded inverse is gone or expired, so a restore is refused.
+    #[error("This source was retracted longer ago than its restore window")]
+    RestoreWindowExpired,
+
     /// A durable erasure reservation temporarily blocks writes in this space.
     #[error("Source erasure is in progress; retry after cleanup")]
     ErasureInProgress,
@@ -77,6 +95,43 @@ impl StorageError {
             return Self::Conflict(message);
         }
         Self::QueryError(message)
+    }
+
+    /// The reason code of a source lifecycle refusal that re-reading the head
+    /// and retrying cannot clear (the source's own content, dependents,
+    /// lineage or history refuse it), as opposed to a compare-and-swap
+    /// conflict a fresh read resolves. `None` for every other error.
+    #[must_use]
+    pub fn lifecycle_refusal(&self) -> Option<&str> {
+        let Self::Conflict(code) = self else {
+            return None;
+        };
+        let terminal = matches!(
+            code.as_str(),
+            "source_continuation_references_erased_identity"
+                | "source_pair_erasure_ownership_unresolved"
+                | "retraction_predecessor_unknown"
+                | "retracted_revision_missing"
+                | "source_erased"
+                | "source_not_retracted"
+                | "source_not_found"
+                | "source_missing"
+                | "source_head_missing"
+                | "explicit_source_reactivation_required"
+                | "accepted_contact_plan_unavailable"
+                | "restore requires an accepted source"
+                | "restore_row_changed"
+                | "retraction_inverse_changed"
+                | "historical_restore_names_new_revision"
+        ) || (code.starts_with("source_erasure_")
+            && code != "source_erasure_task_failed");
+        terminal.then_some(code.as_str())
+    }
+
+    /// An idempotency key already used for a different request.
+    #[must_use]
+    pub fn is_idempotency_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(code) if code == "idempotency_conflict")
     }
 }
 

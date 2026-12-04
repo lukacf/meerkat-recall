@@ -1,7 +1,7 @@
 //! Current read of an originally committed generated definition and its inputs.
 use super::{
     async_trait, wiki_source_dependency_matches, BaseFields, CurrentRead, ReadAuthorization,
-    ReadEligibility, Repository, SourceRepository, StorageResult, TableName,
+    ReadEligibility, StorageResult, TableName,
 };
 use crate::canonical_commit::{CanonicalRecord, CanonicalRepository};
 use elephant_types::records::{KnowledgeViewDefinition, KnowledgeViewPublicationStatus};
@@ -79,7 +79,8 @@ impl CurrentRead for KnowledgeViewDefinition {
             macro_rules! project {
                 ($row:expr) => {{
                     let row = $row;
-                    let Some(current) = reader.project((*row).clone(), &scoped).await? else {
+                    let Some(current) = reader.project_nested((*row).clone(), &scoped).await?
+                    else {
                         return Ok(false);
                     };
                     if current != *row {
@@ -93,9 +94,7 @@ impl CurrentRead for KnowledgeViewDefinition {
                     // The private decision returns its exact sealed published
                     // input. The live Source may already carry desired R2;
                     // register/authorize that actual row before projecting R1.
-                    let Some(raw) = SourceRepository::new(reader.storage.clone())
-                        .get(&row.base.space_id, &row.base.id)
-                        .await?
+                    let Some(raw) = reader.source_row(&row.base.space_id, &row.base.id).await?
                     else {
                         return Ok(false);
                     };
@@ -113,7 +112,7 @@ impl CurrentRead for KnowledgeViewDefinition {
                             authorize(base)
                         }
                     };
-                    let Some(current) = reader.project(raw, &source_scope).await? else {
+                    let Some(current) = reader.project_nested(raw, &source_scope).await? else {
                         return Ok(false);
                     };
                     if !wiki_source_dependency_matches(Some(row.base.updated_at), &row, &current) {
@@ -125,7 +124,7 @@ impl CurrentRead for KnowledgeViewDefinition {
                 CanonicalRecord::DocNode(row) => {
                     // The existing projection checks the exact stored row, then
                     // may adorn node text from its verified immutable revision.
-                    if reader.project(*row, &scoped).await?.is_none() {
+                    if reader.project_nested(*row, &scoped).await?.is_none() {
                         return Ok(false);
                     }
                 }
@@ -199,7 +198,7 @@ impl CurrentRead for KnowledgeViewDefinition {
             }
             observed.insert(key, self.clone());
         }
-        reader.verify_current().await?;
+        reader.verify_nested().await?;
         Ok(true)
     }
 }

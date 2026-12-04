@@ -32,12 +32,16 @@ pub mod runtime;
 mod runtime_access;
 pub mod setup_diagnostics;
 mod space_grants;
+pub mod warmup;
 
 #[cfg(test)]
 mod authorization_surface_tests;
 
 #[cfg(test)]
 mod managed_bootstrap_routes_tests;
+
+#[cfg(test)]
+mod read_deadline_tests;
 
 pub use auth::{jwt_auth, AuthConfig, AuthState, Principal};
 pub use authz::{AuthzService, AuthzState};
@@ -141,10 +145,10 @@ fn managed_storage_routes(
         storage_client.clone(),
         authz_service.clone(),
     ));
-    let assertions_state = Arc::new(AssertionsState::new(
-        storage_client.clone(),
-        authz_service.clone(),
-    ));
+    let assertions_state = Arc::new(
+        AssertionsState::new(storage_client.clone(), authz_service.clone())
+            .with_legacy_policy_join(legacy_policy_join()?),
+    );
     let predicates_state = Arc::new(PredicatesState::new(
         storage_client.clone(),
         authz_service.clone(),
@@ -225,6 +229,30 @@ fn managed_storage_routes(
         ));
 
     authenticated_data_routes(authenticated_routes, auth_state, runtime)
+}
+
+/// The serve setting for owner closures across a declared legacy baseline,
+/// read once per process (data routes are rebuilt for every request). Startup
+/// reads it first, so an invalid declaration stops the server.
+fn legacy_policy_join(
+) -> anyhow::Result<Option<elephant_storage::action_disposition::LegacyPolicyJoin>> {
+    static JOIN: std::sync::OnceLock<
+        Result<Option<elephant_storage::action_disposition::LegacyPolicyJoin>, String>,
+    > = std::sync::OnceLock::new();
+    JOIN.get_or_init(|| {
+        let join = elephant_storage::action_disposition::LegacyPolicyJoin::from_env();
+        if let Ok(Some(join)) = &join {
+            tracing::info!(
+                from = %join.from,
+                into = %join.into.policy_id,
+                level = join.into.level,
+                "owner closures read the declared legacy baseline inside its domain"
+            );
+        }
+        join
+    })
+    .clone()
+    .map_err(anyhow::Error::msg)
 }
 
 async fn validate_managed_storage(storage_client: &StorageClient) -> anyhow::Result<()> {
@@ -364,6 +392,9 @@ async fn managed_api_router(
             runtime.clone(),
             auth_config.clone(),
         ))))
+        .layer(middleware::from_fn(
+            routes::current_read::integrity_withheld_header,
+        ))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -413,15 +444,20 @@ pub async fn run_api_with_managed_runtime(
 ) -> anyhow::Result<()> {
     let private_evidence =
         elephant_storage::private_primary_evidence::PrivatePrimaryEvidence::from_environment()?;
+    legacy_policy_join()?;
     let private_storage = private_primary_evidence::StorageProvider::Managed(runtime.clone());
     let app = managed_api_router(auth_config, runtime.clone()).await?;
     let addr = config.socket_addr()?;
+    // Readiness stays not ready from the first request until the read
+    // warm-up after bind has finished (R-O01).
+    runtime.require_warmup();
     let listener = TcpListener::bind(addr).await?;
     runtime
         .record_listener_address(listener.local_addr()?)
         .await;
     info!("Listening on {}", addr);
     runtime.start_workers_after_bind().await?;
+    let _warmup = runtime.start_warmup();
     let _post_bind_refresh = runtime.clone().schedule_post_bind_readiness_refresh();
 
     private_primary_evidence::serve(private_evidence, private_storage, async move {
@@ -463,6 +499,7 @@ pub async fn run_api_with_client_and_shutdown(
         .map_err(anyhow::Error::msg)?;
     let private_evidence =
         elephant_storage::private_primary_evidence::PrivatePrimaryEvidence::from_environment()?;
+    legacy_policy_join()?;
     let private_storage = private_primary_evidence::StorageProvider::Fixed(storage_client.clone());
     if storage_client.recovery_status().ready {
         elephant_migrations::verify_schema(&storage_client)
@@ -537,10 +574,10 @@ pub async fn run_api_with_client_and_shutdown(
         storage_client.clone(),
         authz_service.clone(),
     ));
-    let assertions_state = Arc::new(AssertionsState::new(
-        storage_client.clone(),
-        authz_service.clone(),
-    ));
+    let assertions_state = Arc::new(
+        AssertionsState::new(storage_client.clone(), authz_service.clone())
+            .with_legacy_policy_join(legacy_policy_join()?),
+    );
     let predicates_state = Arc::new(PredicatesState::new(
         storage_client.clone(),
         authz_service.clone(),
@@ -630,6 +667,9 @@ pub async fn run_api_with_client_and_shutdown(
         .merge(mcp::mcp_agent_routes(mcp_agent_state.clone()))
         .merge(mcp::mcp_maintenance_routes(mcp_agent_state.clone()))
         .merge(mcp::mcp_full_routes(mcp_agent_state))
+        .layer(middleware::from_fn(
+            routes::current_read::integrity_withheld_header,
+        ))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)

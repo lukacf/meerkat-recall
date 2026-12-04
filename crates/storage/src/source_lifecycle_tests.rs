@@ -1,5 +1,9 @@
 //! Real repository regressions for source lifecycle; both backend variants use
 //! identical operations and assertions. No private journal writes stand in for erase.
+#![allow(
+    clippy::panic,
+    reason = "Synthetic test setup and failure assertions intentionally abort on errors."
+)]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "source_lifecycle_sequence_tests.rs"]
@@ -11,6 +15,48 @@ mod persistent_rocksdb;
 
 #[path = "source_lifecycle_batch_tests.rs"]
 mod batch_tests;
+
+#[path = "source_lifecycle_targets_tests.rs"]
+mod indexed_closure;
+
+/// This thread's shadow-closure outcomes (tests run current-thread).
+pub mod shadow_tally {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TALLY: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    }
+
+    pub fn record(mismatch: bool) {
+        TALLY.with(|tally| {
+            let (comparisons, mismatches, failures) = tally.get();
+            tally.set((comparisons + 1, mismatches + u64::from(mismatch), failures));
+        });
+    }
+
+    pub fn failure() {
+        TALLY.with(|tally| {
+            let (comparisons, mismatches, failures) = tally.get();
+            tally.set((comparisons, mismatches, failures + 1));
+        });
+    }
+
+    pub fn take() -> (u64, u64, u64) {
+        TALLY.with(|tally| tally.replace((0, 0, 0)))
+    }
+
+    thread_local! {
+        static FALLBACKS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub fn fallback() {
+        FALLBACKS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub fn take_fallbacks() -> u64 {
+        FALLBACKS.with(|count| count.replace(0))
+    }
+}
 
 use super::*;
 use crate::source_publication::AcceptSourceRevision;
@@ -389,6 +435,464 @@ async fn retraction_is_reversible_and_keeps_payload(embedded: bool) {
     );
 }
 
+/// A second live source naming the first one's record (the manual-doc
+/// linkage) blocks retracting the first: a typed refusal naming it, with no
+/// intent left behind, while the dependent itself still retracts.
+#[expect(
+    clippy::panic,
+    reason = "Unexpected refusals are explicit failures of this regression oracle."
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn dependent_source_refuses_with_its_id(embedded: bool) {
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let first = Box::pin(repository.accept(request("erase-a", "first")))
+        .await
+        .unwrap();
+    let mut second = request("erase-a", "second");
+    second.source.metadata =
+        serde_json::json!({"_manual_doc": {"doc_id": first.source_id.to_string()}});
+    let second = Box::pin(repository.accept(second)).await.unwrap();
+    let refused = repository
+        .retract(mutation(&repository, &first, "retract-first").await)
+        .await;
+    match refused {
+        Err(crate::StorageError::SourceHasDependents(ids)) => {
+            assert_eq!(ids, vec![second.source_id.to_string()]);
+        }
+        other => panic!("expected a typed dependents refusal, got {other:?}"),
+    }
+    assert!(client
+        .erasure_journal()
+        .unwrap()
+        .intents()
+        .unwrap()
+        .is_empty());
+    let retracted = repository
+        .retract(mutation(&repository, &second, "retract-second").await)
+        .await
+        .expect("the dependent retracts on its own");
+    assert_eq!(retracted.state, OperationState::Retracted);
+}
+
+/// The prod shape: the first source owns the document, a second manual source
+/// names that document. Pins today's gap: retracting the second keeps its row
+/// and its reference, so the first stays refused and the document stays.
+#[expect(
+    clippy::panic,
+    reason = "Unexpected refusals are explicit failures of this regression oracle."
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn two_step_retraction_still_refused(embedded: bool) {
+    use elephant_types::records::Doc;
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let first = Box::pin(repository.accept(request("erase-a", "two-step-first")))
+        .await
+        .unwrap();
+    let documents = crate::DocRepository::new(client.clone());
+    let document = Doc {
+        base: BaseFields::new(
+            RecordId::new_v4(TableName::Doc),
+            "erase-a".into(),
+            "renderer".into(),
+        ),
+        title: "Two-step document".into(),
+        text: "document owned by the first source".into(),
+        sidecar_text: None,
+        source: Some(elephant_types::Link::new(first.source_id.clone())),
+        media_attachments: vec![],
+        rendition_key: "two-step-r1".into(),
+        metadata: serde_json::json!({}),
+    };
+    documents.create(document.clone()).await.unwrap();
+    let mut second = request("erase-a", &document.base.id.to_string());
+    second.source.metadata =
+        serde_json::json!({"_manual_doc": {"doc_id": document.base.id.to_string()}});
+    let second = Box::pin(repository.accept(second)).await.unwrap();
+    let mut blocked = mutation(&repository, &first, "two-step-first-blocked").await;
+    blocked.authorized_document = Some(document.clone());
+    match repository.retract(blocked).await {
+        Err(crate::StorageError::SourceHasDependents(ids)) => {
+            assert_eq!(ids, vec![second.source_id.to_string()]);
+        }
+        other => panic!("expected a typed dependents refusal, got {other:?}"),
+    }
+    let retracted = repository
+        .retract(mutation(&repository, &second, "two-step-second").await)
+        .await
+        .expect("the dependent retracts first");
+    assert_eq!(retracted.state, OperationState::Retracted);
+    assert!(
+        documents
+            .get("erase-a", &document.base.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "retracting the second alone keeps the first's document"
+    );
+    let mut root = mutation(&repository, &first, "two-step-first").await;
+    root.authorized_document = documents.get("erase-a", &document.base.id).await.unwrap();
+    match repository.retract(root).await {
+        Err(crate::StorageError::SourceHasDependents(ids)) => {
+            assert_eq!(ids, vec![second.source_id.to_string()]);
+        }
+        other => panic!("a retracted dependent still blocks today, got {other:?}"),
+    }
+    assert!(documents
+        .get("erase-a", &document.base.id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// A document owned by `owner`, as the adoption leaves it (doc.source = owner).
+async fn owned_document(
+    client: &StorageClient,
+    owner: &RecordId,
+    key: &str,
+) -> elephant_types::records::Doc {
+    let document = elephant_types::records::Doc {
+        base: BaseFields::new(
+            RecordId::new_v4(TableName::Doc),
+            "erase-a".into(),
+            "renderer".into(),
+        ),
+        title: format!("Document {key}"),
+        text: format!("document {key} owned by its publishing source"),
+        sidecar_text: None,
+        source: Some(elephant_types::Link::new(owner.clone())),
+        media_attachments: vec![],
+        rendition_key: format!("{key}-r1"),
+        metadata: serde_json::json!({}),
+    };
+    crate::DocRepository::new(client.clone())
+        .create(document.clone())
+        .await
+        .unwrap();
+    document
+}
+
+/// A headless historical original: a source row with no head, identity,
+/// revision or operation (the pre-adoption doc-keyed manual intake).
+async fn headless_original(
+    client: &StorageClient,
+    external_id: String,
+    metadata: serde_json::Value,
+) -> RecordId {
+    let mut source = Source::new(
+        BaseFields::new(
+            RecordId::new_v4(TableName::Source),
+            "erase-a".into(),
+            "mcp_tool".into(),
+        ),
+        SourceType::Manual,
+        "sha-historical-original".into(),
+    );
+    source.external_id = Some(external_id);
+    source.metadata = metadata;
+    SourceRepository::new(client.clone())
+        .create(source)
+        .await
+        .unwrap()
+        .base
+        .id
+}
+
+fn original_of(document: &elephant_types::records::Doc) -> (String, serde_json::Value) {
+    let id = document.base.id.to_string();
+    (
+        id.clone(),
+        serde_json::json!({"_manual_doc": {"doc_id": id, "text": document.text, "title": document.title}}),
+    )
+}
+
+/// The prod shape after the adoption: the owner publishes D, a headless
+/// original names D. Retraction is no longer refused and leaves the original
+/// untouched; restoring the owner works and the original is still there.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn headless_original_follows_its_document_on_retraction(embedded: bool) {
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let owner = Box::pin(repository.accept(request("erase-a", "adopted-owner")))
+        .await
+        .unwrap();
+    let document = owned_document(&client, &owner.source_id, "adopted").await;
+    let (external, metadata) = original_of(&document);
+    let original = headless_original(&client, external, metadata.clone()).await;
+    let mut retract = mutation(&repository, &owner, "retract-adopted").await;
+    retract.authorized_document = Some(document.clone());
+    let retracted = repository
+        .retract(retract)
+        .await
+        .expect("no longer refused");
+    assert_eq!(retracted.state, OperationState::Retracted);
+    let sources = SourceRepository::new(client.clone());
+    let kept = sources
+        .get_with_deleted("erase-a", &original)
+        .await
+        .unwrap()
+        .expect("retraction keeps the original row");
+    assert!(kept.base.deleted_at.is_none());
+    assert_eq!(kept.metadata, metadata);
+    let mut revived = request("erase-a", "adopted-owner");
+    revived.revision_id = "r2".into();
+    revived.expected = SourcePrecondition::Generation(retracted.source_generation);
+    revived.idempotency_key = "restore-adopted".into();
+    revived.request_fingerprint = "restore-adopted-content".into();
+    revived.authorized = repository
+        .authorization_snapshot("erase-a", &owner.source_id)
+        .await
+        .unwrap();
+    revived.reactivate = true;
+    Box::pin(repository.accept(revived))
+        .await
+        .expect("the owner restores");
+    assert_eq!(
+        repository
+            .head("erase-a", &owner.source_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        SourceVisibility::Active
+    );
+    assert!(sources
+        .get_with_deleted("erase-a", &original)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// Erasure removes the headless original with its document: its copy of the
+/// document's content goes too.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn headless_original_is_erased_with_its_document(embedded: bool) {
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let owner = Box::pin(repository.accept(request("erase-a", "erased-owner")))
+        .await
+        .unwrap();
+    let document = owned_document(&client, &owner.source_id, "erased").await;
+    let (external, metadata) = original_of(&document);
+    let original = headless_original(&client, external, metadata).await;
+    let mut erase = mutation(&repository, &owner, "erase-adopted").await;
+    erase.authorized_document = Some(document.clone());
+    assert_eq!(
+        repository.erase_live(erase).await.expect("erased").state,
+        OperationState::Erased
+    );
+    assert!(crate::DocRepository::new(client.clone())
+        .get("erase-a", &document.base.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(SourceRepository::new(client.clone())
+        .get_with_deleted("erase-a", &original)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// A headless row that only mentions the document (not as its own original)
+/// does not block retraction and is left alone. (Erasure refuses naming it:
+/// a surviving reference to an erased id fails the history authority. That
+/// refusal comes from the purge, after the erasure reservation.)
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn headless_mention_is_skipped(embedded: bool) {
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let owner = Box::pin(repository.accept(request("erase-a", "mentioned-owner")))
+        .await
+        .unwrap();
+    let document = owned_document(&client, &owner.source_id, "mentioned").await;
+    let mention = headless_original(
+        &client,
+        "doc-keyed-elsewhere".into(),
+        serde_json::json!({"supersedes_doc": document.base.id.to_string()}),
+    )
+    .await;
+    let mut retract = mutation(&repository, &owner, "retract-mentioned").await;
+    retract.authorized_document = Some(document.clone());
+    assert_eq!(
+        repository
+            .retract(retract)
+            .await
+            .expect("not refused")
+            .state,
+        OperationState::Retracted
+    );
+    assert!(SourceRepository::new(client.clone())
+        .get_with_deleted("erase-a", &mention)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// Headless original plus a source with its own head: refused, naming only
+/// the headed one.
+#[expect(
+    clippy::panic,
+    reason = "Unexpected refusals are explicit failures of this regression oracle."
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn mixed_dependents_name_only_headed(embedded: bool) {
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let owner = Box::pin(repository.accept(request("erase-a", "mixed-owner")))
+        .await
+        .unwrap();
+    let document = owned_document(&client, &owner.source_id, "mixed").await;
+    let (external, metadata) = original_of(&document);
+    headless_original(&client, external, metadata).await;
+    let mut live = request("erase-a", "mixed-live");
+    live.source.metadata =
+        serde_json::json!({"_manual_doc": {"doc_id": document.base.id.to_string()}});
+    let live = Box::pin(repository.accept(live)).await.unwrap();
+    let mut retract = mutation(&repository, &owner, "retract-mixed").await;
+    retract.authorized_document = Some(document.clone());
+    match repository.retract(retract).await {
+        Err(crate::StorageError::SourceHasDependents(ids)) => {
+            assert_eq!(ids, vec![live.source_id.to_string()]);
+        }
+        other => panic!("expected only the headed dependent, got {other:?}"),
+    }
+}
+
+/// A headless original that another source's publication manifest names is
+/// not this plan's to remove: refused, naming that source.
+#[tokio::test]
+#[expect(
+    clippy::panic,
+    reason = "Unexpected refusals are explicit failures of this regression oracle."
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn surreal_headless_original_of_another_publication_refuses() {
+    let client = client(false).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let owner = Box::pin(repository.accept(request("erase-a", "shared-owner")))
+        .await
+        .unwrap();
+    let document = owned_document(&client, &owner.source_id, "shared").await;
+    let (external, metadata) = original_of(&document);
+    let original = headless_original(&client, external, metadata).await;
+    let other = RecordId::new_v4(TableName::Source);
+    let payload = serde_json::json!({
+        "publication": {"source_id": other.to_string()},
+        "historical_adoption": {"documents": {"doc:other": {"original_source_id": original.to_string()}}}
+    })
+    .to_string();
+    client
+        .query_bind_checked(
+            "CREATE source_publication_manifest:shared_original CONTENT { space_id: 'erase-a', payload: $payload };",
+            crate::bindings! { "payload" => payload },
+        )
+        .await
+        .unwrap();
+    let mut retract = mutation(&repository, &owner, "retract-shared").await;
+    retract.authorized_document = Some(document.clone());
+    match repository.retract(retract).await {
+        Err(crate::StorageError::SourceHasDependents(ids)) => {
+            assert_eq!(ids, vec![other.to_string()]);
+        }
+        other => panic!("expected the other publication as dependent, got {other:?}"),
+    }
+}
+
+/// A refused erasure leaves no durable state: no intent, the space is not
+/// stuck in recovery, and recovery has nothing to do. Covers a headed
+/// dependent and a headless mention (refused only by the physical closure).
+#[expect(
+    clippy::panic,
+    reason = "Unexpected refusals are explicit failures of this regression oracle."
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn refused_erasure_leaves_no_reservation(embedded: bool) {
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let owner = Box::pin(repository.accept(request("erase-a", "preflight-owner")))
+        .await
+        .unwrap();
+    let document = owned_document(&client, &owner.source_id, "preflight").await;
+    let mention = headless_original(
+        &client,
+        "doc-keyed-elsewhere".into(),
+        serde_json::json!({"supersedes_doc": document.base.id.to_string()}),
+    )
+    .await;
+    let mut erase = mutation(&repository, &owner, "erase-preflight").await;
+    erase.authorized_document = Some(document.clone());
+    match repository.erase_live(erase).await {
+        Err(crate::StorageError::SourceHasDependents(ids)) => {
+            assert_eq!(ids, vec![mention.to_string()]);
+        }
+        other => panic!("expected a clean typed refusal, got {other:?}"),
+    }
+    assert!(client
+        .erasure_journal()
+        .unwrap()
+        .intents()
+        .unwrap()
+        .is_empty());
+    repository
+        .recover_pending_erasures()
+        .await
+        .expect("nothing to recover");
+    // The space is usable: a fresh authorization snapshot and a live dependent's
+    // refusal behave as before.
+    let mut live = request("erase-a", "preflight-live");
+    live.source.metadata =
+        serde_json::json!({"_manual_doc": {"doc_id": owner.source_id.to_string()}});
+    let live = Box::pin(repository.accept(live)).await.unwrap();
+    let mut erase = mutation(&repository, &owner, "erase-preflight-live").await;
+    erase.authorized_document = Some(document.clone());
+    match repository.erase_live(erase).await {
+        Err(crate::StorageError::SourceHasDependents(ids)) => {
+            assert!(ids.contains(&live.source_id.to_string()));
+        }
+        other => panic!("expected a clean typed refusal, got {other:?}"),
+    }
+    assert!(client
+        .erasure_journal()
+        .unwrap()
+        .intents()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        repository
+            .head("erase-a", &owner.source_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        SourceVisibility::Active
+    );
+}
+
 macro_rules! both_backends {
     ($embedded:ident,$surreal:ident,$scenario:ident) => {
         #[tokio::test]
@@ -401,6 +905,41 @@ macro_rules! both_backends {
         }
     };
 }
+both_backends!(
+    embedded_refused_erasure_leaves_no_reservation,
+    surreal_refused_erasure_leaves_no_reservation,
+    refused_erasure_leaves_no_reservation
+);
+both_backends!(
+    embedded_headless_original_follows_its_document_on_retraction,
+    surreal_headless_original_follows_its_document_on_retraction,
+    headless_original_follows_its_document_on_retraction
+);
+both_backends!(
+    embedded_headless_original_is_erased_with_its_document,
+    surreal_headless_original_is_erased_with_its_document,
+    headless_original_is_erased_with_its_document
+);
+both_backends!(
+    embedded_headless_mention_is_skipped,
+    surreal_headless_mention_is_skipped,
+    headless_mention_is_skipped
+);
+both_backends!(
+    embedded_mixed_dependents_name_only_headed,
+    surreal_mixed_dependents_name_only_headed,
+    mixed_dependents_name_only_headed
+);
+both_backends!(
+    embedded_two_step_retraction_still_refused,
+    surreal_two_step_retraction_still_refused,
+    two_step_retraction_still_refused
+);
+both_backends!(
+    embedded_dependent_source_refuses_with_its_id,
+    surreal_dependent_source_refuses_with_its_id,
+    dependent_source_refuses_with_its_id
+);
 both_backends!(
     embedded_stale_authorization_and_cas,
     surreal_stale_authorization_and_cas,
@@ -460,6 +999,7 @@ async fn shared_support_scrub_keeps_baseline(embedded: bool) {
         source_id: accepted.source_id.clone(),
         source_revision: "r1".into(),
         record_id: baseline.base.id.clone(),
+        historical_origin: None,
         historical_unknown: None,
         independent: true,
         record_fingerprint: crate::canonical_commit::source_support_fingerprint(&baseline).unwrap(),
@@ -500,6 +1040,128 @@ async fn shared_support_scrub_keeps_baseline(embedded: bool) {
         "the erased source loses its support even when the independent fact survives"
     );
 }
+/// A shared row that still names the erased source outside the scrubbable
+/// lineage fields refuses the erasure before any reservation: no intent, no
+/// recovery work, the space stays usable and the source stays active.
+#[expect(
+    clippy::panic,
+    reason = "Unexpected refusals are explicit failures of this regression oracle."
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
+)]
+async fn shared_semantic_refusal_leaves_no_reservation(embedded: bool) {
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let accepted = Box::pin(repository.accept(request("erase-a", "semantic-source")))
+        .await
+        .unwrap();
+    let mut shared = Entity::new(
+        BaseFields::new(
+            RecordId::new_v4(TableName::Entity),
+            "erase-a".into(),
+            "authoritative".into(),
+        ),
+        EntityType::new("project"),
+        "Independent name".into(),
+    );
+    shared
+        .base
+        .provenance
+        .sources
+        .push(accepted.source_id.clone());
+    shared.summary = Some(accepted.source_id.to_string());
+    EntityRepository::new(client.clone())
+        .create(shared.clone())
+        .await
+        .unwrap();
+    let support = SourceEffectSupport {
+        last_commit_id: None,
+        space_id: "erase-a".into(),
+        source_id: accepted.source_id.clone(),
+        source_revision: "r1".into(),
+        record_id: shared.base.id.clone(),
+        historical_origin: None,
+        historical_unknown: None,
+        independent: true,
+        record_fingerprint: crate::canonical_commit::source_support_fingerprint(&shared).unwrap(),
+    };
+    if let Some(store) = client.embedded_store() {
+        store
+            .mutate(|tx| crate::canonical_commit::write_existing_support_tx(tx, &support))
+            .await
+            .unwrap();
+    } else {
+        let mut bindings = crate::bindings! {};
+        let mut sql = String::new();
+        crate::canonical_commit::append_existing_support_sql(
+            &mut sql,
+            &mut bindings,
+            "semantic_fixture",
+            &support,
+        )
+        .unwrap();
+        client.query_bind_checked(&sql, bindings).await.unwrap();
+    }
+    let erase = mutation(&repository, &accepted, "erase-semantic").await;
+    match repository.erase_live(erase).await {
+        Err(crate::StorageError::Conflict(code)) => {
+            assert_eq!(code, "source_erasure_shared_semantic_reference");
+        }
+        other => panic!("expected a clean shared-reference refusal, got {other:?}"),
+    }
+    assert!(client
+        .erasure_journal()
+        .unwrap()
+        .intents()
+        .unwrap()
+        .is_empty());
+    repository
+        .recover_pending_erasures()
+        .await
+        .expect("nothing to recover");
+    let _usable = mutation(&repository, &accepted, "after-semantic-refusal").await;
+    assert_eq!(
+        repository
+            .head("erase-a", &accepted.source_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        SourceVisibility::Active
+    );
+}
+both_backends!(
+    embedded_shared_semantic_refusal_leaves_no_reservation,
+    surreal_shared_semantic_refusal_leaves_no_reservation,
+    shared_semantic_refusal_leaves_no_reservation
+);
+
+/// The early return covers exactly the deterministic and stale refusals.
+#[test]
+fn erasure_refusal_classification() {
+    assert!(refuses_before_reservation(
+        &crate::StorageError::SourceHasDependents(vec![])
+    ));
+    for code in CLEAN_ERASURE_REFUSALS {
+        assert!(refuses_before_reservation(&crate::StorageError::Conflict(
+            (*code).into()
+        )));
+    }
+    for code in [
+        "contact_survival_support_writer_changed",
+        "source_erasure_membership_names_surviving_record",
+    ] {
+        assert!(!refuses_before_reservation(&crate::StorageError::Conflict(
+            code.into()
+        )));
+    }
+    assert!(!refuses_before_reservation(
+        &crate::StorageError::DataIntegrityError("x".into())
+    ));
+}
+
 both_backends!(
     embedded_shared_support_keeps_baseline,
     surreal_shared_support_keeps_baseline,
@@ -541,6 +1203,7 @@ async fn seed_two_source_audit_support(
             source_revision: "r1".into(),
             record_id: audit.base.id.clone(),
             // An independent flag cannot keep a ledger whose actual row is gone.
+            historical_origin: None,
             historical_unknown: None,
             independent: true,
             record_fingerprint: crate::canonical_commit::source_support_fingerprint(&audit)
@@ -618,7 +1281,7 @@ async fn physical_audit_deletion_removes_every_source_support(embedded: bool) {
         .await
         .unwrap()
         .is_empty());
-    let inventory = repository.inventory("erase-a").await.unwrap();
+    let inventory = repository.inventory("erase-a", true).await.unwrap();
     assert!(!inventory
         .iter()
         .any(|row| row.record_id.as_ref() == Some(&audit)));
@@ -705,7 +1368,7 @@ async fn commit_original_orphan_audit_transaction(
             ErasureFault::None,
         )
         .await?;
-    let inventory = repository.inventory("erase-a").await?;
+    let inventory = repository.inventory("erase-a", true).await?;
     assert!(!inventory
         .iter()
         .any(|row| row.record_id.as_ref() == Some(audit)));
@@ -801,7 +1464,7 @@ async fn original_purge_orphan_support_recovers_from_journal(embedded: bool) {
         repository.head("erase-a", &first.source_id).await.unwrap(),
         survivor_head
     );
-    let inventory = repository.inventory("erase-a").await.unwrap();
+    let inventory = repository.inventory("erase-a", true).await.unwrap();
     assert!(!inventory
         .iter()
         .any(|row| row.record_id.as_ref() == Some(&audit)));
@@ -959,7 +1622,7 @@ async fn erasure_removes_archived_work_and_staged_artifacts(embedded: bool) {
     )
     .await
     .unwrap();
-    let before = repository.inventory("erase-a").await.unwrap();
+    let before = repository.inventory("erase-a", true).await.unwrap();
     assert!(
         before.iter().any(|row| row.table == "work_item_archive"),
         "fixture reached actual cold retention"
@@ -968,7 +1631,7 @@ async fn erasure_removes_archived_work_and_staged_artifacts(embedded: bool) {
         .erase_live(mutation(&repository, &accepted, "erase-work").await)
         .await
         .unwrap();
-    let after = repository.inventory("erase-a").await.unwrap();
+    let after = repository.inventory("erase-a", true).await.unwrap();
     for table in [
         "work_item",
         "work_item_archive",
@@ -1001,10 +1664,6 @@ both_backends!(
     erasure_removes_archived_work_and_staged_artifacts
 );
 
-#[expect(
-    clippy::large_futures,
-    reason = "Preserve the original future construction and polling shape exercised by this regression."
-)]
 async fn erasing_decision_input_restores_independent_baseline(embedded: bool) {
     decision_inverse_with_prior_erasure(embedded, false).await;
 }
@@ -1156,7 +1815,7 @@ async fn decision_inverse_with_prior_erasure(embedded: bool, restore_reserved: b
         .expect("baseline restored by real erase transaction");
     assert_eq!(restored.display_name, baseline.display_name);
     assert_eq!(restored.base.deleted_at, None);
-    let inventory = publication.inventory("erase-a").await.unwrap();
+    let inventory = publication.inventory("erase-a", true).await.unwrap();
     assert!(!inventory
         .iter()
         .any(|row| row.table == "source_decision_receipt" || row.table == "source_commit_receipt"));
@@ -1353,7 +2012,7 @@ async fn source_scoped_managed_files_and_vectors_are_physically_removed(embedded
         .await
         .unwrap()
         .is_none());
-    let rows = publication.inventory("erase-a").await.unwrap();
+    let rows = publication.inventory("erase-a", true).await.unwrap();
     assert!(!rows.iter().any(|row| row.table == "emb__erasure_fixture"
         || row.table == "entity_profile_embedding"
         || row.table == "source_erasure_files"));
@@ -1362,6 +2021,214 @@ both_backends!(
     embedded_managed_files_and_vectors_erased,
     surreal_managed_files_and_vectors_erased,
     source_scoped_managed_files_and_vectors_are_physically_removed
+);
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn replacement_plan_reuse_is_single_use_and_epoch_bound(embedded: bool) {
+    use std::sync::atomic::Ordering;
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let accepted = repository
+        .accept(request("erase-a", "reuse"))
+        .await
+        .unwrap();
+    let head = repository
+        .head("erase-a", &accepted.source_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let fence = PublicationFence {
+        source_id: accepted.source_id.clone(),
+        generation: head.generation.clone(),
+        revision_id: head.desired_revision.clone().unwrap(),
+        operation_id: head.operation_id.clone(),
+    };
+    // Other tests run in parallel; only this test's source counts, so compare
+    // epochs and the global counter only as a lower bound.
+    let reuse_baseline = REPLACEMENT_REUSES.load(Ordering::SeqCst);
+    with_replacement_reuse(async {
+        let first = repository
+            .prepare_source_replacement("erase-a", &fence)
+            .await
+            .unwrap();
+        let reused = repository
+            .prepare_source_replacement("erase-a", &fence)
+            .await
+            .unwrap();
+        assert!(REPLACEMENT_REUSES.load(Ordering::SeqCst) > reuse_baseline);
+        assert_eq!(first.plan.observed_epoch, reused.plan.observed_epoch);
+        // A write that advances the epoch makes a cached plan unusable.
+        repository
+            .prepare_source_replacement("erase-a", &fence)
+            .await
+            .unwrap();
+        repository
+            .accept(request("erase-a", "epoch-mover"))
+            .await
+            .unwrap();
+        let fresh = repository
+            .prepare_source_replacement("erase-a", &fence)
+            .await
+            .unwrap();
+        assert_ne!(fresh.plan.observed_epoch, first.plan.observed_epoch);
+    })
+    .await;
+}
+both_backends!(
+    embedded_replacement_plan_reuse,
+    surreal_replacement_plan_reuse,
+    replacement_plan_reuse_is_single_use_and_epoch_bound
+);
+
+#[tokio::test]
+async fn replacement_plans_are_not_cached_outside_the_scope() {
+    // Without the scope the task-local is absent: nothing is stored or reused.
+    assert!(REPLACEMENT_REUSE.try_with(|_| ()).is_err());
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn lifecycle_inventory_is_one_snapshot_at_the_current_epoch(embedded: bool) {
+    let client = client(embedded).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    repository
+        .accept(request("erase-a", "snapshot"))
+        .await
+        .unwrap();
+    let epoch = CanonicalRepository::new(client.clone())
+        .epoch("erase-a")
+        .await
+        .unwrap();
+    let (rows, snapshot_epoch) = repository.inventory_at("erase-a", false).await.unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(snapshot_epoch.as_deref(), Some(epoch.as_str()));
+}
+both_backends!(
+    embedded_inventory_snapshot_epoch,
+    surreal_inventory_snapshot_epoch,
+    lifecycle_inventory_is_one_snapshot_at_the_current_epoch
+);
+
+/// Raw stored rows of `table`, vectors included (no inventory projection).
+async fn raw_extension_rows(client: &StorageClient, table: &str) -> Vec<serde_json::Value> {
+    let mut rows = if let Some(store) = client.embedded_store() {
+        let table = table.to_owned();
+        store
+            .mutate(move |tx| {
+                Ok(tx
+                    .scan_extension_rows(&table)?
+                    .into_iter()
+                    .map(|(_, row)| row)
+                    .collect::<Vec<_>>())
+            })
+            .await
+            .unwrap()
+    } else {
+        let mut response = client
+            .query_bind_checked(
+                &format!("SELECT * FROM {table}"),
+                std::collections::BTreeMap::<String, Value>::new(),
+            )
+            .await
+            .unwrap();
+        let value: surrealdb::Value = response.take(0).unwrap();
+        let Value::Array(values) = value.into_inner() else {
+            panic!("rows are an array")
+        };
+        values
+            .0
+            .into_iter()
+            .map(|row| serde_json::Value::String(row.to_string()))
+            .collect()
+    };
+    rows.sort_by_key(ToString::to_string);
+    rows
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn non_physical_lifecycle_keeps_vector_rows_identical(embedded: bool) {
+    let client = client(embedded).await;
+    let publication = SourcePublicationRepository::new(client.clone());
+    let accepted = publication
+        .accept(request("erase-a", "vector-retract"))
+        .await
+        .unwrap();
+    let partition = elephant_embeddings::PartitionKey::new(
+        "household-v1".into(),
+        "L1".into(),
+        "text-v1".into(),
+        16,
+    )
+    .unwrap()
+    .table_name();
+    let vector = (0..16)
+        .map(|i| f64::from(i) / 7.0 + 0.125)
+        .collect::<Vec<_>>();
+    let mut fixtures = Vec::new();
+    for table in ["emb__erasure_fixture", partition.as_str()] {
+        let id = Uuid::new_v4();
+        let row = serde_json::json!({
+            "space_id": "erase-a",
+            "node": accepted.source_id.to_string(),
+            "vector": vector,
+        });
+        if let Some(store) = client.embedded_store() {
+            let mut row = row.clone();
+            row["id"] = serde_json::json!(format!("{table}:{id}"));
+            let table = table.to_owned();
+            store
+                .mutate(move |tx| {
+                    tx.upsert_extension_row(&table, row)
+                        .map(|_| ())
+                        .map_err(Into::into)
+                })
+                .await
+                .unwrap();
+        } else {
+            client
+                .query_bind_checked(
+                    "CREATE $id CONTENT $row;",
+                    crate::bindings! {
+                        "id" => control_thing(table, &id.to_string()),
+                        "row" => crate::surreal::json_to_surreal(row).unwrap(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        fixtures.push(table.to_owned());
+    }
+    let mut before = Vec::new();
+    for table in &fixtures {
+        before.push(raw_extension_rows(&client, table).await);
+    }
+    assert!(before.iter().all(|rows| rows.len() == 1));
+    // Retraction runs the same non-physical lifecycle plan as replacement.
+    publication
+        .retract(mutation(&publication, &accepted, "retract-keeps-vectors").await)
+        .await
+        .unwrap();
+    let mut after = Vec::new();
+    for table in &fixtures {
+        after.push(raw_extension_rows(&client, table).await);
+    }
+    assert_eq!(
+        before, after,
+        "a vector row changed under a non-physical lifecycle"
+    );
+}
+both_backends!(
+    embedded_non_physical_lifecycle_keeps_vectors,
+    surreal_non_physical_lifecycle_keeps_vectors,
+    non_physical_lifecycle_keeps_vector_rows_identical
 );
 
 #[expect(
@@ -1434,6 +2301,7 @@ async fn replacement_prefix_retires_support_without_publishing(embedded: bool) {
         source_id: accepted.source_id.clone(),
         source_revision: "r0".into(),
         record_id: derived.base.id.clone(),
+        historical_origin: None,
         historical_unknown: None,
         independent: false,
         record_fingerprint: crate::canonical_commit::source_support_fingerprint(&derived).unwrap(),
@@ -1470,6 +2338,7 @@ async fn replacement_prefix_retires_support_without_publishing(embedded: bool) {
         source_id: accepted.source_id.clone(),
         source_revision: "r0".into(),
         record_id: artifact.base.id.clone(),
+        historical_origin: None,
         historical_unknown: None,
         independent: true,
         last_commit_id: None,
@@ -1782,7 +2651,7 @@ async fn erase_reverses_declared_extension_decision(embedded: bool) {
         Some(before)
     );
     assert!(publication
-        .inventory("erase-a")
+        .inventory("erase-a", true)
         .await
         .unwrap()
         .iter()
@@ -1814,6 +2683,111 @@ fn native_inventory_is_only_a_lossless_key_and_reference_search_projection() {
     let projected = inventory_json(Value::Object(surrealdb::sql::Object::from(fields)));
     assert_eq!(projected["type"], "custom-extension-kind");
     assert!(projected["nullable_object"].is_object());
+    assert!(contains_reference(
+        &projected,
+        &BTreeSet::from([source.id()])
+    ));
+}
+
+#[test]
+fn memoized_references_answer_like_the_reference_search() {
+    let entity = RecordId::new_v4(TableName::Entity);
+    let doc = RecordId::new_v4(TableName::Doc);
+    let bare = Uuid::new_v4();
+    let quoted = Uuid::new_v4();
+    let composite = Uuid::new_v4();
+    let unrelated = Uuid::new_v4();
+    let values = [
+        serde_json::json!({"subject": entity.to_string()}),
+        serde_json::json!({"legacy": bare.to_string()}),
+        serde_json::json!({"legacy": format!("u'{quoted}'")}),
+        serde_json::json!({"key": format!("work_item:[u'{composite}', 'x']")}),
+        serde_json::json!({"payload": serde_json::json!({"doc": doc.to_string()}).to_string()}),
+        serde_json::json!({"tb": "custom_ext", "id": bare.to_string()}),
+        serde_json::json!({"prose": format!("see {bare} and {entity}")}),
+        serde_json::json!({"key": "source_head:abc", "nested": ["source_receipt:def"]}),
+        serde_json::json!([{"source_commit_receipt:xyz": 1}]),
+        serde_json::json!({
+            "at": "d'2026-10-30T12:00:00Z'",
+            "url": "https://example.org/a:b",
+            "escaped": format!("`select`:u'{bare}'"),
+            "angle": format!("⟨odd table⟩:u'{quoted}'"),
+            "record": format!("entity:⟨{}⟩", entity.id()),
+        }),
+    ];
+    let candidates = [entity.id(), doc.id(), bare, quoted, composite, unrelated];
+    let key_candidates = [
+        "source_head:abc",
+        "source_receipt:def",
+        "source_commit_receipt:xyz",
+        "abc",
+    ];
+    let possible = key_candidates
+        .iter()
+        .map(|key| (*key).to_owned())
+        .collect::<PossibleKeys>();
+    for value in &values {
+        let mut ids = BTreeSet::new();
+        collect_reference_ids(value, &mut ids);
+        for id in candidates {
+            let removed = BTreeSet::from([id]);
+            assert_eq!(
+                contains_reference(value, &removed),
+                ids.contains(&id),
+                "{value} {id}"
+            );
+        }
+        let mut keys = BTreeSet::new();
+        collect_reference_keys(value, &possible, &mut keys);
+        for key in key_candidates {
+            let removed = BTreeSet::from([key.to_owned()]);
+            assert_eq!(
+                contains_key_reference(value, &removed),
+                keys.contains(key),
+                "{value} {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inventory_search_projection_drops_vectors_and_keeps_references() {
+    let source = RecordId::new_v4(TableName::Source);
+    let floats = |n: usize| {
+        Value::Array(Array::from(
+            (0..n)
+                .map(|i| Value::from(f64::from(u32::try_from(i).unwrap()) + 0.5))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let mut fields = BTreeMap::<String, Value>::new();
+    fields.insert("embedding".into(), floats(384));
+    fields.insert("score_pair".into(), floats(2));
+    fields.insert(
+        "ids".into(),
+        Value::Array(Array::from(
+            (0..16).map(|i: i64| Value::from(i)).collect::<Vec<_>>(),
+        )),
+    );
+    fields.insert(
+        "nested".into(),
+        Value::Object(surrealdb::sql::Object::from(
+            BTreeMap::<String, Value>::from([
+                ("vector".into(), floats(SEARCH_VECTOR_MIN_LEN)),
+                (
+                    "source".into(),
+                    Value::Thing(crate::surreal::thing_from_record_id(&source)),
+                ),
+            ]),
+        )),
+    );
+    let mut native = Value::Object(surrealdb::sql::Object::from(fields));
+    drop_search_vectors(&mut native);
+    let projected = inventory_json(native);
+    assert_eq!(projected["embedding"], serde_json::json!([]));
+    assert_eq!(projected["nested"]["vector"], serde_json::json!([]));
+    assert_eq!(projected["score_pair"].as_array().map(Vec::len), Some(2));
+    assert_eq!(projected["ids"].as_array().map(Vec::len), Some(16));
     assert!(contains_reference(
         &projected,
         &BTreeSet::from([source.id()])
@@ -1924,10 +2898,6 @@ both_backends!(
     inverse_deleted_output_seeds_erasure_closure
 );
 
-#[expect(
-    clippy::large_futures,
-    reason = "Preserve the original future construction and polling shape exercised by this regression."
-)]
 async fn nonuuid_extension_references_join_physical_closure(embedded: bool) {
     for key in ["named-row", "Luka's Ω \"quoted"] {
         erase_named_extension_reference(embedded, key).await;
@@ -2018,7 +2988,7 @@ async fn erase_named_extension_reference(embedded: bool, key: &str) {
         .unwrap()
         .is_none());
     assert!(publication
-        .inventory("erase-a")
+        .inventory("erase-a", true)
         .await
         .unwrap()
         .iter()
@@ -2156,7 +3126,7 @@ async fn native_typed_extension_closure_preserves_independent_identity(embedded:
         .await
         .unwrap()
         .is_some());
-    let inventory = publication.inventory("erase-a").await.unwrap();
+    let inventory = publication.inventory("erase-a", true).await.unwrap();
     assert!(inventory
         .iter()
         .all(|row| row.reference_key() != number_id.to_string()));
@@ -2272,7 +3242,7 @@ async fn native_private_string_uuid_inventory_key_deletes_only_original_control(
         )
         .await
         .unwrap();
-    let inventory = repository.inventory("erase-a").await.unwrap();
+    let inventory = repository.inventory("erase-a", true).await.unwrap();
     let original_row = inventory
         .iter()
         .find(|row| row.native_id.as_ref() == Some(&original))
@@ -2292,7 +3262,7 @@ async fn native_private_string_uuid_inventory_key_deletes_only_original_control(
         )
         .await
         .unwrap();
-    let after = repository.inventory("erase-a").await.unwrap();
+    let after = repository.inventory("erase-a", true).await.unwrap();
     assert!(!after
         .iter()
         .any(|row| row.native_id.as_ref() == Some(&original)));
@@ -2691,10 +3661,6 @@ both_backends!(
 
 #[tokio::test]
 #[expect(
-    clippy::large_futures,
-    reason = "Preserve the original future construction and polling shape exercised by this regression."
-)]
-#[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."
 )]
@@ -2834,7 +3800,7 @@ async fn surreal_reserved_inventory_refuses_independent_task_payload_and_owner_c
         .await
         .unwrap();
     assert!(client.recovery_status().ready);
-    let rows = publication.inventory("erase-a").await.unwrap();
+    let rows = publication.inventory("erase-a", true).await.unwrap();
     assert!(rows
         .iter()
         .all(|row| row.native_id.as_ref().is_none_or(|id| ![
@@ -2883,10 +3849,6 @@ fn physical_uuid_reference_matching_preserves_prose_and_extension_identity() {
     }
 }
 
-#[expect(
-    clippy::large_futures,
-    reason = "Preserve the original future construction and polling shape exercised by this regression."
-)]
 async fn reserved_backup_replays_prior_membership_before_independent_inverse(embedded: bool) {
     decision_inverse_with_prior_erasure(embedded, true).await;
 }
@@ -2932,7 +3894,7 @@ async fn ordinary_erasure_event_labels_do_not_authorize_payload_retention(embedd
         .unwrap();
     assert!(client.recovery_status().ready);
     assert!(events.get_by_id(&forged.base.id).await.unwrap().is_none());
-    let inventory = publication.inventory("erase-a").await.unwrap();
+    let inventory = publication.inventory("erase-a", true).await.unwrap();
     let completion = inventory
         .iter()
         .find(|row| {
@@ -3159,7 +4121,7 @@ async fn surreal_restore_purges_historical_declared_native_composite_reference()
         .await
         .unwrap()
         .is_none());
-    let rows = publication.inventory("erase-a").await.unwrap();
+    let rows = publication.inventory("erase-a", true).await.unwrap();
     assert!(!rows
         .iter()
         .any(|row| row.native_id.as_ref() == Some(&carrier)));
@@ -3604,3 +4566,98 @@ fn new_continuation_rows_obey_current_and_historical_erasure_closure() {
 
 #[path = "source_lifecycle_standing_watch_tests.rs"]
 mod standing_watch_tests;
+
+/// The operator cap on extraction threads: 1 runs extraction on one worker, an
+/// unset, unparsable, zero or oversized value keeps the default (parallelism, at
+/// most 8).
+#[test]
+fn extraction_threads_cap_is_read_from_the_operator_setting() {
+    assert_eq!(extraction_workers(None, 12), 8);
+    assert_eq!(extraction_workers(None, 4), 4);
+    assert_eq!(extraction_workers(None, 0), 1);
+    assert_eq!(extraction_workers(Some("1"), 12), 1);
+    assert_eq!(extraction_workers(Some(" 3 "), 12), 3);
+    assert_eq!(extraction_workers(Some("16"), 4), 16);
+    assert_eq!(extraction_workers(Some("0"), 12), 8);
+    assert_eq!(extraction_workers(Some("65"), 12), 8);
+    assert_eq!(extraction_workers(Some("eight"), 12), 8);
+    assert_eq!(
+        EXTRACTION_THREADS_ENV,
+        "PIPELINE_FINALIZE_EXTRACTION_THREADS"
+    );
+}
+
+/// The refusal log names only fields (array positions collapsed) and counts.
+#[test]
+fn residual_reference_paths_name_fields_only() {
+    let removed = Uuid::new_v4();
+    let value = serde_json::json!({
+        "record": {
+            "summary": format!("source:{removed}"),
+            "metadata": {"derived_from": [removed.to_string(), "kept"]},
+            "name": "independent"
+        }
+    });
+    let mut fields = BTreeMap::new();
+    reference_field_paths(&value, &BTreeSet::from([removed]), "", &mut fields);
+    assert_eq!(
+        fields,
+        BTreeMap::from([
+            ("record.metadata.derived_from[]".to_owned(), 1),
+            ("record.summary".to_owned(), 1),
+        ])
+    );
+}
+
+/// A replacement or retraction inventory leaves out the tables only physical
+/// erasure changes and never loads an embedding vector; a physical inventory
+/// keeps the whole table list.
+#[test]
+fn non_physical_inventory_skips_vector_tables_and_fields() {
+    let partition = elephant_embeddings::PartitionKey::new(
+        "policy-a".into(),
+        "public".into(),
+        "synthetic-model".into(),
+        8,
+    )
+    .unwrap()
+    .table_name();
+    assert!(physical_only_table("chunk_embedding"));
+    assert!(physical_only_table(&partition));
+    for table in [
+        "entity",
+        "doc_chunk",
+        "doc",
+        "source",
+        "source_effect_support",
+    ] {
+        assert!(!physical_only_table(table), "{table}");
+    }
+    assert_eq!(inventory_vector_fields("chunk_embedding"), ["vector"]);
+    assert_eq!(inventory_vector_fields(&partition), ["vector"]);
+    assert_eq!(inventory_vector_fields("entity"), ["name_embedding"]);
+    assert_eq!(inventory_vector_fields("doc_chunk"), ["embedding"]);
+    assert!(inventory_vector_fields("doc").is_empty());
+}
+
+/// The per-plan reference memo is off unless the operator opts in.
+#[test]
+fn reference_memo_is_an_operator_opt_in() {
+    assert_eq!(REFERENCE_MEMO_ENV, "RECALL_LIFECYCLE_REFERENCE_MEMO");
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("on"),
+        Some("yes"),
+    ] {
+        assert!(!parse_reference_memo(off), "{off:?}");
+    }
+    for on in [Some("1"), Some("true"), Some(" true ")] {
+        assert!(parse_reference_memo(on), "{on:?}");
+    }
+}
+
+#[path = "source_lifecycle_restore_tests.rs"]
+mod restore_tests;

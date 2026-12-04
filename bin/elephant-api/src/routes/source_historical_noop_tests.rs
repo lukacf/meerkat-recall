@@ -158,11 +158,11 @@ async fn fixture() -> (
             let revision=DocRevision {base:BaseFields::new(RecordId::new_v4(TableName::DocRevision),SPACE.into(),"original-renderer".into()),doc:Link::new(doc.base.id.clone()),text:doc.text.clone(),text_hash:sha(doc.text.as_bytes()),renderer:RendererMetadata{name:"original".into(),version:"retained".into(),config_hash:None},manifest:None,supersedes:None,status:RevisionStatus::Active,rendered_at:chrono::Utc::now()};
             DocRepository::new(exclusive.clone()).create(doc.clone()).await?;
             DocRevisionRepository::new(exclusive.clone()).create(revision.clone()).await?;
-            rows.push(HistoricalOriginalDocument {document:doc,original_document:raw,revision,nodes:vec![]});
+            rows.push(HistoricalOriginalDocument {document:doc,original_document:raw,revision,nodes:vec![],selection:None,retained:vec![]});
         }
         declarations.sort_by_key(|doc|doc.legacy_doc_id.to_string());
         let group=HistoricalSourceGroup {external_source_id:EXTERNAL.into(),document_mapping_sha256:document_mapping_sha256(declarations.iter().map(|doc|(&doc.legacy_doc_id,doc.original_row_sha256.as_str())))?,documents:declarations};
-        let input=HistoricalAdoptionInput {source_space_id:SPACE.into(),space_id:SPACE.into(),snapshot_sha256:bootstrap_snapshot,idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:jsonl(&group.documents),groups_sha256:jsonl([serde_json::json!({"external_source_id":group.external_source_id,"documents":group.documents.len(),"document_mapping_sha256":group.document_mapping_sha256})]),groups:vec![group],snapshot_groups:vec![]};
+        let input=HistoricalAdoptionInput {source_space_id:SPACE.into(),space_id:SPACE.into(),snapshot_sha256:bootstrap_snapshot,idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:jsonl(&group.documents),groups_sha256:jsonl([serde_json::json!({"external_source_id":group.external_source_id,"documents":group.documents.len(),"document_mapping_sha256":group.document_mapping_sha256})]),groups:vec![group],snapshot_groups:vec![], quote_conversion: None };
         HistoricalAdoptionRepository::new(exclusive).prepare_authority(input)?.adopt_group(EXTERNAL,HistoricalGroupRows {documents:rows,original_sources:vec![],graph:vec![]}).await
     }).await.unwrap();
     let state = Arc::new(SourcesState::new(

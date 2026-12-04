@@ -167,6 +167,11 @@ pub(crate) fn embedding_record_id_for(
     )
 }
 
+/// Exact native UUID key shared by both write paths and read-only planning.
+pub(crate) fn native_embedding_id(table: String, node: &RecordId) -> surrealdb::sql::Thing {
+    surrealdb::sql::Thing::from((table, surrealdb::sql::Id::Uuid(node.id().into())))
+}
+
 impl NodeEmbeddingRepository {
     /// Creates a new chunk embedding repository.
     #[must_use]
@@ -308,10 +313,7 @@ impl NodeEmbeddingRepository {
                     .map_err(|e| StorageError::QueryError(e.to_string()))?;
             }
 
-            let embedding_id = surrealdb::sql::Thing::from((
-                table_name,
-                surrealdb::sql::Id::Uuid(embedding.node.id().id().into()),
-            ));
+            let embedding_id = native_embedding_id(table_name, embedding.node.id());
 
             embedding.base.updated_at = now;
 
@@ -701,10 +703,7 @@ impl NodeEmbeddingRepository {
                     .map_err(|e| StorageError::QueryError(e.to_string()))?;
             }
 
-            let embedding_id = surrealdb::sql::Thing::from((
-                table_name,
-                surrealdb::sql::Id::Uuid(embedding.node.id().id().into()),
-            ));
+            let embedding_id = native_embedding_id(table_name, embedding.node.id());
             embedding.base.id = embedding_record_id(&embedding);
             embedding.base.updated_at = updated_at;
             prepared.push((embedding, embedding_id, f64::from(vector_norm)));

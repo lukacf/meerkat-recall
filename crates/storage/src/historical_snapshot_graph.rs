@@ -48,6 +48,7 @@ struct SnapshotGraphPopulation {
     fingerprints: BTreeMap<RecordId, String>,
     references: BTreeMap<RecordId, BTreeSet<RecordId>>,
     reference_fingerprints: BTreeMap<RecordId, String>,
+    unresolved_references: BTreeSet<RecordId>,
     dependencies: BTreeMap<RecordId, CanonicalRecord>,
     bytes: usize,
 }
@@ -151,7 +152,7 @@ impl PreparedHistoricalAuthority {
         let receipts = self.snapshot_receipts(&publication, &manifest)?;
         let mut controls = self.snapshot_controls(&publication, &manifest, &receipts)?;
         self.append_snapshot_supports(&rows, &publication, &receipts, &mut controls)?;
-        self.commit_snapshot_group(SnapshotGraphCommit {
+        Box::pin(self.commit_snapshot_group(SnapshotGraphCommit {
             config,
             publication,
             previous_source,
@@ -159,7 +160,7 @@ impl PreparedHistoricalAuthority {
             receipts,
             controls,
             epoch,
-        })
+        }))
         .await
     }
 
@@ -229,6 +230,7 @@ impl PreparedHistoricalAuthority {
             references,
             dependencies,
             reference_fingerprints: BTreeMap::new(),
+            unresolved_references: BTreeSet::new(),
             bytes,
         })
     }
@@ -242,6 +244,7 @@ impl PreparedHistoricalAuthority {
             dependencies,
             references,
             reference_fingerprints,
+            unresolved_references,
             bytes,
             ..
         } = population;
@@ -261,29 +264,53 @@ impl PreparedHistoricalAuthority {
                 .get(&id)
                 .cloned()
                 .ok_or_else(|| integrity("snapshot graph closure dependency missing"))?;
-            let links = historical_snapshot_links(&record)?;
+            // Tombstones are terminal, exact dependencies of retained Event
+            // subjects. Their own provenance is not adopted as live evidence.
+            let links = if record.base().deleted_at.is_some() {
+                BTreeSet::new()
+            } else {
+                historical_snapshot_links(&record)?
+            };
             for reference in &links {
+                let target = if let Some(target) = dependencies.get(reference) {
+                    Some(target.clone())
+                } else {
+                    CanonicalRecord::load(&self.client, space, reference).await?
+                };
+                // A reference the target does not hold, or a tombstone outside
+                // the retained event-subject role, is recorded and never
+                // followed. Readers fail closed on it; the row stays unchanged.
+                let Some(target) = target else {
+                    unresolved_references.insert(reference.clone());
+                    continue;
+                };
+                if target.base().id != *reference || target.base().space_id != *space {
+                    return Err(integrity("snapshot graph transitive reference unavailable"));
+                }
+                // Check each edge, including an already visited target. A valid
+                // participant edge must not mask a later live-evidence edge.
+                if target.base().deleted_at.is_some()
+                    && (!matches!(target, CanonicalRecord::Entity(_))
+                        || !crate::historical_adoption::retained_event_subject(&record, reference))
+                {
+                    unresolved_references.insert(reference.clone());
+                    continue;
+                }
                 if !dependencies.contains_key(reference) {
                     // Every first insertion, including a root's first-hop
                     // reference, passes the same count and byte budget.
                     if dependencies.len() >= 8192 {
                         return Err(integrity("snapshot graph reference closure bound"));
                     }
-                    let row = CanonicalRecord::load(&self.client, space, reference)
-                        .await?
-                        .ok_or_else(|| integrity("snapshot graph transitive reference absent"))?;
-                    if row.base().space_id != *space || row.base().deleted_at.is_some() {
-                        return Err(integrity("snapshot graph transitive reference unavailable"));
-                    }
                     *bytes = bytes.saturating_add(
-                        serde_json::to_vec(&row)
+                        serde_json::to_vec(&target)
                             .map_err(|_| integrity("snapshot graph closure encode"))?
                             .len(),
                     );
                     if *bytes > 128 * 1024 * 1024 {
                         return Err(integrity("snapshot graph closure bytes bound"));
                     }
-                    dependencies.insert(reference.clone(), row);
+                    dependencies.insert(reference.clone(), target);
                 }
                 if pending.len() >= 32768 {
                     return Err(integrity("snapshot graph pending closure bound"));
@@ -339,6 +366,7 @@ impl PreparedHistoricalAuthority {
                 if proof.graph_fingerprints != population.fingerprints
                     || snapshot.typed_references != population.references
                     || snapshot.reference_fingerprints != population.reference_fingerprints
+                    || snapshot.unresolved_references != population.unresolved_references
                 {
                     return Err(integrity("snapshot replay exact reference image changed"));
                 }
@@ -441,6 +469,7 @@ impl PreparedHistoricalAuthority {
             fingerprints,
             references,
             reference_fingerprints,
+            unresolved_references,
             dependencies,
             ..
         } = population;
@@ -467,6 +496,7 @@ impl PreparedHistoricalAuthority {
                     original_rows_sha256: raw_hashes,
                     typed_references: references,
                     reference_fingerprints,
+                    unresolved_references,
                 }),
                 version: 1,
                 source_space_id: self.input.source_space_id.clone(),
@@ -482,6 +512,8 @@ impl PreparedHistoricalAuthority {
                 graph_fingerprints: fingerprints,
                 original_sources: BTreeMap::new(),
                 vector_state: HistoricalVectorState::PreservedUnverified,
+                transformation: None,
+                quote_conversions: BTreeMap::new(),
             }),
         };
         Ok((manifest, dependencies))
@@ -698,6 +730,7 @@ impl PreparedHistoricalAuthority {
                 independent: false,
                 record_fingerprint: row.record.fingerprint()?,
                 last_commit_id: Some(commit_id.clone()),
+                historical_origin: None,
                 historical_unknown: Some(HistoricalUnknownOwnership {
                     snapshot_sha256: self.input.snapshot_sha256.clone(),
                     plan_id: self.input.plan_id.clone(),
@@ -771,6 +804,7 @@ impl PreparedHistoricalAuthority {
                     previous_source.map(|row| CanonicalRecord::Source(Box::new(row))),
                     CanonicalRecord::Source(Box::new(source)),
                 )],
+                source_pairs: &[],
                 controls: &controls,
                 control_before: &control_before,
                 epoch: epoch.clone(),

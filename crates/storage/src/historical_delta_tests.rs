@@ -69,6 +69,10 @@ fn batch(rows: Vec<HistoricalDeltaRow>) -> HistoricalDeltaBatch {
         expected_epoch: "actual-observed-epoch".into(),
         rows,
         embeddings: Vec::new(),
+        source_rows: Vec::new(),
+        source_embeddings: Vec::new(),
+        source_control: None,
+        source_lineage: None,
         retained_controls: Vec::new(),
     }
 }
@@ -250,4 +254,119 @@ fn explicit_namespace_projection_preserves_original_hash_domain() {
             .space_id,
         "household"
     );
+}
+
+#[test]
+fn original_v1_fixed_bytes_and_digest_survive_defaulted_v2_fields() {
+    let bytes = include_bytes!("historical_delta_v1_retained_fixture.json");
+    let batch: HistoricalDeltaBatch = serde_json::from_slice(bytes).expect("original V1 fixture");
+    assert_eq!(serde_json::to_vec(&batch).expect("V1 serialization"), bytes);
+    assert_eq!(
+        batch.prepare().expect("V1 original declaration").digest,
+        "b3c9910a230ec6fa3bda5ad2d36ab382673dd3e04e17ad059bd158d7229f59b6"
+    );
+}
+
+#[test]
+fn v2_source_row_bound_precedes_decode_and_accepts_exact_boundary() {
+    use crate::historical_source_pair_delta::{HistoricalSourceDelta, SourceLineage};
+    let mut input = batch(Vec::new());
+    input.version = 2;
+    input.source_lineage = Some(SourceLineage {
+        initial_snapshot_sha256: "5".repeat(64),
+        initial_plan_sha256: "6".repeat(64),
+    });
+    for _ in 0..MAX_BATCH_ROWS {
+        let typed = record("original");
+        let mut before = typed.json().expect("fixture");
+        before["unclassified"] = serde_json::json!(1);
+        let mut after = before.clone();
+        after["unclassified"] = serde_json::json!(2);
+        input.source_rows.push(HistoricalSourceDelta {
+            id: typed.id().clone(),
+            kind: HistoricalChangeKind::Update,
+            before: Some(before.to_string()),
+            after: Some(after.to_string()),
+            destructive_intent: false,
+        });
+    }
+    let exact = input.clone().prepare().expect("exact source row boundary");
+    assert_eq!(exact.source_rows.len(), MAX_BATCH_ROWS);
+    assert_eq!(exact.native_rows.len(), MAX_BATCH_ROWS);
+    // Malformed row 257 must not reach the paired decoder. A different error
+    // here exposes accidentally moving the count check after row preparation.
+    input.source_rows.push(HistoricalSourceDelta {
+        id: record("extra").id().clone(),
+        kind: HistoricalChangeKind::Update,
+        before: Some("invalid JSON".into()),
+        after: Some("also invalid".into()),
+        destructive_intent: false,
+    });
+    assert!(
+        matches!(input.prepare(), Err(StorageError::DataIntegrityError(message)) if message == "historical_delta:batch_binding")
+    );
+}
+
+#[test]
+fn serialized_bound_counts_escape_expansion_and_exact_boundary() {
+    let mut input: HistoricalDeltaBatch =
+        serde_json::from_slice(include_bytes!("historical_delta_v1_retained_fixture.json"))
+            .expect("original fixture");
+    input.expected_epoch = "\"\\\n\u{0000}".repeat(23);
+    let expected = serde_json::to_vec(&input).expect("small independently serialized fixture");
+    assert!(expected.len() > input.expected_epoch.len());
+    assert_eq!(
+        bounded_batch_bytes_with_limit(&input, expected.len()).expect("exact byte boundary"),
+        expected
+    );
+    assert!(
+        matches!(bounded_batch_bytes_with_limit(&input,expected.len()-1),Err(StorageError::DataIntegrityError(message)) if message=="historical_delta:batch_serialization_or_bound")
+    );
+    assert!(bounded_batch_bytes_with_limit(&input, 0).is_err());
+}
+
+#[test]
+fn v2_exact_source_digest_uses_distinct_domain_and_binds_lexical_bytes() {
+    use crate::historical_source_pair_delta::{HistoricalSourceDelta, SourceLineage};
+    let typed = record("same typed view");
+    let before = typed.json().expect("fixture").to_string();
+    let after = format!("{before} ");
+    let mut input = batch(Vec::new());
+    input.version = 2;
+    input.source_lineage = Some(SourceLineage {
+        initial_snapshot_sha256: "5".repeat(64),
+        initial_plan_sha256: "6".repeat(64),
+    });
+    input.source_rows.push(HistoricalSourceDelta {
+        id: typed.id().clone(),
+        kind: HistoricalChangeKind::Update,
+        before: Some(before),
+        after: Some(after),
+        destructive_intent: false,
+    });
+    let bytes = serde_json::to_vec(&input).expect("independent serialization");
+    let mut expected = Sha256::new();
+    expected.update(b"recall-historical-runtime-batch/v2\0");
+    expected.update(&bytes);
+    let mut old_domain = Sha256::new();
+    old_domain.update(b"recall-historical-runtime-batch/v1\0");
+    old_domain.update(&bytes);
+    let prepared = input.clone().prepare().expect("lexical-only V2");
+    assert_eq!(prepared.digest, hex::encode(expected.finalize()));
+    assert_ne!(prepared.digest, hex::encode(old_domain.finalize()));
+    input.source_rows[0]
+        .after
+        .as_mut()
+        .expect("after")
+        .push(' ');
+    assert_ne!(
+        prepared.digest,
+        input
+            .clone()
+            .prepare()
+            .expect("distinct original bytes")
+            .digest
+    );
+    input.version = 1;
+    assert!(input.prepare().is_err());
 }

@@ -375,7 +375,7 @@ pub async fn install_native_reference_guards(
     if !sql.is_empty() {
         client.query_checked(&sql).await?;
     }
-    Ok(())
+    crate::reference_targets::sync_tables(client, tables).await
 }
 
 fn reference_guard_exempt(table: &str) -> bool {
@@ -395,6 +395,8 @@ fn reference_guard_exempt(table: &str) -> bool {
             | "publication_schema"
             | "migration_history"
             | "restore_barrier"
+            | "erasure_reference_targets"
+            | "erasure_reference_targets_state"
     )
 }
 
@@ -471,6 +473,16 @@ pub async fn reference_guard_revision(
         space: space.into(),
         revision,
     })
+}
+
+/// The space's private erasure guard revision, a counter that advances on
+/// every fenced write; `None` before the space's first one. Read-only
+/// observability: nothing may be fenced on this value.
+pub async fn observed_reference_guard_revision(
+    client: &StorageClient,
+    space: &str,
+) -> StorageResult<Option<u64>> {
+    Ok(reference_guard_revision(client, space).await?.revision)
 }
 
 /// Compare and advance before any purge effects, under the kernel write lock.

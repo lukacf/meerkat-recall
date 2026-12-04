@@ -13,6 +13,17 @@ pub fn planner_fixture(root: &Path) -> std::path::PathBuf {
 }
 
 pub fn planner_fixture_mode(root: &Path, disposition: &str) -> std::path::PathBuf {
+    planner_fixture_variant(root, disposition, None, false)
+}
+
+/// The planner fixture with the embedded node's own `text` set to
+/// `node_text` and, when `vector_deleted`, its preserved vector tombstoned.
+pub fn planner_fixture_variant(
+    root: &Path,
+    disposition: &str,
+    node_text: Option<&str>,
+    vector_deleted: bool,
+) -> std::path::PathBuf {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let base = |table| {
         BaseFields::new(
@@ -90,8 +101,13 @@ pub fn planner_fixture_mode(root: &Path, disposition: &str) -> std::path::PathBu
         "Synthetic original".into(),
     );
     entity.metadata = serde_json::json!({"name_embedding":[f64::from(0.1_f32),-0.0_f64,f64::from(f32::from_bits(1))],"name_embedding_model":"legacy-fixture","name_embedding_text_hash":"original-text-hash"});
+    nodes[0].text = node_text.map(str::to_owned);
+    let mut embedding_base = base(TableName::ChunkEmbedding);
+    if vector_deleted {
+        embedding_base.deleted_at = Some(embedding_base.updated_at);
+    }
     let embedding = NodeEmbedding {
-        base: base(TableName::ChunkEmbedding),
+        base: embedding_base,
         node: Link::new(nodes[0].base.id.clone()),
         model: "legacy-fixture".into(),
         dims: 3,
@@ -203,9 +219,11 @@ async fn actual_python_spool_initial_transfer_reconciles_mapping_hold_events_and
     let saved_report = report.clone();
     let saved_scratch = scratch.clone();
     dst.with_transfer_barrier(&digest, move |exclusive| async move {
-        copy(&spool, &exclusive, &scratch, &report, adoption, &receipts)
-            .await
-            .map_err(|e| elephant_storage::StorageError::DataIntegrityError(format!("{e:#}")))?;
+        Box::pin(copy(
+            &spool, &exclusive, &scratch, &report, adoption, &receipts,
+        ))
+        .await
+        .map_err(|e| elephant_storage::StorageError::DataIntegrityError(format!("{e:#}")))?;
         Ok(())
     })
     .await
@@ -367,11 +385,12 @@ async fn actual_python_spool_initial_transfer_reconciles_mapping_hold_events_and
     );
     assert_eq!(vectors[0].name_embedding_model, "legacy-fixture");
     assert_eq!(vectors[0].name_embedding_text_hash, "original-text-hash");
-    let TypedRow::Embedding(mut embedding) =
+    let TypedRow::Embedding(paired_embedding) =
         source_spool::typed("chunk_embedding", &expected_embedding).unwrap()
     else {
         panic!("embedding")
     };
+    let mut embedding = paired_embedding.record().clone();
     embedding.base.space_id = "household".into();
     let partition = super::super::embedding_partition(&embedding).unwrap();
     let mut response = dst
@@ -409,8 +428,8 @@ async fn copy_fence_seal_refuses_extra_and_missing_buckets() {
     let digest = spool.source_sha256.clone();
     dst.with_transfer_barrier(&digest,move |exclusive|async move {
         exclusive.query_checked(include_str!("../../../../crates/migrations/sql/043_native_read_fence.surql")).await?;
-        let docs=spool.page("doc",None).unwrap().iter().map(|row|match spool.projected("doc",&row.lexical).unwrap(){TypedRow::Ordinary(row)=>row,_=>panic!("doc")}).collect::<Vec<_>>();
-        import_batch(&exclusive,&spool.source_sha256,&docs).await?;
+        let docs=spool.page("doc",None).unwrap().iter().map(|row|match spool.projected("doc",&row.lexical).unwrap(){TypedRow::Ordinary(row)=>row.record().clone(),_=>panic!("doc")}).collect::<Vec<_>>();
+        elephant_storage::transfer_batch::import_batch(&exclusive,&spool.source_sha256,&docs).await?;
         let mut checks=Connection::open(scratch).unwrap(); let mut tables=BTreeSet::new();
         seal_copy_physical_fences(&spool,&exclusive,&mut checks,&mut tables).await.unwrap();
         exclusive.query_checked("RETURN fn::recall_physical_read_fence(source_head:synthetic)").await?;

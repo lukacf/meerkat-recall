@@ -14,17 +14,27 @@ use spy::{BACKENDS, SPACES};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-async fn query(
+fn query<'a>(
+    client: &'a elephant_storage::StorageClient,
+    space: &'a str,
+    value: serde_json::Value,
+) -> fixture::Boxed<'a, anyhow::Result<SearchResponse>> {
+    Box::pin(query_inner(client, space, value))
+}
+
+async fn query_inner(
     client: &elephant_storage::StorageClient,
     space: &str,
     value: serde_json::Value,
 ) -> anyhow::Result<SearchResponse> {
     let mut dispatcher = ToolDispatcher::new(fixture::reader(client, space));
     dispatcher.register(ScopedSearchHandler);
-    let response = with_dispatch_credentials(
-        Arc::new(spy::SpyCredentials),
-        dispatcher.execute("search_scoped", value),
-    )
+    let response = fixture::boxed(|| {
+        with_dispatch_credentials(
+            Arc::new(spy::SpyCredentials),
+            dispatcher.execute("search_scoped", value),
+        )
+    })
     .await?;
     anyhow::ensure!(response["ok"] == true, "scoped handler failed: {response}");
     Ok(serde_json::from_value(response["data"].clone())?)

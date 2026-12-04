@@ -62,9 +62,8 @@ impl KnowledgeViewRepository {
                     "knowledge_view_batch_partition_or_duplicate",
                 ));
             }
-            let dependencies = self
-                .validate_publication_inputs(&revision, observed_epoch)
-                .await?;
+            let dependencies =
+                Box::pin(self.validate_publication_inputs(&revision, observed_epoch)).await?;
             let event = publication::publication_event(&view, &revision);
             let indexes = Self::dependency_indexes(&view, &revision);
             prepared.push(PreparedPublication {

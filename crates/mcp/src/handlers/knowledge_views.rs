@@ -56,6 +56,17 @@ enum FreshnessMode {
     Required,
 }
 
+/// The first complete read raced a source publication (its fence refused it).
+const FENCE_RETRY_WARNING: &str =
+    "A source publication landed during this read; this is the last published view.";
+
+/// Why a non-required read serves the last published view without
+/// recompiling, if it should: a fence re-read. (3a has no commit lane, so
+/// there is no committing-finalizer case.)
+fn published_view_reason(_storage: &elephant_storage::StorageClient) -> Option<&'static str> {
+    super::read_fence_retry().then_some(FENCE_RETRY_WARNING)
+}
+
 const fn default_freshness_mode() -> FreshnessMode {
     FreshnessMode::PreferFresh
 }
@@ -574,7 +585,9 @@ impl GetKnowledgeViewHandler {
         else {
             return Ok(None);
         };
-        authorize_projection(ctx, &view, &revision, "read:entity").await?;
+        if !usable_projection(ctx, &view, &revision, "read:entity").await? {
+            return Ok(None);
+        }
         Ok(Some(KnowledgeViewResponse {
             view,
             revision,
@@ -604,7 +617,9 @@ impl GetKnowledgeViewHandler {
         else {
             return Ok(None);
         };
-        authorize_projection(ctx, &view, &revision, "read:source").await?;
+        if !usable_projection(ctx, &view, &revision, "read:source").await? {
+            return Ok(None);
+        }
         Ok(Some(KnowledgeViewResponse {
             view,
             revision,
@@ -634,7 +649,9 @@ impl GetKnowledgeViewHandler {
         else {
             return Ok(None);
         };
-        authorize_projection(ctx, &view, &revision, "read:entity").await?;
+        if !usable_projection(ctx, &view, &revision, "read:entity").await? {
+            return Ok(None);
+        }
         Ok(Some(KnowledgeViewResponse {
             view,
             revision,
@@ -692,7 +709,7 @@ impl ToolHandler for GetKnowledgeViewHandler {
                     "minimum": 1,
                     "maximum": 100,
                     "default": 25,
-                    "description": "Maximum records per graph section"
+                    "description": "Maximum statements per section in this response; the shared published view keeps its own fixed bounds"
                 }
             }
         })
@@ -761,16 +778,20 @@ impl GetKnowledgeViewHandler {
 
         if input.freshness == FreshnessMode::AllowStale {
             if let Some(response) = self.existing_response(ctx, &entity).await? {
-                return response_success(response);
+                return response_success(trimmed(response, input.limit));
+            }
+        }
+        if let Some(reason) = published_view_reason(&self.storage)
+            .filter(|_| input.freshness != FreshnessMode::Required)
+        {
+            if let Some(mut response) = self.existing_response(ctx, &entity).await? {
+                response.stale_fallback = true;
+                response.warning = Some(reason.into());
+                return response_success(trimmed(response, input.limit));
             }
         }
 
-        let limits = EntityViewLimits {
-            outgoing_relations: input.limit,
-            incoming_relations: input.limit,
-            attributes: input.limit,
-            events: input.limit,
-        };
+        let limits = EntityViewLimits::PUBLICATION;
         match self
             .entity_compiler
             .compile(&ctx.principal.space_id, &entity_id, limits, false)
@@ -778,7 +799,7 @@ impl GetKnowledgeViewHandler {
         {
             Ok(compiled) => {
                 let response = compiled_entity_response(ctx, compiled).await?;
-                response_success(response)
+                response_success(trimmed(response, input.limit))
             }
             Err(error @ elephant_storage::StorageError::ErasureInProgress) => Err(error.into()),
             Err(error) if input.freshness == FreshnessMode::PreferFresh => {
@@ -787,7 +808,7 @@ impl GetKnowledgeViewHandler {
                 };
                 response.stale_fallback = true;
                 response.warning = Some(format!("Refresh failed: {error}"));
-                response_success(response)
+                response_success(trimmed(response, input.limit))
             }
             Err(error) => Err(error.into()),
         }
@@ -816,14 +837,20 @@ impl GetKnowledgeViewHandler {
 
         if input.freshness == FreshnessMode::AllowStale {
             if let Some(response) = self.existing_source_response(ctx, &source).await? {
-                return response_success(response);
+                return response_success(trimmed(response, input.limit));
+            }
+        }
+        if let Some(reason) = published_view_reason(&self.storage)
+            .filter(|_| input.freshness != FreshnessMode::Required)
+        {
+            if let Some(mut response) = self.existing_source_response(ctx, &source).await? {
+                response.stale_fallback = true;
+                response.warning = Some(reason.into());
+                return response_success(trimmed(response, input.limit));
             }
         }
 
-        let limits = SourceViewLimits {
-            documents: input.limit,
-            revisions_per_document: input.limit,
-        };
+        let limits = SourceViewLimits::PUBLICATION;
         match self
             .source_compiler
             .compile(&ctx.principal.space_id, &source_id, limits, false)
@@ -831,7 +858,7 @@ impl GetKnowledgeViewHandler {
         {
             Ok(compiled) => {
                 let response = compiled_source_response(ctx, compiled).await?;
-                response_success(response)
+                response_success(trimmed(response, input.limit))
             }
             Err(error @ elephant_storage::StorageError::ErasureInProgress) => Err(error.into()),
             Err(error) if input.freshness == FreshnessMode::PreferFresh => {
@@ -840,7 +867,7 @@ impl GetKnowledgeViewHandler {
                 };
                 response.stale_fallback = true;
                 response.warning = Some(format!("Refresh failed: {error}"));
-                response_success(response)
+                response_success(trimmed(response, input.limit))
             }
             Err(error) => Err(error.into()),
         }
@@ -870,6 +897,15 @@ impl GetKnowledgeViewHandler {
         }
         if input.freshness == FreshnessMode::AllowStale {
             if let Some(response) = self.existing_graph_response(ctx, &definition).await? {
+                return response_success(response);
+            }
+        }
+        if let Some(reason) = published_view_reason(&self.storage)
+            .filter(|_| input.freshness != FreshnessMode::Required)
+        {
+            if let Some(mut response) = self.existing_graph_response(ctx, &definition).await? {
+                response.stale_fallback = true;
+                response.warning = Some(reason.into());
                 return response_success(response);
             }
         }
@@ -922,12 +958,7 @@ impl RebuildKnowledgeViewHandler {
         clippy::significant_drop_tightening,
         reason = "Keep the repository scope through entity authorization and rebuild completion."
     )]
-    async fn rebuild_entity(
-        &self,
-        ctx: &ToolContext,
-        entity_id: RecordId,
-        limit: usize,
-    ) -> McpResult<Value> {
+    async fn rebuild_entity(&self, ctx: &ToolContext, entity_id: RecordId) -> McpResult<Value> {
         let entities = EntityRepository::new(self.storage.clone());
         let Some(entity) = Box::pin(entities.get(&ctx.principal.space_id, &entity_id)).await?
         else {
@@ -939,12 +970,7 @@ impl RebuildKnowledgeViewHandler {
         {
             return response_error(format!("Access denied: {reason}"));
         }
-        let limits = EntityViewLimits {
-            outgoing_relations: limit,
-            incoming_relations: limit,
-            attributes: limit,
-            events: limit,
-        };
+        let limits = EntityViewLimits::PUBLICATION;
         let compiled = Box::pin(self.entity_compiler.compile(
             &ctx.principal.space_id,
             &entity_id,
@@ -960,12 +986,7 @@ impl RebuildKnowledgeViewHandler {
         clippy::significant_drop_tightening,
         reason = "Keep the repository scope through source authorization and rebuild completion."
     )]
-    async fn rebuild_source(
-        &self,
-        ctx: &ToolContext,
-        source_id: RecordId,
-        limit: usize,
-    ) -> McpResult<Value> {
+    async fn rebuild_source(&self, ctx: &ToolContext, source_id: RecordId) -> McpResult<Value> {
         let sources = SourceRepository::new(self.storage.clone());
         let Some(source) = Box::pin(sources.get(&ctx.principal.space_id, &source_id)).await? else {
             return response_error(format!("Source not found: {source_id}"));
@@ -976,10 +997,7 @@ impl RebuildKnowledgeViewHandler {
         {
             return response_error(format!("Access denied: {reason}"));
         }
-        let limits = SourceViewLimits {
-            documents: limit,
-            revisions_per_document: limit,
-        };
+        let limits = SourceViewLimits::PUBLICATION;
         let compiled = Box::pin(self.source_compiler.compile(
             &ctx.principal.space_id,
             &source_id,
@@ -1065,7 +1083,7 @@ impl ToolHandler for RebuildKnowledgeViewHandler {
                     "minimum": 1,
                     "maximum": 100,
                     "default": 25,
-                    "description": "Maximum records per graph section"
+                    "description": "Accepted for compatibility; the rebuilt view always uses the fixed publication bounds"
                 }
             }
         })
@@ -1094,10 +1112,10 @@ impl ToolHandler for RebuildKnowledgeViewHandler {
         )?;
         match root {
             KnowledgeViewRoot::Entity(entity_id) => {
-                Box::pin(self.rebuild_entity(ctx, entity_id, input.limit)).await
+                Box::pin(self.rebuild_entity(ctx, entity_id)).await
             }
             KnowledgeViewRoot::Source(source_id) => {
-                Box::pin(self.rebuild_source(ctx, source_id, input.limit)).await
+                Box::pin(self.rebuild_source(ctx, source_id)).await
             }
             KnowledgeViewRoot::Definition(definition_id) => {
                 Box::pin(self.rebuild_definition(ctx, definition_id)).await
@@ -1150,12 +1168,7 @@ impl MaterializeKnowledgeViewsHandler {
         if has_more {
             report.entities.next_cursor = records.last().map(|record| record.base.id.to_string());
         }
-        let limits = EntityViewLimits {
-            outgoing_relations: input.view_limit,
-            incoming_relations: input.view_limit,
-            attributes: input.view_limit,
-            events: input.view_limit,
-        };
+        let limits = EntityViewLimits::PUBLICATION;
         let mut authorized = Vec::with_capacity(records.len());
         for record in records {
             report.entities.scanned += 1;
@@ -1236,10 +1249,7 @@ impl MaterializeKnowledgeViewsHandler {
         if has_more {
             report.sources.next_cursor = records.last().map(|record| record.base.id.to_string());
         }
-        let limits = SourceViewLimits {
-            documents: input.view_limit,
-            revisions_per_document: input.view_limit,
-        };
+        let limits = SourceViewLimits::PUBLICATION;
         let mut authorized = Vec::with_capacity(records.len());
         for record in records {
             report.sources.scanned += 1;
@@ -1419,7 +1429,7 @@ impl ToolHandler for MaterializeKnowledgeViewsHandler {
                     "minimum": 1,
                     "maximum": 100,
                     "default": 25,
-                    "description": "Maximum related records included in each compiled page section"
+                    "description": "Accepted for compatibility; materialized views always use the fixed publication bounds"
                 },
                 "concurrency": {
                     "type": "integer",
@@ -1473,16 +1483,21 @@ impl ToolHandler for MaterializeKnowledgeViewsHandler {
         )?;
         let mut report = MaterializeKnowledgeViewsReport::default();
         if input.include_entities {
-            self.materialize_entities(ctx, &input, entity_cursor.as_ref(), &mut report)
+            Box::pin(self.materialize_entities(ctx, &input, entity_cursor.as_ref(), &mut report))
                 .await?;
         }
         if input.include_sources {
-            self.materialize_sources(ctx, &input, source_cursor.as_ref(), &mut report)
+            Box::pin(self.materialize_sources(ctx, &input, source_cursor.as_ref(), &mut report))
                 .await?;
         }
         if input.include_definitions {
-            self.materialize_definitions(ctx, &input, definition_cursor.as_ref(), &mut report)
-                .await?;
+            Box::pin(self.materialize_definitions(
+                ctx,
+                &input,
+                definition_cursor.as_ref(),
+                &mut report,
+            ))
+            .await?;
         }
         serde_json::to_value(ToolResponse::success(report))
             .map_err(|error| McpError::ExecutionError(error.to_string()))
@@ -2093,6 +2108,27 @@ async fn compiled_graph_response(
     })
 }
 
+/// Whether a published revision may be served to this reader. One that is no
+/// longer current for it (obsolete support, a withdrawn dependency) is no
+/// usable published view: the caller compiles a current one, which authorizes
+/// again, instead of reporting the record as not found.
+async fn usable_projection(
+    ctx: &ToolContext,
+    view: &KnowledgeView,
+    revision: &KnowledgeViewRevision,
+    scope: &str,
+) -> McpResult<bool> {
+    match authorize_projection(ctx, view, revision, scope).await {
+        Ok(()) => Ok(true),
+        Err(McpError::Public(error))
+            if error.error_code == elephant_types::public_error::ErrorCode::NotFound =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn authorize_projection(
     ctx: &ToolContext,
     view: &KnowledgeView,
@@ -2152,6 +2188,17 @@ fn parse_root(
             "entity_id, source_id, and definition_id are mutually exclusive".to_string(),
         )),
     }
+}
+
+/// The response's copy of the revision, cut to the caller's limit; the
+/// published revision stays as compiled.
+fn trimmed(mut response: KnowledgeViewResponse, limit: usize) -> KnowledgeViewResponse {
+    response.revision = elephant_knowledge_views::trimmed_for_response(
+        &response.view.title,
+        &response.revision,
+        limit,
+    );
+    response
 }
 
 fn response_success(response: KnowledgeViewResponse) -> McpResult<Value> {
@@ -2703,6 +2750,149 @@ RETURN {
         assert!(handler.description().contains("Raw entities"));
     }
 
+    /// A relation from `root` to a new counterpart named `name`.
+    async fn relate(storage: &StorageClient, root: &RecordId, name: &str) -> RecordId {
+        use elephant_storage::RelRepository;
+        use elephant_types::records::{ClaimStatus, Rel};
+        let counterpart = create_entity(storage, "person", name).await;
+        let relation = Rel {
+            base: BaseFields::new(
+                RecordId::new_v4(TableName::Rel),
+                "wiki-space".to_string(),
+                "test".to_string(),
+            ),
+            subject: Link::new(root.clone()),
+            object: Link::new(counterpart),
+            rel_type: "knows".to_string(),
+            status: ClaimStatus::Approved,
+            confidence: 1.0,
+            validity_window: None,
+            evidence: vec![],
+            temporal_audit: None,
+        };
+        let relation_id = relation.base.id.clone();
+        RelRepository::new(storage.clone())
+            .create(relation)
+            .await
+            .expect("relation");
+        relation_id
+    }
+
+    /// A fresh re-read after the read fence refused the first attempt serves the
+    /// last published view (marked stale, with a warning) instead of compiling
+    /// into the next publication; `required` still compiles.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture owners through every freshness mode checked."
+    )]
+    async fn a_fence_reread_serves_the_last_published_view_unless_required() {
+        let storage = embedded_storage().await;
+        let root = create_entity(&storage, "person", "Root person").await;
+        relate(&storage, &root, "Counterpart person").await;
+        let handler = GetKnowledgeViewHandler::new(storage.clone());
+        let ctx = context(storage.clone());
+        let first = handler
+            .execute(
+                &ctx,
+                json!({"entity_id": root.to_string(), "freshness": "required"}),
+            )
+            .await
+            .expect("published");
+        assert_eq!(first["data"]["changed"], true);
+        let published = first["data"]["revision"]["id"].clone();
+        assert!(published.is_string());
+        KnowledgeViewRepository::new(storage.clone())
+            .mark_dirty_for_dependencies("wiki-space", &[root.to_string()], "a later change")
+            .await
+            .expect("stale");
+        let reread = |freshness: &'static str| {
+            super::super::READ_FENCE_RETRY.scope(
+                true,
+                handler.execute(
+                    &ctx,
+                    json!({"entity_id": root.to_string(), "freshness": freshness}),
+                ),
+            )
+        };
+        for freshness in ["prefer_fresh", "allow_stale"] {
+            let served = reread(freshness).await.expect("served");
+            assert_eq!(served["ok"], true, "{freshness}");
+            assert_eq!(served["data"]["changed"], false, "{freshness}");
+            assert_eq!(served["data"]["revision"]["id"], published, "{freshness}");
+            if freshness == "prefer_fresh" {
+                assert_eq!(served["data"]["stale_fallback"], true);
+                assert_eq!(served["data"]["warning"], FENCE_RETRY_WARNING);
+            }
+        }
+        let compiled = reread("required").await.expect("compiled");
+        assert_eq!(compiled["data"]["stale_fallback"], false);
+        assert_ne!(compiled["data"]["revision"]["id"], published);
+        // Outside a re-read the dirty view is compiled as before.
+        KnowledgeViewRepository::new(storage.clone())
+            .mark_dirty_for_dependencies("wiki-space", &[root.to_string()], "another change")
+            .await
+            .expect("stale again");
+        let fresh = handler
+            .execute(&ctx, json!({"entity_id": root.to_string()}))
+            .await
+            .expect("fresh");
+        assert_eq!(fresh["data"]["changed"], true);
+        assert_eq!(fresh["data"]["stale_fallback"], false);
+    }
+
+    /// A published revision that is no longer current (a cited relation is
+    /// gone) is no usable view: every stale-serving path compiles a current one
+    /// instead of reporting the entity as not found.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture owners through every freshness mode checked."
+    )]
+    async fn a_published_view_that_is_no_longer_current_is_compiled_not_hidden() {
+        use elephant_storage::RelRepository;
+        let storage = embedded_storage().await;
+        let root = create_entity(&storage, "person", "Root person").await;
+        let handler = GetKnowledgeViewHandler::new(storage.clone());
+        let ctx = context(storage.clone());
+        for (n, (freshness, reread)) in [
+            ("allow_stale", false),
+            ("prefer_fresh", true),
+            ("allow_stale", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("Counterpart {n}");
+            let relation = relate(&storage, &root, &name).await;
+            let published = handler
+                .execute(
+                    &ctx,
+                    json!({"entity_id": root.to_string(), "freshness": "required"}),
+                )
+                .await
+                .expect("published");
+            assert!(published.to_string().contains(&name));
+            RelRepository::new(storage.clone())
+                .delete("wiki-space", &relation)
+                .await
+                .expect("relation removed");
+            let read = handler.execute(
+                &ctx,
+                json!({"entity_id": root.to_string(), "freshness": freshness}),
+            );
+            let served = if reread {
+                super::super::READ_FENCE_RETRY.scope(true, read).await
+            } else {
+                read.await
+            }
+            .expect("a current view, never not_found");
+            assert_eq!(served["ok"], true, "{freshness}/{reread}");
+            assert_eq!(served["data"]["changed"], true, "{freshness}/{reread}");
+            assert!(!served.to_string().contains(&name), "{freshness}/{reread}");
+        }
+    }
+
     #[tokio::test]
     #[expect(
         clippy::significant_drop_tightening,
@@ -2946,5 +3136,114 @@ RETURN {
         assert_eq!(second["data"]["entities"]["reused"], 1);
         assert_eq!(second["data"]["sources"]["reused"], 1);
         assert_eq!(second["data"]["definitions"]["reused"], 1);
+    }
+
+    async fn attribute(storage: &StorageClient, root: &RecordId, n: usize) {
+        use elephant_types::records::attribute::{Attribute, Literal};
+        use elephant_types::records::ClaimStatus;
+        elephant_storage::AttributeRepository::new(storage.clone())
+            .create(Attribute {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::Attribute),
+                    "wiki-space".to_string(),
+                    "test".to_string(),
+                ),
+                subject: Link::new(root.clone()),
+                attr_type: format!("trait_{n:02}"),
+                value: Literal::String(format!("value {n}")),
+                status: ClaimStatus::Approved,
+                confidence: 1.0,
+                validity_window: None,
+                evidence: vec![],
+                temporal_audit: None,
+            })
+            .await
+            .expect("attribute");
+    }
+
+    fn most_statements(response: &Value) -> usize {
+        response["data"]["revision"]["blocks"]
+            .as_array()
+            .expect("blocks")
+            .iter()
+            .map(|block| block["statements"].as_array().map_or(0, Vec::len))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// A caller's limit trims what it gets back; the published view that
+    /// every reader shares keeps the publication limits.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage and handler through both reads."
+    )]
+    async fn a_small_limit_trims_the_response_not_the_published_view() {
+        let storage = embedded_storage().await;
+        let root = create_entity(&storage, "person", "Root").await;
+        for n in 0..30 {
+            relate(&storage, &root, &format!("Friend {n}")).await;
+        }
+        let handler = GetKnowledgeViewHandler::new(storage.clone());
+        let ctx = context(storage);
+        let small = handler
+            .execute(
+                &ctx,
+                json!({"entity_id": root.to_string(), "freshness": "required", "limit": 1}),
+            )
+            .await
+            .expect("small read");
+        assert_eq!(small["ok"], true, "{small}");
+        assert!(most_statements(&small) <= 1, "{small}");
+        let full = handler
+            .execute(
+                &ctx,
+                json!({"entity_id": root.to_string(), "freshness": "required"}),
+            )
+            .await
+            .expect("default read");
+        assert_eq!(
+            full["data"]["changed"], false,
+            "the limit=1 read republished the shared view"
+        );
+        assert!(most_statements(&full) > 1, "{full}");
+    }
+
+    /// MCP reads and default compiles (REST, maintenance) publish one and the
+    /// same view, so alternating them never republishes.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage and handler through both reads and the compile."
+    )]
+    async fn mcp_reads_and_default_compiles_publish_the_same_view() {
+        let storage = embedded_storage().await;
+        let root = create_entity(&storage, "person", "Root").await;
+        for n in 0..30 {
+            attribute(&storage, &root, n).await;
+        }
+        let handler = GetKnowledgeViewHandler::new(storage.clone());
+        let ctx = context(storage.clone());
+        let read = json!({"entity_id": root.to_string(), "freshness": "required"});
+        let first = handler
+            .execute(&ctx, read.clone())
+            .await
+            .expect("first read");
+        assert_eq!(first["ok"], true, "{first}");
+        let compiled = EntityViewCompiler::new(storage)
+            .compile(
+                "wiki-space",
+                &root,
+                elephant_knowledge_views::EntityViewLimits::default(),
+                false,
+            )
+            .await
+            .expect("default compile");
+        assert!(
+            !compiled.changed,
+            "a default compile republished the MCP view"
+        );
+        let again = handler.execute(&ctx, read).await.expect("second read");
+        assert_eq!(again["data"]["changed"], false, "{again}");
     }
 }

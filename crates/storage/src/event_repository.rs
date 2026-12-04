@@ -2,6 +2,8 @@
 
 #![allow(clippy::items_after_statements)]
 
+use std::fmt::Write as _;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -78,6 +80,102 @@ fn is_upcoming(
     time_start >= now
         || event.time_end.is_some_and(|time_end| time_end >= now)
         || (event.time_precision == TimePrecision::Day && time_start >= day_floor)
+}
+
+/// The upcoming-window inclusion rules of [`is_upcoming`], one index range
+/// each: (index, condition). Shared conditions are added by
+/// [`upcoming_branch_statements_from`].
+pub(crate) const UPCOMING_BRANCHES: [(&str, &str); 3] = [
+    // Starts inside the window.
+    (
+        "event_space_time_start",
+        "time_start >= $now AND time_start <= $horizon",
+    ),
+    // Day precision, dated within the grace period before `now`.
+    (
+        "event_space_time_start",
+        "time_start >= $day_floor AND time_start < $now AND time_precision = 'day'",
+    ),
+    // Started before `now`, still in progress.
+    (
+        "event_space_time_end",
+        "time_end >= $now AND time_start IS NOT NONE AND time_start < $now",
+    ),
+];
+
+/// [`upcoming_branch_statements_from`] without a resume point.
+#[cfg(test)]
+pub(crate) fn upcoming_branch_statements() -> Vec<String> {
+    upcoming_branch_statements_from(false)
+}
+
+/// The statements of one upcoming read, each ordered and limited like the
+/// merged result: one per [`UPCOMING_BRANCHES`] entry, or with `resume` two
+/// per entry that together start strictly after `($after_start, $after_id)`
+/// in the listing's `(time_start, id)` order (see [`UpcomingAfter`]):
+/// the rest of the cursor's own instant (`time_start = $after_start AND
+/// id > $after_id`), then every later instant (`time_start > $after_start`).
+/// Both bounds apply before `LIMIT`, so a page makes progress even when more
+/// than `max_rows` events share one instant.
+pub(crate) fn upcoming_branch_statements_from(resume: bool) -> Vec<String> {
+    let bounds: &[&str] = if resume {
+        &[
+            " AND time_start = $after_start AND id > $after_id",
+            " AND time_start > $after_start",
+        ]
+    } else {
+        &[""]
+    };
+    UPCOMING_BRANCHES
+        .iter()
+        .flat_map(|(index, condition)| {
+            bounds.iter().map(move |bound| {
+                format!(
+                    "SELECT {EVENT_PROJECTION} FROM event WITH INDEX {index} \
+                     WHERE space_id = $space_id AND {condition}{bound} \
+                     AND deleted_at IS NONE AND status NOT IN $excluded \
+                     ORDER BY time_start ASC, id ASC LIMIT $max_rows;"
+                )
+            })
+        })
+        .collect()
+}
+
+/// Where an upcoming listing resumes: strictly after this row, in the
+/// listing's order (`time_start`, then the record id as a string).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpcomingAfter {
+    /// The last listed row's `time_start`.
+    pub time_start: DateTime<Utc>,
+    /// The last listed row's id.
+    pub id: RecordId,
+}
+
+impl UpcomingAfter {
+    /// The resume point just after `event`, or None for an event without a start.
+    #[must_use]
+    pub fn of(event: &Event) -> Option<Self> {
+        event.time_start.map(|time_start| Self {
+            time_start,
+            id: event.base.id.clone(),
+        })
+    }
+
+    fn precedes(&self, event: &Event) -> bool {
+        event.time_start.is_some_and(|time_start| {
+            (time_start, event.base.id.to_string()) > (self.time_start, self.id.to_string())
+        })
+    }
+}
+
+/// One upcoming read: rows in listing order, and whether the read stopped at
+/// its row bound (more rows may follow the last one).
+#[derive(Debug, Clone)]
+pub struct UpcomingPage {
+    /// Rows in `(time_start, id)` order.
+    pub events: Vec<Event>,
+    /// True when the read stopped at `max_rows`.
+    pub scan_exhausted: bool,
 }
 
 /// Window query for explicit time-range and status filtering.
@@ -177,94 +275,114 @@ pub struct EventRepository {
 }
 
 impl EventRepository {
-    /// Pins a replacement event to its space and ID and normalizes its subject
-    /// links, as every update does before writing.
+    pub(crate) const fn storage_client(&self) -> &StorageClient {
+        &self.client
+    }
+
+    /// Replacements retain exact subject occurrences. Historical permission
+    /// comes from this stored preimage and is fenced again in the write.
+    /// `missing` is the error for an event absent from this space (missing,
+    /// deleted or in another space); every absent case gives the same error.
     async fn prepare_replacement(
         &self,
         space_id: &str,
         id: &RecordId,
         mut record: Event,
-    ) -> StorageResult<Event> {
+        missing: fn(&RecordId) -> StorageError,
+    ) -> StorageResult<(Event, Event, Vec<Entity>)> {
+        let observed = self.get(space_id, id).await?.ok_or_else(|| missing(id))?;
         record.base.space_id = space_id.to_string();
         record.base.id.clone_from(id);
         record.base.updated_at = Utc::now();
-        let original_subject_count = record.base.subjects.len();
-        let (subjects, removed_subjects) = self
-            .normalize_subject_links_in_space(space_id, &record.base.subjects)
-            .await?;
-        record.base.subjects = subjects;
-        if removed_subjects > 0 || record.base.subjects.len() < original_subject_count {
-            record.base.subjects_state = if record.base.subjects.is_empty() {
-                SubjectsState::Unknown
-            } else {
-                SubjectsState::Partial
-            };
-        }
         record.validate()?;
-        self.validate_subject_links_in_space(space_id, &record.base.subjects)
-            .await?;
-        Ok(record)
+        let targets =
+            crate::event_subjects::resolve(&self.client, &record, Some(&observed)).await?;
+        Ok((record, observed, targets))
     }
 
-    /// Replaces an active event without changing its security metadata.
-    ///
-    /// For ordinary event edits, after authorizing the existing and proposed
-    /// records. The stored security must equal the replacement's security in
-    /// the same mutation that writes it, so a stale authorization cannot
-    /// overwrite a newer classification, and no edit can declassify. Trusted
-    /// maintenance that manages security uses [`Repository::update`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a conflict if the row is missing, deleted, or its security
-    /// differs from the replacement's, or an error if storage access fails.
+    async fn replace_observed(
+        &self,
+        record: Event,
+        observed: &Event,
+        targets: &[Entity],
+    ) -> StorageResult<Event> {
+        let space = &observed.base.space_id;
+        let id = &observed.base.id;
+        if let Some(store) = self.client.embedded_store() {
+            return store
+                .mutate(|mutation| {
+                    if mutation.get::<Event>(space, id, false)?.as_ref() != Some(observed) {
+                        return Err(crate::event_subjects::invalid());
+                    }
+                    for target in targets {
+                        if mutation
+                            .get::<Entity>(space, &target.base.id, true)?
+                            .as_ref()
+                            != Some(target)
+                        {
+                            return Err(crate::event_subjects::invalid());
+                        }
+                    }
+                    Ok(mutation.replace(record)?)
+                })
+                .await;
+        }
+        let mut bindings = crate::bindings! {
+            "id" => crate::surreal::thing_from_record_id(id),
+            "space" => space.as_str(),
+            "record" => Self::event_to_value(&record)?,
+        };
+        let mut sql = String::from("BEGIN TRANSACTION; ");
+        let before = crate::canonical_commit::CanonicalRecord::Event(Box::new(observed.clone()));
+        crate::canonical_commit::append_row_guard(
+            &mut sql,
+            &mut bindings,
+            "event_preimage",
+            &before,
+            Some(&before),
+        )?;
+        for (index, target) in targets.iter().enumerate() {
+            let before = crate::canonical_commit::CanonicalRecord::Entity(Box::new(target.clone()));
+            crate::canonical_commit::append_row_guard(
+                &mut sql,
+                &mut bindings,
+                &format!("participant_{index}"),
+                &before,
+                Some(&before),
+            )?;
+        }
+        let _ = write!(sql, "LET $updated = (UPDATE $id MERGE $record RETURN {EVENT_PROJECTION}); IF array::len($updated) != 1 {{ THROW 'event_preimage_changed'; }}; RETURN $updated; COMMIT TRANSACTION;");
+        let mut response = self.client.query_bind_checked(&sql, bindings).await?;
+        let index = response
+            .num_statements()
+            .checked_sub(1)
+            .ok_or_else(crate::event_subjects::invalid)?;
+        let rows: Vec<EventDb> = response.take(index).map_err(|error| {
+            StorageError::QueryError(format!("Failed to parse updated event: {error}"))
+        })?;
+        Event::try_from(
+            rows.into_iter()
+                .next()
+                .ok_or_else(crate::event_subjects::invalid)?,
+        )
+    }
+
+    /// Replace an active event under its stored subject/lifecycle/security CAS.
+    /// Historical links can be retained, but never added from caller authority.
     pub async fn update_preserving_security(
         &self,
         space_id: &str,
         id: &RecordId,
         record: Event,
     ) -> StorageResult<Event> {
-        let record = self.prepare_replacement(space_id, id, record).await?;
-        let conflict = || {
-            StorageError::Conflict(format!(
-                "Event is missing, deleted, or its security has changed: {id}"
-            ))
-        };
-        if let Some(store) = self.client.embedded_store() {
-            return store
-                .mutate(|mutation| {
-                    let Some(existing) = mutation.get::<Event>(space_id, id, false)? else {
-                        return Err(conflict());
-                    };
-                    if existing.base.security != record.base.security {
-                        return Err(conflict());
-                    }
-                    Ok(mutation.replace(record)?)
-                })
-                .await;
-        }
-
-        // The comparison sits in the UPDATE predicate rather than in a separate
-        // read whose result could be stale by the time of the write.
-        let mut response = self
-            .client
-            .query_bind_checked(
-                &format!(
-                    "UPDATE $id MERGE $record WHERE space_id = $space_id AND deleted_at IS NONE \
-                     AND security = $security RETURN {EVENT_PROJECTION}"
-                ),
-                crate::bindings! {
-                    "id" => crate::surreal::thing_from_record_id(id),
-                    "space_id" => space_id,
-                    "record" => Self::event_to_value(&record)?,
-                    "security" => crate::surreal::security_to_value(&record.base.security),
-                },
-            )
+        // The caller authorized an observed row; its absence now is a conflict.
+        let (record, observed, targets) = self
+            .prepare_replacement(space_id, id, record, |_| crate::event_subjects::invalid())
             .await?;
-        let rows: Vec<EventDb> = response
-            .take(0)
-            .map_err(|e| StorageError::QueryError(format!("Failed to parse updated event: {e}")))?;
-        Event::try_from(rows.into_iter().next().ok_or_else(conflict)?)
+        if record.base.security != observed.base.security {
+            return Err(crate::event_subjects::invalid());
+        }
+        self.replace_observed(record, &observed, &targets).await
     }
 
     /// Restores a event only if it is unchanged since `authorized`, the row
@@ -397,7 +515,9 @@ impl EventRepository {
     ) -> StorageResult<()> {
         let entity_repo = EntityRepository::new(self.client.clone());
         for subject in subjects {
-            if entity_repo.get(space_id, subject.id()).await?.is_none() {
+            if subject.id().table() != TableName::Entity
+                || entity_repo.get(space_id, subject.id()).await?.is_none()
+            {
                 return Err(StorageError::QueryError(format!(
                     "Event subject {} is not a valid entity in space {}",
                     subject.id(),
@@ -406,44 +526,6 @@ impl EventRepository {
             }
         }
         Ok(())
-    }
-
-    async fn normalize_subject_links_in_space(
-        &self,
-        space_id: &str,
-        subjects: &[Link<Entity>],
-    ) -> StorageResult<(Vec<Link<Entity>>, usize)> {
-        let entity_repo = EntityRepository::new(self.client.clone());
-        let mut normalized = Vec::with_capacity(subjects.len());
-        let mut removed = 0usize;
-
-        for subject in subjects {
-            let Some(entity) = entity_repo.get(space_id, subject.id()).await? else {
-                removed += 1;
-                continue;
-            };
-
-            if entity.is_merged() {
-                if let Some(redirect_to) = entity.redirect_to.as_ref() {
-                    if entity_repo.get(space_id, redirect_to.id()).await?.is_some() {
-                        let replacement = Link::new(redirect_to.id().clone());
-                        if !normalized
-                            .iter()
-                            .any(|link: &Link<Entity>| link == &replacement)
-                        {
-                            normalized.push(replacement);
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            if !normalized.iter().any(|link| link.id() == subject.id()) {
-                normalized.push(subject.clone());
-            }
-        }
-
-        Ok((normalized, removed))
     }
 
     pub(crate) fn event_to_value(item: &Event) -> StorageResult<surrealdb::sql::Value> {
@@ -663,6 +745,39 @@ impl EventRepository {
         now: DateTime<Utc>,
         max_rows: usize,
     ) -> StorageResult<Vec<Event>> {
+        self.get_upcoming_excluding_at(space_id, days, now, max_rows, &[])
+            .await
+    }
+
+    /// [`Self::get_upcoming_at`] without rows in any of the `excluded`
+    /// statuses. The exclusion is applied in the query, before `max_rows`, so
+    /// the scan covers that many rows of the remaining statuses.
+    pub async fn get_upcoming_excluding_at(
+        &self,
+        space_id: &str,
+        days: u32,
+        now: DateTime<Utc>,
+        max_rows: usize,
+        excluded: &[EventStatus],
+    ) -> StorageResult<Vec<Event>> {
+        Ok(self
+            .get_upcoming_page_at(space_id, days, now, max_rows, excluded, None)
+            .await?
+            .events)
+    }
+
+    /// [`Self::get_upcoming_excluding_at`] resuming strictly after `after`
+    /// (keyset paging over the same window and order). `scan_exhausted` says
+    /// whether the read stopped at `max_rows`, so more rows may follow.
+    pub async fn get_upcoming_page_at(
+        &self,
+        space_id: &str,
+        days: u32,
+        now: DateTime<Utc>,
+        max_rows: usize,
+        excluded: &[EventStatus],
+        after: Option<&UpcomingAfter>,
+    ) -> StorageResult<UpcomingPage> {
         let horizon = now + Duration::days(i64::from(days));
         let day_floor = now - Duration::hours(UPCOMING_DAY_PRECISION_GRACE_HOURS);
 
@@ -671,7 +786,9 @@ impl EventRepository {
             rows.retain(|row| {
                 row.base.space_id == space_id
                     && row.base.deleted_at.is_none()
+                    && !excluded.contains(&row.status)
                     && is_upcoming(row, now, horizon, day_floor)
+                    && after.is_none_or(|after| after.precedes(row))
             });
             rows.sort_by(|lhs, rhs| {
                 lhs.time_start
@@ -679,35 +796,68 @@ impl EventRepository {
                     .then_with(|| lhs.base.id.to_string().cmp(&rhs.base.id.to_string()))
             });
             rows.truncate(max_rows);
-            return Ok(rows);
+            let scan_exhausted = rows.len() >= max_rows;
+            return Ok(UpcomingPage {
+                events: rows,
+                scan_exhausted,
+            });
         }
 
+        // One index range per inclusion rule (`is_upcoming`); an OR across
+        // columns made the planner iterate the whole event table. Each branch
+        // returns its first `max_rows` in the final order, so their union holds
+        // the overall first `max_rows`; rows matching two rules appear once.
+        // A resumed read bounds every statement strictly after the cursor's
+        // full (time_start, id) key before its LIMIT, so a long run of events
+        // at one instant cannot stall it. The Rust cut below repeats that bound
+        // on the merged rows (it is what the embedded store relies on).
+        let mut bindings = crate::bindings! {
+            "space_id" => space_id,
+            "now" => now,
+            "horizon" => horizon,
+            "day_floor" => day_floor,
+            "excluded" => excluded.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "max_rows" => i64::try_from(max_rows).unwrap_or(i64::MAX),
+        };
+        if let Some(after) = after {
+            bindings.extend(crate::bindings! {
+                "after_start" => after.time_start,
+                "after_id" => crate::surreal::thing_from_record_id(&after.id),
+            });
+        }
+        let statements = upcoming_branch_statements_from(after.is_some());
         let mut response = self
             .client
-            .query_bind(
-                &format!(
-                    "SELECT {EVENT_PROJECTION} FROM event \
-                     WHERE space_id = $space_id AND deleted_at IS NONE \
-                     AND time_start IS NOT NONE AND time_start <= $horizon \
-                     AND (time_start >= $now \
-                          OR (time_end IS NOT NONE AND time_end >= $now) \
-                          OR (time_precision = 'day' AND time_start >= $day_floor)) \
-                     ORDER BY time_start ASC LIMIT $max_rows"
-                ),
-                crate::bindings! {
-                    "space_id" => space_id,
-                    "now" => now,
-                    "horizon" => horizon,
-                    "day_floor" => day_floor,
-                    "max_rows" => i64::try_from(max_rows).unwrap_or(i64::MAX),
-                },
-            )
+            .query_bind(&statements.join("\n"), bindings)
             .await?;
 
-        let rows: Vec<EventDb> = response.take(0).map_err(|e| {
-            StorageError::QueryError(format!("Failed to parse upcoming events: {e}"))
-        })?;
-        rows.into_iter().map(Event::try_from).collect()
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        for branch in 0..statements.len() {
+            let branch: Vec<EventDb> = response.take(branch).map_err(|e| {
+                StorageError::QueryError(format!("Failed to parse upcoming events: {e}"))
+            })?;
+            for row in branch {
+                let event = Event::try_from(row)?;
+                if seen.insert(event.base.id.clone()) {
+                    rows.push(event);
+                }
+            }
+        }
+        rows.sort_by(|lhs, rhs| {
+            lhs.time_start
+                .cmp(&rhs.time_start)
+                .then_with(|| lhs.base.id.to_string().cmp(&rhs.base.id.to_string()))
+        });
+        rows.truncate(max_rows);
+        let scan_exhausted = rows.len() >= max_rows;
+        if let Some(after) = after {
+            rows.retain(|row| after.precedes(row));
+        }
+        Ok(UpcomingPage {
+            events: rows,
+            scan_exhausted,
+        })
     }
 
     /// Gets an event including soft-deleted rows.
@@ -720,11 +870,13 @@ impl EventRepository {
             return store.get::<Event>(space_id, id, true).await;
         }
 
+        // Record access: `FROM event WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
                 &format!(
-                    "SELECT {EVENT_PROJECTION} FROM event WHERE id = $id AND space_id = $space_id"
+                    "SELECT {EVENT_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'event'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),
@@ -882,11 +1034,13 @@ impl Repository<Event> for EventRepository {
             return store.get::<Event>(space_id, id, false).await;
         }
 
+        // Record access: `FROM event WHERE id = $id` iterated the whole
+        // table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
                 &format!(
-                    "SELECT {EVENT_PROJECTION} FROM event WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {EVENT_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'event'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),
@@ -902,40 +1056,12 @@ impl Repository<Event> for EventRepository {
     }
 
     async fn update(&self, space_id: &str, id: &RecordId, record: Event) -> StorageResult<Event> {
-        let record = self.prepare_replacement(space_id, id, record).await?;
-
-        if let Some(store) = self.client.embedded_store() {
-            return store.update_existing(space_id, id, record).await;
-        }
-
-        if self.get(space_id, id).await?.is_none() {
-            return Err(StorageError::NotFound(format!(
-                "Event not found in space: {id}"
-            )));
-        }
-
-        let mut response = self
-            .client
-            .query_bind_checked(
-                &format!(
-                    "UPDATE $id MERGE $record WHERE space_id = $space_id AND deleted_at IS NONE RETURN {EVENT_PROJECTION}"
-                ),
-                crate::bindings! {
-                    "id" => crate::surreal::thing_from_record_id(id),
-                    "space_id" => space_id,
-                    "record" => Self::event_to_value(&record)?,
-                },
-            )
+        let (record, observed, targets) = self
+            .prepare_replacement(space_id, id, record, |id| {
+                StorageError::NotFound(format!("Event not found in space: {id}"))
+            })
             .await?;
-
-        let rows: Vec<EventDb> = response
-            .take(0)
-            .map_err(|e| StorageError::QueryError(format!("Failed to parse updated event: {e}")))?;
-        let row = rows
-            .into_iter()
-            .next()
-            .ok_or_else(|| StorageError::NotFound(format!("Event not found in space: {id}")))?;
-        Event::try_from(row)
+        self.replace_observed(record, &observed, &targets).await
     }
 
     async fn delete(&self, space_id: &str, id: &RecordId) -> StorageResult<()> {
@@ -1200,6 +1326,35 @@ mod tests {
         DEFINE TABLE event SCHEMALESS;
         DEFINE INDEX event_space_time ON TABLE event FIELDS space_id, time_start;
     ";
+
+    /// `get` reads the record (issue #34): the same row as the replaced
+    /// table query for live, soft-deleted, other-space, absent and
+    /// other-table ids, without iterating the table.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+    )]
+    async fn get_by_record_access_matches_the_table_query() {
+        let repo = setup_test_repo().await;
+        let mut ids = Vec::new();
+        for (space, deleted) in [("s", false), ("s", true), ("other", false)] {
+            let mut item = make_event("s", "Point lookup", EventStatus::Approved, None);
+            item.base.space_id = space.to_string();
+            let created = repo.create(item).await.unwrap();
+            if deleted {
+                repo.delete(space, &created.base.id).await.unwrap();
+            }
+            ids.push(created.base.id);
+        }
+        ids.push(RecordId::new_v4(TableName::Event));
+        ids.push(RecordId::new_v4(TableName::Source));
+        let repo = &repo;
+        crate::point_lookup_check::check(&repo.client, "event", &ids, |id, space| async move {
+            repo.get(space, &id).await.unwrap().map(|item| item.base.id)
+        })
+        .await;
+    }
 
     async fn setup_test_repo() -> EventRepository {
         let db_id = TEST_DB_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1613,7 +1768,7 @@ mod tests {
         clippy::significant_drop_tightening,
         reason = "Keep entity_repo in the original fixture scope through assertions and cleanup."
     )]
-    async fn test_update_prunes_missing_subject_links() {
+    async fn tombstone_repository_update_preserves_subject_links() {
         let (repo, _) = setup_migrated_test_repo().await;
         let space_id = "space_a";
         let entity_repo = EntityRepository::new(repo.client.clone());
@@ -1636,8 +1791,8 @@ mod tests {
             .update(space_id, &event.base.id.clone(), event)
             .await
             .unwrap();
-        assert!(updated.base.subjects.is_empty());
-        assert_eq!(updated.base.subjects_state, SubjectsState::Unknown);
+        assert_eq!(updated.base.subjects, vec![Link::new(entity)]);
+        assert_eq!(updated.base.subjects_state, SubjectsState::Complete);
         assert_eq!(updated.status, EventStatus::Approved);
     }
 
@@ -1646,7 +1801,7 @@ mod tests {
         clippy::significant_drop_tightening,
         reason = "Keep entity_repo in the original fixture scope through assertions and cleanup."
     )]
-    async fn test_update_rewrites_merged_subject_links() {
+    async fn tombstone_repository_update_preserves_merged_identity() {
         use elephant_types::records::entity::{Entity, EntityStatus, EntityType};
 
         let (repo, _) = setup_migrated_test_repo().await;
@@ -1674,7 +1829,7 @@ mod tests {
             EventStatus::Candidate,
             Some(Utc::now()),
         );
-        event.base.subjects = vec![Link::new(merged_id)];
+        event.base.subjects = vec![Link::new(merged_id.clone())];
         event.base.subjects_state = SubjectsState::Complete;
         let mut event = repo.create(event).await.unwrap();
         event.status = EventStatus::Approved;
@@ -1683,7 +1838,7 @@ mod tests {
             .update(space_id, &event.base.id.clone(), event)
             .await
             .unwrap();
-        assert_eq!(updated.base.subjects, vec![Link::new(active)]);
+        assert_eq!(updated.base.subjects, vec![Link::new(merged_id)]);
         assert_eq!(updated.base.subjects_state, SubjectsState::Complete);
         assert_eq!(updated.status, EventStatus::Approved);
     }
@@ -2443,4 +2598,61 @@ mod tests {
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn tombstone_repository_cas_refuses_same_timestamp_content_and_target_changes() {
+        let (repo, client) = setup_migrated_test_repo().await;
+        let space = "space_a";
+        let target = create_test_entity(&client, space, "secret").await;
+        let mut event = make_event(space, "history", EventStatus::Candidate, None);
+        event.base.subjects = vec![Link::new(target.clone())];
+        let event = repo.create(event).await.unwrap();
+        EntityRepository::new(client.clone())
+            .delete(space, &target)
+            .await
+            .unwrap();
+        let (proposed, observed, targets) = repo
+            .prepare_replacement(space, &event.base.id, event.clone(), |_| {
+                crate::event_subjects::invalid()
+            })
+            .await
+            .unwrap();
+        client
+            .query_bind_checked(
+                "UPDATE $id SET title='same timestamp concurrent content'",
+                crate::bindings! {"id"=>crate::surreal::thing_from_record_id(&event.base.id)},
+            )
+            .await
+            .unwrap();
+        assert!(repo
+            .replace_observed(proposed, &observed, &targets)
+            .await
+            .is_err());
+        let current = repo.get(space, &event.base.id).await.unwrap().unwrap();
+        let (proposed, observed, targets) = repo
+            .prepare_replacement(space, &event.base.id, current.clone(), |_| {
+                crate::event_subjects::invalid()
+            })
+            .await
+            .unwrap();
+        client
+            .query_bind_checked(
+                "UPDATE $id SET metadata={private:'same timestamp mutation'}",
+                crate::bindings! {"id"=>crate::surreal::thing_from_record_id(&target)},
+            )
+            .await
+            .unwrap();
+        assert!(repo
+            .replace_observed(proposed, &observed, &targets)
+            .await
+            .is_err());
+        assert_eq!(
+            repo.get(space, &event.base.id).await.unwrap(),
+            Some(current)
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "event_upcoming_branch_tests.rs"]
+mod upcoming_branch_tests;

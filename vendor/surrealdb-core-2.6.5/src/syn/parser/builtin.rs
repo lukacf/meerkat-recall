@@ -93,6 +93,7 @@ pub(crate) static PATHS: phf::Map<UniCase<&'static str>, PathKind> = phf_map! {
 		UniCase::ascii("crypto::sha1") => PathKind::Function,
 		UniCase::ascii("crypto::sha256") => PathKind::Function,
 		UniCase::ascii("recall::reference_tokens") => PathKind::Function,
+		UniCase::ascii("recall::reference_targets") => PathKind::Function,
 		UniCase::ascii("recall::reference_token_version") => PathKind::Function,
 		UniCase::ascii("recall::original_fields_match") => PathKind::Function,
 		UniCase::ascii("recall::original_row_matches") => PathKind::Function,

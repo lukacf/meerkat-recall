@@ -23,8 +23,8 @@ pub use error::{McpError, McpResult};
 pub use handlers::{
     create_agent_dispatcher, create_agent_dispatcher_with_context, create_default_dispatcher,
     create_default_dispatcher_with_context, create_dispatcher, create_dispatcher_with_context,
-    create_maintenance_dispatcher, create_maintenance_dispatcher_with_context, ToolContext,
-    ToolDispatcher, ToolHandler,
+    create_maintenance_dispatcher, create_maintenance_dispatcher_with_context, is_read_tool,
+    with_request_id, ToolContext, ToolDispatcher, ToolHandler,
 };
 pub use profile::{
     is_agent_tool, is_default_tool, is_maintenance_tool, is_pipeline_tool, ToolProfile,

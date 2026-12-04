@@ -17,11 +17,13 @@
 // Core infrastructure
 pub mod action_disposition;
 pub mod backend;
+pub mod baseline_physical_proof;
 pub mod canonical_commit;
 pub mod canonical_definition;
 pub mod canonical_extension;
 mod canonical_reprocess_control;
 pub mod client;
+pub mod digest;
 mod durability_io;
 pub mod embedded;
 mod embedded_durability;
@@ -34,12 +36,17 @@ pub mod historical_delta;
 mod historical_delta_operations;
 mod historical_delta_storage;
 mod historical_delta_vectors;
+pub mod historical_entity_vector;
 pub mod historical_native_effects;
+pub mod historical_source_pair;
+pub mod historical_source_pair_delta;
+pub mod historical_vector_adoption;
 pub mod initialization_diagnostic;
 pub mod outbox_checkpoint_repository;
 pub mod pool;
 pub mod recovery_barrier;
 pub(crate) mod reference_fence;
+pub mod reference_targets;
 pub mod repository;
 /// Required-field decoding helpers for storage repositories.
 pub mod require;
@@ -48,6 +55,9 @@ pub mod snapshot;
 pub mod snapshot_inspection;
 /// `SurrealQL` query building and native driver bridge.
 pub mod surreal;
+#[cfg(test)]
+mod surreal_delete_scan_tests;
+mod table_keyset_page;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 pub mod transaction;
@@ -63,18 +73,29 @@ pub mod entity_merge_repository;
 pub mod entity_profile_embedding_repository;
 pub mod entity_repository;
 pub mod event_repository;
+pub mod event_subjects;
 pub mod fake_embedding_repair;
 pub mod identity_candidate_repository;
 pub mod lifecycle_guard;
 pub mod media_asset_repository;
+#[cfg(test)]
+pub(crate) mod point_lookup_check;
 mod private_control_read;
 /// Disabled-by-default, capability-bound local qualification evidence exchange.
 ///
 pub mod private_primary_evidence;
 pub mod public_mutation;
+pub mod read_closure_memo;
+pub(crate) mod read_control_cache;
 pub mod read_eligibility;
+pub(crate) mod read_epoch_cache;
+pub(crate) mod read_pure_memo;
+pub(crate) mod read_support_memo;
+pub mod record_status;
 pub mod reindex_guard;
+pub mod reindex_key_plan;
 pub mod rel_repository;
+pub mod retention_citations;
 pub mod source_contact_intake;
 mod source_contact_lineage;
 mod source_contact_publication;
@@ -85,10 +106,12 @@ pub mod source_document_guards;
 mod source_history_authority;
 mod source_history_controls;
 mod source_history_restore;
+pub use reference_fence::observed_reference_guard_revision;
 pub use source_document_guards::standing_dispatch_inputs;
 pub mod historical_adoption;
 /// Actual current vector coverage for a retained historical publication.
 pub mod historical_embedding_coverage;
+pub mod historical_quote_conversion;
 pub mod source_ingest;
 pub mod source_intake;
 /// Read-only physical source inventory paging.
@@ -98,6 +121,7 @@ pub mod source_producer;
 pub mod source_publication;
 pub mod source_publication_manifest;
 pub mod source_repository;
+pub mod source_retraction_inverse;
 mod source_retraction_proof;
 pub mod source_watch_producer;
 pub mod source_watch_registration;
@@ -162,7 +186,8 @@ pub use entity_repository::{
 };
 pub use error::{StorageError, StorageResult};
 pub use event_repository::{
-    EventRepository, EventWindowQuery, DEFAULT_UPCOMING_LIMIT, UPCOMING_SCAN_LIMIT,
+    EventRepository, EventWindowQuery, UpcomingAfter, UpcomingPage, DEFAULT_UPCOMING_LIMIT,
+    UPCOMING_SCAN_LIMIT,
 };
 pub use identity_candidate_repository::IdentityCandidateRepository;
 pub use media_asset_repository::MediaAssetRepository;
@@ -180,7 +205,7 @@ pub use source_ingest::{
 pub use source_publication::{AcceptSourceRevision, SourceMutation, SourcePublicationRepository};
 pub use source_repository::SourceRepository;
 pub use source_watch_repository::SourceWatchRepository;
-pub use space_config_repository::SpaceConfigRepository;
+pub use space_config_repository::{ReindexPageCounts, SpaceConfigRepository};
 pub use system_event_repository::SystemEventRepository;
 pub use transaction::{execute_atomic, TransactionBuilder, TransactionExt};
 
@@ -198,7 +223,7 @@ pub use attribute_repository::AttributeRepository;
 pub use conflict_group_repository::ConflictGroupRepository;
 pub use cost_ledger_daily_repository::CostLedgerDailyRepository;
 pub use doc_node_repository::{
-    DocNodeRepository, EmbeddingProgressCounts, UNEMBEDDABLE_EMBEDDING_MODEL,
+    DocNodeRepository, EmbeddingProgressCounts, PendingEmbeddingWalk, UNEMBEDDABLE_EMBEDDING_MODEL,
 };
 pub use doc_revision_repository::DocRevisionRepository;
 pub use freshness_repository::FreshnessRepository;
@@ -296,3 +321,7 @@ pub mod historical_archive_lifecycle;
 
 /// Exact original lexical operational history format, accessed through journal custody.
 pub mod historical_operational_archive;
+
+mod historical_source_embedding_delta;
+
+pub mod historical_source_global;

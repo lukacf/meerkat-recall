@@ -951,3 +951,187 @@ async fn predicate_approval_fences_artifact_and_commits_alias_audit_outbox_toget
             .is_err());
     }
 }
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the complete fixture, fault controls and final assertions together."
+)]
+#[expect(
+    clippy::items_after_statements,
+    reason = "Keep local oracle imports beside their test phase."
+)]
+async fn tombstone_canonical_retention_new_link_refusal_and_preimage_cas() {
+    use elephant_types::{
+        records::{Event, Source, SourceType},
+        Link,
+    };
+    for embedded in [true, false] {
+        let client = client(embedded).await;
+        let space = "lifecycle-test";
+        let entities = EntityRepository::new(client.clone());
+        let tombstone = entities.create(entity()).await.unwrap();
+        let live = entities.create(entity()).await.unwrap();
+        let source = crate::SourceRepository::new(client.clone())
+            .create(Source::new(
+                BaseFields::new(
+                    RecordId::new_v4(TableName::Source),
+                    space.into(),
+                    "test".into(),
+                ),
+                SourceType::Manual,
+                "event evidence".into(),
+            ))
+            .await
+            .unwrap();
+        let mut event = Event::new(
+            BaseFields::new(
+                RecordId::new_v4(TableName::Event),
+                space.into(),
+                "test".into(),
+            ),
+            "original event",
+            vec![],
+            vec![Link::new(source.base.id.clone())],
+        )
+        .unwrap();
+        event.base.subjects = vec![
+            Link::new(tombstone.base.id.clone()),
+            Link::new(live.base.id.clone()),
+            Link::new(tombstone.base.id.clone()),
+        ];
+        let events = crate::EventRepository::new(client.clone());
+        let event = events.create(event).await.unwrap();
+        entities.delete(space, &tombstone.base.id).await.unwrap();
+        let before = entities
+            .get_many(space, std::slice::from_ref(&tombstone.base.id), true)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut proposed = event.clone();
+        proposed.title = "unrelated edit".into();
+        let mut mutation = PublicMutation::begin(client.clone(), space).await.unwrap();
+        let inputs = mutation
+            .live_event_participants(Some(&event), &proposed)
+            .await
+            .unwrap();
+        assert_eq!(inputs, vec![live]);
+        let edited = mutation
+            .replace(&event, proposed, false, "actor")
+            .await
+            .unwrap();
+        assert_eq!(edited.base.subjects, event.base.subjects);
+        assert_eq!(edited.base.subjects_state, event.base.subjects_state);
+        assert_eq!(edited.base.security, event.base.security);
+        assert_eq!(
+            entities
+                .get_many(space, std::slice::from_ref(&tombstone.base.id), true)
+                .await
+                .unwrap(),
+            vec![before.clone()]
+        );
+        assert!(entities
+            .get(space, &tombstone.base.id)
+            .await
+            .unwrap()
+            .is_none());
+        use crate::{SearchCriteria, SearchRepository};
+        let active = entities
+            .search(&SearchCriteria::new().with_space_id(space).with_limit(100))
+            .await
+            .unwrap();
+        assert!(active
+            .results
+            .iter()
+            .all(|entity| entity.base.id != tombstone.base.id));
+
+        let fence = events.begin_historical_read(&edited).await.unwrap();
+        let placeholders = events.historical_participants(fence).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(placeholders).unwrap(),
+            serde_json::json!([
+                {"subject_index":0,"id":tombstone.base.id,"status":"deleted"},
+                {"subject_index":2,"id":tombstone.base.id,"status":"deleted"}
+            ])
+        );
+        let mut extra = edited.clone();
+        extra
+            .base
+            .subjects
+            .push(Link::new(tombstone.base.id.clone()));
+        assert!(PublicMutation::begin(client.clone(), space)
+            .await
+            .unwrap()
+            .live_event_participants(Some(&edited), &extra)
+            .await
+            .is_err());
+        assert!(events
+            .create({
+                let mut new = extra.clone();
+                new.base.id = RecordId::new_v4(TableName::Event);
+                new
+            })
+            .await
+            .is_err());
+        assert!(PublicMutation::begin(client.clone(), space)
+            .await
+            .unwrap()
+            .create(
+                {
+                    let mut new = edited.clone();
+                    new.base.id = RecordId::new_v4(TableName::Event);
+                    new
+                },
+                "actor"
+            )
+            .await
+            .is_err());
+
+        // Captured participant changes are not silently reinterpreted as live.
+        let mut stale = PublicMutation::begin(client.clone(), space).await.unwrap();
+        stale
+            .live_event_participants(Some(&edited), &edited)
+            .await
+            .unwrap();
+        entities.restore(space, &tombstone.base.id).await.unwrap();
+        let mut later = edited.clone();
+        later.title = "must refuse".into();
+        assert!(stale.replace(&edited, later, false, "actor").await.is_err());
+        assert_eq!(
+            events.get(space, &edited.base.id).await.unwrap(),
+            Some(edited.clone())
+        );
+        entities.delete(space, &tombstone.base.id).await.unwrap();
+
+        // A fabricated/stale stored event does not authorize extra history.
+        let mut fabricated = edited.clone();
+        fabricated
+            .base
+            .subjects
+            .push(Link::new(tombstone.base.id.clone()));
+        assert!(PublicMutation::begin(client.clone(), space)
+            .await
+            .unwrap()
+            .replace(&fabricated, fabricated.clone(), false, "actor")
+            .await
+            .is_err());
+        // The tombstone exception never makes withdrawn event evidence current.
+        crate::SourceRepository::new(client.clone())
+            .delete(space, &source.base.id)
+            .await
+            .unwrap();
+        let mut later = edited.clone();
+        later.title = "withdrawn evidence".into();
+        assert!(PublicMutation::begin(client.clone(), space)
+            .await
+            .unwrap()
+            .replace(&edited, later, false, "actor")
+            .await
+            .is_err());
+    }
+}

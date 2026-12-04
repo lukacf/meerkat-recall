@@ -19,12 +19,26 @@ impl<W: fmt::Write> EscapeWriter<W> {
 	}
 }
 
+impl<W: fmt::Write> EscapeWriter<W> {
+	/// Characters which `write_char` rewrites.
+	fn escapes(&self, c: char) -> bool {
+		matches!(c, '\0' | '\r' | '\t' | '\n' | '\x08' | '\x0C' | '\\') || c == self.escape_char
+	}
+}
+
 impl<W: fmt::Write> fmt::Write for EscapeWriter<W> {
+	// Recall: forward each run of unescaped characters in one call. The output
+	// is byte-identical to escaping every character through `write_char`.
 	fn write_str(&mut self, s: &str) -> std::fmt::Result {
-		for c in s.chars() {
-			self.write_char(c)?;
+		let mut start = 0;
+		for (index, c) in s.char_indices() {
+			if self.escapes(c) {
+				self.writer.write_str(&s[start..index])?;
+				self.write_char(c)?;
+				start = index + c.len_utf8();
+			}
 		}
-		Ok(())
+		self.writer.write_str(&s[start..])
 	}
 
 	fn write_char(&mut self, c: char) -> std::fmt::Result {
@@ -184,5 +198,44 @@ impl fmt::Display for EscapeFloat {
 		} else {
 			write!(f, "{}f", self.0)
 		}
+	}
+}
+
+#[cfg(test)]
+mod recall_escape_tests {
+	use super::*;
+
+	/// The upstream per-character escaping, kept as the reference.
+	fn per_char(escape: char, s: &str) -> String {
+		let mut writer = EscapeWriter {
+			escape_char: escape,
+			writer: String::new(),
+		};
+		for c in s.chars() {
+			fmt::Write::write_char(&mut writer, c).unwrap();
+		}
+		writer.writer
+	}
+
+	#[test]
+	fn run_writes_equal_per_character_escaping() {
+		let samples = [
+			"",
+			"plain ascii text",
+			"quote ' and \" and ` mixed",
+			"\0\r\t\n\x08\x0C\\ controls",
+			"unicode å ä ö 漢字 🦀 with ' quotes",
+			"ends with escape\\",
+			"''''",
+			"\x01\x7f other controls are literal",
+		];
+		for escape in ['\'', '"', '`'] {
+			for sample in samples {
+				let mut runs = String::new();
+				EscapeWriter::escape(&mut runs, escape, sample).unwrap();
+				assert_eq!(runs, per_char(escape, sample), "{escape} {sample:?}");
+			}
+		}
+		assert_eq!(QuoteStr("it's \"x\"").to_string(), "\"it's \\\"x\\\"\"");
 	}
 }

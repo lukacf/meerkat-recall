@@ -232,3 +232,190 @@ async fn rocksdb_unclassified_historical_file_leaves_erase_pending_and_same_proc
         .join("database/unclassified-history.backup")
         .exists());
 }
+
+/// RocksDB savepoints: an UPSERT of an existing record rolls back to its
+/// savepoint without having written anything, and a later rollback that must
+/// undo writes still undoes exactly them, in the same transaction and after
+/// many of the first: an UPSERT matching nothing writes a new record, then its
+/// unique index refuses it and the new record must be rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn upsert_rollbacks_keep_exact_transaction_contents() {
+    let root = std::env::temp_dir().join(format!("upsert-rollback-{}", uuid::Uuid::new_v4()));
+    let storage = open(&root).await;
+    storage
+        .query_checked(
+            "DEFINE TABLE probe_keyed SCHEMALESS; DEFINE INDEX probe_keyed_k ON probe_keyed FIELDS k UNIQUE;
+             DEFINE TABLE probe_control SCHEMALESS;
+             CREATE probe_keyed:held SET k = 1, v = 0;
+             CREATE probe_control:a SET v = 0; CREATE probe_control:b SET v = 0;",
+        )
+        .await
+        .unwrap();
+    storage
+        .query_checked(
+            "BEGIN TRANSACTION;
+             CREATE probe_control:c SET v = 0;
+             UPSERT probe_control:a SET v = 1;
+             UPSERT probe_control:b SET v = 1;
+             UPSERT probe_control:a SET v = 2;
+             UPSERT probe_control:d SET v = 1;
+             UPSERT probe_keyed SET k = 1, v = 1 WHERE k = 99;
+             UPSERT probe_control:b SET v = 2;
+             UPSERT probe_keyed SET k = 1, v = 2 WHERE k = 99;
+             COMMIT TRANSACTION;",
+        )
+        .await
+        .unwrap();
+    let keyed: Vec<serde_json::Value> = storage
+        .query_checked("SELECT meta::id(id) AS id, k, v FROM probe_keyed ORDER BY id;")
+        .await
+        .unwrap()
+        .take(0)
+        .unwrap();
+    // As with the unpatched engine: no orphan, and the retried update of the
+    // held record does not match `WHERE k = 99`.
+    assert_eq!(
+        keyed,
+        vec![serde_json::json!({"id": "held", "k": 1, "v": 0})]
+    );
+    let controls: Vec<serde_json::Value> = storage
+        .query_checked("SELECT meta::id(id) AS id, v FROM probe_control ORDER BY id;")
+        .await
+        .unwrap()
+        .take(0)
+        .unwrap();
+    assert_eq!(
+        controls,
+        vec![
+            serde_json::json!({"id": "a", "v": 2}),
+            serde_json::json!({"id": "b", "v": 2}),
+            serde_json::json!({"id": "c", "v": 0}),
+            serde_json::json!({"id": "d", "v": 1}),
+        ]
+    );
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The indexed finalize closure on the production backend: shadow mode on a
+/// persistent RocksDB store matches the scan closure for a retraction, and
+/// physical erasure leaves no reverse-index row naming erased rows.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+fn rocksdb_shadow_closure_matches_and_physical_erasure_purges_targets() {
+    use crate::reference_targets::{tests::with_mode, ClosureMode};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("native runtime");
+    runtime.block_on(async {
+        let _mode = with_mode(ClosureMode::Shadow);
+        let storage = open(root).await;
+        initialize(&storage).await;
+        let publication = SourcePublicationRepository::new(storage.clone());
+        let retracted = publication
+            .accept(source_input("shadow-retract", "retracted payload"))
+            .await
+            .unwrap();
+        let erased = publication
+            .accept(source_input("shadow-erase", PRIVATE_PAYLOAD))
+            .await
+            .unwrap();
+        let mut derived = Entity::new(
+            BaseFields::new(
+                RecordId::new_v4(TableName::Entity),
+                "erase-a".into(),
+                "test".into(),
+            ),
+            elephant_types::records::entity::EntityType::new("project"),
+            PRIVATE_PAYLOAD.into(),
+        );
+        derived
+            .base
+            .provenance
+            .sources
+            .push(erased.source_id.clone());
+        EntityRepository::new(storage.clone())
+            .create(derived.clone())
+            .await
+            .unwrap();
+        let _ = super::shadow_tally::take();
+        publication
+            .retract(mutation(&publication, &retracted, "shadow-retract").await)
+            .await
+            .unwrap();
+        let (comparisons, mismatches, failures) = super::shadow_tally::take();
+        assert!(comparisons >= 1, "shadow ran on rocksdb");
+        assert_eq!((mismatches, failures), (0, 0));
+        publication
+            .erase_live(mutation(&publication, &erased, "shadow-erase").await)
+            .await
+            .unwrap();
+        for id in [&derived.base.id, &erased.source_id] {
+            let mut response = storage
+                .query_bind_checked(
+                    "SELECT VALUE id FROM erasure_reference_targets WHERE row = $link",
+                    crate::bindings! { "link" => crate::surreal::thing_from_record_id(id) },
+                )
+                .await
+                .unwrap();
+            let rows: Vec<serde_json::Value> = match response
+                .take::<surrealdb::Value>(0)
+                .unwrap()
+                .into_inner()
+                .into_json()
+            {
+                serde_json::Value::Array(rows) => rows,
+                other => vec![other],
+            };
+            assert!(rows.is_empty(), "{id} {rows:?}");
+        }
+        let mut response = storage
+            .query_checked("SELECT * FROM erasure_reference_targets")
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = match response
+            .take::<surrealdb::Value>(0)
+            .unwrap()
+            .into_inner()
+            .into_json()
+        {
+            serde_json::Value::Array(rows) => rows,
+            other => vec![other],
+        };
+        assert!(!serde_json::to_string(&rows)
+            .unwrap()
+            .contains(PRIVATE_PAYLOAD));
+        storage
+            .close_owned_command_connection(60_000)
+            .await
+            .unwrap();
+    });
+}
+
+/// The indexed closure target bound on the persistent engine.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+fn rocksdb_target_bound_falls_back_to_scan() {
+    let directory = tempfile::tempdir().unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let storage = open(directory.path()).await;
+            initialize(&storage).await;
+            Box::pin(super::indexed_closure::target_bound_falls_back_to_scan(
+                storage,
+            ))
+            .await;
+        });
+}

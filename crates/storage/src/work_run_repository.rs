@@ -379,6 +379,94 @@ impl WorkRunRepository {
     pub async fn find_by_work_item(&self, work_item_id: &RecordId) -> StorageResult<Vec<WorkRun>> {
         crate::work_retention::runs_for_item(&self.client, work_item_id).await
     }
+
+    /// Close the unfinished run of an attempt whose expired lease was just
+    /// recovered. `original` is the work item as it stood before recovery:
+    /// its claim fence names the attempt, and its lease expiry bounds when
+    /// that attempt could still execute, so the run ends there (never before
+    /// it started, never after now). Without a recorded expiry nothing is
+    /// stamped and the run's duration stays unknown.
+    ///
+    /// # Errors
+    /// Returns storage failures.
+    pub async fn close_expired_attempt(&self, original: &WorkItem) -> StorageResult<usize> {
+        use elephant_types::publication::AttemptFence;
+        let Some(expiry) = original.lease_expires_at else {
+            return Ok(0);
+        };
+        let Some(Ok(fence)) = original
+            .payload
+            .get(crate::work_attempt_repository::ATTEMPT_PAYLOAD_KEY)
+            .map(|value| serde_json::from_value::<AttemptFence>(value.clone()))
+        else {
+            return Ok(0);
+        };
+        let now = Utc::now();
+        let mut closed = 0;
+        for run in self.find_by_work_item(&original.base.id).await? {
+            let Some(stored) = run.metrics.custom.get("attempt_fence").cloned() else {
+                continue;
+            };
+            if run.completed_at.is_some()
+                || run.base.space_id != original.base.space_id
+                || serde_json::from_value::<AttemptFence>(stored.clone())
+                    .ok()
+                    .as_ref()
+                    != Some(&fence)
+            {
+                continue;
+            }
+            let end = expiry.min(now).max(run.started_at);
+            let changed = if let Some(store) = self.client.embedded_store() {
+                store
+                    .mutate(|tx| {
+                        let Some(mut current) =
+                            tx.get::<WorkRun>(&run.base.space_id, &run.base.id, false)?
+                        else {
+                            return Ok(false);
+                        };
+                        if current.completed_at.is_some()
+                            || current.metrics.custom.get("attempt_fence") != Some(&stored)
+                        {
+                            return Ok(false);
+                        }
+                        current.completed_at = Some(end);
+                        current.success = false;
+                        current.error = Some(
+                            "attempt_interrupted: lease expired before the attempt finished".into(),
+                        );
+                        current.base.updated_at = now;
+                        current
+                            .metrics
+                            .custom
+                            .insert("interrupted".into(), true.into());
+                        tx.replace(current)?;
+                        Ok(true)
+                    })
+                    .await?
+            } else {
+                let mut response = self
+                    .client
+                    .query_bind_checked(
+                        "UPDATE $run_id SET completed_at = <datetime> $end, success = false, error = 'attempt_interrupted: lease expired before the attempt finished', updated_at = time::now(), metrics.custom.interrupted = true WHERE completed_at IS NONE AND deleted_at IS NONE AND metrics.custom.attempt_fence = $fence RETURN VALUE id;",
+                        crate::bindings! {
+                            "run_id" => crate::surreal::thing_from_record_id(&run.base.id),
+                            "end" => end.to_rfc3339(),
+                            "fence" => crate::surreal::json_to_surreal(stored)?,
+                        },
+                    )
+                    .await?;
+                let ids: Vec<surrealdb::sql::Thing> = response.take(0).map_err(|error| {
+                    StorageError::QueryError(format!("expired attempt close: {error}"))
+                })?;
+                !ids.is_empty()
+            };
+            if changed {
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    }
 }
 
 #[cfg(test)]

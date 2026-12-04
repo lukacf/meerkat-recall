@@ -6,9 +6,12 @@ use crate::canonical_commit::{
 };
 use crate::read_eligibility::{ReadAuthorization, ReadEligibility};
 use crate::source_publication::{conflict, integrity, stable_key};
-use crate::{AssertionRepository, AuditLogRepository, Repository, StorageClient, StorageResult};
+use crate::{
+    AssertionRepository, AuditLogRepository, Repository, StorageClient, StorageError, StorageResult,
+};
 use chrono::{DateTime, Utc};
 use elephant_types::records::assertion::EvidenceSpan;
+use elephant_types::records::base::{BaseFields, Security};
 use elephant_types::records::{AuditAction, AuditLog};
 use elephant_types::{RecordId, TableName};
 use serde::{Deserialize, Serialize};
@@ -60,16 +63,161 @@ pub struct ActionDisposition {
     /// Exact authorized target and evidence dependencies checked atomically.
     pub dependency_fingerprints: BTreeMap<RecordId, String>,
 }
+/// A declared policy baseline that owner closures read inside another domain.
+///
+/// Policy ids stay opaque to Recall: without this declaration an owner
+/// closure whose inputs span policy domains is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyPolicyJoin {
+    /// Policy whose exact baseline (level 0, no labels, no handling) is lifted.
+    pub from: String,
+    /// Complete envelope the baseline is read as; never less restrictive.
+    #[serde(deserialize_with = "declared_envelope")]
+    pub into: Security,
+}
+
+/// The declared envelope, decoded strictly: every field is required and an
+/// unknown field is refused.
+///
+/// A stored record's [`Security`] decodes leniently (unknown fields ignored,
+/// `labels` and `handling` defaulting to empty) so historical rows keep
+/// reading. An operator declaration must not: a misspelt `labels` or
+/// `handling` would otherwise silently drop the restriction it was meant to
+/// add. Only this configuration parse is strict; record decoding is unchanged.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclaredEnvelope {
+    policy_id: String,
+    level: i32,
+    labels: Vec<String>,
+    handling: Vec<String>,
+}
+
+fn declared_envelope<'de, D>(deserializer: D) -> Result<Security, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let DeclaredEnvelope {
+        policy_id,
+        level,
+        labels,
+        handling,
+    } = DeclaredEnvelope::deserialize(deserializer)?;
+    Ok(Security {
+        policy_id,
+        level,
+        labels,
+        handling,
+    })
+}
+impl LegacyPolicyJoin {
+    /// Serve setting holding the JSON declaration; unset means no join.
+    pub const ENV: &'static str = "RECALL_LEGACY_POLICY_JOIN";
+    /// Parse and validate one JSON declaration.
+    ///
+    /// # Errors
+    /// Returns a description when the JSON is malformed or the declaration is
+    /// empty, negative or maps a policy onto itself.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let join: Self = serde_json::from_str(raw)
+            .map_err(|error| format!("{} is not a valid declaration: {error}", Self::ENV))?;
+        if join.from.trim().is_empty()
+            || join.into.policy_id.trim().is_empty()
+            || join.from == join.into.policy_id
+            || join.into.level < 0
+        {
+            return Err(format!(
+                "{} needs distinct nonempty policies and a nonnegative level",
+                Self::ENV
+            ));
+        }
+        Ok(join)
+    }
+    /// Read the serve setting. Unset or empty is `None`, today's refusal.
+    ///
+    /// # Errors
+    /// Returns a description when the setting is present but invalid.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        match std::env::var(Self::ENV) {
+            Ok(raw) if !raw.trim().is_empty() => Self::parse(&raw).map(Some),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{} is not valid UTF-8", Self::ENV))
+            }
+        }
+    }
+    fn lifts(&self, baseline: &Security, other: &Security) -> bool {
+        baseline.is_baseline_of(&self.from) && other.policy_id == self.into.policy_id
+    }
+}
+/// Bound on [`ActionDispositionRepository::close_replanning`] re-plans.
+pub const CLOSE_REPLANS: usize = 3;
+/// What an owner close rechecks before it re-plans at a newer space epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplanAuthority {
+    /// Never re-plan: a moved epoch fails the close.
+    Never,
+    /// The caller's signed token is its whole authority.
+    Token,
+    /// The caller's space grant must still be active at this generation.
+    Grant {
+        /// Authenticated subject the grant belongs to.
+        subject: String,
+        /// Grant generation the caller was attenuated by.
+        generation: String,
+    },
+}
+#[cfg(test)]
+type BeforeCommitHook =
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync;
+/// Test-only pause between a close's plan and its commit.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct BeforeCommit(Option<std::sync::Arc<BeforeCommitHook>>);
+#[cfg(test)]
+impl std::fmt::Debug for BeforeCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BeforeCommit")
+    }
+}
 /// Canonical, currently authorized owner closure and receipt reads.
 #[derive(Debug, Clone)]
 pub struct ActionDispositionRepository {
     client: StorageClient,
+    legacy_join: Option<LegacyPolicyJoin>,
+    #[cfg(test)]
+    before_commit: BeforeCommit,
 }
 impl ActionDispositionRepository {
     /// Bind owner-action operations to an existing storage client.
     #[must_use]
     pub const fn new(client: StorageClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            legacy_join: None,
+            #[cfg(test)]
+            before_commit: BeforeCommit(None),
+        }
+    }
+    /// Run `hook` after each close plan, just before its commit.
+    #[cfg(test)]
+    pub(crate) fn with_before_commit<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.before_commit = BeforeCommit(Some(std::sync::Arc::new(move || {
+            Box::pin(hook()) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        })));
+        self
+    }
+    /// New closures may read a declared legacy baseline inside another domain.
+    /// Existing closures are verified against their stored audit, never this.
+    #[must_use]
+    pub fn with_legacy_policy_join(mut self, legacy_join: Option<LegacyPolicyJoin>) -> Self {
+        self.legacy_join = legacy_join;
+        self
     }
     /// Begin before the adapter authorizes any input. Caller must separately
     /// require explicit action-management authority; metadata is not a grant.
@@ -79,8 +227,115 @@ impl ActionDispositionRepository {
             .await?
             .ok_or_else(|| conflict("action space epoch absent"))
     }
+    /// [`Self::close`] that survives unrelated commits landing during the close.
+    ///
+    /// Any canonical commit in the space moves its epoch, so a slow close
+    /// starves under ordinary household writes. When only the epoch moved
+    /// after the plan, re-plan from a newly observed epoch, at most
+    /// [`CLOSE_REPLANS`] times, provided `authority` is still current then and
+    /// the new plan has exactly the first plan's dependency fingerprints. A
+    /// move before the first plan still fails: the caller authorized its
+    /// inputs at `epoch`.
+    ///
+    /// # Errors
+    /// As [`Self::close`]; a dependency that changed between plans is
+    /// `canonical_dependency_changed`, and a moved epoch that cannot re-plan
+    /// is `canonical_inputs_changed`.
+    pub async fn close_replanning(
+        &self,
+        space: &str,
+        epoch: String,
+        actor: &str,
+        input: CloseActionInput,
+        authorize: &ReadAuthorization<'_>,
+        authority: &ReplanAuthority,
+    ) -> StorageResult<ActionDisposition> {
+        let mut epoch = epoch;
+        let mut planned = None;
+        let mut replans = 0;
+        loop {
+            let closed = Box::pin(self.close_planned(
+                space,
+                epoch,
+                actor,
+                input.clone(),
+                authorize,
+                &mut planned,
+            ))
+            .await;
+            match closed {
+                // After the first plan, a move before a re-plan's own start
+                // check is the same race.
+                Err(StorageError::Conflict(code))
+                    if matches!(
+                        code.as_str(),
+                        "canonical_inputs_changed" | "action authorization changed"
+                    ) && planned.is_some()
+                        && replans < CLOSE_REPLANS =>
+                {
+                    // Observe first: authority read now stays current up to
+                    // the next commit, which rechecks this epoch.
+                    epoch = self.begin(space).await?;
+                    if !self.authority_current(space, authority).await? {
+                        return Err(StorageError::Conflict(code));
+                    }
+                    replans += 1;
+                }
+                closed => return closed,
+            }
+        }
+    }
+    /// The authority a caller re-plans under: its signed token alone, or its
+    /// space grant as it reads now. A caller whose grant cannot be read back
+    /// never re-plans.
+    ///
+    /// # Errors
+    /// Returns a storage error when the grant cannot be read.
+    pub async fn replan_authority(
+        &self,
+        space: &str,
+        subject: &str,
+        token_only: bool,
+    ) -> StorageResult<ReplanAuthority> {
+        if token_only {
+            return Ok(ReplanAuthority::Token);
+        }
+        Ok(
+            match crate::space_grant_repository::SpaceGrantRepository::new(self.client.clone())
+                .get(space, subject)
+                .await?
+            {
+                Some(grant) if grant.active => ReplanAuthority::Grant {
+                    subject: subject.to_owned(),
+                    generation: grant.generation,
+                },
+                _ => ReplanAuthority::Never,
+            },
+        )
+    }
+    async fn authority_current(
+        &self,
+        space: &str,
+        authority: &ReplanAuthority,
+    ) -> StorageResult<bool> {
+        Ok(match authority {
+            ReplanAuthority::Never => false,
+            ReplanAuthority::Token => true,
+            ReplanAuthority::Grant {
+                subject,
+                generation,
+            } => crate::space_grant_repository::SpaceGrantRepository::new(self.client.clone())
+                .get(space, subject)
+                .await?
+                .is_some_and(|grant| grant.active && grant.generation == *generation),
+        })
+    }
     /// Close one exactly authorized action and atomically retain its audit and receipt.
     /// Refuses changed epochs, dependencies, target identity or conflicting prior closure.
+    ///
+    /// # Errors
+    /// Returns a conflict when the space epoch moved since `epoch`, an input
+    /// changed or another disposition closed the action first.
     pub async fn close(
         &self,
         space: &str,
@@ -88,6 +343,23 @@ impl ActionDispositionRepository {
         actor: &str,
         input: CloseActionInput,
         authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<ActionDisposition> {
+        Box::pin(self.close_planned(space, epoch, actor, input, authorize, &mut None)).await
+    }
+    /// One close attempt. `planned` holds the first attempt's dependency
+    /// fingerprints; a later attempt must plan exactly the same ones.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the ordered read, authorization and commit sequence in one place."
+    )]
+    async fn close_planned(
+        &self,
+        space: &str,
+        epoch: String,
+        actor: &str,
+        input: CloseActionInput,
+        authorize: &ReadAuthorization<'_>,
+        planned: &mut Option<BTreeMap<RecordId, String>>,
     ) -> StorageResult<ActionDisposition> {
         validate_close_input(actor, &input)?;
         let canonical = CanonicalRepository::new(self.client.clone());
@@ -141,6 +413,13 @@ impl ActionDispositionRepository {
         let (sources, observed_sources) = reader.action_source_fences(space).await?;
         dependencies.extend(observed_sources);
         let (dependencies, dependency_fingerprints) = unique_dependencies(dependencies)?;
+        match planned {
+            Some(first) if *first != dependency_fingerprints => {
+                return Err(conflict("canonical_dependency_changed"));
+            }
+            Some(_) => {}
+            None => *planned = Some(dependency_fingerprints.clone()),
+        }
         let (commit_id, result, audit) = make_disposition(
             space,
             actor,
@@ -149,9 +428,14 @@ impl ActionDispositionRepository {
             &dependencies,
             dependency_fingerprints,
             &fingerprint,
+            self.legacy_join.as_ref(),
         )?;
         reader.verify_current().await?;
         drop(reader);
+        #[cfg(test)]
+        if let Some(hook) = &self.before_commit.0 {
+            hook().await;
+        }
         let receipt = canonical
             .commit(CanonicalCommit {
                 space_id: space.into(),
@@ -348,6 +632,10 @@ fn validate_current_receipt(
     }
     Ok(())
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Every closure input is explicit; none is optional context."
+)]
 fn make_disposition(
     space: &str,
     actor: &str,
@@ -356,6 +644,7 @@ fn make_disposition(
     dependencies: &[CanonicalRecord],
     dependency_fingerprints: BTreeMap<RecordId, String>,
     fingerprint: &str,
+    legacy_join: Option<&LegacyPolicyJoin>,
 ) -> StorageResult<(String, ActionDisposition, AuditLog)> {
     let commit_id = commit_id(space, &input.action_id);
     let audit_id = RecordId::new(
@@ -381,7 +670,7 @@ fn make_disposition(
         request_fingerprint: fingerprint.to_owned(),
         dependency_fingerprints,
     };
-    let mut base = elephant_types::records::BaseFields::new(audit_id, space.into(), actor.into());
+    let mut base = BaseFields::new(audit_id, space.into(), actor.into());
     base.created_at = now;
     base.updated_at = now;
     base.security
@@ -391,7 +680,7 @@ fn make_disposition(
     // stays on the original claim; every causal input restriction/source is
     // inherited so owner-evidence erasure also reaches the new receipt/audit.
     for dependency in dependencies {
-        crate::public_mutation::inherit_public_envelope(&mut base, dependency.base())?;
+        inherit_closure_envelope(&mut base, dependency.base(), legacy_join)?;
     }
     let audit = AuditLog {
         base,
@@ -405,6 +694,39 @@ fn make_disposition(
     };
     result.audit_fingerprint = source_support_fingerprint(&audit)?;
     Ok((commit_id, result, audit))
+}
+
+/// The ordinary join, except that a declared legacy baseline meeting the
+/// declared domain is first read as the declared envelope. Only security is
+/// lifted; subjects and sources still join, so nothing is ever dropped.
+fn inherit_closure_envelope(
+    output: &mut BaseFields,
+    input: &BaseFields,
+    legacy_join: Option<&LegacyPolicyJoin>,
+) -> StorageResult<()> {
+    // A lifted row from another space is still refused by the ordinary join.
+    let Some(join) = legacy_join else {
+        return crate::public_mutation::inherit_public_envelope(output, input);
+    };
+    let lifted_output = join.lifts(&output.security, &input.security);
+    let lifted_input = !lifted_output && join.lifts(&input.security, &output.security);
+    if lifted_output || lifted_input {
+        tracing::info!(
+            output = %output.id,
+            input = %input.id,
+            from = %join.from,
+            into = %join.into.policy_id,
+            "owner closure read a declared legacy baseline inside another policy domain"
+        );
+    }
+    if lifted_output {
+        output.security = join.into.clone();
+    } else if lifted_input {
+        let mut lifted = input.clone();
+        lifted.security = join.into.clone();
+        return crate::public_mutation::inherit_public_envelope(output, &lifted);
+    }
+    crate::public_mutation::inherit_public_envelope(output, input)
 }
 
 fn verify_original_plan(

@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and transactional cleanup for the optional reverse index. Scans are the default.
 - Support an explicit legacy-policy declaration and a bounded read deadline for
   the routes documented in the deployment guide.
+- Serialize source finalizers across spaces within a single process. Operators can
+  opt into a per-plan reference memo for lifecycle scans.
+- Restore native decision and commit receipt rows with their original value types.
+- Add point lookups and request-local caching for support checks on reads.
+
+### Native archives
+- Package matching macOS arm64 crash symbols with the executable digest and
+  image UUID. Offline macOS builds verify the cached static ONNX runtime.
 
 ### Fixes
 - Await the managed local database connection's accepted work and shutdown after

@@ -113,6 +113,18 @@ pub struct Security {
     pub handling: Vec<String>,
 }
 
+impl Security {
+    /// The exact unclassified shape `BaseFields::new` gives `policy_id`:
+    /// level 0, no labels and no handling. Any restriction disqualifies it.
+    #[must_use]
+    pub fn is_baseline_of(&self, policy_id: &str) -> bool {
+        self.policy_id == policy_id
+            && self.level == 0
+            && self.labels.is_empty()
+            && self.handling.is_empty()
+    }
+}
+
 /// Extractor metadata within provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Extractor {

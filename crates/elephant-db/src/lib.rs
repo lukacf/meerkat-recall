@@ -312,6 +312,8 @@ fn fences_canonical_extension_reads(table: &str) -> bool {
             | "source_erasure_files"
             | "source_erasure_guard"
             | "source_erasure_membership"
+            | "source_retraction_inverse"
+            | "source_erasure_release"
     )
 }
 

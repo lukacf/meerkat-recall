@@ -229,18 +229,10 @@ async fn original_retry_and_atomic_admission(embedded: bool) {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_contact_retry_preserves_original_authority() {
     original_retry_and_atomic_admission(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_contact_retry_preserves_original_authority() {
     original_retry_and_atomic_admission(false).await;
 }
@@ -304,18 +296,10 @@ async fn stale_admission_leaves_no_source_or_receipt(embedded: bool) {
     );
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_stale_contact_admission_is_atomic() {
     stale_admission_leaves_no_source_or_receipt(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_stale_contact_admission_is_atomic() {
     stale_admission_leaves_no_source_or_receipt(false).await;
 }
@@ -421,18 +405,10 @@ async fn sealed_predicates_abort_the_actual_transaction(embedded: bool) {
     );
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_contact_predicate_fault_rolls_back_preceding_effect() {
     sealed_predicates_abort_the_actual_transaction(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_contact_predicate_fault_rolls_back_preceding_effect() {
     sealed_predicates_abort_the_actual_transaction(false).await;
 }
@@ -514,18 +490,10 @@ async fn erased_payload_is_not_a_contact_retry(embedded: bool) {
     );
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_erased_contact_authority_cannot_be_replayed() {
     erased_payload_is_not_a_contact_retry(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_erased_contact_authority_cannot_be_replayed() {
     erased_payload_is_not_a_contact_retry(false).await;
 }
@@ -642,18 +610,10 @@ async fn restore_uses_exact_pending_acceptance_through_repeated_retraction(embed
         .is_err());
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_restore_reads_original_acceptance_through_retraction() {
     restore_uses_exact_pending_acceptance_through_repeated_retraction(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_restore_reads_original_acceptance_through_retraction() {
     restore_uses_exact_pending_acceptance_through_repeated_retraction(false).await;
 }
@@ -774,18 +734,10 @@ async fn missing_original_plan_keeps_only_original_admission(embedded: bool) {
     );
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_contact_plan_loss_never_reconstructs_old_authority() {
     missing_original_plan_keeps_only_original_admission(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_contact_plan_loss_never_reconstructs_old_authority() {
     missing_original_plan_keeps_only_original_admission(false).await;
 }
@@ -870,18 +822,10 @@ async fn same_revision_bookkeeping_prepares_the_retained_immutable_source(embedd
     assert!(repo.acceptance_source(&next).await.is_err());
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn embedded_same_revision_contact_seals_original_immutable_input() {
     same_revision_bookkeeping_prepares_the_retained_immutable_source(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 async fn surreal_same_revision_contact_seals_original_immutable_input() {
     same_revision_bookkeeping_prepares_the_retained_immutable_source(false).await;
 }

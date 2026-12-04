@@ -9,7 +9,7 @@ use crate::historical_native_effects::VerifiedHistoricalNativeEffects;
 use crate::{StorageError, StorageResult};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 use surrealdb::sql::Value;
@@ -22,7 +22,7 @@ fn io(error: impl std::fmt::Display) -> StorageError {
 }
 fn file_sha(path: &Path) -> StorageResult<String> {
     let mut file = std::fs::File::open(path).map_err(io)?;
-    let mut hash = Sha256::new();
+    let mut hash = crate::digest::Sha256Stream::default();
     let mut bytes = vec![0_u8; 64 * 1024];
     loop {
         let n = file.read(&mut bytes).map_err(io)?;
@@ -31,7 +31,7 @@ fn file_sha(path: &Path) -> StorageResult<String> {
         }
         hash.update(&bytes[..n]);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(hash.hex())
 }
 fn string<'a>(json: &'a serde_json::Value, key: &str) -> StorageResult<&'a str> {
     json.get(key)
@@ -111,11 +111,14 @@ fn copy_closed_baseline(
         }
     }
     let mut source = std::fs::File::open(baseline_path).map_err(io)?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(private_copy)
-        .map_err(io)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(private_copy).map_err(io)?;
     std::io::copy(&mut source, &mut output).map_err(io)?;
     output.sync_all().map_err(io)?;
     drop(output);
@@ -497,28 +500,14 @@ impl HistoricalCatchupLedger {
         let mut cursor: Option<surrealdb::sql::Thing> = None;
         let mut count = 0_u64;
         loop {
-            let predicate = if cursor.is_some() {
-                " WHERE id > $after"
-            } else {
-                ""
-            };
-            let sql = format!("SELECT id AS cursor,type::string(id) AS id,crypto::sha256(type::string($this)) AS sha256 FROM type::table($table){predicate} ORDER BY cursor LIMIT 256");
-            let mut response = client
-                .query_bind_checked(
-                    &sql,
-                    BTreeMap::<String, Value>::from([
-                        ("table".into(), Value::from(table.to_owned())),
-                        (
-                            "after".into(),
-                            cursor.clone().map_or(Value::None, Value::Thing),
-                        ),
-                    ]),
-                )
-                .await?;
-            let raw: surrealdb::Value = response.take(0).map_err(io)?;
-            let Value::Array(rows) = raw.into_inner() else {
-                return Err(invalid());
-            };
+            let rows = crate::table_keyset_page::page(
+                client,
+                table,
+                "id AS cursor,type::string(id) AS id,crypto::sha256(type::string($this)) AS sha256",
+                cursor.as_ref(),
+                256,
+            )
+            .await?;
             if rows.len() > 256 {
                 return Err(invalid());
             }
@@ -618,8 +607,18 @@ impl HistoricalCatchupLedger {
     /// Consume both proofs; compare every actual table and row under the same
     /// maintenance lease. A digest supplied by the CLI is never completion.
     pub async fn complete(
+        self,
+        closure: HistoricalS1SourceClosure,
+    ) -> StorageResult<CompletedHistoricalCatchup> {
+        self.complete_with_physical_proof(closure, None).await
+    }
+
+    /// Opt-in complete native payload companion at the same reconciled S1 point.
+    /// A requested capture cannot weaken completion, custody or inventory checks.
+    pub async fn complete_with_physical_proof(
         mut self,
         closure: HistoricalS1SourceClosure,
+        proof: Option<crate::baseline_physical_proof::Request>,
     ) -> StorageResult<CompletedHistoricalCatchup> {
         closure.sealed.check_custody()?;
         let (binding, report, baseline, _, _, batches, groups) = closure.sealed.ledger_binding();
@@ -664,6 +663,23 @@ impl HistoricalCatchupLedger {
         }
         baseline.configuration_id = Some(closure.configuration_id.clone());
         baseline.receipt_source_id = Some(closure.sealed.receipt_source_id()?);
+        if let Some(request) = proof {
+            baseline.native_physical_proof = Some(
+                crate::baseline_physical_proof::capture(
+                    closure.sealed.client()?,
+                    request,
+                    &self.path,
+                    closure.sealed.space_id(),
+                    &final_epoch,
+                    &journal_identity,
+                    &baseline.expected_ledger_sha256,
+                    &baseline.bindings_sha256,
+                    &self.tables,
+                    &native_rows_sha256,
+                )
+                .await?,
+            );
+        }
         hash.update(closure.source_receipt_sha256.as_bytes());
         hash.update(closure.regeneration_plan_sha256.as_bytes());
         closure

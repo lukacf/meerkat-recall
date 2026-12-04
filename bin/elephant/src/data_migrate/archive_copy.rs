@@ -216,7 +216,7 @@ pub(super) fn hash_source_row(hash: &mut Sha256, table: &str, row: &RawRow) -> a
     hash.update(serde_json::to_vec(&serde_json::json!([
         table,
         row.id,
-        hex::encode(Sha256::digest(row.lexical.as_bytes()))
+        row.lexical_sha256
     ]))?);
     hash.update(b"\n");
     Ok(())
@@ -304,7 +304,7 @@ pub(super) fn materialize(
                     table: table.clone(),
                     id: row.id.clone(),
                     lexical: row.lexical.as_bytes().to_vec(),
-                    lexical_sha256: hex::encode(Sha256::digest(row.lexical.as_bytes())),
+                    lexical_sha256: row.lexical_sha256.clone(),
                 })
                 .collect::<Vec<_>>();
             let started = std::time::Instant::now();
@@ -357,6 +357,9 @@ mod tests {
         RawRow {
             id: format!("audit_log:{key}"),
             lexical: format!("{{\"id\":\"audit_log:{key}\"}}"),
+            lexical_sha256: hex::encode(Sha256::digest(
+                format!("{{\"id\":\"audit_log:{key}\"}}").as_bytes(),
+            )),
             original_sha256: "a".repeat(64),
         }
     }

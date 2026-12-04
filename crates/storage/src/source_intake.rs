@@ -1244,6 +1244,144 @@ impl PreparedSourceRetraction {
     }
 }
 
+/// Restore of a retracted publication from the inverse its retraction
+/// recorded. Adapters authorize `documents` (what the restore puts back) as
+/// well as the source before invoking `accept`.
+#[derive(Debug, Clone)]
+pub struct PreparedSourceRestore {
+    /// Documents the restore puts back.
+    pub documents: Vec<Doc>,
+    request: crate::source_publication::SourceMutation,
+}
+
+impl PreparedSourceRestore {
+    /// `None` when the source has no recorded retraction inverse and is not a
+    /// historical import: the caller re-accepts the source row as before.
+    ///
+    /// # Errors
+    /// Refuses missing lifecycle controls and returns storage errors.
+    pub async fn prepare(
+        storage: &StorageClient,
+        source: &Source,
+        control: &IntakeControl,
+        actor: &str,
+    ) -> StorageResult<Option<Self>> {
+        let repository = SourcePublicationRepository::new(storage.clone());
+        let Some(recorded) = repository
+            .recorded_restore(&source.base.space_id, &source.base.id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Naming a new revision asks for a new acceptance of the stored row,
+        // as before. A historical import cannot be re-accepted: naming a new
+        // revision for one is refused rather than silently reactivated.
+        if control
+            .revision_id
+            .as_ref()
+            .is_some_and(|revision| *revision != recorded.revision_id)
+        {
+            if recorded.historical {
+                return Err(StorageError::Conflict(
+                    "historical_restore_names_new_revision".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        // The stored snapshot is the fence (the caller's copy may already
+        // carry the restored lifecycle); it must carry the envelope the
+        // caller authorized. Once retention removed the row, the retained
+        // envelope stands in.
+        let authorized = repository
+            .authorization_snapshot(&source.base.space_id, &source.base.id)
+            .await?
+            .ok_or_else(|| StorageError::Conflict("authorized_source_changed".into()))?;
+        drop(repository);
+        if authorized.envelope != SourceAuthorizationSnapshot::from(source).envelope {
+            return Err(StorageError::Conflict("authorized_source_changed".into()));
+        }
+        let documents = recorded.documents;
+        let generation = control.expected_generation.clone().ok_or_else(|| {
+            StorageError::DataIntegrityError("restore requires intake.expected_generation".into())
+        })?;
+        let key = control.idempotency_key.clone().unwrap_or_else(|| {
+            stable_uuid(&[
+                "restore",
+                &source.base.space_id,
+                &source.base.id.to_string(),
+                &generation,
+            ])
+            .to_string()
+        });
+        let request = crate::source_publication::SourceMutation {
+            space_id: source.base.space_id.clone(),
+            source_id: source.base.id.clone(),
+            expected: SourcePrecondition::Generation(generation.clone()),
+            request_fingerprint: stable_uuid(&[
+                "restore",
+                &source.base.space_id,
+                &source.base.id.to_string(),
+                &generation,
+                &key,
+            ])
+            .to_string(),
+            idempotency_key: key,
+            actor: actor.into(),
+            authorized,
+            authorized_document: None,
+        };
+        Ok(Some(Self { documents, request }))
+    }
+
+    /// Restore after complete source/document authorization.
+    ///
+    /// # Errors
+    /// Returns head, epoch and `restore_row_changed` conflicts,
+    /// `retraction_not_reversible` and `restore_window_expired`.
+    pub async fn accept(self, storage: &StorageClient) -> StorageResult<AcceptedSourceIntake> {
+        let repository = SourcePublicationRepository::new(storage.clone());
+        let operation = Box::pin(repository.restore_retracted(&self.request))
+            .await?
+            .ok_or_else(|| StorageError::Conflict("source_not_retracted".into()))?;
+        let source = crate::source_repository::SourceRepository::new(storage.clone())
+            .get_with_deleted(&self.request.space_id, &self.request.source_id)
+            .await?
+            .ok_or_else(|| {
+                StorageError::DataIntegrityError("restored source row missing".into())
+            })?;
+        let head = repository
+            .head(&self.request.space_id, &self.request.source_id)
+            .await?
+            .ok_or_else(|| {
+                StorageError::DataIntegrityError("restored source head missing".into())
+            })?;
+        drop(repository);
+        let publication = PublicationFence {
+            source_id: head.source_id.clone(),
+            generation: head.generation.clone(),
+            revision_id: head.desired_revision.clone().ok_or_else(|| {
+                StorageError::DataIntegrityError("restored source revision missing".into())
+            })?,
+            operation_id: head.operation_id,
+        };
+        let document = match self.documents.first() {
+            Some(document) => {
+                crate::DocRepository::new(storage.clone())
+                    .get(&self.request.space_id, &document.base.id)
+                    .await?
+            }
+            None => None,
+        };
+        Ok(AcceptedSourceIntake {
+            source,
+            document,
+            operation,
+            publication,
+            receipt_only: true,
+        })
+    }
+}
+
 /// Trusted storage convenience for an already authorized source. Transport
 /// adapters use `PreparedSourceRetraction` to authorize its current documents.
 pub async fn retract_authorized_source(
@@ -1779,6 +1917,13 @@ fn normalize_assets(
         }
     }
     Ok(())
+}
+
+/// The document an accepted source revision stages, before its publication
+/// identity is assigned: what a caller must be authorized for when it re-admits
+/// that revision.
+pub fn document_template(source: &Source) -> StorageResult<Option<Doc>> {
+    document_projection(source)
 }
 
 fn document_projection(source: &Source) -> StorageResult<Option<Doc>> {
@@ -3114,3 +3259,7 @@ mod tests {
 #[cfg(test)]
 #[path = "source_watch_intake_tests.rs"]
 mod watch_tests;
+
+#[cfg(test)]
+#[path = "source_intake_read_fence_tests.rs"]
+mod read_fence_tests;

@@ -1286,17 +1286,50 @@ async fn get_entity_facts(
             Json(ApiError::validation(e.to_string())),
         )
     })?;
+    let internal = |e: elephant_storage::StorageError| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError::internal(e.to_string())),
+        )
+    };
 
+    // Read like `GET /v1/entities/{id}`: the entity must be current and
+    // readable for `read:entity` before any of its facts is shown.
+    let entity = state
+        .entity_repo
+        .get(&space_id, &entity_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ApiError::not_found("Entity", &id)),
+            )
+        })?;
+    super::current_read::require(
+        Some(&state.storage),
+        &state.authz,
+        &principal,
+        entity,
+        "read:entity",
+    )
+    .await?;
+
+    // Slot projection drops the current values whose claims are withdrawn or
+    // unreadable, and the slots the reader may not see at all.
     let slots = state
         .truth_slot_repo
         .find_by_subject_entity(&space_id, &entity_id.to_string())
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError::internal(e.to_string())),
-            )
-        })?;
+        .map_err(internal)?;
+    let slots = super::current_read::filter(
+        Some(&state.storage),
+        &state.authz,
+        &principal,
+        slots,
+        "read:entity",
+    )
+    .await?;
 
     let mut facts = Vec::new();
     for slot in slots {
@@ -1304,7 +1337,7 @@ async fn get_entity_facts(
             if current.status != elephant_types::records::rel::ClaimStatus::Approved {
                 continue;
             }
-            if let Some(view) = build_fact_view(&state, &slot, current).await? {
+            if let Some(view) = build_fact_view(&state, &principal, &slot, current).await? {
                 facts.push(view);
             }
         }
@@ -1313,8 +1346,11 @@ async fn get_entity_facts(
     Ok(Json(EntityFactsResponse { facts }))
 }
 
+/// The claim is loaded again for its value, so it is projected again: a claim
+/// that changed after the slot projection must not leak through this read.
 async fn build_fact_view(
     state: &SpaceApiState,
+    principal: &AuthPrincipal,
     slot: &TruthSlot,
     current: &CurrentValue,
 ) -> Result<Option<EntityFactView>, (StatusCode, Json<ApiError>)> {
@@ -1328,19 +1364,41 @@ async fn build_fact_view(
         })?;
 
     let value = if slot.slot_type == "attribute" {
-        match state
+        let Ok(Some(attr)) = state
             .attribute_repo
             .get(&slot.base.space_id, &claim_id)
             .await
-        {
-            Ok(Some(attr)) => serde_json::to_value(&attr.value).unwrap_or(serde_json::Value::Null),
-            _ => serde_json::Value::Null,
-        }
+        else {
+            return Ok(None);
+        };
+        let Some(attr) = super::current_read::filter(
+            Some(&state.storage),
+            &state.authz,
+            principal,
+            vec![attr],
+            "read:entity",
+        )
+        .await?
+        .pop() else {
+            return Ok(None);
+        };
+        serde_json::to_value(&attr.value).unwrap_or(serde_json::Value::Null)
     } else {
-        match state.rel_repo.get(&slot.base.space_id, &claim_id).await {
-            Ok(Some(rel)) => serde_json::json!({ "object": rel.object.id().to_string() }),
-            _ => serde_json::Value::Null,
-        }
+        let Ok(Some(rel)) = state.rel_repo.get(&slot.base.space_id, &claim_id).await else {
+            return Ok(None);
+        };
+        let Some(rel) = super::current_read::filter(
+            Some(&state.storage),
+            &state.authz,
+            principal,
+            vec![rel],
+            "read:relationship",
+        )
+        .await?
+        .pop() else {
+            return Ok(None);
+        };
+        serde_json::json!({ "object": rel.object.id().to_string() })
     };
 
     Ok(Some(EntityFactView {
@@ -1885,3 +1943,7 @@ async fn update_space_v1(
 #[cfg(test)]
 #[path = "spaces_predicate_tests.rs"]
 mod guarded_predicate_tests;
+
+#[cfg(test)]
+#[path = "spaces_facts_tests.rs"]
+mod entity_facts_tests;

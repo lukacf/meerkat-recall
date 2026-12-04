@@ -112,6 +112,25 @@ impl TryFrom<SpaceConfigDb> for SpaceConfig {
     }
 }
 
+/// One reindex page's counts, recorded with its cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReindexPageCounts {
+    /// Records embedded through the provider and durable.
+    pub embedded: u64,
+    /// Nodes whose verified adopted vector was kept.
+    pub adopted: u64,
+    /// Embeddable-role nodes skipped because their span is not exact text.
+    pub skipped_inexact: u64,
+    /// Nodes skipped because their role is never embedded.
+    pub skipped_role: u64,
+    /// Embeddable-role nodes skipped because their revision is absent.
+    pub skipped_missing_revision: u64,
+    /// Embeddable-role nodes read eligibility excluded.
+    pub skipped_ineligible: u64,
+    /// Adoption identities of the kept vectors.
+    pub adoption_ids: std::collections::BTreeSet<String>,
+}
+
 /// `SpaceConfig` repository for `SurrealDB`.
 #[derive(Clone, Debug)]
 pub struct SpaceConfigRepository {
@@ -159,6 +178,14 @@ impl SpaceConfigRepository {
         &self,
     ) -> std::sync::Arc<elephant_embeddings::local_model_cache::VerifiedLocalModelCache> {
         self.client.local_models()
+    }
+
+    /// Share this client's provider HTTP clients, never its approvals.
+    #[must_use]
+    pub fn provider_transports(
+        &self,
+    ) -> std::sync::Arc<elephant_embeddings::provider_transport::ProviderTransports> {
+        self.client.provider_transports()
     }
 
     /// Resolve an explicit named space. No default-space or process-env fallback.
@@ -325,7 +352,7 @@ impl SpaceConfigRepository {
         observed: &SpaceConfig,
         target_profile_id: &str,
     ) -> StorageResult<SpaceConfig> {
-        self.start_embedding_reindex_inner(observed, target_profile_id, false)
+        self.start_embedding_reindex_inner(observed, target_profile_id, false, false)
             .await
     }
 
@@ -347,7 +374,29 @@ impl SpaceConfigRepository {
                 "explicit rebuild must target the current active profile".into(),
             ));
         }
-        self.start_embedding_reindex_inner(observed, target_profile_id, true)
+        self.start_embedding_reindex_inner(observed, target_profile_id, true, false)
+            .await
+    }
+
+    /// Rebuild the current active profile, keeping each node's verified
+    /// preserved-vector adoption row instead of re-embedding it. Only nodes
+    /// without such a row are embedded; the counts are recorded at activation.
+    pub async fn rebuild_active_embedding_profile_keeping_adopted(
+        &self,
+        observed: &SpaceConfig,
+        target_profile_id: &str,
+    ) -> StorageResult<SpaceConfig> {
+        if observed
+            .processing
+            .as_ref()
+            .and_then(|p| p.active_embedding_profile_id.as_deref())
+            != Some(target_profile_id)
+        {
+            return Err(StorageError::Conflict(
+                "explicit rebuild must target the current active profile".into(),
+            ));
+        }
+        self.start_embedding_reindex_inner(observed, target_profile_id, true, true)
             .await
     }
 
@@ -356,6 +405,7 @@ impl SpaceConfigRepository {
         observed: &SpaceConfig,
         target_profile_id: &str,
         rebuild_active: bool,
+        keep_adopted: bool,
     ) -> StorageResult<SpaceConfig> {
         use elephant_types::provider_binding::{EmbeddingReindex, ModelOperation};
         let mut proposed = observed.clone();
@@ -402,6 +452,13 @@ impl SpaceConfigRepository {
             embedded_entities: 0,
             phase: elephant_types::provider_binding::EmbeddingReindexPhase::Nodes,
             complete: false,
+            keep_adopted,
+            adopted_nodes: 0,
+            skipped_inexact_nodes: 0,
+            skipped_role_nodes: 0,
+            skipped_missing_revision_nodes: 0,
+            skipped_ineligible_nodes: 0,
+            adoption_ids: std::collections::BTreeSet::new(),
         });
         advance_config_generation(processing)?;
         self.replace_guarded(observed, proposed, true, None).await
@@ -449,6 +506,12 @@ impl SpaceConfigRepository {
         pending.embedded_entities = 0;
         pending.phase = elephant_types::provider_binding::EmbeddingReindexPhase::Nodes;
         pending.complete = false;
+        pending.adopted_nodes = 0;
+        pending.skipped_inexact_nodes = 0;
+        pending.skipped_role_nodes = 0;
+        pending.skipped_missing_revision_nodes = 0;
+        pending.skipped_ineligible_nodes = 0;
+        pending.adoption_ids.clear();
         advance_config_generation(processing)?;
         self.replace_guarded(observed, proposed, true, attempt)
             .await
@@ -463,7 +526,34 @@ impl SpaceConfigRepository {
         embedded_nodes: u64,
         complete: bool,
     ) -> StorageResult<SpaceConfig> {
-        self.record_embedding_reindex_page_inner(observed, cursor, embedded_nodes, complete, None)
+        self.record_embedding_reindex_page_inner(
+            observed,
+            cursor,
+            &ReindexPageCounts {
+                embedded: embedded_nodes,
+                ..ReindexPageCounts::default()
+            },
+            complete,
+            None,
+        )
+        .await
+    }
+
+    /// Record a node page that also kept adopted vectors and skipped inexact
+    /// spans, after every embedded vector in it is durable.
+    ///
+    /// # Errors
+    /// Rejects stale coverage, non-advancing cursors, adopted counts outside a
+    /// keep-adopted rebuild and counter overflow.
+    pub async fn record_embedding_reindex_page_counts(
+        &self,
+        observed: &SpaceConfig,
+        cursor: Option<String>,
+        counts: &ReindexPageCounts,
+        complete: bool,
+        attempt: Option<&elephant_types::publication::AttemptFence>,
+    ) -> StorageResult<SpaceConfig> {
+        self.record_embedding_reindex_page_inner(observed, cursor, counts, complete, attempt)
             .await
     }
 
@@ -482,7 +572,10 @@ impl SpaceConfigRepository {
         self.record_embedding_reindex_page_inner(
             observed,
             cursor,
-            embedded_nodes,
+            &ReindexPageCounts {
+                embedded: embedded_nodes,
+                ..ReindexPageCounts::default()
+            },
             complete,
             Some(attempt),
         )
@@ -493,7 +586,7 @@ impl SpaceConfigRepository {
         &self,
         observed: &SpaceConfig,
         cursor: Option<String>,
-        embedded_nodes: u64,
+        counts: &ReindexPageCounts,
         complete: bool,
         attempt: Option<&elephant_types::publication::AttemptFence>,
     ) -> StorageResult<SpaceConfig> {
@@ -519,14 +612,52 @@ impl SpaceConfigRepository {
         {
             return Err(StorageError::Conflict("reindex cursor must advance".into()));
         }
+        if (counts.adopted > 0 || !counts.adoption_ids.is_empty())
+            && (!pending.keep_adopted || pending.phase != EmbeddingReindexPhase::Nodes)
+        {
+            return Err(StorageError::Conflict(
+                "adopted vectors are kept only by a keep-adopted node scan".into(),
+            ));
+        }
+        if (counts.skipped_inexact
+            | counts.skipped_role
+            | counts.skipped_missing_revision
+            | counts.skipped_ineligible)
+            > 0
+            && pending.phase != EmbeddingReindexPhase::Nodes
+        {
+            return Err(StorageError::Conflict(
+                "node skips are recorded only in the node scan".into(),
+            ));
+        }
         pending.cursor = cursor.or_else(|| pending.cursor.clone());
+        let overflow = || StorageError::DataIntegrityError("reindex count overflow".into());
         let count = match pending.phase {
             EmbeddingReindexPhase::Nodes => &mut pending.embedded_nodes,
             EmbeddingReindexPhase::Entities => &mut pending.embedded_entities,
         };
-        *count = count
-            .checked_add(embedded_nodes)
-            .ok_or_else(|| StorageError::DataIntegrityError("reindex count overflow".into()))?;
+        *count = count.checked_add(counts.embedded).ok_or_else(overflow)?;
+        pending.adopted_nodes = pending
+            .adopted_nodes
+            .checked_add(counts.adopted)
+            .ok_or_else(overflow)?;
+        for (total, count) in [
+            (&mut pending.skipped_inexact_nodes, counts.skipped_inexact),
+            (&mut pending.skipped_role_nodes, counts.skipped_role),
+            (
+                &mut pending.skipped_missing_revision_nodes,
+                counts.skipped_missing_revision,
+            ),
+            (
+                &mut pending.skipped_ineligible_nodes,
+                counts.skipped_ineligible,
+            ),
+        ] {
+            *total = total.checked_add(count).ok_or_else(overflow)?;
+        }
+        pending
+            .adoption_ids
+            .extend(counts.adoption_ids.iter().cloned());
         if complete {
             match pending.phase {
                 EmbeddingReindexPhase::Nodes => {
@@ -543,6 +674,10 @@ impl SpaceConfigRepository {
 
     /// Atomically activate only a fully covered, unchanged space. Content writers
     /// bump the same config row, so a concurrent mutation conflicts with activation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep reindex admission, epoch checks and configuration changes together."
+    )]
     pub async fn activate_embedding_reindex(
         &self,
         observed: &SpaceConfig,
@@ -626,6 +761,24 @@ impl SpaceConfigRepository {
         processing.active_embedding_profile_id = Some(pending.to_profile_id);
         processing.pending_reindex = None;
         advance_config_generation(processing)?;
+        // A reindex that kept adopted vectors or skipped nodes records exactly
+        // what it embedded, kept and skipped (counts only, not coverage).
+        let skipped = pending.skipped_inexact_nodes
+            + pending.skipped_role_nodes
+            + pending.skipped_missing_revision_nodes
+            + pending.skipped_ineligible_nodes;
+        let coverage = (pending.keep_adopted || skipped > 0).then(|| {
+            elephant_types::provider_binding::ReindexCoverage {
+                embedded_nodes: pending.embedded_nodes,
+                adopted_nodes: pending.adopted_nodes,
+                skipped_inexact_nodes: pending.skipped_inexact_nodes,
+                skipped_role_nodes: pending.skipped_role_nodes,
+                skipped_missing_revision_nodes: pending.skipped_missing_revision_nodes,
+                skipped_ineligible_nodes: pending.skipped_ineligible_nodes,
+                embedded_entities: pending.embedded_entities,
+                adoption_ids: pending.adoption_ids.clone(),
+            }
+        });
         processing.completed_embedding_reindex = Some(
             elephant_types::provider_binding::CompletedEmbeddingReindex {
                 reindex_id: pending.id,
@@ -633,6 +786,7 @@ impl SpaceConfigRepository {
                 activated_config_generation: processing.generation,
                 partition,
                 activated_at: Utc::now(),
+                coverage,
             },
         );
         self.replace_guarded(observed, proposed, true, None).await
@@ -2086,6 +2240,10 @@ mod local_model_owner_tests {
     use super::*;
 
     #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep clients alive through both model and transport ownership assertions."
+    )]
     async fn fresh_repositories_share_client_model_owner_without_global_retention(
     ) -> StorageResult<()> {
         let first = StorageClient::new(crate::StorageConfig {
@@ -2099,8 +2257,14 @@ mod local_model_owner_tests {
         })
         .await?;
         let a = SpaceConfigRepository::new(first.clone()).local_models();
-        let b = SpaceConfigRepository::new(first).local_models();
-        let other = SpaceConfigRepository::new(independent).local_models();
+        let b = SpaceConfigRepository::new(first.clone()).local_models();
+        let other = SpaceConfigRepository::new(independent.clone()).local_models();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(!std::sync::Arc::ptr_eq(&a, &other));
+        // R-O04: provider HTTP clients share the same owner lifetime.
+        let a = SpaceConfigRepository::new(first.clone()).provider_transports();
+        let b = SpaceConfigRepository::new(first).provider_transports();
+        let other = SpaceConfigRepository::new(independent).provider_transports();
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert!(!std::sync::Arc::ptr_eq(&a, &other));
         Ok(())

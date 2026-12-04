@@ -70,7 +70,7 @@ fn check_response(value: Value, namespace: &str, database: &str, count: usize) -
         || !matches!(fields.remove("database"), Some(Value::Strand(value)) if value.0 == database)
         || !matches!(
             fields.remove("max_timeout_ms"),
-            Some(Value::Number(Number::Int(300_000)))
+            Some(Value::Number(Number::Int(max))) if u64::try_from(max).ok() == Some(MAX_TIMEOUT_MS)
         )
         || !matches!(fields.remove("authority_count"), Some(Value::Number(Number::Int(value))) if usize::try_from(value).ok() == Some(count))
         || fields.remove("complete") != Some(Value::Bool(true))
@@ -89,7 +89,7 @@ impl<'r, C: Connection> IntoFuture for RecallPhysicalHistoryCheckpoint<'r, C> {
         Box::pin(async move {
             if !(1..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
                 return Err(Error::InternalError(
-                    "Recall physical history checkpoint timeout must be 1..=300000 milliseconds"
+                    "Recall physical history checkpoint timeout must be 1..=3600000 milliseconds"
                         .into(),
                 )
                 .into());
@@ -186,7 +186,7 @@ pub(super) mod tests {
         );
         fields.insert("namespace".into(), "ns".into());
         fields.insert("database".into(), "db".into());
-        fields.insert("max_timeout_ms".into(), 300_000_i64.into());
+        fields.insert("max_timeout_ms".into(), (MAX_TIMEOUT_MS as i64).into());
         fields.insert("authority_count".into(), 1_i64.into());
         fields.insert("complete".into(), true.into());
         fields.into()
@@ -204,7 +204,7 @@ pub(super) mod tests {
             ("protocol", Value::from("v2")),
             ("complete", false.into()),
             ("authority_count", 1.0_f64.into()),
-            ("max_timeout_ms", "300000".into()),
+            ("max_timeout_ms", "3600000".into()),
             ("extra", true.into()),
         ] {
             let Value::Object(mut fields) = response() else {

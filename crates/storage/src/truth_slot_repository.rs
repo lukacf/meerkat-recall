@@ -728,11 +728,13 @@ impl TruthSlotRepository {
             return store.get::<TruthSlot>(space_id, id, true).await;
         }
 
+        // Record access: `FROM truth_slot WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
                 &format!(
-                    "SELECT {TRUTH_SLOT_PROJECTION} FROM truth_slot WHERE id = $id AND space_id = $space_id"
+                    "SELECT {TRUTH_SLOT_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'truth_slot'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

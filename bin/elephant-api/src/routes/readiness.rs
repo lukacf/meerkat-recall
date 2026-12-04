@@ -23,6 +23,8 @@ pub struct ReadinessResponse {
     pub semantic_ingest_ready: bool,
     pub recovery_ready: bool,
     pub draining: bool,
+    /// The read warm-up has finished (or reached its cap, or is not needed).
+    pub warmed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<PublicError>,
 }
@@ -55,7 +57,9 @@ async fn readiness(
         .await
         .is_some_and(|storage| storage.recovery_status().ready);
     let draining = runtime.is_draining();
+    let warmed = runtime.warmup_report().allows_ready();
     let ready = status.configured
+        && warmed
         && status.storage_ready
         && recovery_ready
         && !draining
@@ -75,6 +79,7 @@ async fn readiness(
             semantic_ingest_ready: status.semantic_ingest_ready,
             recovery_ready,
             draining,
+            warmed,
             error: (!ready).then(|| {
                 PublicError::new(
                     ErrorCode::NotReady,
@@ -125,6 +130,81 @@ mod tests {
             )
             .await?;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        Ok(())
+    }
+
+    async fn readiness_of(
+        runtime: &Arc<RuntimeManager>,
+    ) -> Result<(StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
+        let principal = Principal {
+            scopes: vec!["read:status".into()],
+            ..Principal::default()
+        };
+        let response = readiness_routes()
+            .with_state(runtime.clone())
+            .layer(Extension(principal))
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/readiness")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+        Ok((status, serde_json::from_slice(&body)?))
+    }
+
+    /// R-O01: a runtime that warms up before readiness answers not ready
+    /// (retryable) until the warm-up has finished, then ready.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the runtime through every readiness read."
+    )]
+    async fn readiness_waits_for_the_read_warmup() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = Arc::new(RuntimeManager::new_with_storage_for_tests(
+            elephant_storage::StorageClient::new_embedded().await?,
+        ));
+        runtime.require_warmup();
+        let (status, body) = readiness_of(&runtime).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["warmed"], false, "{body}");
+        assert_eq!(body["error"]["retryable"], true, "{body}");
+        runtime.start_warmup().await?;
+        let (status, body) = readiness_of(&runtime).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["warmed"], true, "{body}");
+        Ok(())
+    }
+
+    /// R-O01: reads answer a fast retryable not-ready during the warm-up only
+    /// when the setting is on (it is off by default), and never after it.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the runtime through every readiness read."
+    )]
+    async fn reads_wait_for_the_warmup_only_when_configured(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = Arc::new(RuntimeManager::new_with_storage_for_tests(
+            elephant_storage::StorageClient::new_embedded().await?,
+        ));
+        runtime.require_warmup();
+        assert!(!runtime.reads_wait_for_warmup().await, "off by default");
+        assert!(runtime.warming_refusal().await.is_none());
+        runtime.set_reads_wait_for_warmup_for_tests(true).await;
+        let refusal = runtime.warming_refusal().await;
+        assert!(
+            refusal.as_ref().is_some_and(
+                |refusal| refusal.error_code == ErrorCode::NotReady && refusal.retryable
+            ),
+            "{refusal:?}"
+        );
+        runtime.start_warmup().await?;
+        assert!(
+            runtime.warming_refusal().await.is_none(),
+            "never after the warm-up"
+        );
         Ok(())
     }
 

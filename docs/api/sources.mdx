@@ -87,6 +87,22 @@ Use the versioned lifecycle above when synchronizing application revisions.
 | PUT | `/v1/sources/{id}` | Replace source |
 | DELETE | `/v1/sources/{id}` | Soft delete source |
 | POST | `/v1/sources/{id}/restore` | Restore source |
+| POST | `/v1/sources/{id}/republish` | Start a new operation for a terminally failed direct publication |
+
+### Republish a failed revision
+
+Use the internal source record ID returned by Recall. The POST takes no body.
+It requires an active source in the caller's space whose current operation is
+`failed_terminal`. Recall rechecks the caller's source read and write permissions
+and, for a revision with a document, its document metadata read and write
+permissions.
+
+On success, the server returns HTTP 202 and an operation receipt. Track the new
+operation ID to learn whether publication completes. The stored revision supplies
+the input. If the head moves, its authorization changes, or the operation belongs
+to a specialized producer or a historical import, Recall refuses the request.
+An accepted republish moves the head, so repeating the POST cannot start another
+operation for the same failure.
 
 ## Ingest a source
 

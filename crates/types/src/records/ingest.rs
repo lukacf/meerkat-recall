@@ -189,7 +189,7 @@ pub struct Budget {
     pub per_item_wall_time_secs: Option<u32>,
 
     /// Concurrent worker limits per work kind.
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::sorted_map::serialize")]
     pub concurrent_workers: HashMap<String, u32>,
 
     /// Policy for handling budget overruns.

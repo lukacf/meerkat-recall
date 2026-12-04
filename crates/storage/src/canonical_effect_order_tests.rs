@@ -201,10 +201,10 @@ async fn original_edge_guard_precedes_endpoint_deletion(embedded: bool) {
 
 #[tokio::test]
 async fn embedded_original_edge_guard_precedes_endpoint_deletion() {
-    original_edge_guard_precedes_endpoint_deletion(true).await;
+    Box::pin(original_edge_guard_precedes_endpoint_deletion(true)).await;
 }
 
 #[tokio::test]
 async fn native_original_edge_guard_precedes_endpoint_deletion() {
-    original_edge_guard_precedes_endpoint_deletion(false).await;
+    Box::pin(original_edge_guard_precedes_endpoint_deletion(false)).await;
 }

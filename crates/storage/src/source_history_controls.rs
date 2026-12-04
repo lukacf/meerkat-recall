@@ -986,6 +986,9 @@ fn migration_sql(name: &str) -> Option<&'static str> {
         "historical_coverage_visibility" => Some(include_str!(
             "../../migrations/sql/048_historical_coverage_visibility.surql"
         )),
+        "source_retraction_inverse" => Some(include_str!(
+            "../../migrations/sql/051_source_retraction_inverse.surql"
+        )),
         _ => None,
     }
 }

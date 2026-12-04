@@ -192,11 +192,15 @@ fn append_native_preimage_guards(
         );
         bindings.insert(
             format!("row_{index}_before"),
-            row.before
-                .as_ref()
-                .map(full_native)
-                .transpose()?
-                .unwrap_or(Value::None),
+            match effects.source_effects.native.get(&row.id) {
+                Some(images) => images.before.clone().unwrap_or(Value::None),
+                None => row
+                    .before
+                    .as_ref()
+                    .map(full_native)
+                    .transpose()?
+                    .unwrap_or(Value::None),
+            },
         );
         writeln!(sql,"IF (SELECT * FROM ONLY $row_{index}_id) != $row_{index}_before {{ THROW 'historical_delta_row_changed'; }};").map_err(|_|changed())?;
     }
@@ -217,11 +221,25 @@ fn append_native_preimage_guards(
 fn append_native_row_writes(
     sql: &mut String,
     bindings: &mut std::collections::BTreeMap<String, Value>,
-    rows: &[HistoricalDeltaRow],
+    effects: &PreparedHistoricalEffects,
 ) -> StorageResult<()> {
-    for (index, row) in rows.iter().enumerate() {
+    for (index, row) in effects.projected_rows.iter().enumerate() {
+        if effects
+            .source_effects
+            .native
+            .get(&row.id)
+            .is_some_and(crate::historical_source_pair_delta::SourceNativeImages::unchanged)
+        {
+            continue;
+        }
         if let Some(after) = &row.after {
-            bindings.insert(format!("row_{index}_after"), full_native(after)?);
+            bindings.insert(
+                format!("row_{index}_after"),
+                match effects.source_effects.native.get(&row.id) {
+                    Some(images) => images.after.clone().ok_or_else(changed)?,
+                    None => full_native(after)?,
+                },
+            );
             if row.before.is_none() {
                 if let TransferRecord::Rel(rel) = after {
                     bindings.insert(
@@ -246,13 +264,66 @@ fn append_native_row_writes(
         }
         bindings.insert(
             format!("row_{index}_expected"),
-            row.after
-                .as_ref()
-                .map(full_native)
-                .transpose()?
-                .unwrap_or(Value::None),
+            match effects.source_effects.native.get(&row.id) {
+                Some(images) => images.after.clone().unwrap_or(Value::None),
+                None => row
+                    .after
+                    .as_ref()
+                    .map(full_native)
+                    .transpose()?
+                    .unwrap_or(Value::None),
+            },
         );
         writeln!(sql,"IF (SELECT * FROM ONLY $row_{index}_id) != $row_{index}_expected {{ THROW 'historical_delta_after_image_changed'; }};").map_err(|_|changed())?;
+    }
+    Ok(())
+}
+
+// Historical catch-up applies complete after-images. Validate participants
+// against the post-batch state, so a tombstone and its event may share a batch.
+fn check_event_subjects_tx(
+    tx: &EmbeddedMutation<'_>,
+    rows: &[HistoricalDeltaRow],
+    space: &str,
+) -> StorageResult<()> {
+    for row in rows {
+        if let Some(TransferRecord::Event(event)) = &row.after {
+            for subject in &event.base.subjects {
+                if subject.id().table() != elephant_types::TableName::Entity
+                    || tx
+                        .get::<elephant_types::records::Entity>(space, subject.id(), true)?
+                        .is_none()
+                {
+                    return Err(changed());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_event_subject_guards(
+    sql: &mut String,
+    bindings: &mut std::collections::BTreeMap<String, Value>,
+    rows: &[HistoricalDeltaRow],
+) -> StorageResult<()> {
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(TransferRecord::Event(event)) = &row.after {
+            bindings.insert(
+                format!("event_space_{index}"),
+                event.base.space_id.clone().into(),
+            );
+            for (occurrence, subject) in event.base.subjects.iter().enumerate() {
+                if subject.id().table() != elephant_types::TableName::Entity {
+                    return Err(changed());
+                }
+                bindings.insert(
+                    format!("event_subject_{index}_{occurrence}"),
+                    crate::surreal::thing_from_record_id(subject.id()).into(),
+                );
+                writeln!(sql, "IF array::len((SELECT VALUE id FROM $event_subject_{index}_{occurrence} WHERE space_id = $event_space_{index})) != 1 {{ THROW 'historical_event_subject'; }};").map_err(|_| changed())?;
+            }
+        }
     }
     Ok(())
 }
@@ -354,6 +425,8 @@ pub async fn commit_batch_inner(
     .await
 }
 
+// Keep the ordered transaction and both backend commit branches together.
+#[allow(clippy::too_many_lines)]
 async fn commit_batch_with_client(
     authority: &PreparedHistoricalCatchupAuthority,
     client: &crate::StorageClient,
@@ -384,6 +457,7 @@ async fn commit_batch_with_client(
             crate::historical_delta_operations::check_tx(tx,operational)?;
             for control in &effects.controls { check_control_tx(tx,control.table,&control.key,&control.before)?; }
             for row in &effects.projected_rows { apply_row_tx(tx,row,space)?; }
+            check_event_subjects_tx(tx, &effects.projected_rows, space)?;
             crate::historical_delta_vectors::apply_tx(tx,&effects.projected_embeddings,space)?;
             crate::historical_delta_operations::apply_tx(tx,operational,space)?;
             for control in &effects.controls {
@@ -423,6 +497,11 @@ async fn commit_batch_with_client(
         "receipt"=>control_value(space,receipt_source,receipt)?,
     };
     append_native_preimage_guards(&mut sql, &mut bindings, effects, &absent_work)?;
+    crate::historical_source_pair::append_preimages_sql(
+        &mut sql,
+        &mut bindings,
+        &effects.source_effects.pairs,
+    )?;
     crate::historical_delta_vectors::append_guards(
         &mut sql,
         &mut bindings,
@@ -440,8 +519,15 @@ async fn commit_batch_with_client(
         &mut bindings,
     )
     .await?;
-    append_native_row_writes(&mut sql, &mut bindings, &effects.projected_rows)?;
+    append_native_row_writes(&mut sql, &mut bindings, effects)?;
+    append_event_subject_guards(&mut sql, &mut bindings, &effects.projected_rows)?;
     crate::historical_delta_vectors::append_writes(&mut sql, &effects.projected_embeddings)?;
+    crate::historical_source_pair::append_transitions_sql(
+        &mut sql,
+        &mut bindings,
+        space,
+        &effects.source_effects.pairs,
+    )?;
     crate::historical_delta_operations::append_writes(&mut sql, &mut bindings, operational)?;
     append_native_control_writes(&mut sql, &mut bindings, effects)?;
     #[cfg(test)]
@@ -462,4 +548,301 @@ async fn commit_batch_with_client(
     )
     .await?;
     Ok(Some(verified))
+}
+
+#[cfg(test)]
+mod paired_image_tests {
+    use super::*;
+    use crate::historical_source_pair_delta::{
+        HistoricalSourceDelta, PreparedSourceEffects, SourceNativeImages,
+    };
+    use crate::transfer_batch::PairedTransferRecord;
+    use elephant_types::{
+        records::{BaseFields, Entity},
+        RecordId, TableName,
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    // One native write/removal/fallback scenario with its complete assertions.
+    #[allow(clippy::too_many_lines)]
+    async fn paired_root_vector_write_guard_and_removal_use_same_complete_image(
+    ) -> StorageResult<()> {
+        let id = RecordId::new_v4(TableName::Entity);
+        let entity = Entity::new(
+            BaseFields::new(id.clone(), "fixture".into(), "fixture".into()),
+            "person".into(),
+            "before".into(),
+        );
+        let mut raw = serde_json::to_value(entity).map_err(|_| changed())?;
+        raw["name_embedding"] = json!([-0.0, 0.5]);
+        raw["name_embedding_model"] = json!("retained-model");
+        raw["name_embedding_text_hash"] = json!("retained-hash");
+        let before = PairedTransferRecord::from_json("entity", &raw.to_string())?;
+        let mut updated = raw.clone();
+        updated["name_embedding"] = json!([0.25, -0.5]);
+        updated["name_embedding_model"] = json!("retained-model-after");
+        let after = PairedTransferRecord::from_json("entity", &updated.to_string())?;
+        let declaration = HistoricalSourceDelta {
+            id: id.clone(),
+            kind: crate::historical_delta::HistoricalChangeKind::Update,
+            before: Some(raw.to_string()),
+            after: Some(updated.to_string()),
+            destructive_intent: false,
+        }
+        .prepare("fixture")?;
+        assert!(declaration.typed_equal);
+        let expected = after.native()?;
+        let old_typed_expected = full_native(after.record())?;
+        assert_ne!(expected.to_string(), old_typed_expected.to_string());
+        let mut effects = PreparedHistoricalEffects {
+            controls: Vec::new(),
+            original_receipts: Vec::new(),
+            projected_rows: vec![declaration.typed],
+            source_effects: PreparedSourceEffects {
+                pairs: Vec::new(),
+                native: BTreeMap::from([(
+                    id.clone(),
+                    SourceNativeImages {
+                        before: Some(before.native()?),
+                        after: Some(expected.clone()),
+                    },
+                )]),
+            },
+            projected_embeddings: Vec::new(),
+            batch_digest: "a".repeat(64),
+            expected_epoch: "fixture".into(),
+        };
+        let native_id = crate::surreal::thing_from_record_id(&id);
+        let client = crate::StorageClient::new_memory().await?;
+        client
+            .query_bind_checked(
+                "CREATE $id CONTENT $row",
+                crate::bindings! {
+                    "id" => native_id.clone(), "row" => before.native()?
+                },
+            )
+            .await?;
+        let mut sql = String::from("BEGIN TRANSACTION;\n");
+        let mut bindings = crate::bindings! { "row_0_id" => native_id.clone() };
+        append_native_row_writes(&mut sql, &mut bindings, &effects)?;
+        assert_eq!(bindings["row_0_after"].to_string(), expected.to_string());
+        // RED on the retained implementation: its guard uses the typed image,
+        // which lacks every root-only historical vector column.
+        assert_eq!(bindings["row_0_expected"].to_string(), expected.to_string());
+        assert!(sql.contains("historical_delta_after_image_changed"));
+        sql.push_str("COMMIT TRANSACTION;");
+        client.query_bind_checked(&sql, bindings).await?;
+        let mut read = client
+            .query_bind_checked(
+                "SELECT VALUE crypto::sha256(type::string($this)) FROM ONLY $id",
+                crate::bindings! { "id" => native_id.clone() },
+            )
+            .await?;
+        let actual: Option<String> = read.take(0)?;
+        assert_eq!(
+            actual,
+            Some(hex::encode(Sha256::digest(expected.to_string().as_bytes())))
+        );
+
+        effects.projected_rows[0].after = None;
+        effects.projected_rows[0].after_fingerprint = None;
+        effects.projected_rows[0].kind = crate::historical_delta::HistoricalChangeKind::Remove;
+        effects.projected_rows[0].destructive_intent = true;
+        effects.source_effects.native.insert(
+            id,
+            SourceNativeImages {
+                before: Some(expected),
+                after: None,
+            },
+        );
+        let mut sql = String::from("BEGIN TRANSACTION;\n");
+        let mut bindings = crate::bindings! { "row_0_id" => native_id.clone() };
+        append_native_row_writes(&mut sql, &mut bindings, &effects)?;
+        assert!(bindings["row_0_expected"].is_none());
+        sql.push_str("COMMIT TRANSACTION;");
+        client.query_bind_checked(&sql, bindings).await?;
+        let mut read = client
+            .query_bind_checked(
+                "SELECT * FROM ONLY $id",
+                crate::bindings! { "id" => native_id },
+            )
+            .await?;
+        drop(client);
+        let absent: surrealdb::Value = read.take(0)?;
+        assert!(absent.into_inner().is_none());
+
+        // Unpaired legacy callers keep their complete typed native fallback.
+        effects.source_effects.native.clear();
+        effects.projected_rows[0].after = Some(after.record().clone());
+        let mut bindings = BTreeMap::new();
+        append_native_row_writes(&mut String::new(), &mut bindings, &effects)?;
+        assert_eq!(
+            bindings["row_0_expected"].to_string(),
+            old_typed_expected.to_string()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tombstone_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use elephant_types::{
+        records::{BaseFields, Entity, Event},
+        Link, RecordId, TableName,
+    };
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the original client and guard lifetime through this operation and its teardown."
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the complete fixture, fault controls and final assertions together."
+    )]
+    #[expect(
+        clippy::items_after_statements,
+        reason = "Keep local oracle imports beside their test phase."
+    )]
+    async fn tombstone_catchup_afterimage_guards_preserve_links_and_rollback_missing_targets() {
+        for embedded in [true, false] {
+            let client = if embedded {
+                crate::StorageClient::new_embedded().await.unwrap()
+            } else {
+                crate::StorageClient::new_memory().await.unwrap()
+            };
+            let space = "catchup-tombstone";
+            let mut target = Entity::new(
+                BaseFields::new(
+                    RecordId::new_v4(TableName::Entity),
+                    space.into(),
+                    "original".into(),
+                ),
+                "person".into(),
+                "historical".into(),
+            );
+            target.base.deleted_at = Some(chrono::Utc::now());
+            let mut event = Event::new(
+                BaseFields::new(
+                    RecordId::new_v4(TableName::Event),
+                    space.into(),
+                    "original".into(),
+                ),
+                "exact afterimage",
+                vec![],
+                vec![Link::new(RecordId::new_v4(TableName::Source))],
+            )
+            .unwrap();
+            event.base.subjects = vec![
+                Link::new(target.base.id.clone()),
+                Link::new(target.base.id.clone()),
+            ];
+            let rows = [
+                TransferRecord::Event(event.clone()),
+                TransferRecord::Entity(target.clone()),
+            ]
+            .into_iter()
+            .map(|after| HistoricalDeltaRow {
+                id: after.id().clone(),
+                kind: crate::historical_delta::HistoricalChangeKind::Create,
+                before: None,
+                before_fingerprint: None,
+                after_fingerprint: Some(runtime_row_fingerprint(&after).unwrap()),
+                after: Some(after),
+                destructive_intent: false,
+            })
+            .collect::<Vec<_>>();
+            // Event precedes entity deliberately: only the post-batch state is
+            // authoritative for this historical full-image transaction.
+            if let Some(store) = client.embedded_store() {
+                store
+                    .mutate(|tx| {
+                        for row in &rows {
+                            apply_row_tx(tx, row, space)?;
+                        }
+                        check_event_subjects_tx(tx, &rows, space)
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                let mut sql = String::from("BEGIN TRANSACTION; ");
+                let mut bindings = std::collections::BTreeMap::new();
+                for (i, row) in rows.iter().enumerate() {
+                    bindings.insert(
+                        format!("id_{i}"),
+                        crate::surreal::thing_from_record_id(&row.id).into(),
+                    );
+                    bindings.insert(
+                        format!("row_{i}"),
+                        full_native(row.after.as_ref().unwrap()).unwrap(),
+                    );
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut sql,
+                        format_args!("CREATE $id_{i} CONTENT $row_{i}; "),
+                    );
+                }
+                append_event_subject_guards(&mut sql, &mut bindings, &rows).unwrap();
+                sql.push_str("COMMIT TRANSACTION;");
+                client.query_bind_checked(&sql, bindings).await.unwrap();
+            }
+            use crate::Repository;
+            assert_eq!(
+                crate::EventRepository::new(client.clone())
+                    .get(space, &event.base.id)
+                    .await
+                    .unwrap(),
+                Some(event.clone())
+            );
+            assert!(crate::EntityRepository::new(client.clone())
+                .get(space, &target.base.id)
+                .await
+                .unwrap()
+                .is_none());
+            let mut invalid = event.clone();
+            invalid
+                .base
+                .subjects
+                .push(Link::new(RecordId::new_v4(TableName::Entity)));
+            let bad = HistoricalDeltaRow {
+                id: event.base.id.clone(),
+                kind: crate::historical_delta::HistoricalChangeKind::Update,
+                before_fingerprint: Some(
+                    runtime_row_fingerprint(&TransferRecord::Event(event.clone())).unwrap(),
+                ),
+                after_fingerprint: Some(
+                    runtime_row_fingerprint(&TransferRecord::Event(invalid.clone())).unwrap(),
+                ),
+                before: Some(TransferRecord::Event(event.clone())),
+                after: Some(TransferRecord::Event(invalid)),
+                destructive_intent: false,
+            };
+            if let Some(store) = client.embedded_store() {
+                assert!(store
+                    .mutate(|tx| {
+                        apply_row_tx(tx, &bad, space)?;
+                        check_event_subjects_tx(tx, std::slice::from_ref(&bad), space)
+                    })
+                    .await
+                    .is_err());
+            } else {
+                let mut sql = String::from("BEGIN TRANSACTION; UPDATE $id CONTENT $after; ");
+                let mut bindings = crate::bindings! {"id"=>crate::surreal::thing_from_record_id(&event.base.id),"after"=>full_native(bad.after.as_ref().unwrap()).unwrap()};
+                append_event_subject_guards(&mut sql, &mut bindings, &[bad]).unwrap();
+                sql.push_str("COMMIT TRANSACTION;");
+                assert!(client.query_bind_checked(&sql, bindings).await.is_err());
+            }
+            assert_eq!(
+                crate::EventRepository::new(client.clone())
+                    .get(space, &event.base.id)
+                    .await
+                    .unwrap(),
+                Some(event)
+            );
+        }
+    }
 }

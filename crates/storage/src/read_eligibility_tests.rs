@@ -53,6 +53,7 @@ fn proof<T: Serialize>(base: &BaseFields, record: &T, independent: bool) -> Sour
         source_id: RecordId::new_v4(TableName::Source),
         source_revision: "pure-comparison-only".into(),
         record_id: base.id.clone(),
+        historical_origin: None,
         historical_unknown: None,
         independent,
         record_fingerprint: source_support_fingerprint(record).unwrap(),
@@ -138,6 +139,47 @@ fn only_updated_at_is_ignored_by_record_content_proof() {
     assert!(!support_matches_record(&changed.base, &changed, &support).unwrap());
 }
 
+/// A manual assertion citing a readable, current, source-less revision. An
+/// empty span citing an absent revision is refused.
+async fn cited(client: &StorageClient) -> Assertion {
+    use elephant_types::records::doc_revision::{DocRevision, RendererMetadata, RevisionStatus};
+    let text = "Ada is a researcher.";
+    let doc = crate::DocRepository::new(client.clone())
+        .create(elephant_types::records::Doc {
+            base: base(TableName::Doc),
+            title: "Manual".into(),
+            text: text.into(),
+            sidecar_text: None,
+            source: None,
+            media_attachments: vec![],
+            rendition_key: uuid::Uuid::new_v4().to_string(),
+            metadata: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+    let revision = crate::DocRevisionRepository::new(client.clone())
+        .create(DocRevision {
+            base: base(TableName::DocRevision),
+            doc: Link::new(doc.base.id.clone()),
+            text: text.into(),
+            text_hash: hex::encode(sha2::Sha256::digest(text.as_bytes())),
+            renderer: RendererMetadata {
+                name: "manual".into(),
+                version: "1".into(),
+                config_hash: None,
+            },
+            manifest: None,
+            supersedes: None,
+            status: RevisionStatus::Active,
+            rendered_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let mut assertion = assertion();
+    assertion.evidence.revision = Link::new(revision.base.id);
+    assertion
+}
+
 async fn client(embedded: bool) -> StorageClient {
     let client = if embedded {
         StorageClient::new_embedded().await
@@ -184,7 +226,7 @@ async fn intrinsic_records_remain_readable_without_manufactured_source_proof() {
             Some(original)
         );
         let original = AssertionRepository::new(client.clone())
-            .create(assertion())
+            .create(cited(&client).await)
             .await
             .unwrap();
         assert_eq!(
@@ -194,6 +236,264 @@ async fn intrinsic_records_remain_readable_without_manufactured_source_proof() {
         let mut deleted = assertion();
         deleted.base.soft_delete();
         assert!(reader.project(deleted, &|_| true).await.unwrap().is_none());
+    }
+}
+
+struct BatchFixture {
+    client: StorageClient,
+    sources: SourceRepository,
+    source: Source,
+    first: Entity,
+    second: Assertion,
+}
+
+async fn batch_fixture(embedded: bool) -> BatchFixture {
+    let client = client(embedded).await;
+    let sources = SourceRepository::new(client.clone());
+    let source = sources
+        .create(Source::new(
+            base(TableName::Source),
+            SourceType::Manual,
+            "observed".into(),
+        ))
+        .await
+        .unwrap();
+    let first = crate::EntityRepository::new(client.clone())
+        .create(Entity::new(
+            base(TableName::Entity),
+            EntityType::new("person"),
+            "first".into(),
+        ))
+        .await
+        .unwrap();
+    let second = AssertionRepository::new(client.clone())
+        .create(cited(&client).await)
+        .await
+        .unwrap();
+    BatchFixture {
+        client,
+        sources,
+        source,
+        first,
+        second,
+    }
+}
+
+async fn change_envelope(fixture: &BatchFixture) -> Source {
+    let mut changed = fixture.source.clone();
+    changed.uri = Some("changed during the read".into());
+    changed.base.updated_at += chrono::Duration::seconds(5);
+    let stored = fixture
+        .sources
+        .update(SPACE, &fixture.source.base.id, changed)
+        .await
+        .unwrap();
+    assert_ne!(stored.base, fixture.source.base, "the envelope must change");
+    stored
+}
+
+/// A closed batch projects every top-level record like an ordinary reader and
+/// rechecks everything it observed once, at the owner's final verification: an
+/// earlier source envelope changed by a later step fails there with the same
+/// conflict an ordinary reader raises at its next record.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn a_batch_detects_a_mid_batch_change_at_its_final_verification() {
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let ordinary = ReadEligibility::new(f.client.clone());
+        let batch = ReadEligibility::new(f.client.clone());
+        for reader in [&ordinary, &batch] {
+            assert!(reader.source(&f.source, &|_| true).await.unwrap());
+        }
+        assert_eq!(
+            ordinary.project(f.first.clone(), &|_| true).await.unwrap(),
+            Some(f.first.clone())
+        );
+        assert_eq!(
+            batch
+                .project_in_batch(f.first.clone(), &|_| true)
+                .await
+                .unwrap(),
+            Some(f.first.clone())
+        );
+        change_envelope(&f).await;
+        // The ordinary reader fails at its next record ...
+        let ordinary_error = ordinary
+            .project(f.second.clone(), &|_| true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(ordinary_error.contains("Source envelope changed during read"));
+        // ... the batch projects it, then fails at the final check with the
+        // same conflict, before any result is used.
+        assert_eq!(
+            batch
+                .project_in_batch(f.second.clone(), &|_| true)
+                .await
+                .unwrap(),
+            Some(f.second.clone())
+        );
+        assert_eq!(
+            batch.verify_current().await.unwrap_err().to_string(),
+            ordinary_error
+        );
+    }
+}
+
+/// A repeated observation of a changed envelope still conflicts at once in a
+/// batch, and a plain projection on the batch's reader (as every nested
+/// projection is) keeps its own trailing check.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn a_batch_keeps_repeat_conflicts_and_nested_trailing_checks() {
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let batch = ReadEligibility::new(f.client.clone());
+        assert!(batch.source(&f.source, &|_| true).await.unwrap());
+        assert_eq!(
+            batch
+                .project_in_batch(f.first.clone(), &|_| true)
+                .await
+                .unwrap(),
+            Some(f.first.clone())
+        );
+        let stored = change_envelope(&f).await;
+        let repeat = batch
+            .source(&stored, &|_| true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            repeat.contains("Source envelope changed during read"),
+            "{repeat}"
+        );
+        let nested = batch
+            .project(f.second.clone(), &|_| true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            nested.contains("Source envelope changed during read"),
+            "{nested}"
+        );
+    }
+}
+
+/// The same records over two pages give the same output, in the same order,
+/// through per-record projection and through closed batches: kept, deleted,
+/// denied and intrinsic records alike.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn closed_batches_return_what_per_record_projection_returns() {
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let denied = crate::EntityRepository::new(f.client.clone())
+            .create(Entity::new(
+                base(TableName::Entity),
+                EntityType::new("person"),
+                "denied".into(),
+            ))
+            .await
+            .unwrap();
+        let mut deleted = assertion();
+        deleted.base.soft_delete();
+        let third = AssertionRepository::new(f.client.clone())
+            .create(cited(&f.client).await)
+            .await
+            .unwrap();
+        let denied_id = denied.base.id.clone();
+        let authorize = move |base: &BaseFields| base.id != denied_id;
+        let pages: Vec<Vec<Assertion>> = vec![vec![f.second.clone(), deleted], vec![third]];
+        let entities = vec![f.first.clone(), denied];
+        let ordinary = ReadEligibility::new(f.client.clone());
+        let mut expected_assertions = Vec::new();
+        for page in &pages {
+            expected_assertions.extend(ordinary.filter(page.clone(), &authorize).await.unwrap());
+        }
+        let expected_entities = ordinary.filter(entities.clone(), &authorize).await.unwrap();
+        let batch = ReadEligibility::new(f.client.clone());
+        let mut assertions = Vec::new();
+        for page in &pages {
+            let mut kept = Vec::new();
+            for record in page.clone() {
+                if let Some(record) = batch.project_in_batch(record, &authorize).await.unwrap() {
+                    kept.push(record);
+                }
+            }
+            batch.verify_current().await.unwrap();
+            assertions.extend(kept);
+        }
+        let mut kept_entities = Vec::new();
+        for record in entities {
+            if let Some(record) = batch.project_in_batch(record, &authorize).await.unwrap() {
+                kept_entities.push(record);
+            }
+        }
+        batch.verify_current().await.unwrap();
+        assert_eq!(assertions, expected_assertions);
+        assert_eq!(kept_entities, expected_entities);
+        assert_eq!(assertions.len(), 2);
+        assert_eq!(kept_entities, vec![f.first.clone()]);
+    }
+}
+
+/// Boundary, stated rather than hidden: an envelope changed and then restored
+/// to exactly the same bytes between capture and the final check is not
+/// detected by it (as an ordinary reader would not detect it between two
+/// records either).
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn an_exact_envelope_reversion_before_the_final_check_is_not_detected() {
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let batch = ReadEligibility::new(f.client.clone());
+        assert!(batch.source(&f.source, &|_| true).await.unwrap());
+        change_envelope(&f).await;
+        let restored = f
+            .sources
+            .update(SPACE, &f.source.base.id, f.source.clone())
+            .await
+            .unwrap();
+        assert_eq!(restored.base, f.source.base);
+        batch.verify_current().await.unwrap();
+    }
+}
+
+/// The enclosing response fence verifies after the inner future even when
+/// that future failed, and its conflict then replaces the inner error.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn the_response_fence_still_verifies_after_an_inner_error() {
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let outcome = Box::pin(with_read_fence(f.client.clone(), async {
+            let reader = ReadEligibility::new(f.client.clone());
+            assert!(reader.source(&f.source, &|_| true).await.unwrap());
+            change_envelope(&f).await;
+            Err::<(), &str>("inner failure")
+        }))
+        .await;
+        let error = outcome.unwrap_err().to_string();
+        assert!(
+            error.contains("Source envelope changed during read"),
+            "{error}"
+        );
     }
 }
 
@@ -321,10 +621,107 @@ fn coalesced_bundle_allows_only_the_exact_accepted_anchor_and_window() {
             &bundle, &revision, &anchor, &invalid
         ));
     }
+    // Persisted manifests sort `node_ids` by id, so the anchor may come later.
+    let mut persisted = bundle.clone();
+    persisted.node_ids.swap(0, 1);
+    assert!(accepted_bundle_contains(
+        &persisted, &revision, &anchor, &span
+    ));
     let mut malformed = bundle;
-    malformed.node_ids.swap(0, 1);
+    malformed.node_ids.retain(|id| *id != anchor);
     assert!(!accepted_bundle_contains(
         &malformed, &revision, &anchor, &span
+    ));
+}
+
+#[test]
+fn a_persisted_bundle_accepts_its_anchor_whatever_its_id_order() {
+    use crate::source_publication_manifest::ExpectedSourceBundle;
+    let revision = RecordId::new_v4(TableName::DocRevision);
+    // The anchor's id sorts after every later node's id, so persisting the
+    // bundle moves the anchor away from the front of `node_ids`.
+    let anchor = RecordId::new(TableName::DocNode, uuid::Uuid::max());
+    let later = RecordId::new(TableName::DocNode, uuid::Uuid::nil());
+    let mut bundle = ExpectedSourceBundle {
+        artifact_id: RecordId::new_v4(TableName::WorkArtifact),
+        node_id: anchor.clone(),
+        node_ids: vec![anchor.clone(), later.clone()],
+        revision_id: revision.clone(),
+        span_start: 10,
+        span_end: 90,
+    };
+    bundle.normalize_node_ids();
+    assert_eq!(bundle.node_ids, vec![later.clone(), anchor.clone()]);
+    let span = EvidenceSpan {
+        revision: Link::new(revision.clone()),
+        node: Some(Link::new(anchor.clone())),
+        start: 50,
+        end: 70,
+        quote_hash: "range comparison only".into(),
+    };
+    assert!(accepted_bundle_contains(&bundle, &revision, &anchor, &span));
+    // Membership is not identity: the later node is still not the anchor.
+    let mut later_span = span;
+    later_span.node = Some(Link::new(later.clone()));
+    assert!(!accepted_bundle_contains(
+        &bundle,
+        &revision,
+        &later,
+        &later_span
+    ));
+}
+
+/// A paragraph over the tree's paragraph bound becomes adjacent Paragraph
+/// pieces that coalesce into one bundle anchored on the first piece. Evidence
+/// anywhere in the original paragraph, pinned to that anchor, stays readable
+/// after the manifest sorts the pieces by id; a later piece is never an anchor.
+#[test]
+fn a_bundle_of_split_paragraph_pieces_accepts_evidence_across_all_pieces() {
+    use crate::source_publication_manifest::ExpectedSourceBundle;
+    let revision = RecordId::new_v4(TableName::DocRevision);
+    // Piece ids sort in the reverse of their text order, so the anchor ends last.
+    let pieces: Vec<_> = (0u128..3)
+        .map(|index| RecordId::new(TableName::DocNode, uuid::Uuid::from_u128(u128::MAX - index)))
+        .collect();
+    let spans = [(100u32, 4_100u32), (4_100, 8_050), (8_050, 9_900)];
+    let anchor = pieces[0].clone();
+    let mut bundle = ExpectedSourceBundle {
+        artifact_id: RecordId::new_v4(TableName::WorkArtifact),
+        node_id: anchor.clone(),
+        node_ids: pieces.clone(),
+        revision_id: revision.clone(),
+        span_start: spans[0].0,
+        span_end: spans[2].1,
+    };
+    bundle.normalize_node_ids();
+    assert_eq!(bundle.node_ids.last(), Some(&anchor));
+    let evidence = |node: &RecordId, start: u32, end: u32| EvidenceSpan {
+        revision: Link::new(revision.clone()),
+        node: Some(Link::new(node.clone())),
+        start,
+        end,
+        quote_hash: "range comparison only".into(),
+    };
+    for (start, end) in spans {
+        let inside = evidence(&anchor, start + 10, end - 10);
+        assert!(accepted_bundle_contains(
+            &bundle, &revision, &anchor, &inside
+        ));
+    }
+    // A quote that crosses a piece boundary is still inside the window.
+    let across = evidence(&anchor, 4_000, 4_200);
+    assert!(accepted_bundle_contains(
+        &bundle, &revision, &anchor, &across
+    ));
+    for piece in &pieces[1..] {
+        let pinned = evidence(piece, 5_000, 5_100);
+        assert!(!accepted_bundle_contains(
+            &bundle, &revision, piece, &pinned
+        ));
+    }
+    let past_end = evidence(&anchor, 9_800, 9_901);
+    assert!(!accepted_bundle_contains(
+        &bundle, &revision, &anchor, &past_end
     ));
 }
 
@@ -381,12 +778,28 @@ async fn absent_manifest_keeps_physical_node_and_utf8_bounds() {
             .await
             .unwrap()
     );
+    // The refusal names its step.
+    assert_eq!(
+        evidence_window_refusal(&client, SPACE, &revision, &node, &span)
+            .await
+            .unwrap(),
+        Some(EvidenceWindowRefusal::OutsideNode)
+    );
     span.start = 20;
     span.end = 21; // Ends inside the final UTF-8 character.
     assert!(
         !evidence_within_accepted_window(&client, SPACE, &revision, &node, &span)
             .await
             .unwrap()
+    );
+    // A span that splits a UTF-8 character addresses no exact text.
+    span.start = 21;
+    span.end = 22;
+    assert_eq!(
+        evidence_window_refusal(&client, SPACE, &revision, &node, &span)
+            .await
+            .unwrap(),
+        Some(EvidenceWindowRefusal::InexactSpan)
     );
 }
 
@@ -1052,5 +1465,319 @@ async fn wiki_typed_dependency_timestamp_refuses_before_domain_authorization() {
                 .await
                 .unwrap()
         );
+    }
+}
+
+/// One read deadline bounds the read AND its final fence, is never renewed
+/// per step, and on expiry returns nothing the read assembled.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the storage fixture alive through every outcome checked."
+)]
+async fn one_read_deadline_bounds_the_read_and_its_final_fence() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let client = client(true).await;
+    let budget = Duration::from_millis(300);
+    // In time: the result is returned unchanged.
+    let outcome = with_bounded_read_fence(client.clone(), budget, async { "complete" }).await;
+    assert_eq!(outcome.expect("in time").expect("fence"), "complete");
+    // A slow read expires (and is counted); the dropped read never completes.
+    let expiries = read_deadline_expiries();
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    let started = Instant::now();
+    let outcome = with_bounded_read_fence(client.clone(), budget, async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        flag.store(true, Ordering::SeqCst);
+        "partial content"
+    })
+    .await;
+    assert!(matches!(outcome, Err(ReadDeadlineExceeded)));
+    assert!(read_deadline_expiries() > expiries);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!finished.load(Ordering::SeqCst));
+    // The read finishes in time but its final fence is slow: still expired.
+    let started = Instant::now();
+    let outcome = with_bounded_read_fence(client.clone(), budget, async {
+        delay_final_fence_for_test(Duration::from_secs(10));
+        "content assembled in time"
+    })
+    .await;
+    assert!(matches!(outcome, Err(ReadDeadlineExceeded)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // Control: the same fence delay inside a larger budget completes, so the
+    // delay really sits in the fence and the fence is inside the budget.
+    let started = Instant::now();
+    let outcome = with_bounded_read_fence(client.clone(), Duration::from_secs(30), async {
+        delay_final_fence_for_test(Duration::from_millis(400));
+        "complete"
+    })
+    .await;
+    assert_eq!(outcome.expect("in time").expect("fence"), "complete");
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    // Not renewed: four steps, each well under the budget, exceed it together.
+    let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = steps.clone();
+    let outcome = with_bounded_read_fence(client, budget, async move {
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    })
+    .await;
+    assert!(matches!(outcome, Err(ReadDeadlineExceeded)));
+    assert!(steps.load(Ordering::SeqCst) < 4);
+}
+
+/// A fence conflict observed in time keeps its own outcome on both backends;
+/// it is never reported as a deadline expiry.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the storage fixture alive through every outcome checked."
+)]
+async fn an_in_time_fence_conflict_is_not_a_deadline_expiry() {
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let outcome = Box::pin(with_bounded_read_fence(
+            f.client.clone(),
+            std::time::Duration::from_secs(30),
+            async {
+                let reader = ReadEligibility::new(f.client.clone());
+                assert!(reader.source(&f.source, &|_| true).await.unwrap());
+                change_envelope(&f).await;
+                "content"
+            },
+        ))
+        .await;
+        let error = outcome.expect("in time").unwrap_err().to_string();
+        assert!(
+            error.contains("Source envelope changed during read"),
+            "{error}"
+        );
+    }
+}
+
+/// A read its final fence refused is re-read fresh: the next complete attempt
+/// is returned, every attempt is bounded by the attempt count, and one
+/// deadline covers all attempts.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    clippy::large_futures,
+    reason = "Keep the storage fixture alive through every outcome checked."
+)]
+async fn a_fence_refused_read_is_reread_fresh_within_one_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let edits = AtomicUsize::new(0);
+        // Changes the envelope a different way each time it runs.
+        let change_envelope_again = || async {
+            let n = edits.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut changed = f
+                .sources
+                .get(SPACE, &f.source.base.id)
+                .await
+                .unwrap()
+                .unwrap();
+            changed.uri = Some(format!("changed during read {n}"));
+            changed.base.updated_at += chrono::Duration::seconds(5);
+            f.sources
+                .update(SPACE, &f.source.base.id, changed)
+                .await
+                .unwrap();
+        };
+        let read = |attempt: usize, refuse_until: usize| {
+            let f = &f;
+            let change_envelope_again = &change_envelope_again;
+            async move {
+                let reader = ReadEligibility::new(f.client.clone());
+                let source = f
+                    .sources
+                    .get(SPACE, &f.source.base.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(reader.source(&source, &|_| true).await.unwrap());
+                if attempt < refuse_until {
+                    change_envelope_again().await;
+                }
+                attempt
+            }
+        };
+
+        // The first attempt is refused; the fresh second attempt is returned.
+        let retries = read_fence_retries();
+        let outcome = with_bounded_read_fence_retry(
+            f.client.clone(),
+            Duration::from_secs(30),
+            READ_FENCE_ATTEMPTS,
+            |attempt| read(attempt, 1),
+        )
+        .await;
+        assert_eq!(outcome.expect("in time").expect("fresh re-read"), 1);
+        assert!(read_fence_retries() > retries);
+
+        // Every attempt refused: exactly READ_FENCE_ATTEMPTS reads, then the
+        // last refusal itself (never content).
+        let attempts = AtomicUsize::new(0);
+        let outcome = with_bounded_read_fence_retry(
+            f.client.clone(),
+            Duration::from_secs(30),
+            READ_FENCE_ATTEMPTS,
+            |attempt| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                read(attempt, usize::MAX)
+            },
+        )
+        .await;
+        let error = outcome.expect("in time").unwrap_err().to_string();
+        assert!(
+            error.contains("Source envelope changed during read"),
+            "{error}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), READ_FENCE_ATTEMPTS);
+
+        // One deadline for all attempts: each attempt fits it, all do not.
+        let attempts = AtomicUsize::new(0);
+        let outcome = with_bounded_read_fence_retry(
+            f.client.clone(),
+            Duration::from_millis(500),
+            READ_FENCE_ATTEMPTS,
+            |attempt| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    read(attempt, usize::MAX).await
+                }
+            },
+        )
+        .await;
+        assert!(matches!(outcome, Err(ReadDeadlineExceeded)));
+        assert!(attempts.load(Ordering::SeqCst) < READ_FENCE_ATTEMPTS);
+
+        // A read the fence accepts is never repeated.
+        let attempts = AtomicUsize::new(0);
+        let outcome = with_read_fence_retry(f.client.clone(), READ_FENCE_ATTEMPTS, |attempt| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            read(attempt, 0)
+        })
+        .await;
+        assert_eq!(outcome.expect("accepted"), 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Changes the fixture source's envelope, a different way each call, so a
+/// read that observed it is refused by its final fence.
+async fn change_source_envelope(f: &BatchFixture, edits: &std::sync::atomic::AtomicUsize) {
+    let n = edits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let mut changed = f
+        .sources
+        .get(SPACE, &f.source.base.id)
+        .await
+        .unwrap()
+        .unwrap();
+    changed.uri = Some(format!("changed during read {n}"));
+    changed.base.updated_at += chrono::Duration::seconds(5);
+    f.sources
+        .update(SPACE, &f.source.base.id, changed)
+        .await
+        .unwrap();
+}
+
+/// One attempt: observe the source, then change it while `refuse` holds.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn observe_source(
+    f: &BatchFixture,
+    edits: &std::sync::atomic::AtomicUsize,
+    attempt: usize,
+    refuse: bool,
+) -> usize {
+    let reader = ReadEligibility::new(f.client.clone());
+    let source = f
+        .sources
+        .get(SPACE, &f.source.base.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reader.source(&source, &|_| true).await.unwrap());
+    if refuse {
+        change_source_envelope(f, edits).await;
+    }
+    attempt
+}
+
+#[tokio::test]
+async fn a_read_refused_on_every_attempt_counts_as_exhausted() {
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let edits = std::sync::atomic::AtomicUsize::new(0);
+        let exhausted = read_fence_exhausted();
+        let outcome = Box::pin(with_fixed_fence_backoff(
+            0.0,
+            with_read_fence_retry(f.client.clone(), READ_FENCE_ATTEMPTS, |attempt| {
+                observe_source(&f, &edits, attempt, true)
+            }),
+        ))
+        .await;
+        assert!(outcome.is_err());
+        assert!(read_fence_exhausted() > exhausted);
+    }
+}
+
+/// Re-reads wait out a short write burst instead of spending every attempt
+/// within milliseconds of the first refusal.
+#[tokio::test]
+async fn a_write_burst_does_not_spend_every_attempt_at_once() {
+    use std::time::{Duration, Instant};
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let edits = std::sync::atomic::AtomicUsize::new(0);
+        let burst_ends = Instant::now() + Duration::from_millis(250);
+        let outcome = Box::pin(with_fixed_fence_backoff(
+            1.0,
+            with_read_fence_retry(f.client.clone(), READ_FENCE_ATTEMPTS, |attempt| {
+                observe_source(&f, &edits, attempt, Instant::now() < burst_ends)
+            }),
+        ))
+        .await;
+        assert_eq!(outcome.expect("read after the burst"), 2);
+    }
+}
+
+/// The backoff waits inside the read's one deadline: a bounded read that
+/// keeps being refused expires during a wait instead of running every attempt.
+#[tokio::test]
+async fn backoff_stays_inside_the_read_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let edits = AtomicUsize::new(0);
+        let attempts = AtomicUsize::new(0);
+        let outcome = Box::pin(with_fixed_fence_backoff(
+            1.0,
+            with_bounded_read_fence_retry(
+                f.client.clone(),
+                Duration::from_millis(250),
+                READ_FENCE_ATTEMPTS,
+                |attempt| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    observe_source(&f, &edits, attempt, true)
+                },
+            ),
+        ))
+        .await;
+        assert!(matches!(outcome, Err(ReadDeadlineExceeded)));
+        assert!(attempts.load(Ordering::SeqCst) < READ_FENCE_ATTEMPTS);
     }
 }

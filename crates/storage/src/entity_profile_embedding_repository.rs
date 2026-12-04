@@ -75,6 +75,30 @@ fn entity_input_hash_fields(
     )
 }
 
+/// Exact derived key shared by writes and read-only collision planning.
+pub(crate) fn profile_vector_uuid(entity: &RecordId, model: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&entity.id(), model.as_bytes())
+}
+
+thread_local! {
+    static GUARDED_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Guarded vector storage attempts started on this thread. An attempt is
+/// counted when it begins, before the backend answers, so a refused or failed
+/// attempt counts too; the count does not say whether the guard was written,
+/// how many read epochs rotated, or whether any read failed. A diagnostic for
+/// single-threaded tests; not a metric.
+#[doc(hidden)]
+#[must_use]
+pub fn guarded_writes_on_this_thread() -> u64 {
+    GUARDED_WRITES.with(std::cell::Cell::get)
+}
+
+fn count_guarded_write() {
+    GUARDED_WRITES.with(|count| count.set(count.get() + 1));
+}
+
 /// Derived vector table; rows are partitioned by the complete approved profile.
 pub const ENTITY_PROFILE_EMBEDDING_TABLE: &str = "entity_profile_embedding";
 
@@ -166,20 +190,124 @@ impl<B: StorageBackend> EntityProfileEmbeddingRepository<B> {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Keep profile approval, exact entity preimage and optional reindex attempt checks next to their atomic vector write on both backends."
-    )]
-    async fn store_inner(
+    /// Persist the vectors of several entities in ONE guarded transaction:
+    /// every row passes the same checks as [`Self::store`], the configuration
+    /// guard is written once, and either every row is stored or none is.
+    ///
+    /// A batch that commits writes the configuration guard once for all of its
+    /// rows instead of once per vector. A refused batch writes nothing, and a
+    /// caller may then store row by row (`EntityRepository::set_profile_embeddings`
+    /// does), so fewer guarded transactions hold only on a successful,
+    /// no-fallback path. Nothing here measures epoch rotations, avoided read
+    /// failures or speed.
+    ///
+    /// # Errors
+    /// Any row [`Self::store`] would refuse refuses the complete batch.
+    pub async fn store_batch(
         &self,
+        config: &SpaceConfig,
+        model: &str,
+        items: &[(Entity, String, Vec<f32>)],
+    ) -> StorageResult<()> {
+        use std::fmt::Write as _;
+        let rows = items
+            .iter()
+            .map(|(entity, text_hash, vector)| {
+                Self::prepare_row(config, entity, model, text_hash, vector.clone(), None)
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // One guarded storage ATTEMPT, counted before the backend answers.
+        count_guarded_write();
+        if let Some(store) = self.backend.embedded_store() {
+            return store
+                .mutate(|tx| {
+                    let current_config = tx
+                        .get::<SpaceConfig>(&config.base.space_id, &config.base.id, false)?
+                        .ok_or_else(|| {
+                            StorageError::Conflict("entity vector space removed".into())
+                        })?;
+                    if current_config.processing != config.processing {
+                        return Err(StorageError::Conflict(
+                            "entity embedding inputs changed".into(),
+                        ));
+                    }
+                    for ((entity, _, _), row) in items.iter().zip(&rows) {
+                        let current_entity = tx
+                            .get::<Entity>(&entity.base.space_id, &entity.base.id, false)?
+                            .ok_or_else(|| {
+                                StorageError::Conflict("entity vector source removed".into())
+                            })?;
+                        if current_entity != *entity {
+                            return Err(StorageError::Conflict(
+                                "entity embedding inputs changed".into(),
+                            ));
+                        }
+                        tx.upsert_extension_row(
+                            ENTITY_PROFILE_EMBEDDING_TABLE,
+                            serde_json::to_value(row).map_err(|error| {
+                                StorageError::SerializationError(error.to_string())
+                            })?,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        let processing = config.processing.as_ref().ok_or_else(|| {
+            StorageError::Conflict("provider_authorization: entity approval missing".into())
+        })?;
+        let mut bindings = crate::bindings! {
+            "config_id" => crate::surreal::thing_from_record_id(&config.base.id),
+            "processing" => crate::surreal::stored_native_value(crate::surreal::json_to_surreal(serde_json::to_value(processing).map_err(|error| StorageError::SerializationError(error.to_string()))?)?),
+            "space" => config.base.space_id.clone(),
+        };
+        let mut sql = "BEGIN TRANSACTION;
+             LET $config_guard = (UPDATE ONLY $config_id SET processing = processing WHERE processing = $processing AND deleted_at IS NONE RETURN AFTER);
+             IF $config_guard = NONE { THROW 'entity vector approval/content changed'; };\n"
+            .to_owned();
+        for (index, ((entity, _, _), row)) in items.iter().zip(rows).enumerate() {
+            let uuid = profile_vector_uuid(&entity.base.id, model);
+            let mut row_value = serde_json::to_value(&row)
+                .map_err(|error| StorageError::SerializationError(error.to_string()))?;
+            if let Some(object) = row_value.as_object_mut() {
+                object.remove("id");
+            }
+            bindings.extend(crate::bindings! {
+                format!("entity_id_{index}") => crate::surreal::thing_from_record_id(&entity.base.id),
+                format!("entity_version_{index}") => crate::surreal::datetime_from_chrono(entity.base.updated_at),
+                format!("display_name_{index}") => entity.display_name.clone(),
+                format!("aliases_{index}") => entity.aliases.clone(),
+                format!("summary_{index}") => entity.summary.clone().map_or(surrealdb::sql::Value::None, surrealdb::sql::Value::from),
+                format!("security_{index}") => crate::surreal::security_to_value(&entity.base.security),
+                format!("id_{index}") => surrealdb::sql::Thing::from((ENTITY_PROFILE_EMBEDDING_TABLE, surrealdb::sql::Id::Uuid(uuid.into()))),
+                format!("row_{index}") => crate::surreal::json_to_surreal(row_value)?,
+            });
+            let _ = write!(
+                sql,
+                "             LET $current_{index} = (SELECT * FROM ONLY $entity_id_{index} WHERE space_id = $space AND deleted_at IS NONE);
+             IF $current_{index} = NONE OR $current_{index}.updated_at != $entity_version_{index} OR $current_{index}.display_name != $display_name_{index} OR $current_{index}.aliases != $aliases_{index} OR $current_{index}.summary != $summary_{index} OR $current_{index}.security != $security_{index} {{ THROW 'entity embedding inputs changed'; }};
+             UPSERT $id_{index} CONTENT $row_{index};
+             UPDATE $id_{index} SET entity = $entity_id_{index}, entity_version = $entity_version_{index};\n"
+            );
+        }
+        sql.push_str("             COMMIT TRANSACTION;");
+        self.backend.query_bind_checked(&sql, bindings).await?;
+        Ok(())
+    }
+
+    /// The vector row for `entity`, after every check a guarded write makes
+    /// before its transaction.
+    fn prepare_row(
         config: &SpaceConfig,
         entity: &Entity,
         model: &str,
         text_hash: &str,
         vector: Vec<f32>,
         attempt: Option<&elephant_types::publication::AttemptFence>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<EntityProfileVector> {
         if config.base.space_id != entity.base.space_id
             || entity.base.deleted_at.is_some()
             || text_hash != entity_input_hash(entity)
@@ -239,8 +367,8 @@ impl<B: StorageBackend> EntityProfileEmbeddingRepository<B> {
                 "entity vector does not match approved profile".into(),
             ));
         }
-        let uuid = uuid::Uuid::new_v5(&entity.base.id.id(), model.as_bytes());
-        let row = EntityProfileVector {
+        let uuid = profile_vector_uuid(&entity.base.id, model);
+        Ok(EntityProfileVector {
             id: format!("{ENTITY_PROFILE_EMBEDDING_TABLE}:{uuid}"),
             space_id: entity.base.space_id.clone(),
             entity_id: entity.base.id.to_string(),
@@ -255,7 +383,30 @@ impl<B: StorageBackend> EntityProfileEmbeddingRepository<B> {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
-        };
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep profile approval, exact entity preimage and optional reindex attempt checks next to their atomic vector write on both backends."
+    )]
+    async fn store_inner(
+        &self,
+        config: &SpaceConfig,
+        entity: &Entity,
+        model: &str,
+        text_hash: &str,
+        vector: Vec<f32>,
+        attempt: Option<&elephant_types::publication::AttemptFence>,
+    ) -> StorageResult<()> {
+        let row = Self::prepare_row(config, entity, model, text_hash, vector, attempt)?;
+        // One guarded storage ATTEMPT, counted before the backend answers.
+        count_guarded_write();
+        let uuid = profile_vector_uuid(&entity.base.id, model);
+        let processing = config.processing.as_ref().ok_or_else(|| {
+            StorageError::Conflict("provider_authorization: entity approval missing".into())
+        })?;
         if let Some(store) = self.backend.embedded_store() {
             return store
                 .mutate(|tx| {
@@ -477,7 +628,7 @@ mod tests {
     use elephant_types::TableName;
     use std::collections::BTreeMap;
 
-    fn config(space: &str) -> SpaceConfig {
+    pub(super) fn config(space: &str) -> SpaceConfig {
         let connection = ProviderConnection {
             id: "account".into(),
             provider: "openai".into(),
@@ -735,3 +886,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "entity_profile_batch_tests.rs"]
+mod batch_tests;

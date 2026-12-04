@@ -1,7 +1,7 @@
 //! Bounded revision-aware search shared by scoped HTTP and MCP adapters.
 use crate::{current_read, handlers::ToolContext};
 use elephant_embeddings::{discover_accessible_partition_keys, PartitionKey, PartitionManager};
-use elephant_storage::read_eligibility::ReadEligibility;
+use elephant_storage::read_eligibility::{ReadAuthorization, ReadEligibility};
 use elephant_storage::source_publication::SourcePublicationRepository;
 use elephant_storage::source_publication_manifest::SourcePublicationManifestRepository;
 use elephant_storage::{
@@ -255,6 +255,17 @@ fn invalid(message: &str) -> PublicError {
 }
 fn unavailable(_: elephant_storage::StorageError) -> PublicError {
     PublicError::new(ErrorCode::Unavailable, "Search storage is unavailable")
+}
+type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+/// Build a large future here and hand the awaiting poll frame only its box.
+/// Debug builds give every future built in an async body its own slot in that
+/// body's poll frame, and search nests deeply enough to reach the 2 MiB test
+/// thread stack; release builds are unaffected.
+fn boxed<'a, T, F>(make: impl FnOnce() -> F) -> Boxed<'a, T>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
 }
 fn binding_error(
     error: elephant_storage::space_config_repository::SpaceResolutionError,
@@ -555,28 +566,30 @@ impl Assembly<'_> {
             }
         }
         let reader = ReadEligibility::new(self.ctx.storage.clone());
-        let Some(resolved) = reader
-            .evidence(&self.ctx.principal.space_id, span, &|base| {
-                current_read::authorized(self.ctx, base, "read:doc:raw")
-            })
-            .await
-            .map_err(current_read_error)?
+        let authorize: &ReadAuthorization<'_> =
+            &|base| current_read::authorized(self.ctx, base, "read:doc:raw");
+        let Some(resolved) =
+            boxed(|| reader.evidence(&self.ctx.principal.space_id, span, authorize))
+                .await
+                .map_err(current_read_error)?
         else {
             return Ok(None);
         };
         let Some(source) = resolved.source.as_ref() else {
             return Ok(None);
         };
-        let Some((source_id, revision)) = self.observe_source(source).await? else {
+        let Some((source_id, revision)) = boxed(|| self.observe_source(source)).await? else {
             return Ok(None);
         };
-        let mapping = SourcePublicationManifestRepository::new(self.ctx.storage.clone())
-            .source_revision_for_document_revision(
+        let manifests = SourcePublicationManifestRepository::new(self.ctx.storage.clone());
+        let mapping = boxed(|| {
+            manifests.source_revision_for_document_revision(
                 &self.ctx.principal.space_id,
                 &resolved.revision.base.id,
             )
-            .await
-            .map_err(unavailable)?;
+        })
+        .await
+        .map_err(unavailable)?;
         let Some(mapping) = mapping.filter(|mapping| {
             mapping.publication.source_id == source.base.id
                 && mapping.publication.revision_id == revision
@@ -584,26 +597,34 @@ impl Assembly<'_> {
         }) else {
             return Ok(None);
         };
-        let accepted = SourcePublicationRepository::new(self.ctx.storage.clone())
-            .revision(&self.ctx.principal.space_id, &source.base.id, &revision)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| {
-                PublicError::new(
-                    ErrorCode::Unavailable,
-                    "Published source input is unavailable",
-                )
-            })?;
-        let original_text = SourcePublicationManifestRepository::new(self.ctx.storage.clone())
-            .verified_original_document_text(&mapping, &resolved.doc, &resolved.revision, &accepted)
-            .await
-            .map_err(current_read_error)?
-            .ok_or_else(|| {
-                PublicError::new(
-                    ErrorCode::Unavailable,
-                    "Exact published source input is unavailable",
-                )
-            })?;
+        let publications = SourcePublicationRepository::new(self.ctx.storage.clone());
+        let accepted = boxed(|| {
+            publications.revision(&self.ctx.principal.space_id, &source.base.id, &revision)
+        })
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::Unavailable,
+                "Published source input is unavailable",
+            )
+        })?;
+        let original_text = boxed(|| {
+            manifests.verified_original_document_text(
+                &mapping,
+                &resolved.doc,
+                &resolved.revision,
+                &accepted,
+            )
+        })
+        .await
+        .map_err(current_read_error)?
+        .ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::Unavailable,
+                "Exact published source input is unavailable",
+            )
+        })?;
         // Source hashes identify the producer's complete deduplication input,
         // which may include title, metadata, sidecar and media. They are not a
         // digest of text alone. Verify this exact accepted snapshot against the
@@ -755,12 +776,14 @@ impl Assembly<'_> {
         };
         // The exact matched node enters the same current source, immutable
         // revision, policy and quote checks as every other public evidence path.
-        Ok(self.evidence(&span).await?.map(|evidence| SearchResult {
-            kind: SearchKind::Chunk,
-            text: evidence.quote.clone(),
-            evidence: vec![evidence],
-            score: hit.score,
-        }))
+        Ok(boxed(|| self.evidence(&span))
+            .await?
+            .map(|evidence| SearchResult {
+                kind: SearchKind::Chunk,
+                text: evidence.quote.clone(),
+                evidence: vec![evidence],
+                score: hit.score,
+            }))
     }
     async fn assertion_evidence(
         &mut self,
@@ -776,7 +799,7 @@ impl Assembly<'_> {
         {
             return Ok(None);
         }
-        let Some(evidence) = self.evidence(&assertion.evidence).await? else {
+        let Some(evidence) = boxed(|| self.evidence(&assertion.evidence)).await? else {
             return Ok(None);
         };
         let Some(source_id) = self.external_sources.get(&evidence.source_id) else {
@@ -806,7 +829,7 @@ impl Assembly<'_> {
         assertion: Assertion,
         score: f64,
     ) -> Result<Option<SearchResult>, PublicError> {
-        let Some(evidence) = self.assertion_evidence(&assertion).await? else {
+        let Some(evidence) = boxed(|| self.assertion_evidence(&assertion)).await? else {
             return Ok(None);
         };
         let text = format!(
@@ -846,7 +869,7 @@ impl Assembly<'_> {
             .await
             .map_err(unavailable)?
         {
-            if let Some(item) = self.assertion_evidence(&assertion).await? {
+            if let Some(item) = boxed(|| self.assertion_evidence(&assertion)).await? {
                 evidence.push(item);
                 if evidence.len() == MAX_EVIDENCE {
                     break;
@@ -1045,7 +1068,7 @@ async fn collect_semantic(
                     // whichever partition was visited first. Bound unique
                     // nodes across repeated windows as well as raw slots.
                     semantic_budget(partition_count, best_scores.len())?;
-                    if let Some(result) = assembly.vector_passage(hit).await? {
+                    if let Some(result) = boxed(|| assembly.vector_passage(hit)).await? {
                         push_ranked(ranked, result, assembly.request.limit);
                     }
                 }
@@ -1129,7 +1152,7 @@ async fn collect_hybrid_documents(
                 }
                 let doc = hit.doc_id.clone();
                 let node = hit.node_id.clone();
-                if let Some(passage) = assembly.vector_passage(hit).await? {
+                if let Some(passage) = boxed(|| assembly.vector_passage(hit)).await? {
                     // Rejected raw hits cannot suppress a later eligible copy.
                     node_scores.insert(node, passage.score);
                     let replace = best_documents.get(&doc).is_none_or(|previous| {
@@ -1221,55 +1244,73 @@ pub async fn search(
     // Also covers direct/in-process callers. Nested activity reuses the existing
     // admission lease; restore and physical erasure cannot complete between the
     // two preparations. Never start a new timeout or detach the original future.
-    Box::pin(ctx.storage.with_activity(async {
-        Box::pin(elephant_storage::read_eligibility::with_read_fence(
-            ctx.storage.clone(),
-            Box::pin(search_with_reprepare(ctx, request)),
-        ))
-        .await
-        .map_err(unavailable)?
-    }))
+    Box::pin(
+        ctx.storage
+            .with_activity(Box::pin(search_with_reprepare(ctx, request))),
+    )
     .await
     .map_err(unavailable)?
 }
 
-#[expect(
-    clippy::large_futures,
-    reason = "Retain the complete original search future"
-)]
+/// Each preparation is its own fenced read. A preparation that saw the space
+/// epoch move is discarded whole, its fence included: the answer comes from
+/// the second preparation alone, and only what that preparation (and the
+/// original-source check around it) read is rechecked by its fence. One
+/// fence around both kept the first preparation's control rows and refused
+/// the rebuilt answer for rows it never used (R-A19).
 async fn search_with_reprepare(
     ctx: &ToolContext,
     request: &SearchRequest,
 ) -> Result<SearchResponse, PublicError> {
     let mut authority = None;
-    match prepare_search(ctx, request, &mut authority).await? {
-        SearchPreparation::Complete(response) => Ok(response),
-        SearchPreparation::EpochChanged(original_sources) => {
-            original_sources.verify(ctx, request).await?;
+    let mut first = None;
+    let fenced = boxed(|| {
+        elephant_storage::read_eligibility::with_read_fence(ctx.storage.clone(), async {
+            first = Some(boxed(|| prepare_search(ctx, request, &mut authority)).await);
+        })
+    })
+    .await;
+    let original_sources = match (fenced, first) {
+        (_, None) => {
+            return Err(PublicError::new(
+                ErrorCode::Unavailable,
+                "Search storage is unavailable",
+            ))
+        }
+        (_, Some(Err(error))) => return Err(error),
+        (Ok(()), Some(Ok(SearchPreparation::Complete(response)))) => return Ok(response),
+        (Err(error), Some(Ok(SearchPreparation::Complete(_)))) => return Err(unavailable(error)),
+        (_, Some(Ok(SearchPreparation::EpochChanged(original_sources)))) => original_sources,
+    };
+    boxed(|| {
+        elephant_storage::read_eligibility::with_read_fence(ctx.storage.clone(), async {
+            boxed(|| original_sources.verify(ctx, request)).await?;
             let original = authority.as_ref().ok_or_else(|| {
                 PublicError::new(
                     ErrorCode::Unavailable,
                     "Query embedding authority is unavailable",
                 )
             })?;
-            query_vectors::verify_authority(ctx, &ctx.principal.space_id, original).await?;
+            boxed(|| query_vectors::verify_authority(ctx, &ctx.principal.space_id, original))
+                .await?;
             // Same request, mode, limits, filters and constraints; all candidate
             // vectors/ranks/coverage and Assembly state are rebuilt from scratch.
-            match prepare_search(ctx, request, &mut authority).await? {
+            match boxed(|| prepare_search(ctx, request, &mut authority)).await? {
                 SearchPreparation::Complete(response) => {
-                    original_sources.verify(ctx, request).await?;
+                    boxed(|| original_sources.verify(ctx, request)).await?;
                     Ok(response)
                 }
                 SearchPreparation::EpochChanged(_) => {
                     Err(query_vectors::QueryError::EpochChanged.into_public())
                 }
             }
-        }
-    }
+        })
+    })
+    .await
+    .map_err(unavailable)?
 }
 
 #[expect(
-    clippy::large_futures,
     clippy::significant_drop_tightening,
     clippy::too_many_lines,
     reason = "Keep the complete authorization and current-evidence operation with its original ownership"
@@ -1414,8 +1455,8 @@ async fn prepare_search(
                 ));
             }
         }
-        verify_external_heads(&publication, space, request, &assembly.heads).await?;
-        verify_authorizations(&publication, space, &assembly.authorizations).await?;
+        boxed(|| verify_external_heads(&publication, space, request, &assembly.heads)).await?;
+        boxed(|| verify_authorizations(&publication, space, &assembly.authorizations)).await?;
         let response = SearchResponse {
             results: vec![],
             coverage: assembly.coverage,
@@ -1452,19 +1493,22 @@ async fn prepare_search(
                 .map(|(rank, doc)| (doc.base.id, reciprocal_rank(rank))),
         );
         for (rank, assertion) in claims.results.into_iter().enumerate() {
-            if let Some(result) = assembly.claim(assertion, reciprocal_rank(rank)).await? {
+            if let Some(result) = boxed(|| assembly.claim(assertion, reciprocal_rank(rank))).await?
+            {
                 push_ranked(&mut ranked, result, request.limit);
             }
         }
         for (rank, entity) in entities.results.into_iter().enumerate() {
-            if let Some(result) = assembly.entity(entity, reciprocal_rank(rank)).await? {
+            if let Some(result) = boxed(|| assembly.entity(entity, reciprocal_rank(rank))).await? {
                 push_ranked(&mut ranked, result, request.limit);
             }
         }
     }
     if ranking_mode != RankingMode::Lexical {
         let (policy, vector) =
-            match query_vectors::embed_for_search(ctx, space, &request.query, authority).await {
+            match boxed(|| query_vectors::embed_for_search(ctx, space, &request.query, authority))
+                .await
+            {
                 Ok(value) => value,
                 Err(query_vectors::QueryError::Terminal(error)) => return Err(error),
                 Err(query_vectors::QueryError::EpochChanged) => {
@@ -1472,7 +1516,7 @@ async fn prepare_search(
                         heads: assembly.heads,
                         authorizations: assembly.authorizations,
                     };
-                    fence.verify(ctx, request).await?;
+                    boxed(|| fence.verify(ctx, request)).await?;
                     return Ok(SearchPreparation::EpochChanged(fence));
                 }
             };
@@ -1486,15 +1530,12 @@ async fn prepare_search(
         let keys = discover_accessible_partition_keys(&tables, &policy, &clearances, "default", 0);
         let embeddings = NodeEmbeddingRepository::new(ctx.storage.clone(), PartitionManager::new());
         if ranking_mode == RankingMode::Semantic {
-            collect_semantic(&mut assembly, &embeddings, keys, &vector, &mut ranked).await?;
+            boxed(|| collect_semantic(&mut assembly, &embeddings, keys, &vector, &mut ranked))
+                .await?;
         } else {
-            semantic_passages = collect_hybrid_documents(
-                &mut assembly,
-                &embeddings,
-                keys,
-                &vector,
-                &mut doc_scores,
-            )
+            semantic_passages = boxed(|| {
+                collect_hybrid_documents(&mut assembly, &embeddings, keys, &vector, &mut doc_scores)
+            })
             .await?;
         }
     }
@@ -1552,7 +1593,7 @@ async fn prepare_search(
                     end: node.span.end,
                     quote_hash: format!("sha256:{}", hex::encode(Sha256::digest(quote.as_bytes()))),
                 };
-                if let Some(evidence) = assembly.evidence(&span).await? {
+                if let Some(evidence) = boxed(|| assembly.evidence(&span)).await? {
                     push_ranked(
                         &mut ranked,
                         SearchResult {
@@ -1571,7 +1612,7 @@ async fn prepare_search(
     rank_unique_results(&mut ranked);
     ranked.truncate(request.limit);
     if let Some(original) = authority.as_ref() {
-        query_vectors::verify_authority(ctx, space, original).await?;
+        boxed(|| query_vectors::verify_authority(ctx, space, original)).await?;
     }
     for (id, observed) in &assembly.heads {
         if publication
@@ -1587,8 +1628,8 @@ async fn prepare_search(
             ));
         }
     }
-    verify_external_heads(&publication, space, request, &assembly.heads).await?;
-    verify_authorizations(&publication, space, &assembly.authorizations).await?;
+    boxed(|| verify_external_heads(&publication, space, request, &assembly.heads)).await?;
+    boxed(|| verify_authorizations(&publication, space, &assembly.authorizations)).await?;
     let response = SearchResponse {
         results: ranked,
         partial: assembly

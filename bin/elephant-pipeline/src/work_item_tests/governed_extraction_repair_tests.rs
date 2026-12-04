@@ -40,6 +40,10 @@ const DEPARTURE_QUOTE: &str = "The boat departs at 08:05.";
 const SUBJECT: &str = "the ferry on 18 November 2026";
 const ARRIVAL_PREDICATE: &str = "terminal arrival deadline";
 const DEPARTURE_PREDICATE: &str = "departure time";
+// A second extraction window of a longer document. The spy never supports its
+// claims, so its node is withheld while the travel window publishes.
+const RETURN_TEXT: &str = "The return ferry on 20 November 2026 leaves the island at 17:40.";
+const RETURN_QUOTE: &str = "leaves the island at 17:40";
 
 // Direct stderr writes bypass libtest's per-test capture, which is lost on abort.
 // Labels are fixed control phases/case names, never source data or credentials.
@@ -62,10 +66,25 @@ struct PhysicalCall {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "One switch per controlled provider failure keeps each injection explicit."
+)]
 struct Script {
     extraction_outputs: Vec<Value>,
     malformed_support: bool,
     fail_second_extraction: bool,
+    // Recall review R-B04: the first extraction call gets a deterministic 400.
+    fail_first_extraction: bool,
+    // Recall review R-B03: the repair's extraction call gets a deterministic 400.
+    invalid_second_extraction: bool,
+    // Recall review R-B03: the repair's extraction call gets a 401.
+    unauthorized_second_extraction: bool,
+    // Every extraction call answers with text that is not the structured output.
+    invalid_structured_output: bool,
+    // Recall review R-B03: the repair's extraction call starts streaming,
+    // then the provider reports an overload.
+    overload_after_start_second_extraction: bool,
     extraction_calls: usize,
     support_calls: usize,
     calls: Vec<PhysicalCall>,
@@ -91,6 +110,11 @@ impl RepairTransport {
             extraction_outputs,
             malformed_support,
             fail_second_extraction: false,
+            fail_first_extraction: false,
+            invalid_second_extraction: false,
+            unauthorized_second_extraction: false,
+            invalid_structured_output: false,
+            overload_after_start_second_extraction: false,
             extraction_calls: 0,
             support_calls: 0,
             calls: Vec::new(),
@@ -116,6 +140,13 @@ impl RepairTransport {
             script,
             task,
         }
+    }
+
+    /// Replace the scripted extraction outputs before any extraction call.
+    fn set_outputs(&self, outputs: Vec<Value>) {
+        let mut script = self.script.lock().expect("spy lock");
+        assert_eq!(script.extraction_calls, 0, "outputs are fixed before calls");
+        script.extraction_outputs = outputs;
     }
 
     fn calls(&self) -> Vec<PhysicalCall> {
@@ -246,15 +277,44 @@ async fn spy_dispatch(
     } else {
         let index = script.extraction_calls;
         script.extraction_calls += 1;
+        if script.fail_first_extraction && index == 0 {
+            return (StatusCode::BAD_REQUEST,
+                Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"controlled deterministic node failure"}})))
+                .into_response();
+        }
+        if script.overload_after_start_second_extraction && index == 1 {
+            let events = [
+                json!({"type":"message_start","message":{"id":"repair-spy-message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":100,"output_tokens":0}}}),
+                json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+            ];
+            let stream: String = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            return ([("content-type", "text/event-stream")], stream).into_response();
+        }
+        if script.unauthorized_second_extraction && index == 1 {
+            return (StatusCode::UNAUTHORIZED,
+                Json(json!({"type":"error","error":{"type":"authentication_error","message":"controlled rejected credential"}})))
+                .into_response();
+        }
+        if script.invalid_second_extraction && index == 1 {
+            return (StatusCode::BAD_REQUEST,
+                Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"controlled deterministic repair failure"}})))
+                .into_response();
+        }
         if script.fail_second_extraction && index == 1 {
             return (StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error":{"type":"api_error","message":"controlled incomplete physical request"}})))
                 .into_response();
         }
-        if !contains_text(&body, TRAVEL_TEXT) {
+        if !contains_text(&body, TRAVEL_TEXT) && !contains_text(&body, RETURN_TEXT) {
             script
                 .failures
                 .push("extractor omitted original complete source window".into());
+        }
+        if script.invalid_structured_output {
+            return text_response(&uri, model, "this is not the requested structured output");
         }
         let Some(output) = script.extraction_outputs.get(index).cloned() else {
             script
@@ -268,7 +328,11 @@ async fn spy_dispatch(
         };
         output
     };
-    let text = payload.to_string();
+    text_response(&uri, model, &payload.to_string())
+}
+
+/// The provider stream answering one call with `text`.
+fn text_response(uri: &Uri, model: &str, text: &str) -> Response {
     let events = if uri.path().ends_with("/messages") {
         vec![
             json!({"type":"message_start","message":{"id":"repair-spy-message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":100,"output_tokens":0}}}),
@@ -284,10 +348,10 @@ async fn spy_dispatch(
             json!({"type":"response.completed","response":{"id":"repair-spy-response","status":"completed","output":[{"id":"repair-spy-message","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]}],"usage":{"input_tokens":100,"output_tokens":50}}}),
         ]
     };
-    let stream: String = events
-        .iter()
-        .map(|event| format!("data: {event}\n\n"))
-        .collect();
+    let mut stream = String::new();
+    for event in &events {
+        let _ = std::fmt::Write::write_fmt(&mut stream, format_args!("data: {event}\n\n"));
+    }
     ([("content-type", "text/event-stream")], stream).into_response()
 }
 
@@ -712,10 +776,30 @@ impl StageAttempt {
             .expect("actual artifacts");
         let candidates: Vec<_> = artifacts
             .into_iter()
-            .filter(|a| a.artifact_type == KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE)
+            .filter(|a| {
+                a.artifact_type == KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
+                    && a.data.get("withheld").is_none()
+            })
             .collect();
         assert_eq!(candidates.len(), 1, "one complete producer proposal");
         candidates.into_iter().next().expect("one proposal")
+    }
+
+    /// The candidate this run recorded for a withheld node.
+    async fn withheld(&self, fixture: &Fixture) -> WorkArtifact {
+        let artifacts = WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&self.run_id)
+            .await
+            .expect("actual artifacts");
+        let withheld: Vec<_> = artifacts
+            .into_iter()
+            .filter(|a| {
+                a.artifact_type == KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
+                    && a.data.get("withheld").is_some()
+            })
+            .collect();
+        assert_eq!(withheld.len(), 1, "one withheld candidate");
+        withheld.into_iter().next().expect("one withheld candidate")
     }
 }
 
@@ -902,6 +986,155 @@ async fn history_unchanged(fixture: &Fixture, first: &StageAttempt, snapshot: &V
     no_bundle(fixture, &first.run_id).await;
 }
 
+/// Publish a document whose node is withheld: the document completes, no claim
+/// of the withheld node is promoted (`grounded` claims of other nodes are), and
+/// the withheld node is listed for re-extraction.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain the original test fixture and repository lifetimes across the complete control"
+)]
+async fn complete_withheld(
+    fixture: &Fixture,
+    withheld: &WorkArtifact,
+    reason: &str,
+    grounded: usize,
+) {
+    no_canonical(fixture).await;
+    let manifests =
+        elephant_storage::source_publication_manifest::SourcePublicationManifestRepository::new(
+            fixture.storage.clone(),
+        );
+    let original_manifest = manifests
+        .get(fixture.space(), &fixture.accepted.publication)
+        .await
+        .expect("original accepted-source manifest")
+        .expect("closed original manifest");
+    Box::pin(fixture.finish_publication()).await;
+    assert_eq!(
+        json!(manifests
+            .get(fixture.space(), &fixture.accepted.publication)
+            .await
+            .expect("manifest after publication")
+            .expect("original manifest")),
+        json!(original_manifest),
+        "a withheld node cannot shrink or bypass the closed manifest"
+    );
+    let assertions = AssertionRepository::new(fixture.storage.clone())
+        .list(fixture.space(), 100, None)
+        .await
+        .expect("published assertions");
+    assert_eq!(assertions.len(), grounded, "{assertions:?}");
+    let withheld_node = withheld.data["node_id"].as_str().expect("withheld node");
+    assert!(
+        assertions.iter().all(|claim| claim
+            .evidence
+            .node
+            .as_ref()
+            .is_none_or(|node| node.id().to_string() != withheld_node)),
+        "nothing of the withheld node is promoted"
+    );
+    let listed = manifests
+        .withheld_nodes(fixture.space(), &fixture.accepted.publication)
+        .await
+        .expect("withheld listing")
+        .expect("manifest");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].node_id.to_string(), withheld_node);
+    assert_eq!(listed[0].reason, reason);
+    assert_eq!(
+        json!(listed[0].rejected_run),
+        withheld.data["withheld"]["rejected_run"]
+    );
+    let completed = operation(fixture).await;
+    assert_eq!(completed.state, OperationState::Completed);
+}
+
+/// The withheld marker is accepted only in its exact shape: no assertions, the
+/// reason its own run records, and that run as `rejected_run`. A plain empty
+/// candidate beside the rejected proposal is still refused. Each variant is
+/// validated for real and the original draft restored afterwards.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain the original test fixture and repository lifetimes across the complete control"
+)]
+async fn withheld_refusals(
+    fixture: &Fixture,
+    first: &StageAttempt,
+    second: &StageAttempt,
+    withheld: &WorkArtifact,
+) {
+    let artifacts = WorkArtifactRepository::new(fixture.storage.clone());
+    let staged = StagedCommit::new(fixture.storage.clone());
+    let supported_claim = second.candidate(fixture).await.data["assertions"][0].clone();
+    assert!(supported_claim["support_verification"].is_object());
+    for name in ["assertions", "reason", "rejected_run", "plain_empty"] {
+        let mut changed = withheld.clone();
+        match name {
+            "assertions" => changed.data["assertions"] = json!([supported_claim.clone()]),
+            "reason" => changed.data["withheld"]["reason"] = json!("grounding_repair_empty"),
+            "rejected_run" => {
+                changed.data["withheld"]["rejected_run"] = json!(first.run_id.to_string());
+            }
+            _ => {
+                changed
+                    .data
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("withheld");
+            }
+        }
+        artifacts
+            .update(fixture.space(), &changed.base.id.clone(), changed)
+            .await
+            .expect("controlled variant");
+        let outcome = Box::pin(
+            elephant_pipeline::scheduler::staged_commit::validate_artifacts::execute_source(
+                &staged,
+                fixture.space(),
+                &second.run_id,
+            ),
+        )
+        .await;
+        assert!(outcome.is_err(), "{name}: refused, got {outcome:?}");
+        artifacts
+            .update(fixture.space(), &withheld.base.id.clone(), withheld.clone())
+            .await
+            .expect("restore the original draft");
+    }
+    // An exhausted marker needs its run's recorded rejection of the proposal.
+    let runs = WorkRunRepository::new(fixture.storage.clone());
+    let recorded = second.run(fixture).await;
+    let mut bare = recorded.clone();
+    assert!(bare
+        .metrics
+        .custom
+        .remove("grounded_extraction_rejection_v1")
+        .is_some());
+    runs.update(fixture.space(), &second.run_id, bare)
+        .await
+        .expect("controlled run without its recorded rejection");
+    let outcome = Box::pin(
+        elephant_pipeline::scheduler::staged_commit::validate_artifacts::execute_source(
+            &staged,
+            fixture.space(),
+            &second.run_id,
+        ),
+    )
+    .await;
+    assert!(
+        outcome.is_err(),
+        "no recorded rejection: refused, got {outcome:?}"
+    );
+    runs.update(fixture.space(), &second.run_id, recorded)
+        .await
+        .expect("restore the run");
+    artifacts
+        .update(fixture.space(), &withheld.base.id.clone(), withheld.clone())
+        .await
+        .expect("restore the original draft");
+    assert_eq!(json!(second.withheld(fixture).await), json!(withheld));
+}
+
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Retain the original test fixture and repository lifetimes across the complete control"
@@ -1055,14 +1288,16 @@ async fn expire_and_recover(fixture: &Fixture, attempt: &StageAttempt) {
         .await
         .expect("actual expired claim recovery")
         .expect("expired original claim recovered");
+    // Lease recovery itself ends the abandoned run at its recorded lease
+    // expiry, so a later re-claim charges only the leased time.
     let run = attempt.run(fixture).await;
-    assert!(run.completed_at.is_none());
-    assert!(WorkRunRepository::new(fixture.storage.clone())
+    assert!(!run.success);
+    assert_eq!(run.completed_at, Some(expiry.max(run.started_at)));
+    assert_eq!(run.metrics.custom["interrupted"], true);
+    assert!(!WorkRunRepository::new(fixture.storage.clone())
         .finish_abandoned(&run)
         .await
         .expect("real abandoned run recovery"));
-    let failed = attempt.run(fixture).await;
-    assert!(!failed.success && failed.completed_at.is_some());
 }
 
 async fn inject_foreign_history(fixture: &Fixture, first: &StageAttempt, cold: bool) {
@@ -1390,7 +1625,7 @@ async fn governed_whole_batch_repair_scenario() {
         );
     }
     repair_phase("batch.size_guards.complete");
-    const CASES: [&str; 20] = [
+    const CASES: [&str; 22] = [
         "repair_success",
         "repeat_rejection",
         "empty_repair",
@@ -1411,6 +1646,10 @@ async fn governed_whole_batch_repair_scenario() {
         "expired_second_repair_producer",
         "archived_duplicate_attempt_number",
         "remaining_budget_decreases",
+        // Added with withheld nodes: one window withheld, one grounded.
+        "withheld_beside_grounded",
+        // A repair that spends its remaining original tokens is withheld.
+        "repair_tokens_spent",
     ];
     for embedded in [false, true] {
         repair_phase(if embedded {
@@ -1465,6 +1704,10 @@ async fn repair_case_router(embedded: bool, case: &'static str) {
         Box::pin(unknown_usage_retains_real_reservation(embedded)).await;
         return;
     }
+    if case == "withheld_beside_grounded" {
+        Box::pin(withheld_beside_grounded(embedded)).await;
+        return;
+    }
     let empty = json!({"action_disposition_proposals":[],"assertions":[]});
     let outputs = match case {
         "first_pass_empty" => vec![empty.clone()],
@@ -1482,7 +1725,7 @@ async fn repair_case_router(embedded: bool, case: &'static str) {
     .await;
     repair_phase("router.fixture.ready");
 
-    if case == "token_or_time_exhausted" {
+    if case == "token_or_time_exhausted" || case == "repair_tokens_spent" {
         extractor = GovernedExtractor::new(
             if embedded {
                 "gpt-spy-b"
@@ -1490,7 +1733,11 @@ async fn repair_case_router(embedded: bool, case: &'static str) {
                 "claude-spy-a"
             },
             ExtractionBudget {
-                max_tokens: 300,
+                max_tokens: if case == "repair_tokens_spent" {
+                    450
+                } else {
+                    300
+                },
                 max_wall_time_secs: 120,
             },
         );
@@ -1510,6 +1757,7 @@ async fn repair_case_router(embedded: bool, case: &'static str) {
         "same_live_run_replay" => Box::pin(same_live_run_replay_case(context)),
         "retry_budget_exhausted" => Box::pin(retry_budget_exhausted_case(context)),
         "token_or_time_exhausted" => Box::pin(token_or_time_exhausted_case(context)),
+        "repair_tokens_spent" => Box::pin(repair_tokens_spent_case(context)),
         "crash_after_rejection" => Box::pin(crash_after_rejection_case(context)),
         _ => Box::pin(retry_repair_case(context)),
     };
@@ -1616,20 +1864,32 @@ async fn retry_budget_exhausted_case(context: RepairCase) {
     fixture.config.transient_retry_max_attempts = 1;
     let first = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
     let result = Box::pin(first.execute(&fixture, &extractor)).await;
-    assert_eq!(
-        classify_failure(result.as_ref().expect_err("last charged rejection")),
-        FailureClass::Terminal
-    );
-    assert_eq!(
-        Box::pin(first.settle(&fixture, result)).await,
-        Err(FailureClass::Terminal)
+    // With no repair left, the rejected proposal is the node's last one: the
+    // node is withheld and its document still publishes.
+    assert!(
+        result.is_ok(),
+        "last charged rejection withholds: {result:?}"
     );
     assert_eq!(
         first.candidate(&fixture).await.status,
         ArtifactStatus::Rejected
     );
-    assert_terminal(&fixture, &item_id, 1).await;
+    let withheld = first.withheld(&fixture).await;
+    assert_eq!(
+        withheld.data["withheld"]["reason"],
+        "grounding_repair_exhausted"
+    );
+    assert_eq!(Box::pin(first.settle(&fixture, result)).await, Ok(()));
     transport.assert_counts(1, 1);
+    Box::pin(complete_withheld(
+        &fixture,
+        &withheld,
+        "grounding_repair_exhausted",
+        0,
+    ))
+    .await;
+    transport.assert_counts(1, 1);
+    Box::pin(preflight_terminal_and_stale_fence(embedded)).await;
     Box::pin(preflight_terminal_and_stale_fence(embedded)).await;
 }
 
@@ -1677,6 +1937,12 @@ async fn crash_after_rejection_case(context: RepairCase) {
     );
     let candidate = second.candidate(&fixture).await;
     assert_eq!(candidate.status, ArtifactStatus::Validated);
+    // The crashed run is charged only up to its 15 s lease, not the downtime.
+    let consumed = second.run(&fixture).await.metrics.custom["grounded_extraction_execution_v1"]
+        ["consumed_ms"]
+        .as_u64()
+        .expect("recorded earlier execution");
+    assert!(consumed <= 15_000, "charged {consumed} ms");
     assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
     history_unchanged(&fixture, &first, &snapshot).await;
     complete_known_answer(&fixture, &candidate).await;
@@ -1941,7 +2207,51 @@ async fn retry_repair_case(context: RepairCase) {
             })
             .await
         }
-        "repeat_rejection" | "empty_repair" | "malformed_support_reply" => {
+        "repeat_rejection" | "empty_repair" => {
+            Box::pin(async {
+                let reason = if case == "repeat_rejection" {
+                    "grounding_repair_exhausted"
+                } else {
+                    "grounding_repair_empty"
+                };
+                let support = if case == "empty_repair" { 1 } else { 2 };
+                assert!(
+                    result.is_ok(),
+                    "a terminal grounding failure withholds the node: {result:?}"
+                );
+                let withheld = second.withheld(&fixture).await;
+                assert_eq!(
+                    withheld.data["withheld"],
+                    json!({"reason": reason, "rejected_run": second.run_id.to_string()})
+                );
+                assert_eq!(withheld.data["assertions"], json!([]));
+                assert_eq!(withheld.status, ArtifactStatus::Draft);
+                assert_eq!(
+                    second.candidate(&fixture).await.status,
+                    if case == "repeat_rejection" {
+                        ArtifactStatus::Rejected
+                    } else {
+                        ArtifactStatus::Validated
+                    },
+                    "the failed repair stays in the run as the marker's evidence"
+                );
+                // The same live attempt replays its withheld outcome, no model call.
+                let replay = Box::pin(second.execute(&fixture, &extractor)).await;
+                assert!(replay.is_ok(), "withheld replay: {replay:?}");
+                assert_eq!(json!(second.withheld(&fixture).await), json!(withheld));
+                transport.assert_counts(2, support);
+                if case == "repeat_rejection" {
+                    Box::pin(withheld_refusals(&fixture, &first, &second, &withheld)).await;
+                }
+                assert_eq!(Box::pin(second.settle(&fixture, replay)).await, Ok(()));
+                history_unchanged(&fixture, &first, &rejected_snapshot).await;
+                Box::pin(complete_withheld(&fixture, &withheld, reason, 0)).await;
+                history_unchanged(&fixture, &first, &rejected_snapshot).await;
+                transport.assert_counts(2, support);
+            })
+            .await
+        }
+        "malformed_support_reply" => {
             Box::pin(async {
                 assert!(
                     result.is_err(),
@@ -1953,13 +2263,7 @@ async fn retry_repair_case(context: RepairCase) {
                 assert_terminal(&fixture, &item_id, 2).await;
                 history_unchanged(&fixture, &first, &rejected_snapshot).await;
                 no_bundle(&fixture, &second.run_id).await;
-                if case == "repeat_rejection" {
-                    assert_eq!(
-                        second.candidate(&fixture).await.status,
-                        ArtifactStatus::Rejected
-                    );
-                }
-                if case == "malformed_support_reply" {
+                {
                     let artifacts = WorkArtifactRepository::new(fixture.storage.clone())
                         .find_by_work_run(&second.run_id)
                         .await
@@ -1975,7 +2279,7 @@ async fn retry_repair_case(context: RepairCase) {
                                 .all(|c| c["support_verification"].is_null()))
                         ));
                 }
-                transport.assert_counts(2, if case == "empty_repair" { 1 } else { 2 });
+                transport.assert_counts(2, 2);
             })
             .await
         }
@@ -2073,6 +2377,150 @@ async fn retry_repair_case(context: RepairCase) {
     }
 }
 
+/// A document with two extraction windows. The return-ferry window fails
+/// grounding twice and is withheld; the travel window is grounded at once.
+/// The document publishes with the travel claims and nothing of the return
+/// window, which is listed for re-extraction.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain the original test fixture and repository lifetimes across the complete control"
+)]
+async fn withheld_beside_grounded(embedded: bool) {
+    let transport = RepairTransport::start(vec![json!(null)], false).await;
+    let space = if embedded {
+        "semantics-business"
+    } else {
+        "semantics-household"
+    };
+    let mut filler = String::new();
+    for index in 0..200 {
+        filler.push_str("Packing note ");
+        filler.push_str(&index.to_string());
+        filler.push_str(": a warm jumper and a flask of tea for the crossing.\n\n");
+    }
+    let text = format!("{TRAVEL_TEXT}\n\n{filler}{RETURN_TEXT}");
+    let mut fixture = Box::pin(Fixture::new_with_text_and_generation_endpoint(
+        space,
+        embedded,
+        &text,
+        Some(&transport.endpoint),
+    ))
+    .await;
+    fixture.config.transient_retry_base_delay_secs = 1;
+    fixture.config.transient_retry_max_delay_secs = 1;
+    fixture.config.transient_retry_max_attempts = 3;
+    let extractor = GovernedExtractor::new(
+        if embedded {
+            "gpt-spy-b"
+        } else {
+            "claude-spy-a"
+        },
+        hard_budget(),
+    );
+    let mut items = Box::pin(fixture.advance_to_each(EXTRACT_ASSERTIONS_KIND)).await;
+    assert_eq!(items.len(), 2, "two extraction windows");
+    let nodes =
+        elephant_storage::doc_node_repository::DocNodeRepository::new(fixture.storage.clone());
+    let mut starts = Vec::new();
+    for item in &items {
+        let start = if let Some(start) = item.payload["span_start"].as_u64() {
+            usize::try_from(start).expect("window start")
+        } else {
+            let node = RecordId::from_str(item.payload["node_id"].as_str().expect("node"))
+                .expect("node id");
+            nodes
+                .get(fixture.space(), &node)
+                .await
+                .expect("window node")
+                .expect("node")
+                .span
+                .start as usize
+        };
+        starts.push(start);
+    }
+    if starts[0] != 0 {
+        items.swap(0, 1);
+        starts.swap(0, 1);
+    }
+    assert_eq!(starts[0], 0, "the travel window opens the document");
+    let (travel, return_window) = (items[0].base.id.clone(), items[1].base.id.clone());
+    let quote_start = text.find(RETURN_QUOTE).expect("return quote") - starts[1];
+    let return_proposal = json!({"action_disposition_proposals":[],"assertions":[{
+        "subject_text":"the return ferry on 20 November 2026","predicate_text":DEPARTURE_PREDICATE,
+        "object_text":null,"object_literal":{"type":"string","value":"17:40"},
+        "evidence":{"start":quote_start,"end":quote_start + RETURN_QUOTE.len(),"quote":RETURN_QUOTE},
+        "confidence":0.99,"source_event_time":null,"source_event_time_precision":null,
+        "event_title":null,"subject_entity_id":null,"subject_entity_type":null,
+        "object_entity_id":null,"object_entity_type":null,"significance":null
+    }]});
+    transport.set_outputs(vec![
+        return_proposal.clone(),
+        return_proposal,
+        repaired_proposal(),
+    ]);
+
+    let first = Box::pin(StageAttempt::claim(&fixture, &return_window, 90)).await;
+    let result = Box::pin(first.execute(&fixture, &extractor)).await;
+    assert_eq!(
+        classify_failure(result.as_ref().expect_err("unsupported return proposal")),
+        FailureClass::Transient
+    );
+    assert_eq!(
+        Box::pin(first.settle(&fixture, result)).await,
+        Err(FailureClass::Transient)
+    );
+    let second = Box::pin(StageAttempt::claim(&fixture, &return_window, 90)).await;
+    let result = Box::pin(second.execute(&fixture, &extractor)).await;
+    assert!(result.is_ok(), "repeat rejection withholds: {result:?}");
+    let withheld = second.withheld(&fixture).await;
+    assert_eq!(
+        withheld.data["withheld"]["reason"],
+        "grounding_repair_exhausted"
+    );
+    assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+
+    let grounded = Box::pin(StageAttempt::claim(&fixture, &travel, 90)).await;
+    let result = Box::pin(grounded.execute(&fixture, &extractor)).await;
+    assert!(result.is_ok(), "grounded travel window: {result:?}");
+    assert_eq!(
+        grounded.candidate(&fixture).await.status,
+        ArtifactStatus::Validated
+    );
+    assert_eq!(Box::pin(grounded.settle(&fixture, result)).await, Ok(()));
+    transport.assert_counts(3, 3);
+
+    Box::pin(complete_withheld(
+        &fixture,
+        &withheld,
+        "grounding_repair_exhausted",
+        2,
+    ))
+    .await;
+    let assertions = AssertionRepository::new(fixture.storage.clone())
+        .list(fixture.space(), 100, None)
+        .await
+        .expect("published assertions");
+    for (predicate, literal) in [(ARRIVAL_PREDICATE, "07:20"), (DEPARTURE_PREDICATE, "08:05")] {
+        assert_eq!(
+            assertions
+                .iter()
+                .filter(|claim| claim.subject_text == SUBJECT
+                    && claim.predicate_raw == predicate
+                    && claim.object_literal == Some(json!(literal)))
+                .count(),
+            1,
+            "the grounded travel claims publish"
+        );
+    }
+    assert!(
+        !assertions
+            .iter()
+            .any(|claim| claim.object_literal == Some(json!("17:40"))),
+        "the withheld return claim is never promoted"
+    );
+    transport.assert_counts(3, 3);
+}
+
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Retain the original test fixture and repository lifetimes across the complete control"
@@ -2163,8 +2611,9 @@ async fn token_or_time_exhausted_case(context: RepairCase) {
     transport.assert_counts(1, 1);
 
     // Keep the independent retained-rejection boundaries: a real original
-    // deadline expires before attempt two, and an incomplete physical repair
-    // receipt refuses the SDK's next request. Neither rewrites old limits/usage.
+    // deadline expires before attempt two (the node is withheld), and an
+    // incomplete physical repair receipt refuses the SDK's next request.
+    // Neither rewrites old limits/usage.
     Box::pin(original_deadline_exhaustion(embedded)).await;
     Box::pin(physical_retry_guard_refusal(embedded)).await;
 }
@@ -2209,21 +2658,161 @@ async fn original_deadline_exhaustion(embedded: bool) {
     .await;
     let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
     let result = Box::pin(second.execute(&fixture, &extractor)).await;
-    assert_eq!(
-        classify_failure(result.as_ref().expect_err("expired original deadline")),
-        FailureClass::Terminal
+    // The repair waited past the original anchored deadline, but waiting is
+    // not execution: the allowance is the original run's remaining execution
+    // time, so the repair runs and completes.
+    assert!(
+        result.is_ok(),
+        "a wait between runs does not spend the allowance: {result:?}"
     );
-    assert_eq!(
-        Box::pin(second.settle(&fixture, result)).await,
-        Err(FailureClass::Terminal)
-    );
-    assert_terminal(&fixture, &item_id, 2).await;
+    let candidate = second.candidate(&fixture).await;
+    assert_eq!(candidate.status, ArtifactStatus::Validated);
+    let recorded = &second.run(&fixture).await.metrics.custom["grounded_extraction_execution_v1"];
+    assert!(recorded["consumed_ms"]
+        .as_u64()
+        .is_some_and(|ms| ms < 10_000));
+    assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
     history_unchanged(&fixture, &first, &snapshot).await;
     assert_eq!(
         first.run(&fixture).await.metrics.custom[EXTRACTION_BUDGET_KEY],
-        original
+        original,
+        "the anchored deadline older releases read is written unchanged"
     );
-    transport.assert_counts(1, 1);
+    transport.assert_counts(2, 2);
+}
+
+/// A repair that spends its remaining original tokens before verification
+/// withholds the node. The marker stands only on an earlier run's recorded
+/// rejection, and only while the repair run has no candidate of its own.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain the original test fixture and repository lifetimes across the complete control"
+)]
+async fn repair_tokens_spent_case(context: RepairCase) {
+    let RepairCase {
+        fixture,
+        transport,
+        extractor,
+        item_id,
+        ..
+    } = context;
+    // 450 original tokens: the original run spends 300 (extraction and
+    // support), so the repair gets 150 and its extraction spends them all.
+    let (first, snapshot) = Box::pin(rejected_first(&fixture, &extractor, &item_id)).await;
+    let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+    let result = Box::pin(second.execute(&fixture, &extractor)).await;
+    assert!(
+        result.is_ok(),
+        "a repair that spends its allowance withholds the node: {result:?}"
+    );
+    let withheld = second.withheld(&fixture).await;
+    assert_eq!(
+        withheld.data["withheld"],
+        json!({"reason": "grounding_repair_exhausted", "rejected_run": second.run_id.to_string()})
+    );
+    assert_eq!(withheld.data["assertions"], json!([]));
+    assert_eq!(withheld.status, ArtifactStatus::Draft);
+    transport.assert_counts(2, 1);
+    // The same live attempt replays its withheld outcome, no model call.
+    let replay = Box::pin(second.execute(&fixture, &extractor)).await;
+    assert!(replay.is_ok(), "withheld replay: {replay:?}");
+    assert_eq!(json!(second.withheld(&fixture).await), json!(withheld));
+    transport.assert_counts(2, 1);
+    Box::pin(spent_repair_refusals(&fixture, &first, &second, &withheld)).await;
+    assert_eq!(Box::pin(second.settle(&fixture, replay)).await, Ok(()));
+    history_unchanged(&fixture, &first, &snapshot).await;
+    Box::pin(complete_withheld(
+        &fixture,
+        &withheld,
+        "grounding_repair_exhausted",
+        0,
+    ))
+    .await;
+    history_unchanged(&fixture, &first, &snapshot).await;
+    transport.assert_counts(2, 1);
+}
+
+/// The spent-repair marker is refused without the earlier run's recorded
+/// rejection, and beside any candidate of the repair run's own.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain the original test fixture and repository lifetimes across the complete control"
+)]
+async fn spent_repair_refusals(
+    fixture: &Fixture,
+    first: &StageAttempt,
+    second: &StageAttempt,
+    withheld: &WorkArtifact,
+) {
+    let staged = StagedCommit::new(fixture.storage.clone());
+    let validate = || {
+        Box::pin(
+            elephant_pipeline::scheduler::staged_commit::validate_artifacts::execute_source(
+                &staged,
+                fixture.space(),
+                &second.run_id,
+            ),
+        )
+    };
+    // Without the earlier run's rejection (its reference and its rejected
+    // proposal) nothing records that a repair was owed.
+    let runs = WorkRunRepository::new(fixture.storage.clone());
+    let artifacts = WorkArtifactRepository::new(fixture.storage.clone());
+    let recorded = first.run(fixture).await;
+    let mut bare = recorded.clone();
+    assert!(bare
+        .metrics
+        .custom
+        .remove("grounded_extraction_rejection_v1")
+        .is_some());
+    runs.update(fixture.space(), &first.run_id, bare)
+        .await
+        .expect("controlled earlier run without its recorded rejection");
+    let rejected = first.candidate(fixture).await;
+    let mut unrejected = rejected.clone();
+    unrejected.status = ArtifactStatus::Validated;
+    artifacts
+        .update(fixture.space(), &rejected.base.id.clone(), unrejected)
+        .await
+        .expect("controlled earlier proposal that was never rejected");
+    let outcome = validate().await;
+    assert!(
+        outcome.is_err(),
+        "no earlier recorded rejection: refused, got {outcome:?}"
+    );
+    artifacts
+        .update(fixture.space(), &rejected.base.id.clone(), rejected)
+        .await
+        .expect("restore the earlier proposal");
+    runs.update(fixture.space(), &first.run_id, recorded)
+        .await
+        .expect("restore the earlier run");
+    artifacts
+        .update(fixture.space(), &withheld.base.id.clone(), withheld.clone())
+        .await
+        .expect("restore the original draft");
+    let mut own = withheld.clone();
+    own.base.id = RecordId::new_v4(TableName::WorkArtifact);
+    own.data.as_object_mut().expect("object").remove("withheld");
+    let own = artifacts
+        .create(own)
+        .await
+        .expect("controlled candidate of the repair run");
+    let outcome = validate().await;
+    assert!(
+        outcome.is_err(),
+        "the repair run's own candidate: refused, got {outcome:?}"
+    );
+    artifacts
+        .delete(fixture.space(), &own.base.id)
+        .await
+        .expect("remove the controlled candidate");
+    // A refused validation may record its outcome on the draft; restore it.
+    artifacts
+        .update(fixture.space(), &withheld.base.id.clone(), withheld.clone())
+        .await
+        .expect("restore the original draft");
+    assert_eq!(json!(second.withheld(fixture).await), json!(withheld));
 }
 
 #[expect(
@@ -2233,7 +2822,11 @@ async fn original_deadline_exhaustion(embedded: bool) {
 async fn physical_retry_guard_refusal(embedded: bool) {
     let (fixture, transport, extractor, item_id) = Box::pin(repair_fixture(
         embedded,
-        vec![rejected_proposal(), repaired_proposal()],
+        vec![
+            rejected_proposal(),
+            repaired_proposal(),
+            repaired_proposal(),
+        ],
         false,
     ))
     .await;
@@ -2245,51 +2838,36 @@ async fn physical_retry_guard_refusal(embedded: bool) {
         .fail_second_extraction = true;
     let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
     let result = Box::pin(second.execute(&fixture, &extractor)).await;
-    assert_eq!(
-        classify_failure(
-            result
-                .as_ref()
-                .expect_err("incomplete receipt must block SDK retry")
-        ),
-        FailureClass::Terminal,
-        "typed physical-dispatch refusal must survive the real SDK/adapters"
+    // The provider refused the repair call before any output: that call is
+    // settled with zero usage, so the SDK's own retry is not an unknown
+    // liability and the repair completes within the same attempt.
+    assert!(
+        result.is_ok(),
+        "a refused repair call is retried by the SDK: {result:?}"
     );
-    assert!(format!("{:#}", result.as_ref().expect_err("actual guarded SDK retry"))
-        .contains("recall_dispatch_terminal:"),
-        "the production callback marker must be present; a generic HTTP500 error with no retry is not this control");
-    assert_eq!(
-        Box::pin(second.settle(&fixture, result)).await,
-        Err(FailureClass::Terminal)
-    );
-    assert_terminal(&fixture, &item_id, 2).await;
+    let candidate = second.candidate(&fixture).await;
+    assert_eq!(candidate.status, ArtifactStatus::Validated);
+    assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
     history_unchanged(&fixture, &first, &snapshot).await;
-    transport.assert_counts(2, 1);
-    let usage = AttemptUsage::from_metrics(&second.run(&fixture).await.metrics)
-        .expect("actual refused-attempt usage")
-        .expect("usage");
-    assert_eq!(usage.basis, UsageBasis::Unknown);
-    assert_eq!(usage.reserved_tokens, 1_000);
-    let ledger = attempt_ledger(&fixture, &second).await;
-    assert_eq!(
-        ledger.total_runs, 0,
-        "unknown physical repair is not a settled reservation"
-    );
-    assert_eq!(
-        ledger.reserved_euros, 7.0,
-        "original actual reservation stays open"
-    );
+    transport.assert_counts(3, 2);
     let physical = ProviderUsageRepository::new(fixture.storage.clone())
         .for_scope(fixture.space(), &second.run_id.to_string())
         .await
-        .expect("actual second physical receipt");
+        .expect("actual second physical receipts");
+    assert_eq!(physical.len(), 3, "every physical request has its receipt");
+    assert!(physical.iter().all(|receipt| receipt.usage_complete));
     assert_eq!(
-        physical.len(),
+        physical
+            .iter()
+            .filter(|receipt| receipt.input_tokens == Some(0) && receipt.output_tokens == Some(0))
+            .count(),
         1,
-        "refused SDK retry must not invent another dispatched receipt"
+        "only the refused call is settled with zero usage"
     );
-    assert!(!physical[0].usage_complete);
-    assert_eq!(physical[0].input_tokens, None);
-    assert_eq!(physical[0].output_tokens, None);
+    let usage = AttemptUsage::from_metrics(&second.run(&fixture).await.metrics)
+        .expect("actual repaired-attempt usage")
+        .expect("usage");
+    assert_eq!(usage.basis, UsageBasis::Measured);
 }
 
 #[expect(
@@ -2363,7 +2941,19 @@ async fn preflight_terminal_and_stale_fence(embedded: bool) {
     source_runtime::record_preflight_failure(&fixture.storage, &claimed, &failure, &fixture.config)
         .await
         .expect("actual current preflight source-first disposition");
-    assert_terminal(&fixture, &item_id, 2).await;
+    // An environmental failure before the owed repair reached the model holds
+    // the work: not Terminal, the attempt not charged, the repair still owed.
+    let held = repository
+        .get(fixture.space(), &item_id)
+        .await
+        .expect("held item")
+        .expect("item");
+    assert_ne!(held.status, WorkItemStatus::Failed);
+    assert_eq!(held.attempts, 1, "the held attempt is not charged");
+    assert_eq!(
+        operation(&fixture).await.state,
+        OperationState::FailedRetryable
+    );
     let runs = WorkRunRepository::new(fixture.storage.clone())
         .find_by_work_item(&item_id)
         .await
@@ -2554,4 +3144,491 @@ async fn consumed_repair_configuration_failure_cannot_refund(embedded: bool) {
     assert_eq!(attempt_ledger(&fixture, &second).await.total_runs, 1);
     history_unchanged(&fixture, &first, &snapshot).await;
     transport.assert_counts(2, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Recall review (2026-11-05) acceptance tests for the fix release. They are RED
+// on 31f4936 and candidate-1 4f403ac and document the expected behaviour: a
+// failure confined to one node withholds that node and the document still
+// publishes, instead of the whole source operation ending failed_final.
+
+fn review_scenario(case: fn(bool) -> RepairCaseFuture) {
+    std::thread::Builder::new()
+        .name("review-repro-scenario".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("review repro runtime")
+                .block_on(async move {
+                    for embedded in [false, true] {
+                        case(embedded).await;
+                    }
+                });
+        })
+        .expect("review repro thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// R-B03 (i): the repair of a rejected proposal hits a provider server error
+/// (HTTP 500) at its physical dispatch. That is environmental, not the node's
+/// content: the operation must stay retryable or held, never Terminal, and the
+/// node must not be withheld (that would publish the document without it).
+#[test]
+fn review_b03_environmental_repair_failure_is_not_terminal_or_withheld() {
+    review_scenario(review_b03_environmental_case);
+}
+
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "Retain the fixture, transport and attempts through every readback."
+)]
+fn review_b03_environmental_case(embedded: bool) -> RepairCaseFuture {
+    Box::pin(async move {
+        // A provider server error on the repair call is retried within the
+        // attempt: the repair completes and nothing is withheld.
+        let (fixture, transport, extractor, item_id) = Box::pin(repair_fixture(
+            embedded,
+            vec![
+                rejected_proposal(),
+                repaired_proposal(),
+                repaired_proposal(),
+            ],
+            false,
+        ))
+        .await;
+        let (_first, _snapshot) = Box::pin(rejected_first(&fixture, &extractor, &item_id)).await;
+        transport
+            .script
+            .lock()
+            .expect("controlled repair dispatch failure")
+            .fail_second_extraction = true;
+        let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+        let result = Box::pin(second.execute(&fixture, &extractor)).await;
+        assert!(
+            result.is_ok(),
+            "R-B03 (i) (embedded={embedded}): a provider server error on the repair is retried: {:?}",
+            result.as_ref().err().map(|error| format!("{error:#}"))
+        );
+        assert_eq!(
+            second.candidate(&fixture).await.status,
+            ArtifactStatus::Validated
+        );
+        assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+        transport.assert_counts(3, 2);
+
+        // A rejected credential on the repair call holds the work: not
+        // Terminal, nothing withheld, the attempt not charged.
+        let (fixture, transport, extractor, item_id) = Box::pin(repair_fixture(
+            embedded,
+            vec![rejected_proposal(), repaired_proposal()],
+            false,
+        ))
+        .await;
+        let (_first, _snapshot) = Box::pin(rejected_first(&fixture, &extractor, &item_id)).await;
+        transport
+            .script
+            .lock()
+            .expect("controlled repair credential failure")
+            .unauthorized_second_extraction = true;
+        let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+        let result = Box::pin(second.execute(&fixture, &extractor)).await;
+        let error = result
+            .as_ref()
+            .expect_err("a rejected credential is not an outcome");
+        assert_ne!(
+            classify_failure(error),
+            FailureClass::Terminal,
+            "R-B03 (i) (embedded={embedded}): a credential failure must stay held: {error:#}"
+        );
+        let withheld = WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&second.run_id)
+            .await
+            .expect("repair artifacts")
+            .into_iter()
+            .filter(|artifact| artifact.data.get("withheld").is_some())
+            .count();
+        assert_eq!(withheld, 0, "R-B03 (i): nothing is withheld");
+        let class = Box::pin(second.settle(&fixture, result))
+            .await
+            .expect_err("a held failure settles as a failure");
+        assert_eq!(class, FailureClass::ConfigurationBlocked);
+        assert_eq!(
+            operation(&fixture).await.state,
+            OperationState::FailedRetryable,
+            "R-B03 (i): the operation stays retryable"
+        );
+        let item = WorkItemRepository::new(fixture.storage.clone())
+            .get(fixture.space(), &item_id)
+            .await
+            .expect("held item")
+            .expect("item");
+        assert_ne!(item.status, WorkItemStatus::Failed);
+        assert_eq!(item.attempts, 1, "the held repair attempt is not charged");
+        transport.assert_counts(2, 1);
+    })
+}
+
+/// R-B03 (i) with execution-time wall budget: a credential failure holds the
+/// owed repair for longer than the whole wall-time allowance (10 s; the hold
+/// is at least 30 s). Hold time is not execution, so when the hold ends the
+/// repair runs and completes; nothing is withheld.
+#[test]
+fn review_b03_hold_longer_than_wall_time_ends_with_the_repair() {
+    review_scenario(review_b03_long_hold_case);
+}
+
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "Retain the fixture, transport and attempts through every readback."
+)]
+fn review_b03_long_hold_case(embedded: bool) -> RepairCaseFuture {
+    Box::pin(async move {
+        let (fixture, transport, _, item_id) = Box::pin(repair_fixture(
+            embedded,
+            vec![
+                rejected_proposal(),
+                repaired_proposal(),
+                repaired_proposal(),
+            ],
+            false,
+        ))
+        .await;
+        let extractor = GovernedExtractor::new(
+            if embedded {
+                "gpt-spy-b"
+            } else {
+                "claude-spy-a"
+            },
+            ExtractionBudget {
+                max_tokens: 4_000,
+                max_wall_time_secs: 10,
+            },
+        );
+        let (_first, _snapshot) = Box::pin(rejected_first(&fixture, &extractor, &item_id)).await;
+        transport
+            .script
+            .lock()
+            .expect("controlled repair credential failure")
+            .unauthorized_second_extraction = true;
+        let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+        let result = Box::pin(second.execute(&fixture, &extractor)).await;
+        assert!(result.is_err(), "a rejected credential holds the repair");
+        assert_eq!(
+            Box::pin(second.settle(&fixture, result)).await,
+            Err(FailureClass::ConfigurationBlocked)
+        );
+        let held = WorkItemRepository::new(fixture.storage.clone())
+            .get(fixture.space(), &item_id)
+            .await
+            .expect("held item")
+            .expect("item");
+        let hold_secs = held
+            .run_after
+            .expect("held until later")
+            .signed_duration_since(Utc::now())
+            .num_seconds();
+        assert!(hold_secs > 10, "the hold outlasts the wall-time allowance");
+        // The claim waits out the real hold, then the repair runs.
+        let third = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+        let result = Box::pin(third.execute(&fixture, &extractor)).await;
+        assert!(
+            result.is_ok(),
+            "R-B03 (embedded={embedded}): after a long hold the owed repair runs: {:?}",
+            result.as_ref().err().map(|error| format!("{error:#}"))
+        );
+        assert_eq!(
+            third.candidate(&fixture).await.status,
+            ArtifactStatus::Validated
+        );
+        assert_eq!(Box::pin(third.settle(&fixture, result)).await, Ok(()));
+        transport.assert_counts(3, 2);
+    })
+}
+
+/// R-B03 (i) boundary: a refusal settles a call with zero usage only before any
+/// output of that call. A provider that starts streaming and then reports an
+/// overload leaves the call's usage unknown, exactly as before. Anthropic
+/// stream shape (the boundary is in the provider transport, not storage).
+#[test]
+fn review_b03_refusal_after_output_keeps_usage_unknown() {
+    review_scenario(review_b03_boundary_case);
+}
+
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "Retain the fixture, transport and attempts through every readback."
+)]
+fn review_b03_boundary_case(embedded: bool) -> RepairCaseFuture {
+    Box::pin(async move {
+        if embedded {
+            return;
+        }
+        let (fixture, transport, extractor, item_id) = Box::pin(repair_fixture(
+            embedded,
+            vec![
+                rejected_proposal(),
+                repaired_proposal(),
+                repaired_proposal(),
+            ],
+            false,
+        ))
+        .await;
+        let (_first, _snapshot) = Box::pin(rejected_first(&fixture, &extractor, &item_id)).await;
+        transport
+            .script
+            .lock()
+            .expect("controlled mid-stream overload")
+            .overload_after_start_second_extraction = true;
+        let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+        let result = Box::pin(second.execute(&fixture, &extractor)).await;
+        let error = result
+            .as_ref()
+            .expect_err("the streamed call's usage is unknown");
+        // The one deliberate Terminal environmental case, with its own code.
+        assert_eq!(classify_failure(error), FailureClass::Terminal);
+        assert!(
+            error.chain().any(|cause| matches!(
+                cause.downcast_ref::<PipelineError>(),
+                Some(PipelineError::ExtractionFailure {
+                    code: "repair_spend_unknown",
+                    ..
+                })
+            )),
+            "{error:#}"
+        );
+        let receipts = ProviderUsageRepository::new(fixture.storage.clone())
+            .for_scope(fixture.space(), &second.run_id.to_string())
+            .await
+            .expect("repair receipts");
+        assert_eq!(receipts.len(), 1, "no retry after an unknown spend");
+        assert!(
+            !receipts[0].usage_complete,
+            "a call that streamed before its refusal is never settled as zero"
+        );
+        let withheld = WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&second.run_id)
+            .await
+            .expect("repair artifacts")
+            .into_iter()
+            .filter(|artifact| artifact.data.get("withheld").is_some())
+            .count();
+        assert_eq!(withheld, 0, "an environmental failure withholds nothing");
+    })
+}
+
+/// R-B03 (ii): the repair itself fails deterministically (the provider answers
+/// 400 `invalid_request_error` to the repair request). The rejected proposal is
+/// the node's last one: the node is withheld as `grounding_repair_exhausted` and
+/// the document publishes, with no further model call.
+#[test]
+fn review_b03_deterministic_repair_failure_withholds_the_node() {
+    review_scenario(review_b03_deterministic_case);
+}
+
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "Retain the fixture, transport and attempts through every readback."
+)]
+fn review_b03_deterministic_case(embedded: bool) -> RepairCaseFuture {
+    Box::pin(async move {
+        let (fixture, transport, extractor, item_id) = Box::pin(repair_fixture(
+            embedded,
+            vec![rejected_proposal(), repaired_proposal()],
+            false,
+        ))
+        .await;
+        let (_first, _snapshot) = Box::pin(rejected_first(&fixture, &extractor, &item_id)).await;
+        transport
+            .script
+            .lock()
+            .expect("controlled deterministic repair failure")
+            .invalid_second_extraction = true;
+        let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+        let result = Box::pin(second.execute(&fixture, &extractor)).await;
+        assert!(
+            result.is_ok(),
+            "R-B03 (ii) (embedded={embedded}): a deterministic repair failure withholds the node; got {:?}: {}",
+            result.as_ref().err().map(classify_failure),
+            result.as_ref().err().map(|error| format!("{error:#}")).unwrap_or_default()
+        );
+        let withheld = second.withheld(&fixture).await;
+        assert_eq!(
+            withheld.data["withheld"]["reason"],
+            "grounding_repair_exhausted"
+        );
+        assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+        transport.assert_counts(2, 1);
+        Box::pin(complete_withheld(
+            &fixture,
+            &withheld,
+            "grounding_repair_exhausted",
+            0,
+        ))
+        .await;
+    })
+}
+
+/// Invalid structured output is often a sampling fluke: the node's first
+/// such failure gets one fresh extraction (retryable, nothing withheld), and
+/// only a second one withholds it. Both outcomes, on both backends.
+#[test]
+fn invalid_structured_output_gets_one_fresh_extraction_before_withholding() {
+    review_scenario(invalid_structured_output_case);
+}
+
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "Retain the fixture, transport and attempts through every readback."
+)]
+fn invalid_structured_output_case(embedded: bool) -> RepairCaseFuture {
+    Box::pin(async move {
+        for repeats in [false, true] {
+            let (fixture, transport, extractor, item_id) = Box::pin(repair_fixture(
+                embedded,
+                vec![repaired_proposal(); 24],
+                false,
+            ))
+            .await;
+            transport
+                .script
+                .lock()
+                .expect("controlled invalid structured output")
+                .invalid_structured_output = true;
+            let first = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+            let result = Box::pin(first.execute(&fixture, &extractor)).await;
+            let error = result
+                .as_ref()
+                .expect_err("the first invalid output asks for a fresh extraction");
+            assert_eq!(
+                classify_failure(error),
+                FailureClass::Transient,
+                "{error:#}"
+            );
+            assert_eq!(
+                first.run(&fixture).await.metrics.custom["grounded_extraction_node_failure_v1"]
+                    ["code"],
+                "structured_output_invalid"
+            );
+            assert_eq!(
+                Box::pin(first.settle(&fixture, result)).await,
+                Err(FailureClass::Transient)
+            );
+            transport
+                .script
+                .lock()
+                .expect("controlled second output")
+                .invalid_structured_output = repeats;
+            let second = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+            let result = Box::pin(second.execute(&fixture, &extractor)).await;
+            assert!(
+                result.is_ok(),
+                "second attempt (repeats={repeats}): {result:?}"
+            );
+            if repeats {
+                let withheld = second.withheld(&fixture).await;
+                assert_eq!(
+                    withheld.data["withheld"]["reason"],
+                    "grounding_repair_exhausted"
+                );
+                assert_eq!(
+                    withheld.data["withheld_cause"]["code"],
+                    "structured_output_invalid"
+                );
+                assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+                Box::pin(fixture.finish_publication()).await;
+                assert_eq!(operation(&fixture).await.state, OperationState::Completed);
+            } else {
+                assert_eq!(
+                    second.candidate(&fixture).await.status,
+                    ArtifactStatus::Validated
+                );
+                assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+            }
+        }
+    })
+}
+
+/// R-B04: the node's original extraction fails deterministically (the provider
+/// answers 400 `invalid_request_error`; the same class as turn/time/tool budget,
+/// structured output invalid, content filtered or context too large). Expected
+/// the node withheld and the document published (Completed, one withheld
+/// node). Today the failure is Terminal and the whole operation ends
+/// `FailedTerminal`, and every re-send fails the same way.
+#[test]
+fn review_b04_deterministic_node_failure_withholds_the_node() {
+    review_scenario(review_b04_case);
+}
+
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "Retain the fixture, transport and attempts through every readback."
+)]
+fn review_b04_case(embedded: bool) -> RepairCaseFuture {
+    Box::pin(async move {
+        let (fixture, transport, extractor, item_id) =
+            Box::pin(repair_fixture(embedded, vec![repaired_proposal()], false)).await;
+        transport
+            .script
+            .lock()
+            .expect("controlled deterministic node failure")
+            .fail_first_extraction = true;
+        let first = Box::pin(StageAttempt::claim(&fixture, &item_id, 90)).await;
+        let result = Box::pin(first.execute(&fixture, &extractor)).await;
+        assert!(
+            result.is_ok(),
+            "R-B04 (embedded={embedded}): a deterministic failure of one node must withhold that node and let the document publish; got {:?}: {}",
+            result.as_ref().err().map(classify_failure),
+            result.as_ref().err().map(|error| format!("{error:#}")).unwrap_or_default()
+        );
+        // The marker stands only on the cause the run itself recorded.
+        let withheld = first.withheld(&fixture).await;
+        let artifacts = WorkArtifactRepository::new(fixture.storage.clone());
+        let mut other_cause = withheld.clone();
+        other_cause.data["withheld_cause"]["code"] = json!("content_filtered");
+        artifacts
+            .update(fixture.space(), &withheld.base.id.clone(), other_cause)
+            .await
+            .expect("controlled marker with another cause");
+        let outcome = Box::pin(
+            elephant_pipeline::scheduler::staged_commit::validate_artifacts::execute_source(
+                &StagedCommit::new(fixture.storage.clone()),
+                fixture.space(),
+                &first.run_id,
+            ),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "a cause the run did not record: {outcome:?}"
+        );
+        artifacts
+            .update(fixture.space(), &withheld.base.id.clone(), withheld.clone())
+            .await
+            .expect("restore the original draft");
+        assert_eq!(Box::pin(first.settle(&fixture, result)).await, Ok(()));
+        Box::pin(fixture.finish_publication()).await;
+        assert_eq!(operation(&fixture).await.state, OperationState::Completed);
+        let listed =
+            elephant_storage::source_publication_manifest::SourcePublicationManifestRepository::new(
+                fixture.storage.clone(),
+            )
+            .withheld_nodes(fixture.space(), &fixture.accepted.publication)
+            .await
+            .expect("withheld listing")
+            .expect("manifest");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        // The withheld node stays listed so a later re-extraction can heal it.
+        // The reason is one older releases decode; the cause rides beside it.
+        assert_eq!(listed[0].reason, "grounding_repair_exhausted");
+        let withheld = first.withheld(&fixture).await;
+        assert_eq!(
+            withheld.data["withheld_cause"]["code"],
+            "provider_request_invalid"
+        );
+        // The exact bytes the C1-decoder compatibility check replays.
+        eprintln!("C2_WITHHELD_ARTIFACT_DATA {}", withheld.data);
+    })
 }

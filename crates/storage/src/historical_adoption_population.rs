@@ -67,13 +67,23 @@ impl HistoricalPopulation {
         drop(epoch);
         Ok(())
     }
-    pub(super) fn verify(&self, row: &HistoricalOriginalDocument) -> StorageResult<()> {
-        self.verify_lineage(
-            &row.document.base.id,
-            &row.revision.base.id,
-            row.nodes.iter().map(|node| &node.base.id),
+    /// Returns whether a migration-derived selected revision is already present.
+    pub(super) fn verify(
+        &self,
+        row: &HistoricalOriginalDocument,
+        derived: bool,
+    ) -> StorageResult<bool> {
+        super::super::verify_historical_lineage(
+            self.revisions.get(&row.document.base.id),
+            |revision| self.nodes.get(revision),
+            &row.revision,
+            &row.nodes,
+            derived,
+            &row.retained,
         )
     }
+    /// Identity-only form of the single exact active original lineage check.
+    #[cfg(test)]
     fn verify_lineage<'a>(
         &self,
         doc: &RecordId,

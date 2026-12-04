@@ -177,8 +177,17 @@ fn comparable_payload(mut payload: serde_json::Value) -> serde_json::Value {
 /// other storage errors or changed semantic payloads are never acknowledged.
 pub async fn enqueue_idempotent(
     storage: &StorageClient,
-    mut item: WorkItem,
+    item: WorkItem,
 ) -> PipelineResult<WorkItem> {
+    Ok(enqueue_idempotent_created(storage, item).await?.0)
+}
+
+/// [`enqueue_idempotent`], and whether this call created the row: false for an
+/// exact replay of a row that already existed (nothing written).
+pub async fn enqueue_idempotent_created(
+    storage: &StorageClient,
+    mut item: WorkItem,
+) -> PipelineResult<(WorkItem, bool)> {
     let identity = serde_json::to_vec(&(
         item.base.space_id.as_str(),
         item.kind.as_str(),
@@ -191,7 +200,7 @@ pub async fn enqueue_idempotent(
     );
     let repository = WorkItemRepository::new(storage.clone());
     match repository.create(item.clone()).await {
-        Ok(created) => Ok(created),
+        Ok(created) => Ok((created, true)),
         Err(error) => {
             let existing = repository.get(&item.base.space_id, &item.base.id).await?;
             match existing {
@@ -205,7 +214,7 @@ pub async fn enqueue_idempotent(
                         && comparable_payload(existing.payload.clone())
                             == comparable_payload(item.payload) =>
                 {
-                    Ok(existing)
+                    Ok((existing, false))
                 }
                 _ => Err(error.into()),
             }
@@ -264,13 +273,31 @@ pub async fn enqueue_source_plan(
     configuration: &SpaceConfigToken,
     actor: &str,
 ) -> PipelineResult<RecordId> {
+    Ok(
+        enqueue_source_plan_created(storage, source, publication, configuration, actor)
+            .await?
+            .0
+            .base
+            .id,
+    )
+}
+
+/// [`enqueue_source_plan`]: the plan's work row, and whether this call
+/// created it (false: it already existed, as returned).
+pub async fn enqueue_source_plan_created(
+    storage: &StorageClient,
+    source: &Source,
+    publication: &PublicationFence,
+    configuration: &SpaceConfigToken,
+    actor: &str,
+) -> PipelineResult<(WorkItem, bool)> {
     let mut item = accepted_source_work(source, publication, actor)?;
     pin_source_configuration(&mut item, configuration)?;
     item.idempotency_key.push_str(&format!(
         ":plan:{}",
         elephant_storage::source_publication_manifest::source_plan_id(publication, configuration)
     ));
-    Ok(enqueue_idempotent(storage, item).await?.base.id)
+    enqueue_idempotent_created(storage, item).await
 }
 
 fn accepted_source_work(
@@ -322,6 +349,66 @@ fn accepted_source_work(
         last_error: None,
     };
     Ok(item)
+}
+
+/// A restore from a recorded retraction inverse can bring back a desired
+/// revision that is still owed work (its operation Accepted, Processing or
+/// FailedRetryable): its work was refused as stale while the source was
+/// retracted. Queue it again now, as the recovery sweep would. `None` when
+/// nothing is owed: the revision is published or terminal, or it is a
+/// historical import, whose old text is never extracted.
+///
+/// # Errors
+/// Returns storage and queue errors.
+pub async fn requeue_restored_source(
+    storage: &StorageClient,
+    publication: &PublicationFence,
+    space: &str,
+    actor: &str,
+) -> PipelineResult<Option<RecordId>> {
+    use elephant_types::publication::OperationState;
+    let repository =
+        elephant_storage::source_publication::SourcePublicationRepository::new(storage.clone());
+    let Some(operation) = repository
+        .operation(space, &publication.operation_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        operation.state,
+        OperationState::Accepted | OperationState::Processing | OperationState::FailedRetryable
+    ) || elephant_storage::historical_adoption::HistoricalAdoptionRepository::new(
+        storage.clone(),
+    )
+    .is_historical_publication(space, publication)
+    .await?
+    {
+        return Ok(None);
+    }
+    let Some(revision) = repository
+        .revision(space, &publication.source_id, &publication.revision_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    drop(repository);
+    elephant_storage::source_intake::stage_source_revision(storage, &revision.source, publication)
+        .await?;
+    let configuration = elephant_storage::SpaceConfigRepository::new(storage.clone())
+        .resolve_space(space)
+        .await
+        .map_err(|error| PipelineError::InvalidInput(error.to_string()))?
+        .token;
+    let (item, _) = enqueue_source_plan_created(
+        storage,
+        &revision.source,
+        publication,
+        &configuration,
+        actor,
+    )
+    .await?;
+    Ok(Some(item.base.id))
 }
 
 /// Durable handoff for an explicitly accepted reindex. Configuration remains

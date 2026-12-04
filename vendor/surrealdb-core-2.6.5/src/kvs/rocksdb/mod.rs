@@ -91,6 +91,13 @@ pub struct Transaction {
 	contains_only_deletions: Option<bool>,
 	/// Reference to the disk space manager for checking current operational state during commit.
 	disk_space_manager: Option<DiskSpaceManager>,
+	/// Native writes issued in this transaction (counted just before each
+	/// put or delete, so never fewer than were applied).
+	writes: u64,
+	/// Mirror of the native savepoint stack: the write count when each
+	/// savepoint was set, and whether a rollback to it was already performed
+	/// without native work because nothing had been written since.
+	save_points: Vec<(u64, bool)>,
 	// Drop only after native transaction/read options and database references.
 	// A physical checkpoint must never compact through an older live snapshot.
 	_physical_admission: tokio::sync::OwnedRwLockReadGuard<()>,
@@ -550,6 +557,8 @@ impl Datastore {
 			deletion_only,
 			contains_only_deletions: None,
 			disk_space_manager,
+			writes: 0,
+			save_points: Vec::new(),
 			_physical_admission: physical_admission,
 			_physical_owner: self.physical.clone(),
 		})
@@ -890,6 +899,7 @@ impl super::api::Transaction for Transaction {
 		let key = key.encode_owned()?;
 		let val = val.into();
 		// Set the key
+		self.writes += 1;
 		self.inner.as_ref().unwrap().put(key, val)?;
 		// Return result
 		Ok(())
@@ -913,7 +923,10 @@ impl super::api::Transaction for Transaction {
 			.unwrap()
 			.get_pinned_opt(&key, &self.ro)?
 		{
-			None => self.inner.as_ref().unwrap().put(key, val)?,
+			None => {
+				self.writes += 1;
+				self.inner.as_ref().unwrap().put(key, val)?
+			}
 			_ => return Err(Error::TxKeyAlreadyExists),
 		};
 		// Return result
@@ -940,8 +953,14 @@ impl super::api::Transaction for Transaction {
 				.get_pinned_opt(&key, &self.ro)?,
 			chk,
 		) {
-			(Some(v), Some(w)) if v.eq(&w) => self.inner.as_ref().unwrap().put(key, val)?,
-			(None, None) => self.inner.as_ref().unwrap().put(key, val)?,
+			(Some(v), Some(w)) if v.eq(&w) => {
+				self.writes += 1;
+				self.inner.as_ref().unwrap().put(key, val)?
+			}
+			(None, None) => {
+				self.writes += 1;
+				self.inner.as_ref().unwrap().put(key, val)?
+			}
 			_ => return Err(Error::TxConditionNotMet),
 		};
 		// Return result
@@ -958,6 +977,7 @@ impl super::api::Transaction for Transaction {
 		// Get the arguments
 		let key = key.encode_owned()?;
 		// Remove the key
+		self.writes += 1;
 		self.inner.as_ref().unwrap().delete(key)?;
 		// Return result
 		Ok(())
@@ -982,8 +1002,14 @@ impl super::api::Transaction for Transaction {
 				.get_pinned_opt(&key, &self.ro)?,
 			chk,
 		) {
-			(Some(v), Some(w)) if v.eq(&w) => self.inner.as_ref().unwrap().delete(key)?,
-			(None, None) => self.inner.as_ref().unwrap().delete(key)?,
+			(Some(v), Some(w)) if v.eq(&w) => {
+				self.writes += 1;
+				self.inner.as_ref().unwrap().delete(key)?
+			}
+			(None, None) => {
+				self.writes += 1;
+				self.inner.as_ref().unwrap().delete(key)?
+			}
 			_ => return Err(Error::TxConditionNotMet),
 		};
 		// Return result
@@ -1220,13 +1246,39 @@ impl Transaction {
 		let inner = self.inner.as_ref().unwrap();
 		// Set the save point
 		inner.set_savepoint();
+		self.save_points.push((self.writes, false));
 	}
 
+	/// Roll back to the most recent savepoint not yet rolled back to.
+	///
+	/// A native rollback rebuilds the index of the transaction's whole write
+	/// batch, so it costs the size of the transaction even when nothing was
+	/// written since the savepoint. That is the common case: an UPSERT of an
+	/// existing record sets a savepoint, finds the record before writing and
+	/// rolls back to retry as an update, which made a transaction of N such
+	/// writes quadratic. With nothing written since, the rollback is recorded
+	/// on the mirror only; the native savepoint stays (as a released one does)
+	/// and is rolled back to first when a later rollback must undo writes, so
+	/// every rollback undoes exactly what the native one-per-call rollback did.
 	pub(crate) async fn rollback_to_save_point(&mut self) -> Result<(), Error> {
 		// Get the transaction
 		let inner = self.inner.as_ref().unwrap();
+		let Some(target) = self.save_points.iter().rposition(|(_, done)| !done) else {
+			if self.save_points.is_empty() {
+				inner.rollback_to_savepoint()?;
+				return Ok(());
+			}
+			return Err(Error::Tx("no savepoint to roll back to".into()));
+		};
+		if self.save_points[target].0 == self.writes {
+			self.save_points[target].1 = true;
+			return Ok(());
+		}
 		// Rollback
-		inner.rollback_to_savepoint()?;
+		while self.save_points.len() > target {
+			inner.rollback_to_savepoint()?;
+			self.save_points.pop();
+		}
 		//
 		Ok(())
 	}

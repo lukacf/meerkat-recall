@@ -3,6 +3,7 @@
 //! the fixture has no provider bindings and invokes no model or embedding.
 
 use super::*;
+use anyhow::Context as _;
 use elephant_storage::source_publication::{AcceptSourceRevision, SourcePublicationRepository};
 use elephant_storage::source_publication_manifest::SourcePublicationManifestRepository;
 use elephant_types::publication::{OperationState, PublicationFence, SourcePrecondition};
@@ -132,8 +133,12 @@ pub(super) async fn dispatch_claimed(
     claimed: &WorkItem,
     extractor: Option<&dyn Extractor>,
 ) -> anyhow::Result<FinalizerOutcome> {
-    let run_id = prepare_claimed_run(storage, claimed).await?;
-    Box::pin(dispatch_prepared(storage, claimed, &run_id, extractor)).await
+    let run_id = prepare_claimed_run(storage, claimed)
+        .await
+        .context("prepare original claimed run")?;
+    Box::pin(dispatch_prepared(storage, claimed, &run_id, extractor))
+        .await
+        .context("dispatch and settle original claimed run")
 }
 
 async fn prepare_claimed_run(
@@ -142,19 +147,36 @@ async fn prepare_claimed_run(
 ) -> anyhow::Result<RecordId> {
     let space = claimed.base.space_id.as_str();
     let attempt = elephant_storage::work_attempt_repository::fence_from_claim(claimed)?;
-    let run_id = create_work_run(storage, space, ACTOR, &claimed.base.id).await;
-    let mut run = WorkRunRepository::new(storage.clone())
-        .get(space, &run_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("original run missing"))?;
-    run.attempt = claimed.attempts;
-    run.metrics
+    ensure_fixture_space(storage, space, ACTOR).await;
+    let run_id = RecordId::new_v4(TableName::WorkRun);
+    let mut metrics = WorkRunMetrics::default();
+    metrics
         .custom
         .insert("attempt_fence".into(), serde_json::to_value(&attempt)?);
-    WorkRunRepository::new(storage.clone())
-        .update(space, &run_id, run)
-        .await?;
-    Ok(run_id)
+    // Production creates the original fenced receipt in one write. Creating
+    // an unfenced row and updating it afterward adds a fixture-only conflict
+    // window before dispatch; keep the original ID and attempt together.
+    let mut base = claimed.base.clone();
+    base.id = run_id;
+    base.created_by = ACTOR.into();
+    base.created_at = Utc::now();
+    base.updated_at = base.created_at;
+    let run = WorkRun {
+        base,
+        work_item: Link::new(claimed.base.id.clone()),
+        attempt: claimed.attempts,
+        started_at: Utc::now(),
+        completed_at: None,
+        success: false,
+        error: None,
+        metrics,
+        worker_id: "test-worker".into(),
+        worker_version: "test-v1".into(),
+        model_version: None,
+        prompt_id: None,
+        config_hash: None,
+    };
+    Ok(create_fixture_run(storage, &run).await)
 }
 
 async fn dispatch_prepared(
@@ -189,7 +211,10 @@ async fn dispatch_prepared(
         .await?;
     let completed_at = Utc::now();
     let wall_time_ms = u64::try_from(started.elapsed().as_millis()).expect("bounded fixture time");
-    let usage = observer.summarize(AttemptUsage::reserved(0, 0.0)).await?;
+    let usage = observer
+        .summarize(AttemptUsage::reserved(0, 0.0))
+        .await
+        .context("summarize original attempt usage")?;
     drop(observer);
     match result {
         Ok(mut metrics) => {
@@ -207,9 +232,11 @@ async fn dispatch_prepared(
             run.completed_at = Some(completed_at);
             WorkRunRepository::new(storage.clone())
                 .update(space, run_id, run)
-                .await?;
+                .await
+                .context("persist original successful run")?;
             elephant_pipeline::provider_usage::reconcile_finished_usage(storage, space, run_id)
-                .await?;
+                .await
+                .context("reconcile original successful usage")?;
             let queue =
                 WorkQueue::new(storage.clone(), WorkQueueConfig::default()).for_attempt(claimed)?;
             complete_work_item_and_promote(
@@ -218,7 +245,8 @@ async fn dispatch_prepared(
                 space,
                 &claimed.base.id,
             )
-            .await?;
+            .await
+            .context("complete original work item")?;
             Ok(FinalizerOutcome::Completed)
         }
         Err(error) => {
@@ -304,6 +332,7 @@ async fn concurrent_publications(embedded: bool) {
     };
     let (publications, _) = Box::pin(stage_finalizers(&storage, COUNT, false)).await;
     let items = WorkItemRepository::new(storage.clone());
+    let reuses = elephant_storage::source_lifecycle::replacement_plan_reuses();
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
     let mut completed = std::collections::BTreeSet::new();
@@ -472,6 +501,12 @@ async fn concurrent_publications(embedded: bool) {
     drop(items);
     assert!(all.len() < COUNT * 16);
     assert!(!all.iter().any(|item| item.kind == EXTRACT_ASSERTIONS_KIND));
+    // A commit only lands at the epoch its finalizer prepared at, so each one
+    // reused that prepared replacement instead of a second inventory.
+    assert!(
+        elephant_storage::source_lifecycle::replacement_plan_reuses() - reuses >= COUNT,
+        "every published finalizer reuses its prepared replacement"
+    );
 }
 
 #[tokio::test]

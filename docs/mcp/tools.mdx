@@ -905,6 +905,29 @@ Search assertions by text query across subject, predicate, and object fields.
 ```
 
 
+---
+
+### set_assertion_resolution
+**Profiles:** D, F
+
+Change only an existing assertion's resolution status, for example to `superseded`. The stored envelope and every other field stay exactly as they were; the rationale is kept on the assertion and on the audit row. The caller must be able to read and write the stored assertion. Use `get_record_status` for the current status and fingerprint.
+
+| Parameter | Type and requirement | Description |
+| --- | --- | --- |
+| `id` | string; required | Assertion ID |
+| `status` | string; required | One of `pending`, `resolved`, `partial`, `abstained`, `failed`, `superseded` |
+| `rationale` | string; optional | Why the status changes (1-1024 characters) |
+| `expected_fingerprint` | string; optional | Fingerprint from `get_record_status`; the change is refused if the assertion changed since |
+
+```json
+{
+  "id": "assertion:550e8400-e29b-41d4-a716-446655440000",
+  "status": "superseded",
+  "rationale": "Replaced by a later confirmation"
+}
+```
+
+
 
 ## Sources
 
@@ -1395,16 +1418,63 @@ local day on the client.
 
 The page is applied after candidate and authorization filtering. The response carries
 `items` and `truncated`, which is true when more visible events existed than were returned.
+A truncated page also carries `next_cursor` (the last returned event's `time_start|id`);
+pass it back as `cursor` for the next page of the same window. Pages follow the listing's
+`(time_start, id)` order, so events sharing a start time are neither repeated nor skipped.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
 | `days` | integer; optional; default 7 | Look-ahead window in days (1-365) |
 | `include_candidates` | boolean; optional; default false | Include candidate-status events |
 | `limit` | integer; optional; default 50 | Maximum events to return (1-50) |
+| `exclude_statuses` | array of strings; optional; default [] | Statuses left out before paging |
+| `cursor` | string; optional | A previous page's `next_cursor` |
 
 ```json
 { "days": 14, "include_candidates": false }
 ```
+
+
+---
+
+### get_record_status
+**Profiles:** D, F
+
+Get the current status and fingerprint of an event or assertion the caller may change. Pass the fingerprint as `expected_fingerprint` to `set_event_status` or `set_assertion_resolution` to change the record only if it is still the one you read.
+
+| Parameter | Type and requirement | Description |
+| --- | --- | --- |
+| `id` | string; required | Event or assertion ID |
+
+```json
+{ "id": "event:550e8400-e29b-41d4-a716-446655440000" }
+```
+
+The result carries `id`, `status` and `fingerprint`.
+
+---
+
+### set_event_status
+**Profiles:** D, F
+
+Supersede, reject or reinstate an existing event without changing anything else. `superseded` or `rejected` applies to an approved or candidate event; `approved` applies to a superseded or rejected one. The stored envelope and every other field stay exactly as they were, and the reason goes on the audit row. The caller must be able to read and write the stored event.
+
+| Parameter | Type and requirement | Description |
+| --- | --- | --- |
+| `id` | string; required | Event ID |
+| `status` | string; required | One of `approved`, `superseded`, `rejected` |
+| `reason` | string; required | Why the status changes (1-1024 characters) |
+| `expected_fingerprint` | string; optional | Fingerprint from `get_record_status`; the change is refused if the event changed since |
+
+```json
+{
+  "id": "event:550e8400-e29b-41d4-a716-446655440000",
+  "status": "superseded",
+  "reason": "Replaced by a later confirmation"
+}
+```
+
+The result carries `id`, `previous_status`, `status`, `fingerprint` and `changed`; `changed` is false when the event already had the requested status.
 
 
 

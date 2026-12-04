@@ -12,7 +12,10 @@ use crate::rpc::{Method, RpcError};
 use crate::sql::{Array, Number, Object, Value};
 
 pub const PROTOCOL: &str = "meerkat-recall-physical-checkpoint/v1";
-pub const MAX_TIMEOUT_MS: u64 = 300_000;
+/// Upper bound of one physical checkpoint or history budget. A checkpoint
+/// rewrites and verifies the whole store, so a multi-GB store needs minutes;
+/// overrunning the budget fails the datastore until restart.
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
 pub(super) fn authorize(
     kvs: &Datastore,

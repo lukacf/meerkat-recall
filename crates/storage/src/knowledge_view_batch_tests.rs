@@ -93,10 +93,6 @@ async fn events(client: &StorageClient) -> Vec<elephant_types::records::SystemEv
 
 #[tokio::test]
 #[expect(
-    clippy::large_futures,
-    reason = "Poll the original conformance future directly without changing its allocation or await shape."
-)]
-#[expect(
     clippy::significant_drop_tightening,
     reason = "Keep repo in the original fixture scope through assertions and cleanup."
 )]
@@ -147,10 +143,6 @@ async fn two_original_siblings_publish_with_complete_receipts_and_empty_is_read_
 }
 
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Poll the original conformance future directly without changing its allocation or await shape."
-)]
 async fn second_sibling_outbox_collision_rolls_back_first_sibling_and_entire_batch() {
     for embedded in [true, false] {
         let (client, _, rows) = siblings(embedded).await;
@@ -184,10 +176,6 @@ async fn second_sibling_outbox_collision_rolls_back_first_sibling_and_entire_bat
 }
 
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Poll the original conformance future directly without changing its allocation or await shape."
-)]
 async fn original_external_input_change_or_revocation_refuses_all_siblings() {
     for embedded in [true, false] {
         let (client, mut root, rows) = siblings(embedded).await;
@@ -230,10 +218,6 @@ async fn original_external_input_change_or_revocation_refuses_all_siblings() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Poll the original conformance future directly without changing its allocation or await shape."
-)]
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep repo, works in the original fixture scope through assertions and cleanup."

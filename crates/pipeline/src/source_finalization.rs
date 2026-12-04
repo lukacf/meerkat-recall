@@ -94,14 +94,24 @@ impl PromotionDisambiguator for ObservedDisambiguator {
     }
 }
 
+/// SurrealDB's retryable abort: the transaction committed nothing.
+pub const RETRYABLE_COMMIT_CONFLICT: &str =
+    "Failed to commit transaction due to a read or write conflict. This transaction can be retried";
+
 fn execution_error(error: PipelineError, disambiguation_consulted: bool) -> anyhow::Error {
     // Both codes report a rejected original planning epoch: promotion/retirement
     // use the first, while retirement recheck and the final atomic commit use
     // the second. Never refresh that epoch or replay this rejected plan. A new
     // claim must redo all reads and authority checks, even after a late conflict.
+    // The commit transaction writes the space epoch, so an epoch writer that
+    // lands while it runs aborts it as a retryable storage conflict instead of
+    // the epoch check: the same race, committed nothing, and handled the same.
     if !disambiguation_consulted
-        && matches!(&error, PipelineError::StorageError(
+        && (matches!(&error, PipelineError::StorageError(
             elephant_storage::StorageError::Conflict(code)) if matches!(code.as_str(), "canonical_epoch_changed" | "canonical_inputs_changed"))
+            || matches!(&error, PipelineError::StorageError(storage)
+                if !matches!(storage, elephant_storage::StorageError::Conflict(_))
+                    && storage.to_string().contains(RETRYABLE_COMMIT_CONFLICT)))
     {
         return crate::scheduler::execution_contract::WorkFailure {
             class: crate::scheduler::execution_contract::FailureClass::PendingDependencies,
@@ -137,6 +147,9 @@ pub async fn register_bundle(
         .map_err(finalization_error)
 }
 
+/// One ready source finalizer at a time per process (see its use).
+static FINALIZER_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 /// Gather exactly the declared work, prepare all groups with one shared overlay,
 /// and publish the complete source revision in one fenced canonical transaction.
 ///
@@ -144,7 +157,26 @@ pub async fn register_bundle(
 /// worker's attempt or fetch a new fence during completion. Replay reads the
 /// canonical receipt before preparing, so existing assertions never masquerade
 /// as proof that effects or outbox delivery completed.
+///
+/// The canonical commit rechecks the source replacement this finalizer
+/// prepared. Inside `with_replacement_reuse` that recheck takes the prepared
+/// plan when the space's epoch has not moved, instead of a second whole-space
+/// inventory. A moved epoch fails the commit either way (canonical_inputs_changed).
 pub async fn finalize_source_revision(
+    storage: &StorageClient,
+    space: &str,
+    publication: &PublicationFence,
+    attempt: &AttemptFence,
+    actor: &str,
+    options: &PromotionOptions,
+) -> PipelineResult<CanonicalCommitReceipt> {
+    elephant_storage::source_lifecycle::with_replacement_reuse(Box::pin(
+        finalize_source_revision_once(storage, space, publication, attempt, actor, options),
+    ))
+    .await
+}
+
+async fn finalize_source_revision_once(
     storage: &StorageClient,
     space: &str,
     publication: &PublicationFence,
@@ -200,12 +232,20 @@ pub async fn finalize_source_revision(
     Box::pin(manifests.check_ready(&requirements))
         .await
         .map_err(finalization_error)?;
+    // Preparing and committing a publication each read a whole-space lifecycle
+    // inventory. Ready finalizers run one at a time, so concurrent claims never
+    // interleave their inventories and push each other past the deadline.
+    let _finalizer = FINALIZER_GATE
+        .acquire()
+        .await
+        .map_err(|_| PipelineError::InvalidState("source finalizer gate closed".into()))?;
     let manifest = requirements.manifest();
     let repo = WorkArtifactRepository::new(storage.clone());
     let mut groups = Vec::with_capacity(manifest.bundles.len());
     let mut artifacts = Vec::new();
     let mut metadata = Vec::new();
     let mut artifact_ids = BTreeSet::new();
+    let mut withheld = 0usize;
     for id in manifest
         .metadata_artifact_ids
         .iter()
@@ -220,6 +260,15 @@ pub async fn finalize_source_revision(
             })?;
         match bundle.payload {
             CommitBundlePayload::KnowledgeCandidates(data) => {
+                // A withheld node publishes its document and nothing else.
+                if data.withheld.is_some() {
+                    if !data.assertions.is_empty() {
+                        return Err(PipelineError::ValidationError(
+                            "withheld source bundle carries assertions".into(),
+                        ));
+                    }
+                    withheld += 1;
+                }
                 let node_id = RecordId::from_str(&data.node_id).map_err(invalid_id)?;
                 let revision_id = RecordId::from_str(&data.revision_id).map_err(invalid_id)?;
                 let assertions = data
@@ -275,12 +324,20 @@ pub async fn finalize_source_revision(
     let mut final_options = options.clone();
     final_options.publication = Some(context.clone());
     final_options.commit_id = Some(commit_id.clone());
+    let phase = std::time::Instant::now();
     let mut plan = Box::pin(canonical.prepare_source_replacement(space, publication)).await?;
+    tracing::info!(
+        space,
+        groups = groups.len(),
+        elapsed_ms = phase.elapsed().as_millis(),
+        "source finalizer prepared replacement"
+    );
     // Contact effects were authorized and captured with this exact acceptance.
     // Add them before promotion reads the shared overlay, preserving the original
     // before-images and predicate guards. Never regenerate caller authority from
     // public metadata, restart retirement, or overwrite promoted after-images.
     Box::pin(canonical.append_accepted_source_effects(&mut plan, space, publication)).await?;
+    let phase = std::time::Instant::now();
     if !groups.is_empty() {
         plan = Box::pin(prepare_assertion_groups_with_plan(
             storage,
@@ -293,6 +350,12 @@ pub async fn finalize_source_revision(
         .await?
         .plan;
     }
+    tracing::info!(
+        space,
+        effects = plan.effects.len(),
+        elapsed_ms = phase.elapsed().as_millis(),
+        "source finalizer prepared assertion groups"
+    );
     // Metadata/retrieval and explicitly planned zero-node graph outcomes retain
     // the same authorized plan. The manifest still checks their required effects.
     for artifact in artifacts {
@@ -331,7 +394,8 @@ pub async fn finalize_source_revision(
         Some(CanonicalRecord::Source(Box::new(source))),
         Some(CanonicalRecord::Source(Box::new(completed_source))),
     )?;
-    Box::pin(canonical.commit(CanonicalCommit {
+    let phase = std::time::Instant::now();
+    let committed = Box::pin(canonical.commit(CanonicalCommit {
         space_id: space.to_owned(),
         commit_id,
         input_fingerprint,
@@ -341,8 +405,24 @@ pub async fn finalize_source_revision(
         finalization: Some(requirements),
         maintenance: None,
     }))
-    .await
-    .map_err(finalization_error)
+    .await;
+    tracing::info!(
+        space,
+        ok = committed.is_ok(),
+        elapsed_ms = phase.elapsed().as_millis(),
+        "source finalizer commit finished"
+    );
+    if withheld > 0 && committed.is_ok() {
+        tracing::warn!(
+            space,
+            source_id = %publication.source_id,
+            revision_id = %publication.revision_id,
+            operation_id = %publication.operation_id,
+            withheld,
+            "source published with nodes whose assertions were withheld after grounding failed (GET /v1/sources/{{id}}/withheld lists them)"
+        );
+    }
+    committed.map_err(finalization_error)
 }
 
 async fn required_artifact(
@@ -550,6 +630,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_finalizer_commit_conflict_is_an_uncharged_epoch_race() {
+        use crate::scheduler::execution_contract::{classify_failure, retry_action, RetryAction};
+        use elephant_storage::StorageError;
+        let abort = format!(
+            "The query was not executed due to a failed transaction: {RETRYABLE_COMMIT_CONFLICT}"
+        );
+        let shapes: [fn(&str) -> StorageError; 2] = [
+            |message| StorageError::QueryError(message.into()),
+            |message| StorageError::TransactionError(message.into()),
+        ];
+        for shape in shapes {
+            for attempt in [1, 3, 14] {
+                let error = execution_error(PipelineError::StorageError(shape(&abort)), false);
+                assert_eq!(
+                    retry_action(classify_failure(&error), attempt, 3, 10, 120),
+                    RetryAction::Blocked { delay_secs: 5 }
+                );
+            }
+            // A paid disambiguation call keeps the charged path.
+            let error = execution_error(PipelineError::StorageError(shape(&abort)), true);
+            assert_eq!(
+                retry_action(classify_failure(&error), 3, 3, 10, 120),
+                RetryAction::Fail
+            );
+        }
+        // Other storage failures keep their own class.
+        let other = execution_error(
+            PipelineError::StorageError(StorageError::QueryError("read or write conflict".into())),
+            false,
+        );
+        assert_eq!(
+            retry_action(classify_failure(&other), 1, 3, 10, 120),
+            RetryAction::Retry { delay_secs: 10 }
+        );
     }
 
     #[test]

@@ -4,14 +4,43 @@
 //! - Soft-deleted records older than 30 days are permanently deleted
 //! - Audit logs older than 30 days are permanently deleted
 //! - System events older than 30 days are permanently deleted
+//! - Retraction inverses older than 30 days (past their restore window) are
+//!   permanently deleted
 
 use crate::error::PipelineResult;
 use chrono::Utc;
 use elephant_storage::{EmbeddedRecord, EmbeddedStore, StorageClient, StorageError};
 use elephant_types::records::rel::Rel;
-use elephant_types::records::{AuditLog, Doc, Entity, Source};
+use elephant_types::records::{Assertion, Attribute, AuditLog, Entity, Event, TruthSlot};
+use std::collections::HashSet;
 use std::time::Duration;
 use tracing::info;
+
+/// Native form of [`cleanup_soft_deleted_entities`], in one transaction: a
+/// tombstoned entity a live row references is kept (see there). Deleting a
+/// node also deletes its relationship edges on this backend, so purging an
+/// endpoint would delete the live relationship with it. References are
+/// compared by entity id whether stored as a record link or as text; live
+/// rows are read once, and only when there is a tombstone to purge.
+const ENTITY_CLEANUP: &str = "BEGIN TRANSACTION;
+LET $candidates = (SELECT VALUE id FROM entity WHERE deleted_at IS NOT NONE AND deleted_at < <datetime> $cutoff);
+LET $refs = IF array::len($candidates) > 0 THEN array::flatten([
+    array::flatten((SELECT VALUE subjects FROM event WHERE deleted_at IS NONE)),
+    array::flatten((SELECT VALUE [in, out] FROM rel WHERE deleted_at IS NONE)),
+    array::flatten((SELECT VALUE [subject_entity, object_entity] FROM assertion WHERE deleted_at IS NONE)),
+    (SELECT VALUE subject FROM attribute WHERE deleted_at IS NONE),
+    (SELECT VALUE subject_entity FROM truth_slot WHERE deleted_at IS NONE)
+]) ELSE [] END;
+LET $named = array::distinct(array::map(array::filter($refs, |$r| $r != NONE AND $r != NULL), |$r| IF type::is::record($r) THEN <string> meta::id($r) ELSE string::replace(string::replace(array::last(string::split(<string> $r, ':')), '⟨', ''), '⟩', '') END));
+DELETE entity WHERE deleted_at IS NOT NONE AND deleted_at < <datetime> $cutoff AND <string> meta::id(id) NOTINSIDE $named RETURN BEFORE;
+COMMIT TRANSACTION;";
+
+/// The entity id inside a stored reference (`entity:<uuid>`, with or
+/// without brackets, or a bare uuid).
+fn entity_uuid(reference: &str) -> Option<String> {
+    let id = reference.rsplit(':').next()?.trim_matches(['⟨', '⟩']);
+    uuid::Uuid::parse_str(id).ok().map(|uuid| uuid.to_string())
+}
 
 /// Worker responsible for enforcing data retention policies.
 pub struct RetentionWorker {
@@ -38,12 +67,33 @@ impl RetentionWorker {
         let mut total_deleted = 0;
 
         // 1. Permanently delete soft-deleted records older than retention period
-        // For simplicity, we query common tables
-        let tables = ["doc", "doc_chunk", "entity", "fact", "rel", "source"];
+        // For simplicity, we query common tables. Documents and sources go
+        // only once nothing live cites them (retention_citations).
+        let tables = ["doc_chunk", "entity", "fact", "rel"];
         for table in tables {
             let deleted = self.cleanup_soft_deleted(table).await?;
             total_deleted += deleted;
         }
+        let cited = elephant_storage::retention_citations::purge_uncited(
+            &self.client,
+            retention_cutoff(self.retention_period)?,
+        )
+        .await?;
+        if cited.docs_deleted + cited.sources_deleted > 0 {
+            info!(
+                docs = cited.docs_deleted,
+                sources = cited.sources_deleted,
+                "Cleaned up soft-deleted documents and sources"
+            );
+        }
+        if cited.docs_kept + cited.sources_kept > 0 {
+            info!(
+                docs = cited.docs_kept,
+                sources = cited.sources_kept,
+                "Kept soft-deleted documents and sources a live row still cites"
+            );
+        }
+        total_deleted += cited.docs_deleted + cited.sources_deleted;
 
         // 2. Cleanup audit logs
         let audit_deleted = self.cleanup_audit_logs().await?;
@@ -52,6 +102,20 @@ impl RetentionWorker {
         // 3. Cleanup system events
         let event_deleted = self.cleanup_system_events().await?;
         total_deleted += event_deleted;
+
+        // 4. Retraction inverses past their restore window
+        let inverse_deleted = elephant_storage::source_retraction_inverse::purge_expired(
+            &self.client,
+            retention_cutoff(self.retention_period)?,
+        )
+        .await?;
+        if inverse_deleted > 0 {
+            info!(
+                "Cleaned up {} expired retraction inverse rows",
+                inverse_deleted
+            );
+        }
+        total_deleted += inverse_deleted;
 
         Ok(RetentionResult { total_deleted })
     }
@@ -76,10 +140,8 @@ impl RetentionWorker {
         if let Some(store) = self.client.embedded_store() {
             let cutoff = retention_cutoff(self.retention_period)?;
             let deleted = match table {
-                "doc" => cleanup_soft_deleted_records::<Doc>(store.as_ref(), cutoff).await?,
-                "entity" => cleanup_soft_deleted_records::<Entity>(store.as_ref(), cutoff).await?,
+                "entity" => cleanup_soft_deleted_entities(store.as_ref(), cutoff).await?,
                 "rel" => cleanup_soft_deleted_records::<Rel>(store.as_ref(), cutoff).await?,
-                "source" => cleanup_soft_deleted_records::<Source>(store.as_ref(), cutoff).await?,
                 "doc_chunk" | "fact" => 0,
                 _ => 0,
             };
@@ -96,16 +158,23 @@ impl RetentionWorker {
         // as a string breaks datetime arithmetic on SurrealDB servers
         // ("Cannot perform subtraction with '<datetime>' and '2592000s'").
         let cutoff = retention_cutoff(self.retention_period)?;
-        let query = format!(
-            "DELETE {table} WHERE deleted_at IS NOT NONE AND deleted_at < <datetime> $cutoff RETURN BEFORE"
-        );
+        let query = if table == "entity" {
+            ENTITY_CLEANUP.to_owned()
+        } else {
+            format!(
+                "DELETE {table} WHERE deleted_at IS NOT NONE AND deleted_at < <datetime> $cutoff RETURN BEFORE"
+            )
+        };
         let mut response = self
             .client
             .query_bind(&query, serde_json::json!({ "cutoff": cutoff.to_rfc3339() }))
             .await?;
 
-        let deleted = parse_deleted_count(
+        // The DELETE is the last statement that returns a result.
+        let last = response.num_statements().saturating_sub(1);
+        let deleted = parse_deleted_count_at(
             &mut response,
+            last,
             &format!("Failed to parse retention delete for {table}"),
         )?;
         if deleted > 0 {
@@ -159,10 +228,18 @@ pub struct RetentionResult {
 }
 
 fn parse_deleted_count(response: &mut surrealdb::Response, context: &str) -> PipelineResult<usize> {
+    parse_deleted_count_at(response, 0, context)
+}
+
+fn parse_deleted_count_at(
+    response: &mut surrealdb::Response,
+    index: usize,
+    context: &str,
+) -> PipelineResult<usize> {
     // `RETURN BEFORE` yields full records with SurrealDB-native values
     // (datetimes, record ids); only the count matters here.
     let deleted: Vec<serde::de::IgnoredAny> = response
-        .take(0)
+        .take(index)
         .map_err(|e| StorageError::QueryError(format!("{context}: {e}")))?;
     Ok(deleted.len())
 }
@@ -202,6 +279,93 @@ where
             Ok(total)
         })
         .await
+}
+
+/// Purges soft-deleted entities older than `cutoff`, except those a live row
+/// still references.
+///
+/// The references are event participants, relationship endpoints, assertion
+/// subjects and objects, attribute subjects and truth-slot subjects. The
+/// snapshot read admits a tombstoned participant (read_snapshot_graph.rs) and
+/// a purged one hid the event from every read; on SurrealDB a purged
+/// endpoint deletes the relationship edge with it. A kept tombstone stays
+/// until no live row references it.
+async fn cleanup_soft_deleted_entities(
+    store: &EmbeddedStore,
+    cutoff: chrono::DateTime<Utc>,
+) -> Result<usize, StorageError> {
+    let (deleted, kept) = store
+        .mutate(|mutation| {
+            let candidates: Vec<(String, elephant_types::RecordId)> = mutation
+                .scan::<Entity>()?
+                .into_iter()
+                .filter(|row| row.base.deleted_at.is_some_and(|at| at < cutoff))
+                .map(|row| (row.base.space_id, row.base.id))
+                .collect();
+            if candidates.is_empty() {
+                return Ok((0, 0));
+            }
+            // Every live reference, as (space, entity uuid): event participants,
+            // relationship endpoints, assertion subjects/objects, attribute
+            // subjects and truth-slot subjects.
+            let mut named: HashSet<(String, String)> = HashSet::new();
+            let mut keep = |space: &str, reference: &str| {
+                if let Some(uuid) = entity_uuid(reference) {
+                    named.insert((space.to_owned(), uuid));
+                }
+            };
+            for event in mutation.scan::<Event>()? {
+                if event.base.deleted_at.is_none() {
+                    for link in &event.base.subjects {
+                        keep(&event.base.space_id, &link.id().to_string());
+                    }
+                }
+            }
+            for rel in mutation.scan::<Rel>()? {
+                if rel.base.deleted_at.is_none() {
+                    keep(&rel.base.space_id, &rel.subject.id().to_string());
+                    keep(&rel.base.space_id, &rel.object.id().to_string());
+                }
+            }
+            for assertion in mutation.scan::<Assertion>()? {
+                if assertion.base.deleted_at.is_none() {
+                    for link in [&assertion.subject_entity, &assertion.object_entity]
+                        .into_iter()
+                        .flatten()
+                    {
+                        keep(&assertion.base.space_id, &link.id().to_string());
+                    }
+                }
+            }
+            for attribute in mutation.scan::<Attribute>()? {
+                if attribute.base.deleted_at.is_none() {
+                    keep(
+                        &attribute.base.space_id,
+                        &attribute.subject.id().to_string(),
+                    );
+                }
+            }
+            for slot in mutation.scan::<TruthSlot>()? {
+                if slot.base.deleted_at.is_none() {
+                    keep(&slot.base.space_id, &slot.subject_entity);
+                }
+            }
+            let (kept, purged): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .partition(|(space, id)| named.contains(&(space.clone(), id.id().to_string())));
+            for (space_id, id) in &purged {
+                mutation.hard_delete::<Entity>(space_id, id)?;
+            }
+            Ok((purged.len(), kept.len()))
+        })
+        .await?;
+    if kept > 0 {
+        info!(
+            kept,
+            "Kept soft-deleted entities a live row still references"
+        );
+    }
+    Ok(deleted)
 }
 
 async fn cleanup_created_before<T>(
@@ -359,3 +523,11 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "retention_review_tests.rs"]
+mod review_tests;
+
+#[cfg(test)]
+#[path = "retention_citation_tests.rs"]
+mod citation_tests;

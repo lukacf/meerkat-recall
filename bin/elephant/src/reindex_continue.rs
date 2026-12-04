@@ -1,6 +1,8 @@
 //! Explicit local administrative continuation; no scheduler or extraction path.
 use anyhow::{ensure, Context};
-use elephant_pipeline::embedding_reindex::{process_embedding_reindex_for_target, ReindexProgress};
+use elephant_pipeline::embedding_reindex::{
+    process_embedding_reindex_for_generation, process_embedding_reindex_for_target, ReindexProgress,
+};
 use elephant_storage::SpaceConfigRepository;
 use elephant_types::{RecordId, TableName};
 use std::io::Write;
@@ -17,6 +19,9 @@ pub struct ReindexContinueArgs {
     pub reindex_id: String,
     #[arg(long)]
     pub configuration_id: String,
+    /// Refuse changed content before any automatic restart or provider dispatch.
+    #[arg(long)]
+    pub expected_content_generation: Option<u64>,
     /// Bound each page; persisted progress precedes the next page.
     #[arg(long, default_value_t=128, value_parser=clap::value_parser!(u16).range(1..=256))]
     pub page_size: u16,
@@ -47,7 +52,13 @@ fn validate_progress(
         ensure!(
             current.restarted_for_content_change
                 || (current.embedded_nodes >= previous.embedded_nodes
-                    && current.embedded_entities >= previous.embedded_entities),
+                    && current.embedded_entities >= previous.embedded_entities
+                    && current.adopted_nodes >= previous.adopted_nodes
+                    && current.skipped_inexact_nodes >= previous.skipped_inexact_nodes
+                    && current.skipped_role_nodes >= previous.skipped_role_nodes
+                    && current.skipped_missing_revision_nodes
+                        >= previous.skipped_missing_revision_nodes
+                    && current.skipped_ineligible_nodes >= previous.skipped_ineligible_nodes),
             "durable reindex counts regressed without a content restart"
         );
     }
@@ -113,7 +124,7 @@ async fn run_connected(
     );
     record(
         &mut output,
-        &serde_json::json!({"format":"recall-reindex-continuation-v1","state":"running","space":args.space,"configuration_id":configuration,"reindex_id":args.reindex_id,"page_size":args.page_size,"max_elapsed_seconds":args.max_elapsed_seconds,"activation_performed":false}),
+        &serde_json::json!({"format":"recall-reindex-continuation-v1","state":"running","space":args.space,"configuration_id":configuration,"reindex_id":args.reindex_id,"page_size":args.page_size,"max_elapsed_seconds":args.max_elapsed_seconds,"activation_performed":false,"expected_content_generation":args.expected_content_generation}),
     )?;
     #[cfg(unix)]
     std::fs::File::open(
@@ -135,14 +146,29 @@ async fn run_connected(
                 "page admission deadline reached; original durable reindex remains resumable"
             );
         }
-        let result = process_embedding_reindex_for_target(
-            client,
-            &args.space,
-            usize::from(args.page_size),
-            &args.reindex_id,
-            configuration,
-        )
-        .await;
+        let result = match args.expected_content_generation {
+            Some(generation) => {
+                process_embedding_reindex_for_generation(
+                    client,
+                    &args.space,
+                    usize::from(args.page_size),
+                    &args.reindex_id,
+                    configuration,
+                    generation,
+                )
+                .await
+            }
+            None => {
+                process_embedding_reindex_for_target(
+                    client,
+                    &args.space,
+                    usize::from(args.page_size),
+                    &args.reindex_id,
+                    configuration,
+                )
+                .await
+            }
+        };
         let progress = match result {
             Ok(progress) => progress,
             Err(error) => {
@@ -184,6 +210,11 @@ mod tests {
             reindex_id: "original".into(),
             embedded_nodes: 256,
             embedded_entities: 0,
+            adopted_nodes: 0,
+            skipped_inexact_nodes: 0,
+            skipped_role_nodes: 0,
+            skipped_missing_revision_nodes: 0,
+            skipped_ineligible_nodes: 0,
             ready_to_activate: false,
             restarted_for_content_change: false,
         };
@@ -191,6 +222,11 @@ mod tests {
             reindex_id: "original".into(),
             embedded_nodes: 0,
             embedded_entities: 0,
+            adopted_nodes: 0,
+            skipped_inexact_nodes: 0,
+            skipped_role_nodes: 0,
+            skipped_missing_revision_nodes: 0,
+            skipped_ineligible_nodes: 0,
             ready_to_activate: false,
             restarted_for_content_change: false,
         };

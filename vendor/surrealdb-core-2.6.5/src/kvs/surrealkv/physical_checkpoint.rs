@@ -221,8 +221,8 @@ impl Drop for MaintenanceOwner {
 }
 
 fn checkpoint_deadline(timeout_ms: u64) -> Result<Instant, Error> {
-	if !(1..=300_000).contains(&timeout_ms) {
-		return Err(failure("finite1..=300000ms budget required"));
+	if !(1..=crate::rpc::recall_physical_checkpoint::MAX_TIMEOUT_MS).contains(&timeout_ms) {
+		return Err(failure("finite1..=3600000ms budget required"));
 	}
 	Ok(Instant::now() + Duration::from_millis(timeout_ms))
 }

@@ -23,6 +23,7 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
+ring = { workspace = true }
 num-traits = "0.2"
 hex = { workspace = true }
 getrandom = "0.2"

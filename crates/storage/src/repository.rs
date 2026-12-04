@@ -57,6 +57,12 @@ pub struct SearchCriteria {
     pub limit: usize,
     /// Cursor for pagination.
     pub cursor: Option<String>,
+    /// Skip the separate count query of a ranked search. The result's
+    /// `total` is then only the number of rows returned, not the match count.
+    pub without_total: bool,
+    /// Documents only: keep those whose `metadata.collection` is this value,
+    /// before ranking, paging and counting.
+    pub collection: Option<String>,
 }
 
 impl SearchCriteria {
@@ -73,7 +79,16 @@ impl SearchCriteria {
             include_deleted: false,
             limit: 50,
             cursor: None,
+            without_total: false,
+            collection: None,
         }
+    }
+
+    /// Skips the count query for a caller that never reads `total`.
+    #[must_use]
+    pub const fn without_total(mut self) -> Self {
+        self.without_total = true;
+        self
     }
 
     /// Sets the search query.
@@ -136,6 +151,13 @@ impl SearchCriteria {
     #[must_use]
     pub fn with_attributed_to(mut self, attributed_to: impl Into<String>) -> Self {
         self.attributed_to = Some(attributed_to.into());
+        self
+    }
+
+    /// Documents only: restricts the search to one `metadata.collection`.
+    #[must_use]
+    pub fn with_collection(mut self, collection: impl Into<String>) -> Self {
+        self.collection = Some(collection.into());
         self
     }
 }

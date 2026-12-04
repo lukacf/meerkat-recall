@@ -12,7 +12,9 @@ pub mod redaction;
 pub mod registry;
 pub mod update;
 
-pub use engine::{AbacEngine, AccessDecision, Clearance, Principal, RecordAttributes};
+pub use engine::{
+    AbacEngine, AccessDecision, Clearance, Principal, PrincipalView, RecordAttributes, RecordView,
+};
 pub use error::{PolicyError, PolicyResult};
 pub use redaction::{RedactionEnvelope, RedactionRule, RedactionRules};
 pub use registry::{PolicyDefinition, PolicyRegistry};

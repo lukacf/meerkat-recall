@@ -238,6 +238,8 @@ async fn exercise(embedded: bool, root: &std::path::Path) -> Option<s1_tests::In
                     original_document: raw,
                     revision,
                     nodes: vec![node.clone()],
+                    selection: None,
+                    retained: vec![],
                 }],
                 original_sources: vec![],
                 graph: vec![CanonicalRecord::Entity(Box::new(entity.clone())),
@@ -470,3 +472,6 @@ fn historical_adoption_native_custody_noop_read_and_unproven_vectors() {
 
 #[path = "historical_snapshot_graph_tests.rs"]
 mod snapshot_graph_tests;
+
+#[path = "historical_quote_conversion_adoption_tests.rs"]
+mod quote_conversion_tests;

@@ -17,13 +17,17 @@
 //! The one recognized legacy maintenance receipt is preserved in the required
 //! transfer report, never installed as destination schema or purge authority.
 
+pub mod ann_rebuild;
 mod archive_copy;
 mod archive_disposition;
+mod bulk_load;
 mod historical_adopt;
 #[cfg(test)]
 mod representative_native_tests;
 mod source_spool;
 mod streaming;
+pub mod typed_validate;
+mod vector_adoption;
 
 /// Finish a command-owned local connection on success and failure. Reports and
 /// recovery markers describe the operation; shutdown cannot change their state.
@@ -71,6 +75,8 @@ use elephant_types::records::{
 };
 
 pub mod historical_delta;
+mod native_baseline_proof_args;
+use native_baseline_proof_args::NativeBaselineProofArgs;
 
 const EMBEDDING_CHUNK: usize = 500;
 
@@ -114,6 +120,8 @@ const SUPPORTED_TABLES: &[&str] = &[
 
 #[derive(Args, Debug, Clone)]
 pub struct DataMigrateArgs {
+    #[command(flatten)]
+    pub native_proof: NativeBaselineProofArgs,
     /// Path to the elephant-db JSON snapshot to migrate.
     #[arg(
         long,
@@ -133,6 +141,22 @@ pub struct DataMigrateArgs {
     /// Required when the snapshot contains a recognized legacy maintenance receipt.
     #[arg(long)]
     pub report: Option<PathBuf>,
+    /// Load a preservation-plan transfer with row events and SEARCH/HNSW
+    /// indexes deferred to an explicit, verified finalization. `false` keeps
+    /// every event and index live during the copy.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub bulk_load: bool,
+    /// Transactions of one table in flight during a bulk load (1-64).
+    #[arg(long, default_value_t = 12)]
+    pub transfer_parallelism: usize,
+    /// Opt in to adopting preserved chunk vectors into the active `text-v1`
+    /// partition, with verified HNSW indexes and no provider call. The file is
+    /// a `recall-vector-adoption-attestation-v1` JSON statement bound to this
+    /// corpus (source, plan and inventory digests) that states the producer
+    /// recipe and matches the selected target recipe; without it, or on any
+    /// mismatch, only the original rows are kept.
+    #[arg(long)]
+    pub vector_adoption_attestation: Option<PathBuf>,
 }
 
 /// Destructive recovery is deliberately a separate explicit command.
@@ -1015,6 +1039,10 @@ pub async fn run(args: DataMigrateArgs) -> anyhow::Result<()> {
     if args.preservation_plan.is_some() {
         return streaming::run(args).await;
     }
+    anyhow::ensure!(
+        args.native_proof.native_baseline_proof.is_none(),
+        "native baseline proof requires paired preservation-plan transfer"
+    );
     let snapshot = args.snapshot.as_ref().context("snapshot is required")?;
     let input = validate_transfer_input(snapshot, args.report.as_deref())?;
     let source_digest = input.source_sha256;

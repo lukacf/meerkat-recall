@@ -53,7 +53,19 @@ impl FixtureAssertions {
             storage,
         }
     }
-    pub async fn create(&self, mut assertion: Assertion) -> StorageResult<Assertion> {
+    pub async fn create(&self, assertion: Assertion) -> StorageResult<Assertion> {
+        self.create_with_source(assertion, None).await
+    }
+    /// [`Self::create`] whose passage document belongs to `source`; the
+    /// assertion's provenance then cites exactly that source.
+    pub async fn create_with_source(
+        &self,
+        mut assertion: Assertion,
+        source: Option<RecordId>,
+    ) -> StorageResult<Assertion> {
+        if let Some(source) = &source {
+            assertion.base.provenance.sources = vec![source.clone()];
+        }
         let text = format!(
             "{} {} {}",
             assertion.subject_text,
@@ -71,7 +83,7 @@ impl FixtureAssertions {
             title: "Declared assertion fixture".into(),
             text: text.clone(),
             sidecar_text: None,
-            source: None,
+            source: source.map(Link::new),
             media_attachments: vec![],
             rendition_key: assertion.base.id.to_string(),
             metadata: json!({}),

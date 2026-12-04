@@ -228,10 +228,10 @@ async fn intrinsic_revision_read(embedded: bool) {
 
 #[tokio::test]
 async fn embedded_intrinsic_revision_requires_both_original_record_envelopes() {
-    intrinsic_revision_read(true).await;
+    Box::pin(intrinsic_revision_read(true)).await;
 }
 
 #[tokio::test]
 async fn native_intrinsic_revision_requires_both_original_record_envelopes() {
-    intrinsic_revision_read(false).await;
+    Box::pin(intrinsic_revision_read(false)).await;
 }

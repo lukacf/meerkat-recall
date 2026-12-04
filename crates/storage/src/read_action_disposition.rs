@@ -69,6 +69,11 @@ impl ReadEligibility {
             metadata.remove("recall_action_dispositions");
         }
         self.observe_snapshot_epoch(&event.base.space_id).await?;
+        // A disposition depends on its receipt, audit and dependency rows,
+        // which no observation records: a moved epoch refuses such a read.
+        if !event.assertion_refs.is_empty() {
+            self.observe_unconfirmable();
+        }
         let mut dispositions = Vec::new();
         if event.assertion_refs.len() > 8192 {
             return Err(integrity("event action reference bound exceeded"));

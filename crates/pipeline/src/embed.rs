@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use elephant_embeddings::{EmbeddingProvider, EmbeddingVector};
-use elephant_storage::{DocNodeRepository, DocRevisionRepository, NodeEmbeddingRepository};
+use elephant_storage::{
+    DocNodeRepository, DocRevisionRepository, NodeEmbeddingRepository, PendingEmbeddingWalk,
+    Repository as _,
+};
 use elephant_types::ids::RecordId;
 use elephant_types::records::doc_node::{DocNode, NodeRole};
 use elephant_types::records::NodeEmbedding;
@@ -18,6 +21,36 @@ use crate::error::{PipelineError, PipelineResult};
 /// the pending set.
 pub const UNEMBEDDABLE_SENTINEL: &str = elephant_storage::UNEMBEDDABLE_EMBEDDING_MODEL;
 
+/// A refused embed (`embedding_input_too_large`) leaves one WARN line naming
+/// the batch's longest input: node, revision, role, byte and char length and
+/// a rough token estimate (chars / 4). Never its text.
+pub(crate) fn warn_refused_embed(
+    nodes: &[DocNode],
+    texts: &[String],
+    error: &elephant_embeddings::EmbeddingError,
+) {
+    if !matches!(
+        error,
+        elephant_embeddings::EmbeddingError::InputTooLarge { .. }
+    ) {
+        return;
+    }
+    let Some((node, text)) = nodes.iter().zip(texts).max_by_key(|(_, text)| text.len()) else {
+        return;
+    };
+    let chars = text.chars().count();
+    tracing::warn!(
+        node = %node.base.id,
+        revision = %node.revision.id(),
+        role = ?node.role,
+        bytes = text.len(),
+        chars,
+        token_estimate = chars.div_ceil(4),
+        batch = texts.len(),
+        "embedding_input_too_large: embed refused"
+    );
+}
+
 /// Result of an embedding operation.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EmbedResult {
@@ -27,6 +60,161 @@ pub struct EmbedResult {
     pub chunk_ids: Vec<RecordId>,
     /// Model used.
     pub model: String,
+}
+
+/// Consecutive failures of the same page after which a background pass
+/// isolates it (see [`EmbedWorker::isolate_failed_page`]).
+const FAILED_PAGE_ATTEMPTS: u32 = 3;
+
+/// The background embed loop's walk through each space's pending nodes: one
+/// [`PendingEmbeddingWalk`] per space, so a pass reads one page per space.
+#[derive(Debug, Default)]
+pub struct BackgroundEmbedWalks {
+    walks: HashMap<String, SpaceWalk>,
+}
+
+#[derive(Debug)]
+struct SpaceWalk {
+    walk: PendingEmbeddingWalk,
+    /// Consecutive failed passes; a failed pass leaves the walk on its page.
+    failures: u32,
+    /// Nodes an isolation left pending after a failure, with its kind, until
+    /// they embed.
+    refused: HashMap<RecordId, &'static str>,
+}
+
+impl SpaceWalk {
+    fn embedded(&mut self, ids: &[RecordId]) {
+        for id in ids {
+            self.refused.remove(id);
+        }
+    }
+
+    /// Forgets refused nodes that stopped being pending another way (deleted,
+    /// embedded by their own job, marked by a repair).
+    async fn forget_settled(
+        &mut self,
+        nodes: &DocNodeRepository,
+        space_id: &str,
+    ) -> PipelineResult<()> {
+        let ids: Vec<RecordId> = self.refused.keys().cloned().collect();
+        for id in ids {
+            let pending = nodes.get(space_id, &id).await?.is_some_and(|node| {
+                node.embedding_model.is_none() && node.base.deleted_at.is_none()
+            });
+            if !pending {
+                self.refused.remove(&id);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BackgroundEmbedWalks {
+    /// Drops the walks of spaces that are no longer listed.
+    pub fn retain_spaces(&mut self, spaces: &[String]) {
+        self.walks.retain(|space, _| spaces.contains(space));
+    }
+
+    /// Nodes of `space_id` that failed on their own when their page was
+    /// isolated and are still pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading a node fails.
+    pub async fn refused_pending(
+        &mut self,
+        nodes: &DocNodeRepository,
+        space_id: &str,
+    ) -> PipelineResult<usize> {
+        let Some(space) = self.walks.get_mut(space_id) else {
+            return Ok(0);
+        };
+        space.forget_settled(nodes, space_id).await?;
+        Ok(space.refused.len())
+    }
+
+    /// One background pass over `space_id`. After the same page failed
+    /// `FAILED_PAGE_ATTEMPTS` times in a row, the pass isolates it, so one
+    /// input the provider always refuses cannot hold up the rest of its
+    /// space.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a query, the provider or the write fails.
+    pub async fn pass<P: EmbeddingProvider>(
+        &mut self,
+        worker: &EmbedWorker<P>,
+        space_id: &str,
+        batch_size: usize,
+    ) -> PipelineResult<EmbedResult> {
+        let space = self
+            .walks
+            .entry(space_id.to_owned())
+            .or_insert_with(|| SpaceWalk {
+                walk: PendingEmbeddingWalk::starting_now(),
+                failures: 0,
+                refused: HashMap::new(),
+            });
+        match worker
+            .process_pending_page(space_id, batch_size, &mut space.walk)
+            .await
+        {
+            Ok(result) => {
+                space.failures = 0;
+                space.embedded(&result.chunk_ids);
+                Ok(result)
+            }
+            Err(error) => {
+                space.failures += 1;
+                if space.failures < FAILED_PAGE_ATTEMPTS {
+                    return Err(error);
+                }
+                space.failures = 0;
+                let page = worker
+                    .isolate_failed_page(space_id, batch_size, &mut space.walk)
+                    .await?;
+                space.embedded(&page.embedded.chunk_ids);
+                space.forget_settled(&worker.node_repo, space_id).await?;
+                for (id, kind) in page.left_pending {
+                    // Once per node while it stays pending, not every lap.
+                    if space.refused.insert(id.clone(), kind).is_none() {
+                        tracing::warn!(
+                            space_id,
+                            node = %id,
+                            kind,
+                            "embedding failed repeatedly for this node; left pending, the walk moves past it"
+                        );
+                    }
+                }
+                page.error.map_or(Ok(page.embedded), Err)
+            }
+        }
+    }
+}
+
+/// What isolating a failed page did (see [`EmbedWorker::isolate_failed_page`]).
+#[derive(Debug)]
+pub struct IsolatedPage {
+    /// The nodes that embedded one at a time.
+    pub embedded: EmbedResult,
+    /// Nodes that failed with a possibly transient error and stay pending,
+    /// with the failure kind.
+    pub left_pending: Vec<(RecordId, &'static str)>,
+    /// The first such failure, when no node of the page embedded.
+    pub error: Option<PipelineError>,
+}
+
+/// Short, payload-free name of an embedding failure, stored after
+/// [`UNEMBEDDABLE_SENTINEL`] on a node its page isolated.
+fn failure_kind(error: &PipelineError) -> &'static str {
+    match error {
+        PipelineError::EmbeddingError(elephant_embeddings::EmbeddingError::InputTooLarge {
+            ..
+        }) => "input_too_large",
+        PipelineError::EmbeddingError(_) => "provider_refused",
+        _ => "embedding_failed",
+    }
 }
 
 /// Worker that generates embeddings for document nodes.
@@ -279,7 +467,109 @@ impl<P: EmbeddingProvider> EmbedWorker<P> {
             .node_repo
             .find_pending_embedding(space_id, batch_size)
             .await?;
+        self.embed_pending(space_id, nodes).await
+    }
 
+    /// Embeds the unmanaged nodes of one bounded page of the pending walk
+    /// (see [`DocNodeRepository::next_pending_embedding`]). `walk` moves past
+    /// the page only when the page succeeded, so a failed page is read again
+    /// on the next pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a query, the provider or the write fails.
+    pub async fn process_pending_page(
+        &self,
+        space_id: &str,
+        batch_size: usize,
+        walk: &mut PendingEmbeddingWalk,
+    ) -> PipelineResult<EmbedResult> {
+        let mut next = walk.clone();
+        let nodes = self
+            .node_repo
+            .next_pending_embedding(space_id, batch_size, &mut next)
+            .await?;
+        let result = self.embed_pending(space_id, nodes).await?;
+        *walk = next;
+        Ok(result)
+    }
+
+    /// A page that failed repeatedly: embeds its unmanaged nodes one at a
+    /// time and moves `walk` past the page, so the rest of the space goes on.
+    /// Only an input refused as too large, which no retry can fix, is marked
+    /// unembeddable (with that kind). Any other failure may be transient (a
+    /// rate limit, a timeout, a write conflict), so that node stays pending
+    /// ([`IsolatedPage::left_pending`]) and comes round again with the walk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a query or a write fails.
+    pub async fn isolate_failed_page(
+        &self,
+        space_id: &str,
+        batch_size: usize,
+        walk: &mut PendingEmbeddingWalk,
+    ) -> PipelineResult<IsolatedPage> {
+        let mut next = walk.clone();
+        let nodes = self
+            .node_repo
+            .next_pending_embedding(space_id, batch_size, &mut next)
+            .await?;
+        let mut result = EmbedResult {
+            chunks_processed: 0,
+            chunk_ids: vec![],
+            model: self.provider.model().to_string(),
+        };
+        let mut failed = Vec::new();
+        for node in nodes {
+            let id = node.base.id.clone();
+            match self.embed_pending(space_id, vec![node]).await {
+                Ok(one) => {
+                    result.chunks_processed += one.chunks_processed;
+                    result.chunk_ids.extend(one.chunk_ids);
+                }
+                Err(error) => failed.push((id, error)),
+            }
+        }
+        let none_embedded = result.chunk_ids.is_empty();
+        let mut left_pending = Vec::new();
+        let mut kept = None;
+        for (id, error) in failed {
+            let kind = failure_kind(&error);
+            if kind != "input_too_large" {
+                left_pending.push((id, kind));
+                if none_embedded {
+                    kept.get_or_insert(error);
+                }
+                continue;
+            }
+            tracing::warn!(
+                space_id,
+                node = %id,
+                kind,
+                "embedding input refused as too large; marked unembeddable"
+            );
+            self.node_repo
+                .mark_unmanaged_embedding_failed(
+                    space_id,
+                    std::slice::from_ref(&id),
+                    &format!("{UNEMBEDDABLE_SENTINEL}:{kind}"),
+                )
+                .await?;
+        }
+        *walk = next;
+        Ok(IsolatedPage {
+            embedded: result,
+            left_pending,
+            error: kept,
+        })
+    }
+
+    async fn embed_pending(
+        &self,
+        space_id: &str,
+        nodes: Vec<DocNode>,
+    ) -> PipelineResult<EmbedResult> {
         if nodes.is_empty() {
             return Ok(EmbedResult {
                 chunks_processed: 0,
@@ -307,7 +597,11 @@ impl<P: EmbeddingProvider> EmbedWorker<P> {
                 .await?;
         }
         // Generate embeddings
-        let embeddings = self.provider.embed(&texts).await?;
+        let embeddings = self
+            .provider
+            .embed(&texts)
+            .await
+            .inspect_err(|error| warn_refused_embed(&nodes, &texts, error))?;
 
         self.persist_embeddings(space_id, nodes, embeddings).await
     }
@@ -357,7 +651,11 @@ impl<P: EmbeddingProvider> EmbedWorker<P> {
                 .await?;
         }
         // Generate embeddings
-        let embeddings = self.provider.embed(&texts).await?;
+        let embeddings = self
+            .provider
+            .embed(&texts)
+            .await
+            .inspect_err(|error| warn_refused_embed(&nodes, &texts, error))?;
 
         self.persist_embeddings(space_id, nodes, embeddings).await
     }
@@ -440,7 +738,11 @@ impl<P: EmbeddingProvider> EmbedWorker<P> {
                 .require_unmanaged_embedding_inputs(space_id, &nodes)
                 .await?;
         }
-        let vectors = self.provider.embed(&texts).await?;
+        let vectors = self
+            .provider
+            .embed(&texts)
+            .await
+            .inspect_err(|error| warn_refused_embed(&nodes, &texts, error))?;
         self.persist_embeddings(space_id, nodes, vectors).await
     }
 
@@ -951,6 +1253,105 @@ mod tests {
             .embed_exact_nodes("test_space", &[RecordId::new_v4(TableName::DocNode)])
             .await
             .is_err());
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A refused embed leaves exactly one WARN line naming the longest
+    /// input's node, role and size, and never any of its text.
+    #[tokio::test]
+    async fn a_refused_embed_logs_one_warn_line_with_role_and_size_but_no_text() {
+        struct RefusingProvider;
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for RefusingProvider {
+            fn model(&self) -> &str {
+                "test-model"
+            }
+            fn dimensions(&self) -> usize {
+                3072
+            }
+            async fn embed(
+                &self,
+                _texts: &[String],
+            ) -> elephant_embeddings::EmbeddingResult<Vec<EmbeddingVector>> {
+                Err(elephant_embeddings::EmbeddingError::InputTooLarge {
+                    preprocessing: "text-v1",
+                })
+            }
+        }
+        let ctx = setup_test_context().await;
+        let worker = EmbedWorker::new(
+            DocNodeRepository::new(ctx.client.clone()),
+            DocRevisionRepository::new(ctx.client.clone()),
+            NodeEmbeddingRepository::new(
+                ctx.client.clone(),
+                elephant_embeddings::PartitionManager::new(),
+            ),
+            RefusingProvider,
+        );
+        let repository = DocNodeRepository::new(ctx.client.clone());
+        let mut ids = Vec::new();
+        for (position, role, end) in [(0, NodeRole::Paragraph, 30), (1, NodeRole::Chunk, 93)] {
+            let mut node = create_test_node(&ctx.revision_id, position);
+            node.role = role;
+            node.text = None;
+            node.span = TextSpan::new(0, end);
+            ids.push(node.base.id.clone());
+            repository.create(node).await.expect("node");
+        }
+        let captured = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        let refused = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            worker.embed_exact_nodes("test_space", &ids).await
+        };
+        assert!(matches!(
+            refused,
+            Err(PipelineError::EmbeddingError(
+                elephant_embeddings::EmbeddingError::InputTooLarge { .. }
+            ))
+        ));
+        let logs = String::from_utf8(captured.0.lock().expect("logs").clone()).expect("utf8");
+        let lines: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("embedding_input_too_large"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{logs}");
+        let line = lines[0];
+        assert!(line.contains("WARN"), "{line}");
+        for field in [
+            format!("node={}", ids[1]),
+            format!("revision={}", ctx.revision_id),
+            "role=Chunk".to_string(),
+            "bytes=93".to_string(),
+            "chars=93".to_string(),
+            "token_estimate=24".to_string(),
+            "batch=2".to_string(),
+        ] {
+            assert!(line.contains(&field), "{field}: {line}");
+        }
+        assert!(!logs.contains("Test chunk text"), "{logs}");
     }
 
     #[tokio::test]

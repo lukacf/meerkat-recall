@@ -288,11 +288,11 @@ async fn capture_pristine() -> Result<Vec<Stage>> {
         .await
         .map_err(Error::other)?;
     require(
-        schema_files().len() == 48,
-        "pristine_schema_requires_final_001_through_048_registry",
+        schema_files().len() == 49,
+        "pristine_schema_requires_final_049_entry_registry",
     )?;
     let original = directory.0.join("original");
-    let before = stage(&client, &original, "fresh-migrations-001-through-048").await?;
+    let before = stage(&client, &original, "fresh-migrations-registry").await?;
     // Ordinary restore performs the standard dynamic reference-guard refresh.
     // It uses this same pristine store's original journal; no key is synthesized.
     restore_named(&client, &original, client.erasure_journal()?).await?;
@@ -399,21 +399,41 @@ fn migration_inventory(root: &Path) -> Result<Vec<serde_json::Value>> {
         path.extension()
             .is_some_and(|extension| extension == "surql")
     });
+    // 049 is installed and removed at runtime by the finalize closure mode
+    // (elephant_storage::reference_targets); it has no receipt and is not part
+    // of the registry.
+    paths.retain(|path| {
+        path.file_name()
+            .is_none_or(|name| name != "049_reference_targets.surql")
+    });
     paths.sort();
     require(
-        paths.len() == 48 && paths.len() == schema_files().len(),
+        paths.len() == 49 && paths.len() == schema_files().len(),
         "pristine_schema_runtime_migration_set_differs",
     )?;
     let mut inventory = Vec::new();
+    // File numbers rise with the registry order. They are contiguous through
+    // 048; 049 and 050 are never registered, so the entry after 048 is 051.
+    let mut previous = 0_u32;
     for (index, (path, (name, compiled))) in paths.iter().zip(schema_files()).enumerate() {
         let filename = path
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or("pristine_schema_migration_filename")?;
+        let number = filename
+            .split_once('_')
+            .and_then(|(number, _)| number.parse::<u32>().ok())
+            .ok_or("pristine_schema_migration_filename")?;
+        let expected = if index < 48 {
+            u32::try_from(index + 1).map_err(|_| "pristine_schema_migration_order_differs")?
+        } else {
+            number
+        };
         require(
-            filename.starts_with(&format!("{:03}_", index + 1)),
+            number == expected && number > previous && !matches!(number, 49 | 50),
             "pristine_schema_migration_order_differs",
         )?;
+        previous = number;
         require(
             fs::read(path)? == compiled.as_bytes(),
             "pristine_schema_compiled_migration_differs",

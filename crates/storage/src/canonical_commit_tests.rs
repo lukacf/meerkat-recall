@@ -402,11 +402,11 @@ async fn decision_inverse_restores_independent_baseline(embedded: bool) {
 
 #[tokio::test]
 async fn embedded_decision_invalidation_restores_surviving_baseline() {
-    decision_inverse_restores_independent_baseline(true).await;
+    Box::pin(decision_inverse_restores_independent_baseline(true)).await;
 }
 #[tokio::test]
 async fn surreal_decision_invalidation_restores_surviving_baseline() {
-    decision_inverse_restores_independent_baseline(false).await;
+    Box::pin(decision_inverse_restores_independent_baseline(false)).await;
 }
 
 #[test]
@@ -1293,18 +1293,10 @@ async fn pending_source_allows_only_original_job_controls(embedded: bool) {
     );
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Preserve the original future construction and polling shape exercised by this regression."
-)]
 async fn embedded_pending_source_control_cannot_publish_graph() {
     pending_source_allows_only_original_job_controls(true).await;
 }
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Preserve the original future construction and polling shape exercised by this regression."
-)]
 async fn surreal_pending_source_control_cannot_publish_graph() {
     pending_source_allows_only_original_job_controls(false).await;
 }
@@ -1440,4 +1432,56 @@ async fn embedded_readonly_epoch_preserves_original_absence_and_rejects_foreign_
 #[tokio::test]
 async fn surreal_readonly_epoch_preserves_original_absence_and_rejects_foreign_row() {
     readonly_epoch_absence_is_original_state_not_missing_execution_authority(false).await;
+}
+
+/// One read of every space's epoch equals observe_epoch per space, and the
+/// global support-index fence row (no epoch) is not a space.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+)]
+async fn all_epochs_equal_each_spaces_epoch() {
+    for embedded in [false, true] {
+        let client = client(embedded).await;
+        let canonical = CanonicalRepository::new(client.clone());
+        for space in ["epochs-a", "epochs-b"] {
+            if let Some(store) = client.embedded_store() {
+                store
+                    .mutate(|tx| {
+                        tx.advance_canonical_epoch(space)?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                client
+                    .query_bind_checked(
+                        "UPSERT type::thing('canonical_epoch', $space) SET space_id = $space, epoch = <string> rand::uuid();",
+                        crate::bindings! { "space" => space },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let all = canonical.observe_all_epochs().await.unwrap();
+        for space in ["epochs-a", "epochs-b"] {
+            assert_eq!(
+                all.get(space).cloned(),
+                canonical.observe_epoch(space).await.unwrap(),
+                "{embedded} {space}"
+            );
+        }
+        assert!(
+            !all.contains_key("__recall_source_support_index__"),
+            "{embedded}"
+        );
+        for (space, epoch) in &all {
+            assert_eq!(
+                canonical.observe_epoch(space).await.unwrap().as_ref(),
+                Some(epoch),
+                "{embedded} {space}"
+            );
+        }
+    }
 }

@@ -397,6 +397,11 @@ impl Serialize for ApiError {
             "NOT_FOUND" => ErrorCode::NotFound,
             "UNKNOWN_SPACE" => ErrorCode::UnknownSpace,
             "CONFLICT" => ErrorCode::ConflictGeneration,
+            "SOURCE_HAS_DEPENDENTS" => ErrorCode::SourceHasDependents,
+            "RETRACTION_NOT_REVERSIBLE" => ErrorCode::RetractionNotReversible,
+            "RESTORE_WINDOW_EXPIRED" => ErrorCode::RestoreWindowExpired,
+            "LIFECYCLE_REFUSED" => ErrorCode::LifecycleRefused,
+            "IDEMPOTENCY_CONFLICT" => ErrorCode::IdempotencyConflict,
             "RUNTIME_READ_ONLY" | "CAPABILITY_DISABLED" => ErrorCode::CapabilityDisabled,
             "RUNTIME_NOT_READY" | "NOT_READY" => ErrorCode::NotReady,
             "PAYLOAD_TOO_LARGE" => ErrorCode::PayloadTooLarge,
@@ -1348,14 +1353,17 @@ async fn restore_entity(
             };
             match result {
                 Ok(restored) => Ok(Json(restored)),
-                Err(elephant_storage::StorageError::Conflict(_)) => Err((
-                    StatusCode::CONFLICT,
-                    Json(ApiError {
-                        code: "CONFLICT".to_string(),
-                        message: "record changed since it was authorized; retry".to_string(),
-                        details: None,
-                    }),
-                )),
+                Err(elephant_storage::StorageError::Conflict(code)) => {
+                    crate::public_error::log_conflict(&code);
+                    Err((
+                        StatusCode::CONFLICT,
+                        Json(ApiError {
+                            code: "CONFLICT".to_string(),
+                            message: "record changed since it was authorized; retry".to_string(),
+                            details: None,
+                        }),
+                    ))
+                }
                 Err(e) => Err(ApiError::storage(&e)),
             }
         }

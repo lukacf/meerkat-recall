@@ -38,7 +38,7 @@ pub struct OperationalReceiptEffect {
 pub fn planned_identities(batch: &PreparedDeltaBatch) -> Vec<(String, surrealdb::sql::Thing)> {
     let mut ids = Vec::new();
     let mut events = false;
-    for row in &batch.input.rows {
+    for row in &batch.native_rows {
         for record in row.before.iter().chain(row.after.iter()) {
             if let Some(item) = work(record) {
                 ids.push(crate::source_publication::control_thing(
@@ -211,11 +211,17 @@ pub async fn prepare(
     projected: &[HistoricalDeltaRow],
 ) -> StorageResult<Vec<OperationalEffect>> {
     authority.bind_batch(batch)?;
-    if projected.len() != batch.input.rows.len() {
+    if projected.len() != batch.native_rows.len() {
         return Err(refused());
     }
-    let controls =
-        prepare_controls(authority, authority.client()?, &batch.input, projected).await?;
+    let controls = prepare_controls(
+        authority,
+        authority.client()?,
+        &batch.input,
+        &batch.native_rows,
+        projected,
+    )
+    .await?;
     authority.check_custody()?;
     Ok(controls)
 }
@@ -224,9 +230,10 @@ async fn prepare_controls(
     authority: &crate::client::PreparedHistoricalCatchupAuthority,
     client: &StorageClient,
     input: &crate::historical_delta::HistoricalDeltaBatch,
+    original_rows: &[HistoricalDeltaRow],
     projected: &[HistoricalDeltaRow],
 ) -> StorageResult<Vec<OperationalEffect>> {
-    let groups = collect_work_groups(input, projected)?;
+    let groups = collect_work_groups(original_rows, projected)?;
     let mut controls = Vec::new();
     prepare_work_controls(authority, client, input, groups, &mut controls).await?;
     prepare_event_controls(authority, client, input, projected, &mut controls).await?;
@@ -235,11 +242,11 @@ async fn prepare_controls(
 
 type WorkTransition = (Option<WorkItem>, Option<WorkItem>, Option<String>);
 fn collect_work_groups(
-    input: &crate::historical_delta::HistoricalDeltaBatch,
+    original_rows: &[HistoricalDeltaRow],
     projected: &[HistoricalDeltaRow],
 ) -> StorageResult<BTreeMap<RecordId, WorkTransition>> {
     let mut groups = BTreeMap::<RecordId, WorkTransition>::new();
-    for (raw, row) in input.rows.iter().zip(projected) {
+    for (raw, row) in original_rows.iter().zip(projected) {
         if raw.id != row.id {
             return Err(refused());
         }

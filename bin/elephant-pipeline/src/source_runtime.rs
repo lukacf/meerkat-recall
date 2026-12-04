@@ -2,7 +2,7 @@
 //! in `SourceHead`, queue attempts, and the sealed publication manifest.
 
 use super::{
-    classify_failure, enqueue_idempotent, enqueue_work_successor, failure_context_code,
+    classify_failure, enqueue_idempotent, enqueue_work_successor_created, failure_context_code,
     failure_diagnostic, list_configured_space_ids, materialize_doc_from_source, retry_action,
     successor_priority, warn, AttemptUsage, Doc, DocNodeRepository, DocRepository,
     DocRevisionRepository, EmbedWorker, FailureClass, FromStr, IngestMode, ModelOperation,
@@ -205,7 +205,23 @@ async fn failure_disposition(
             // but never refund a physical repair into another same-plan model call.
             return Ok((class, RetryAction::Fail));
         }
-        Ok(false) => {}
+        Ok(false) => {
+            // An environmental failure of a repair that never reached the model
+            // holds the work without charging an attempt: the repair stays owed
+            // and is neither failed nor withheld.
+            if matches!(class, FailureClass::Transient | FailureClass::Timeout)
+                && item.attempts >= limit
+                && elephant_pipeline::scheduler::extraction_repair::repair_owed(storage, item)
+                    .await?
+            {
+                return Ok((
+                    FailureClass::ConfigurationBlocked,
+                    RetryAction::Blocked {
+                        delay_secs: config.transient_retry_max_delay_secs,
+                    },
+                ));
+            }
+        }
         Err(PipelineError::GroundingRepairExhausted) => {
             return Ok((FailureClass::Terminal, RetryAction::Fail));
         }
@@ -250,6 +266,32 @@ pub(super) async fn record_preflight_failure(
     )
     .await?;
     Ok(())
+}
+
+/// A transient retry waits up to a quarter longer at random: items that fail
+/// together (two writers conflicting in lockstep) must not fall due together,
+/// or each retry repeats the same conflict.
+fn jittered_retry_delay(delay_secs: i64) -> i64 {
+    let spread = u128::try_from(delay_secs.max(0) / 4).unwrap_or(0);
+    let jitter = i64::try_from(uuid::Uuid::new_v4().as_u128() % (spread + 1)).unwrap_or(0);
+    delay_secs.saturating_add(jitter)
+}
+
+#[cfg(test)]
+mod retry_jitter_tests {
+    #[test]
+    fn a_transient_retry_waits_up_to_a_quarter_longer_and_varies() {
+        let delays = (0..200)
+            .map(|_| super::jittered_retry_delay(120))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            delays.iter().all(|delay| (120..=150).contains(delay)),
+            "{delays:?}"
+        );
+        assert!(delays.len() > 5, "{delays:?}");
+        assert_eq!(super::jittered_retry_delay(0), 0);
+        assert_eq!(super::jittered_retry_delay(3), 3);
+    }
 }
 
 /// Shared production failure bookkeeping for worker execution and stage oracles.
@@ -381,7 +423,7 @@ pub(super) async fn apply_failed_disposition(
                         &item.base.space_id,
                         &item.base.id,
                         queue.lease_owner(),
-                        delay_secs,
+                        jittered_retry_delay(delay_secs),
                         Some(format!("{class:?}: {error}")),
                     )
                     .await?;
@@ -557,6 +599,10 @@ async fn record_operation_failure_with_reason(
             Some(code),
         )
         .await?;
+    if state == OperationState::FailedTerminal {
+        // The class only: the sweep summary counts these operations (R-C16).
+        tracing::info!(?class, "Source operation failed terminally");
+    }
     Ok(())
 }
 
@@ -903,10 +949,19 @@ pub(super) async fn seal_manifest(
     Ok(Some(manifest))
 }
 
+/// Returns whether the finalizer was created (false: it already existed).
 pub(super) async fn enqueue_finalizer(
     storage: &StorageClient,
     item: &WorkItem,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    Ok(enqueue_finalizer_item(storage, item).await?.1)
+}
+
+/// [`enqueue_finalizer`]: the finalizer's row, and whether this call created it.
+pub(super) async fn enqueue_finalizer_item(
+    storage: &StorageClient,
+    item: &WorkItem,
+) -> anyhow::Result<(WorkItem, bool)> {
     let source = accepted_source(storage, item)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Finalizer requires accepted source"))?;
@@ -932,18 +987,220 @@ pub(super) async fn enqueue_finalizer(
         last_error: None,
     };
     elephant_pipeline::source_queue::inherit_source_context(item, &mut work)?;
-    enqueue_idempotent(storage, work).await?;
-    Ok(())
+    Ok(elephant_pipeline::source_queue::enqueue_idempotent_created(storage, work).await?)
+}
+
+/// Sweep outcomes that needed no work, remembered across the sweeps of one
+/// worker so immutable proof work is not repeated: an operation receipt or a
+/// manifest that was found not pending, not current or historical, or current
+/// with all of its queue work already present (every enqueue replayed), under
+/// the canonical epoch of its space read before it was checked.
+///
+/// The key is the unit's identity plus every field its check reads: for an
+/// operation the receipt's space, operation, source, generation, desired
+/// revision and state (operation rows do not advance the epoch, so a changed
+/// receipt must change the key); for a manifest its space and publication
+/// fence (manifest writes advance the epoch). The writes that change a head,
+/// a manifest or a completion advance the epoch, so a remembered outcome is
+/// reused only while nothing it was decided from has changed. A space that
+/// never had an epoch row is remembered under [`NO_EPOCH`]: its first fenced
+/// write creates the row, which changes the value.
+///
+/// A replayed outcome also rests on work rows, which do not advance the
+/// epoch. That is sound because deterministic work rows never go away: a hot
+/// row is archived under its identity, which refuses a second create and
+/// still answers the replay, so "the work exists" stays true once it is. A
+/// document that staging created during the check is remembered under the
+/// epoch read BEFORE that write, so the next sweep sees a moved epoch and
+/// checks the unit again. Errors and units that created work are never
+/// remembered, nothing is marked complete, and a restart starts empty.
+///
+/// When a sweep settled every operation and manifest, the canonical epochs of
+/// all spaces read before it are kept too. While none has moved, the next
+/// sweeps skip reading the operations and manifests altogether: every unit
+/// would be a remembered outcome under the same epoch. A full sweep still runs
+/// at least every `quiet_recheck` ([`QUIET_RECHECK`] unless the worker sets it).
+#[derive(Debug, Default)]
+pub(super) struct RecoveryMemo {
+    pub(super) settled: std::collections::HashMap<String, String>,
+    /// Units checked (not reused) by the last sweep.
+    pub(super) checked: usize,
+    /// Units reused from the memo by the last sweep.
+    pub(super) reused: usize,
+    /// Units for which the last sweep enqueued or staged work.
+    pub(super) recovered: usize,
+    /// Units whose recovery failed in the last sweep (retried by the next).
+    pub(super) failed: usize,
+    /// Operation rows the store answered to the last sweep.
+    pub(super) operations_read: usize,
+    /// Manifest payloads the last sweep read (manifests without a completion).
+    pub(super) manifests_read: usize,
+    /// Manifests that existed at the last sweep, completed or not.
+    pub(super) manifests_total: usize,
+    /// Current publications (space and operation) whose recovery only
+    /// replayed existing work, and since when: the earliest replay this worker
+    /// saw, kept across memo reuse, rechecks and failed checks, dropped once
+    /// the publication is no longer replayed or when one of its units created
+    /// work.
+    pub(super) idle_since: std::collections::HashMap<String, std::time::Instant>,
+    /// Of those, the publications whose work failed or was cancelled when last
+    /// read. Their units are always checked again, never reused, so a requeue
+    /// clears the mark.
+    pub(super) failed_work: std::collections::HashSet<String>,
+    /// Publications replayed for at least [`IDLE_REPORT_AFTER`] at the last
+    /// sweep: long-running work and publications that cannot progress alike.
+    pub(super) idle_over_1h: usize,
+    /// Publications whose work failed or was cancelled at the last sweep.
+    pub(super) failed_publications: usize,
+    /// Those publications named as `space:operation_id`, sorted, at most
+    /// [`FAILED_PUBLICATIONS_NAMED`]: what the sweep summary logs.
+    pub(super) failed_operations: String,
+    /// All spaces' epochs before the last sweep that settled every unit, and
+    /// when that sweep ran.
+    pub(super) quiet: Option<(
+        std::collections::BTreeMap<String, String>,
+        std::time::Instant,
+    )>,
+    /// Sweeps that skipped the operations and manifests since the last full one.
+    pub(super) skipped: usize,
+    /// How long unchanged epochs stand for a full read; [`QUIET_RECHECK`] if unset.
+    pub(super) quiet_recheck: Option<std::time::Duration>,
+    /// When this worker's last usage recovery of every space completed; none
+    /// before the first (or after one that failed for any space).
+    pub(super) usage_recovered_at: Option<std::time::Instant>,
+    /// Spaces whose usage the last sweep recovered (0 when not yet due).
+    pub(super) usage_spaces: usize,
+    /// Operations of every space at the last full sweep (R-C16).
+    pub(super) operations_total: usize,
+    /// Of those, the ones in `FailedTerminal`: a settled dead publication is no
+    /// longer failed work, so this is where monitoring sees it (R-C16).
+    pub(super) failed_terminal: usize,
+    /// Of the `FailedTerminal` ones, those their source head still names: the
+    /// whole source waits on a republish or a retraction.
+    pub(super) failed_terminal_head_current: usize,
+    /// Operations per stored state, `state=count` sorted by state.
+    pub(super) operation_states: String,
+}
+
+/// The longest a worker relies on unchanged epochs before a full sweep, unless
+/// configured (`PIPELINE_SOURCE_RECOVERY_QUIET_RECHECK_SECS`).
+pub(super) const QUIET_RECHECK: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A publication replayed (its work exists, recovery wrote nothing) for this
+/// long is reported in `idle_over_1h`. Reporting only: work rows also change
+/// while a blocked publication retries, so no row change proves progress.
+pub(super) const IDLE_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn idle_over(memo: &RecoveryMemo) -> usize {
+    memo.idle_since
+        .values()
+        .filter(|since| since.elapsed() >= IDLE_REPORT_AFTER)
+        .count()
+}
+
+/// One publication: an operation receipt and its manifest count once.
+fn publication_key(space: &str, operation_id: &str) -> String {
+    format!("{space}\u{1f}{operation_id}")
+}
+
+/// At most this many failed publications are named in a sweep summary.
+pub(super) const FAILED_PUBLICATIONS_NAMED: usize = 20;
+
+/// The failed publications as `space:operation_id`, sorted, at most
+/// [`FAILED_PUBLICATIONS_NAMED`]: ids only, never content, so an operator can
+/// name what the count refers to.
+pub(super) fn failed_publication_names(failed_work: &std::collections::HashSet<String>) -> String {
+    let mut names: Vec<String> = failed_work
+        .iter()
+        .map(|key| key.replacen('\u{1f}', ":", 1))
+        .collect();
+    names.sort();
+    names.truncate(FAILED_PUBLICATIONS_NAMED);
+    names.join(",")
+}
+
+/// Keep the earliest replay of a publication.
+fn mark_idle(
+    idle: &mut std::collections::HashMap<String, std::time::Instant>,
+    publication: &str,
+    since: std::time::Instant,
+) {
+    idle.entry(publication.to_owned())
+        .and_modify(|earliest| *earliest = (*earliest).min(since))
+        .or_insert(since);
+}
+
+/// The remembered epoch of a space without an epoch row.
+const NO_EPOCH: &str = "\u{0}no-epoch";
+
+/// Usage recovery settles runs a crash left open or unreconciled: it runs at
+/// worker start and then at most this often, not on every sweep. Every sweep
+/// re-read every work run of every space (hot and archived) for it, which kept
+/// an idle worker busy.
+const USAGE_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// What one recovery unit needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Recovery {
+    /// Not current, or a historical publication: nothing to do.
+    Settled,
+    /// A current publication whose work all exists already: every enqueue was
+    /// an idempotent replay, nothing was written. `failed` when that work
+    /// failed or was cancelled, so the publication cannot progress by itself.
+    Replayed { failed: bool },
+    /// Created queue work.
+    Worked,
+}
+
+const fn work_failed(item: &WorkItem) -> bool {
+    matches!(
+        item.status,
+        WorkItemStatus::Failed | WorkItemStatus::Cancelled
+    )
+}
+
+fn operation_key(receipt: &elephant_types::publication::OperationReceipt) -> String {
+    format!(
+        "operation\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}",
+        receipt.space_id,
+        receipt.operation_id,
+        receipt.source_id,
+        receipt.source_generation,
+        receipt.desired_revision.as_deref().unwrap_or("\u{0}"),
+        receipt.state,
+    )
+}
+
+fn manifest_key(manifest: &SourcePublicationManifest) -> String {
+    format!(
+        "manifest\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        manifest.space_id,
+        manifest.publication.source_id,
+        manifest.publication.generation,
+        manifest.publication.operation_id,
+        manifest.publication.revision_id,
+    )
 }
 
 /// All-space repair from durable acceptance and closed manifests, even when
 /// there is no Runnable work and no request visits the named space.
+pub(super) async fn recover_sources(storage: &StorageClient) -> anyhow::Result<()> {
+    Box::pin(recover_sources_with(storage, &mut RecoveryMemo::default())).await
+}
+
+/// [`recover_sources`] with outcomes remembered across the sweeps of one
+/// worker (see [`RecoveryMemo`]).
 #[expect(
     clippy::large_futures,
     clippy::significant_drop_tightening,
+    clippy::too_many_lines,
     reason = "Preserve the original repository lifetimes and future ownership"
 )]
-pub(super) async fn recover_sources(storage: &StorageClient) -> anyhow::Result<()> {
+pub(super) async fn recover_sources_with(
+    storage: &StorageClient,
+    memo: &mut RecoveryMemo,
+) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
     let source_repo = SourcePublicationRepository::new(storage.clone());
     let configurations = SpaceConfigRepository::new(storage.clone());
     let mut incomplete = false;
@@ -982,11 +1239,22 @@ pub(super) async fn recover_sources(storage: &StorageClient) -> anyhow::Result<(
             break;
         }
     }
+    let usage_started = std::time::Instant::now();
+    let usage_due = memo
+        .usage_recovered_at
+        .is_none_or(|at| at.elapsed() >= USAGE_RECOVERY_INTERVAL);
+    let mut usage_failed = false;
+    memo.usage_spaces = 0;
     for space in list_configured_space_ids(&configurations).await? {
-        if let Err(error) = elephant_pipeline::provider_usage::recover_usage(storage, &space).await
-        {
-            incomplete = true;
-            warn!(%space, %error, "Usage reconciliation remains pending");
+        if usage_due {
+            memo.usage_spaces += 1;
+            if let Err(error) =
+                elephant_pipeline::provider_usage::recover_usage(storage, &space).await
+            {
+                incomplete = true;
+                usage_failed = true;
+                warn!(%space, %error, "Usage reconciliation remains pending");
+            }
         }
         let reindex: anyhow::Result<()> = async {
             let configuration = configurations
@@ -1014,36 +1282,221 @@ pub(super) async fn recover_sources(storage: &StorageClient) -> anyhow::Result<(
             warn!(%space, %error, "Reindex enqueue recovery remains pending");
         }
     }
-    let mut after: Option<String> = None;
-    loop {
-        let receipts = source_repo
-            .recoverable_operations_after(256, after.as_deref())
-            .await?;
-        if receipts.is_empty() {
-            break;
+    // A failed space retries on the next sweep; a completed pass waits out
+    // the interval from when it started.
+    if usage_due && !usage_failed {
+        memo.usage_recovered_at = Some(usage_started);
+    }
+    // Operations and manifests that may still owe work: the store answers
+    // recoverable operations only, in one read of the table, and manifests
+    // without a completion certificate only (a completed manifest is never
+    // pending). Each unit is visited once per sweep.
+    let canonical = elephant_storage::canonical_commit::CanonicalRepository::new(storage.clone());
+    // Read before any unit: a write during this sweep moves an epoch past it.
+    let all_epochs = canonical.observe_all_epochs().await?;
+    let quiet_recheck = memo.quiet_recheck.unwrap_or(QUIET_RECHECK);
+    if let Some((quiet, at)) = &memo.quiet {
+        if *quiet == all_epochs && at.elapsed() < quiet_recheck {
+            memo.checked = 0;
+            memo.reused = 0;
+            memo.recovered = 0;
+            memo.failed = 0;
+            memo.operations_read = 0;
+            memo.manifests_read = 0;
+            memo.skipped += 1;
+            memo.idle_over_1h = idle_over(memo);
+            // failed_publications is always 0 here, by construction: a sweep
+            // that marked failed work sets no quiet mark, so it never skips.
+            tracing::info!(
+                checked = 0,
+                recovered = 0,
+                failed = 0,
+                idle_over_1h = memo.idle_over_1h,
+                failed_publications = memo.failed_publications,
+                failed_operations = %memo.failed_operations,
+                operations_total = memo.operations_total,
+                failed_terminal = memo.failed_terminal,
+                failed_terminal_head_current = memo.failed_terminal_head_current,
+                operation_states = %memo.operation_states,
+                quiet = true,
+                skipped = memo.skipped,
+                elapsed_ms = started.elapsed().as_millis(),
+                "Source recovery sweep"
+            );
+            if incomplete {
+                anyhow::bail!("Some durable recovery units remain incomplete");
+            }
+            return Ok(());
         }
-        let next = receipts.last().map(|receipt| receipt.operation_id.clone());
-        for receipt in receipts.iter().cloned() {
-            if let Err(error) = recover_operation(storage, &source_repo, receipt).await {
+    }
+    let mut epochs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut settled = std::collections::HashMap::new();
+    let (mut checked, mut reused, mut recovered, mut failed) = (0, 0, 0, 0);
+    let now = std::time::Instant::now();
+    let mut idle_since = std::collections::HashMap::new();
+    let mut failed_work = std::collections::HashSet::new();
+    // Publications for which recovery created work this sweep: not idle.
+    let mut progressed = std::collections::HashSet::new();
+    // Every unit settled under its epoch, with no error and no work performed.
+    let mut all_settled = true;
+    let operations = source_repo.recoverable_operation_receipts().await?;
+    let operations_read = operations.read;
+    // Monitoring's view of every operation, dead publications included: a
+    // settled FailedTerminal publication is no longer failed work (R-C16).
+    match source_repo.operation_state_counts().await {
+        Ok(counts) => {
+            memo.operations_total = counts.total();
+            memo.failed_terminal = counts.of("failed_terminal");
+            memo.failed_terminal_head_current = counts.failed_terminal_head_current;
+            memo.operation_states = counts
+                .by_state
+                .iter()
+                .map(|(state, count)| format!("{state}={count}"))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        Err(error) => warn!(%error, "Operation state counts unavailable; the last ones are kept"),
+    }
+    for receipt in operations.receipts {
+        let key = operation_key(&receipt);
+        let publication = publication_key(&receipt.space_id, &receipt.operation_id);
+        let epoch = space_epoch(&canonical, &mut epochs, &receipt.space_id).await?;
+        let previous = memo.idle_since.get(&publication).copied();
+        if memo.settled.get(&key) == Some(&epoch) && !memo.failed_work.contains(&publication) {
+            if let Some(since) = previous {
+                mark_idle(&mut idle_since, &publication, since);
+            }
+            settled.insert(key, epoch);
+            reused += 1;
+            continue;
+        }
+        checked += 1;
+        match recover_operation(storage, &source_repo, receipt).await {
+            Ok(Recovery::Settled) => {
+                settled.insert(key, epoch);
+            }
+            Ok(Recovery::Replayed {
+                failed: unit_failed,
+            }) => {
+                mark_idle(&mut idle_since, &publication, previous.unwrap_or(now));
+                if unit_failed {
+                    failed_work.insert(publication);
+                }
+                settled.insert(key, epoch);
+            }
+            Ok(Recovery::Worked) => {
+                all_settled = false;
+                recovered += 1;
+                progressed.insert(publication);
+            }
+            Err(error) => {
+                // Keep what was known: a flaky unit still ages and stays failed.
+                if let Some(since) = previous {
+                    mark_idle(&mut idle_since, &publication, since);
+                }
+                if memo.failed_work.contains(&publication) {
+                    failed_work.insert(publication);
+                }
                 incomplete = true;
+                failed += 1;
                 warn!(%error, "Accepted operation recovery failed; other spaces continue");
             }
         }
-        if next == after {
-            anyhow::bail!("Accepted operation recovery cursor did not advance");
-        }
-        after = next;
-        if receipts.len() < 256 {
-            break;
-        }
     }
     let manifests = SourcePublicationManifestRepository::new(storage.clone());
-    for manifest in manifests.pending_all().await? {
-        if let Err(error) = recover_manifest(storage, &source_repo, manifest).await {
-            incomplete = true;
-            warn!(%error, "Manifest recovery failed; other spaces continue");
+    let uncompleted = manifests.uncompleted_manifests().await?;
+    let (manifests_read, manifests_total) = (uncompleted.manifests.len(), uncompleted.total);
+    for manifest in uncompleted.manifests {
+        let key = manifest_key(&manifest);
+        let publication = publication_key(&manifest.space_id, &manifest.publication.operation_id);
+        let epoch = space_epoch(&canonical, &mut epochs, &manifest.space_id).await?;
+        let previous = memo.idle_since.get(&publication).copied();
+        if memo.settled.get(&key) == Some(&epoch) && !memo.failed_work.contains(&publication) {
+            if let Some(since) = previous {
+                mark_idle(&mut idle_since, &publication, since);
+            }
+            settled.insert(key, epoch);
+            reused += 1;
+            continue;
+        }
+        checked += 1;
+        if !manifests.is_pending(&manifest).await? {
+            settled.insert(key, epoch);
+            continue;
+        }
+        match recover_manifest(storage, &source_repo, manifest).await {
+            Ok(Recovery::Settled) => {
+                settled.insert(key, epoch);
+            }
+            Ok(Recovery::Replayed {
+                failed: unit_failed,
+            }) => {
+                mark_idle(&mut idle_since, &publication, previous.unwrap_or(now));
+                if unit_failed {
+                    failed_work.insert(publication);
+                }
+                settled.insert(key, epoch);
+            }
+            Ok(Recovery::Worked) => {
+                all_settled = false;
+                recovered += 1;
+                progressed.insert(publication);
+            }
+            Err(error) => {
+                if let Some(since) = previous {
+                    mark_idle(&mut idle_since, &publication, since);
+                }
+                if memo.failed_work.contains(&publication) {
+                    failed_work.insert(publication);
+                }
+                incomplete = true;
+                failed += 1;
+                warn!(%error, "Manifest recovery failed; other spaces continue");
+            }
         }
     }
+    // Only units of this sweep are remembered. A failed unit is not, so the
+    // next sweep checks it again and reuses every other settled unit.
+    memo.settled = settled;
+    memo.checked = checked;
+    memo.reused = reused;
+    memo.recovered = recovered;
+    memo.failed = failed;
+    memo.operations_read = operations_read;
+    memo.manifests_read = manifests_read;
+    memo.manifests_total = manifests_total;
+    // A publication one of whose units created work restarts its idle age,
+    // even when its other unit only replayed.
+    idle_since.retain(|publication, _| !progressed.contains(publication));
+    memo.idle_since = idle_since;
+    memo.failed_publications = failed_work.len();
+    memo.failed_operations = failed_publication_names(&failed_work);
+    // Failed work is re-read on every sweep, so a requeue clears its mark: no
+    // quiet skip while any is marked.
+    let quiet = all_settled && !incomplete && failed_work.is_empty();
+    memo.failed_work = failed_work;
+    memo.idle_over_1h = idle_over(memo);
+    memo.skipped = 0;
+    memo.quiet = quiet.then(|| (all_epochs, std::time::Instant::now()));
+    tracing::info!(
+        checked,
+        reused,
+        recovered,
+        failed,
+        idle_over_1h = memo.idle_over_1h,
+        failed_publications = memo.failed_publications,
+        failed_operations = %memo.failed_operations,
+        operations_total = memo.operations_total,
+        failed_terminal = memo.failed_terminal,
+        failed_terminal_head_current = memo.failed_terminal_head_current,
+        operation_states = %memo.operation_states,
+        quiet = false,
+        operations_read,
+        manifests_read,
+        manifests_total,
+        elapsed_ms = started.elapsed().as_millis(),
+        "Source recovery sweep"
+    );
     if incomplete {
         anyhow::bail!("Some durable recovery units remain incomplete");
     }
@@ -1051,13 +1504,30 @@ pub(super) async fn recover_sources(storage: &StorageClient) -> anyhow::Result<(
     Ok(())
 }
 
+/// The epoch of a space, read once per sweep; [`NO_EPOCH`] when it has none.
+async fn space_epoch(
+    canonical: &elephant_storage::canonical_commit::CanonicalRepository,
+    epochs: &mut std::collections::HashMap<String, String>,
+    space: &str,
+) -> anyhow::Result<String> {
+    if let Some(epoch) = epochs.get(space) {
+        return Ok(epoch.clone());
+    }
+    let epoch = canonical
+        .observe_epoch(space)
+        .await?
+        .unwrap_or_else(|| NO_EPOCH.to_owned());
+    epochs.insert(space.to_owned(), epoch.clone());
+    Ok(epoch)
+}
+
 async fn recover_operation(
     storage: &StorageClient,
     source_repo: &SourcePublicationRepository,
     receipt: elephant_types::publication::OperationReceipt,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Recovery> {
     let Some(revision_id) = receipt.desired_revision else {
-        return Ok(());
+        return Ok(Recovery::Settled);
     };
     let fence = PublicationFence {
         source_id: receipt.source_id,
@@ -1073,7 +1543,7 @@ async fn recover_operation(
             && head.generation == fence.generation
             && head.operation_id == fence.operation_id
     }) {
-        return Ok(());
+        return Ok(Recovery::Settled);
     }
     if elephant_storage::historical_adoption::HistoricalAdoptionRepository::new(storage.clone())
         .is_historical_publication(&receipt.space_id, &fence)
@@ -1081,19 +1551,23 @@ async fn recover_operation(
     {
         // Actual historical import remains Processing until embedding-only
         // coverage is certified. Recovery must never extract its old text.
-        return Ok(());
+        return Ok(Recovery::Settled);
     }
     let revision = source_repo
         .revision(&receipt.space_id, &fence.source_id, &fence.revision_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Recoverable accepted operation has no immutable input"))?;
+    // Staging replays as a no-op once the document exists (the native write is
+    // the head's private canonical_read_nonce, which migration 045 keeps
+    // outside the semantic epoch); the plan's work is what recovery owes. When
+    // it already existed, nothing was owed.
     elephant_storage::source_intake::stage_source_revision(storage, &revision.source, &fence)
         .await?;
     let configuration = SpaceConfigRepository::new(storage.clone())
         .resolve_space(&receipt.space_id)
         .await?
         .token;
-    enqueue_source_plan(
+    let (plan, created) = elephant_pipeline::source_queue::enqueue_source_plan_created(
         storage,
         &revision.source,
         &fence,
@@ -1101,14 +1575,20 @@ async fn recover_operation(
         "pipeline.source_recovery",
     )
     .await?;
-    Ok(())
+    Ok(if created {
+        Recovery::Worked
+    } else {
+        Recovery::Replayed {
+            failed: work_failed(&plan),
+        }
+    })
 }
 
-async fn recover_manifest(
+pub(super) async fn recover_manifest(
     storage: &StorageClient,
     source_repo: &SourcePublicationRepository,
     manifest: SourcePublicationManifest,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Recovery> {
     let head = source_repo
         .head(&manifest.space_id, &manifest.publication.source_id)
         .await?;
@@ -1118,7 +1598,19 @@ async fn recover_manifest(
             && head.operation_id == manifest.publication.operation_id
             && head.desired_revision.as_deref() == Some(manifest.publication.revision_id.as_str())
     }) {
-        return Ok(());
+        return Ok(Recovery::Settled);
+    }
+    // A publication whose operation failed terminally can never be requeued
+    // (begin_operation refuses a terminal operation). It is reported as
+    // failed_terminal; as failed work it would pin every sweep full (R-C17).
+    if source_repo
+        .operation(&manifest.space_id, &manifest.publication.operation_id)
+        .await?
+        .is_some_and(|operation| {
+            operation.state == elephant_types::publication::OperationState::FailedTerminal
+        })
+    {
+        return Ok(Recovery::Settled);
     }
     if manifest.historical_adoption.is_some() {
         anyhow::ensure!(
@@ -1129,7 +1621,7 @@ async fn recover_manifest(
             .await?,
             "historical manifest lacks original import authority"
         );
-        return Ok(());
+        return Ok(Recovery::Settled);
     }
     let revision = source_repo
         .revision(
@@ -1144,7 +1636,7 @@ async fn recover_manifest(
         .await?
         .token;
     if manifest.configuration != current {
-        enqueue_source_plan(
+        let (plan, created) = elephant_pipeline::source_queue::enqueue_source_plan_created(
             storage,
             &revision.source,
             &manifest.publication,
@@ -1152,10 +1644,22 @@ async fn recover_manifest(
             "pipeline.configuration_recovery",
         )
         .await?;
-        return Ok(());
+        return Ok(if created {
+            Recovery::Worked
+        } else {
+            Recovery::Replayed {
+                failed: work_failed(&plan),
+            }
+        });
     }
     // The original planner work remains available through durable archives.
     // Reuse its exact settings and expected selections, never a newer plan.
+    // Every enqueue below is idempotent: when all of the publication's work
+    // already existed, this recovery wrote nothing and the manifest settles
+    // (a publication that cannot complete no longer keeps sweeps from going
+    // quiet). Created work leaves it unsettled, checked again next sweep.
+    let mut wrote = false;
+    let mut failed = false;
     for plan_id in &manifest.planning_artifact_ids {
         let plan = WorkArtifactRepository::new(storage.clone())
             .get(&manifest.space_id, plan_id)
@@ -1170,9 +1674,10 @@ async fn recover_manifest(
             .await?
             .ok_or_else(|| anyhow::anyhow!("Manifest planner work missing"))?;
         if parent.status != WorkItemStatus::Done || !run.success || run.completed_at.is_none() {
+            failed |= work_failed(&parent);
             continue;
         }
-        enqueue_manifest_children(storage, &parent, &manifest).await?;
+        wrote |= enqueue_manifest_children(storage, &parent, &manifest).await?;
     }
     let mut base = revision.source.base;
     base.id = RecordId::new_v4(TableName::WorkItem);
@@ -1190,18 +1695,27 @@ async fn recover_manifest(
         last_error: None,
     };
     pin_source_configuration(&mut seed, &manifest.configuration)?;
-    enqueue_embeddings(storage, &seed, &manifest).await?;
-    enqueue_finalizer(storage, &seed).await?;
-    Ok(())
+    wrote |= enqueue_embeddings(storage, &seed, &manifest).await?;
+    let (finalizer, created) = enqueue_finalizer_item(storage, &seed).await?;
+    wrote |= created;
+    Ok(if wrote {
+        Recovery::Worked
+    } else {
+        Recovery::Replayed {
+            failed: failed || work_failed(&finalizer),
+        }
+    })
 }
 
+/// Returns whether any child may have been written (false: every child existed).
 pub(super) async fn enqueue_manifest_children(
     storage: &StorageClient,
     parent: &WorkItem,
     manifest: &SourcePublicationManifest,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     require_manifest_plan(parent, manifest)?;
     let settings: PlanExtractionPayload = serde_json::from_value(parent.payload.clone())?;
+    let mut wrote = false;
     for bundle in &manifest.bundles {
         if bundle.revision_id.to_string() != settings.revision_id {
             continue;
@@ -1212,7 +1726,7 @@ pub(super) async fn enqueue_manifest_children(
             "span_start":bundle.span_start,"span_end":bundle.span_end});
         let mut base = parent.base.clone();
         base.id = RecordId::new_v4(TableName::WorkItem);
-        enqueue_work_successor(
+        wrote |= enqueue_work_successor_created(
             storage,
             parent,
             WorkItem {
@@ -1232,17 +1746,20 @@ pub(super) async fn enqueue_manifest_children(
                 last_error: None,
             },
         )
-        .await?;
+        .await?
+        .1;
     }
-    Ok(())
+    Ok(wrote)
 }
 
+/// Returns whether any embedding work was created (false: all existed).
 pub(super) async fn enqueue_embeddings(
     storage: &StorageClient,
     item: &WorkItem,
     manifest: &SourcePublicationManifest,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     require_manifest_plan(item, manifest)?;
+    let mut wrote = false;
     for mapping in &manifest.documents {
         let mut base = item.base.clone();
         base.id = RecordId::new_v4(TableName::WorkItem);
@@ -1266,12 +1783,14 @@ pub(super) async fn enqueue_embeddings(
             last_error: None,
         };
         pin_source_configuration(&mut work, &manifest.configuration)?;
-        let created = enqueue_idempotent(storage, work).await?;
+        let (created, new) =
+            elephant_pipeline::source_queue::enqueue_idempotent_created(storage, work).await?;
         if !manifest.embedding_work_item_ids.contains(&created.base.id) {
             anyhow::bail!("Embedding work differs from sealed manifest");
         }
+        wrote |= new;
     }
-    Ok(())
+    Ok(wrote)
 }
 
 pub(super) fn require_manifest_plan(
@@ -1579,10 +2098,6 @@ mod tests {
         source
     }
 
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn accepted(
         storage: &StorageClient,
         source: Source,
@@ -1792,7 +2307,6 @@ mod tests {
 
     #[tokio::test]
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
         reason = "Preserve the regression owner lifetimes and unboxed future shape."
     )]
@@ -1832,7 +2346,6 @@ mod tests {
     }
 
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
         reason = "Preserve the regression owner lifetimes and unboxed future shape."
     )]
@@ -1965,26 +2478,17 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn embedded_quiet_space_recovers_new_configuration_without_reaccepting_source() {
         configuration_recovery_contract(StorageClient::new_embedded().await.expect("embedded"))
             .await;
     }
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn surreal_quiet_space_recovers_new_configuration_without_reaccepting_source() {
         configuration_recovery_contract(StorageClient::new_memory().await.expect("memory")).await;
     }
 
     #[tokio::test]
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
         reason = "Preserve the regression owner lifetimes and unboxed future shape."
     )]
@@ -2031,7 +2535,6 @@ mod tests {
     }
 
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
         reason = "Preserve the regression owner lifetimes and unboxed future shape."
     )]
@@ -2105,26 +2608,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn embedded_obsolete_source_outcomes_do_not_strand_running_queue_items() {
         obsolete_outcome_contract(StorageClient::new_embedded().await.expect("embedded")).await;
     }
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn surreal_obsolete_source_outcomes_do_not_strand_running_queue_items() {
         obsolete_outcome_contract(StorageClient::new_memory().await.expect("memory")).await;
     }
 
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn immutable_contract(storage: StorageClient) {
         let source = fixture(&storage).await;
         let (first, work) =
@@ -2198,24 +2689,15 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn embedded_original_fence_and_immutable_docs_survive_replacement() {
         immutable_contract(StorageClient::new_embedded().await.expect("embedded")).await;
     }
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn surreal_original_fence_and_immutable_docs_survive_replacement() {
         immutable_contract(StorageClient::new_memory().await.expect("memory")).await;
     }
 
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
         reason = "Preserve the regression owner lifetimes and unboxed future shape."
     )]
@@ -2592,7 +3074,6 @@ mod tests {
 
     #[tokio::test]
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
         reason = "Preserve the regression owner lifetimes and unboxed future shape."
     )]
@@ -2773,7 +3254,6 @@ mod tests {
         .expect("cancelled producer dropped");
     }
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
         reason = "Preserve the regression owner lifetimes and unboxed future shape."
     )]
@@ -2840,24 +3320,15 @@ mod tests {
         );
     }
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn embedded_operation_blockage_is_durable_and_attempt_fenced() {
         operation_outcome_contract(StorageClient::new_embedded().await.expect("embedded")).await;
     }
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn surreal_operation_blockage_is_durable_and_attempt_fenced() {
         operation_outcome_contract(StorageClient::new_memory().await.expect("memory")).await;
     }
 
     #[expect(
-        clippy::large_futures,
         clippy::significant_drop_tightening,
         reason = "Preserve the regression owner lifetimes and unboxed future shape."
     )]
@@ -2977,10 +3448,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn embedded_exhausted_transient_receipt_is_terminal_and_fenced() {
         exhausted_operation_contract(
             StorageClient::new_embedded().await.expect("embedded"),
@@ -2990,10 +3457,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn surreal_exhausted_transient_receipt_is_terminal_and_fenced() {
         exhausted_operation_contract(
             StorageClient::new_memory().await.expect("memory"),
@@ -3003,10 +3466,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn embedded_exhausted_timeout_receipt_is_terminal_and_fenced() {
         exhausted_operation_contract(
             StorageClient::new_embedded().await.expect("embedded"),
@@ -3016,10 +3475,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original regression future type and execution shape."
-    )]
     async fn surreal_exhausted_timeout_receipt_is_terminal_and_fenced() {
         exhausted_operation_contract(
             StorageClient::new_memory().await.expect("memory"),

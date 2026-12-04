@@ -103,7 +103,7 @@ impl SealedHistoricalCatchupAuthority {
     ) -> StorageResult<crate::historical_adoption::PreparedHistoricalAuthority> {
         let repository =
             crate::historical_adoption::HistoricalAdoptionRepository::new(self.client()?.clone());
-        repository.prepare_catchup_authority(input, self).await
+        Box::pin(repository.prepare_catchup_authority(input, self)).await
     }
     pub(crate) fn client(&self) -> StorageResult<&StorageClient> {
         self.inner.client()
@@ -610,6 +610,14 @@ impl PreparedHistoricalCatchupAuthority {
                 .chain(operational.iter().map(|control| {
                     crate::source_publication::control_thing(control.table, &control.key)
                 }))
+                .chain(
+                    effects
+                        .source_effects
+                        .pairs
+                        .iter()
+                        .flat_map(|pair| pair.effects.iter())
+                        .map(|effect| effect.id.clone()),
+                )
                 .collect(),
             outbox_ids: Vec::new(),
             committed_at: chrono::Utc::now(),
@@ -988,6 +996,12 @@ pub struct HistoricalCatchupReport {
     receipt: completion::Receipt,
 }
 impl HistoricalCatchupReport {
+    /// Original capture receipt, if this completion actually produced one.
+    #[must_use]
+    pub const fn native_physical_proof(&self) -> Option<&crate::baseline_physical_proof::Receipt> {
+        self.receipt.baseline.native_physical_proof.as_ref()
+    }
+
     /// Export the retained report and closed baseline companions without reading live rows.
     /// Existing output names are accepted only when their bytes match exactly.
     pub fn export(

@@ -1737,7 +1737,19 @@ async fn restore_source(
             Json(ApiError::validation(e.to_string())),
         )
     })?;
-    match state.source_repo.get_with_deleted(&space_id, &rid).await {
+    // A source row retention removed after its retraction is authorized
+    // through the image the retraction recorded.
+    let found = match state.source_repo.get_with_deleted(&space_id, &rid).await {
+        Ok(None) => {
+            elephant_storage::source_publication::SourcePublicationRepository::new(
+                state.storage.clone(),
+            )
+            .retracted_source_image(&space_id, &rid)
+            .await
+        }
+        other => other,
+    };
+    match found {
         Ok(Some(existing)) => {
             state
                 .authz
@@ -1791,6 +1803,243 @@ async fn restore_source(
     }
 }
 
+/// Authorize the exact stored revision and its document before it can be admitted again.
+async fn authorized_republish_head(
+    state: &SourcesState,
+    principal: &AuthPrincipal,
+    publication: &elephant_storage::SourcePublicationRepository,
+    space_id: &str,
+    rid: &RecordId,
+) -> Result<(String, String), (StatusCode, Json<ApiError>)> {
+    let denied = |e: crate::authz::AuthzError| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(ApiError {
+                code: e.code,
+                message: e.message,
+                details: None,
+            }),
+        )
+    };
+    for scope in ["read:source", "write:source"] {
+        state
+            .authz
+            .authorize_space_scope(principal, space_id, scope)
+            .map_err(denied)?;
+    }
+    let missing = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ApiError::not_found("Source", &rid.to_string())),
+        )
+    };
+    let head = publication
+        .head(space_id, rid)
+        .await
+        .map_err(|e| ApiError::storage(&e))?
+        .ok_or_else(missing)?;
+    let revision_id = head.desired_revision.ok_or_else(missing)?;
+    let input = publication
+        .revision(space_id, rid, &revision_id)
+        .await
+        .map_err(|e| ApiError::storage(&e))?
+        .ok_or_else(missing)?;
+    state
+        .authz
+        .authorize_record_write(principal, &input.source, "write:source")
+        .map_err(denied)?;
+    state
+        .authz
+        .authorize_record_read(principal, &input.source, "read:source")
+        .map_err(denied)?;
+    // The revision stages its document again, so the document scopes apply as
+    // they do to an intake that carries one.
+    if let Some(document) = elephant_storage::source_intake::document_template(&input.source)
+        .map_err(|e| ApiError::storage(&e))?
+    {
+        state
+            .authz
+            .authorize_record_read(principal, &document, "read:doc:metadata")
+            .map_err(denied)?;
+        state
+            .authz
+            .authorize_record_write(principal, &document, "write:doc")
+            .map_err(denied)?;
+    }
+    Ok((head.generation, revision_id))
+}
+
+/// Start a new operation for the current terminally failed direct publication.
+async fn republish_source(
+    State(state): State<Arc<SourcesState>>,
+    axum::Extension(principal): axum::Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> Result<
+    (
+        StatusCode,
+        Json<elephant_types::publication_wire::SourceOperation>,
+    ),
+    (StatusCode, Json<ApiError>),
+> {
+    ensure_semantic_ingest_ready(state.runtime.as_ref()).await?;
+    let space_id = require_space_id(&principal)?;
+    let rid = parse_id(&id, TableName::Source).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::validation(e.to_string())),
+        )
+    })?;
+    let publication = elephant_storage::SourcePublicationRepository::new(state.storage.clone());
+    let (generation, revision_id) =
+        authorized_republish_head(&state, &principal, &publication, &space_id, &rid).await?;
+    let (receipt, revision) =
+        Box::pin(publication.republish_failed(&space_id, &rid, &generation, &revision_id))
+            .await
+            .map_err(|e| match &e {
+                // Name the refusal: a generic generation conflict would send the
+                // operator to re-read a head that is not the problem.
+                elephant_storage::StorageError::Conflict(code)
+                    if code.starts_with("republish_") =>
+                {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(ApiError {
+                            code: "REPUBLISH_REFUSED".into(),
+                            message: code.clone(),
+                            details: None,
+                        }),
+                    )
+                }
+                _ => ApiError::storage(&e),
+            })?;
+    drop(publication);
+    if matches!(
+        receipt.state,
+        elephant_types::publication::OperationState::Accepted
+            | elephant_types::publication::OperationState::FailedRetryable
+    ) {
+        let fence = elephant_types::publication::PublicationFence {
+            source_id: receipt.source_id.clone(),
+            generation: receipt.source_generation.clone(),
+            revision_id: revision.revision_id.clone(),
+            operation_id: receipt.operation_id.clone(),
+        };
+        if let Err(error) = elephant_pipeline::source_queue::enqueue_accepted_source(
+            &state.storage,
+            &revision.source,
+            &fence,
+            &principal.subject,
+        )
+        .await
+        {
+            tracing::warn!(operation_id=%receipt.operation_id,error=%error,"Republished source awaits durable enqueue recovery");
+        }
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(elephant_types::publication_wire::operation(&receipt)),
+    ))
+}
+
+/// GET /v1/sources/{id}/withheld - nodes of the source's current publication
+/// whose assertions were withheld after grounding failed. The document itself
+/// published; these nodes are the ones to re-extract later. Ids and reasons
+/// only. Readable exactly when GET /v1/sources/{id} is: the same scope,
+/// envelope and current-read eligibility, with the same refusals.
+async fn withheld_source_nodes(
+    State(state): State<Arc<SourcesState>>,
+    axum::Extension(principal): axum::Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
+    let space_id = require_space_id(&principal)?;
+    let rid = parse_id(&id, TableName::Source).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::validation(e.to_string())),
+        )
+    })?;
+    let source = state
+        .source_repo
+        .get(&space_id, &rid)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError::internal(e.to_string())),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ApiError::not_found("Source", &id)),
+            )
+        })?;
+    state
+        .authz
+        .authorize_record_read(&principal, &source, "read:source")
+        .map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    code: e.code,
+                    message: e.message,
+                    details: None,
+                }),
+            )
+        })?;
+    super::current_read::require(
+        Some(&state.storage),
+        &state.authz,
+        &principal,
+        source,
+        "read:source",
+    )
+    .await?;
+    let head = elephant_storage::source_publication::SourcePublicationRepository::new(
+        state.storage.clone(),
+    )
+    .head(&space_id, &rid)
+    .await
+    .map_err(|e| ApiError::storage(&e))?;
+    let Some((head, revision_id)) = head.and_then(|head| {
+        head.desired_revision
+            .clone()
+            .map(|revision| (head, revision))
+    }) else {
+        // A source without an accepted revision has nothing withheld.
+        return Ok(Json(serde_json::json!({
+            "source_id": rid.to_string(),
+            "operation_id": null,
+            "revision_id": null,
+            "published": false,
+            "count": 0,
+            "withheld": [],
+        })));
+    };
+    let fence = elephant_types::publication::PublicationFence {
+        source_id: rid.clone(),
+        generation: head.generation.clone(),
+        revision_id: revision_id.clone(),
+        operation_id: head.operation_id.clone(),
+    };
+    let nodes =
+        elephant_storage::source_publication_manifest::SourcePublicationManifestRepository::new(
+            state.storage.clone(),
+        )
+        .withheld_nodes(&space_id, &fence)
+        .await
+        .map_err(|e| ApiError::storage(&e))?
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "source_id": rid.to_string(),
+        "operation_id": head.operation_id,
+        "revision_id": revision_id,
+        "published": head.published_revision.as_deref() == Some(revision_id.as_str()),
+        "count": nodes.len(),
+        "withheld": nodes,
+    })))
+}
+
 #[path = "source_historical_noop.rs"]
 mod historical_noop;
 
@@ -1804,6 +2053,8 @@ pub fn source_routes() -> Router<Arc<SourcesState>> {
         .route("/v1/sources/{id}", put(update_source))
         .route("/v1/sources/{id}", delete(delete_source))
         .route("/v1/sources/{id}/restore", post(restore_source))
+        .route("/v1/sources/{id}/republish", post(republish_source))
+        .route("/v1/sources/{id}/withheld", get(withheld_source_nodes))
         .route(
             "/v1/sources/{id}/historical-unchanged",
             post(historical_noop::verify),

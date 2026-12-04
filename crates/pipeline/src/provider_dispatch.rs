@@ -155,7 +155,8 @@ impl ProviderDispatchContext {
         .with_observer(self.observer.clone());
         let provider = GovernedEmbeddingProvider::new(dispatch)
             .map_err(blocked)?
-            .with_local_models(self.repository.local_models());
+            .with_local_models(self.repository.local_models())
+            .with_transports(self.repository.provider_transports());
         Ok((policy, Arc::new(provider), provenance))
     }
 }
@@ -260,6 +261,27 @@ mod model {
         context: ProviderDispatchContext,
         approved: ResolvedModelBinding,
         last_call: tokio::sync::Mutex<Option<(String, ModelBindingProvenance)>>,
+        /// Whether the current physical call has produced any stream event.
+        output_seen: std::sync::atomic::AtomicBool,
+    }
+
+    /// A provider refusal that ends a call before it generates anything:
+    /// throttling, overload, a server error, or a rejected request, credential,
+    /// model or context. A reset, deadline or incomplete stream may follow
+    /// generation and is never this.
+    const fn refused_before_output(error: &LlmError) -> bool {
+        matches!(
+            error,
+            LlmError::RateLimited { .. }
+                | LlmError::ServerOverloaded
+                | LlmError::ServerError { .. }
+                | LlmError::InvalidRequest { .. }
+                | LlmError::RequestTooLarge { .. }
+                | LlmError::AuthenticationFailed { .. }
+                | LlmError::InvalidApiKey
+                | LlmError::ContextLengthExceeded { .. }
+                | LlmError::ModelNotFound { .. }
+        )
     }
 
     impl ModelHttpGuard {
@@ -268,10 +290,61 @@ mod model {
                 context,
                 approved,
                 last_call: tokio::sync::Mutex::new(None),
+                output_seen: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
+        /// [`Self::settle_refused_call`], whose failure only leaves the call's
+        /// usage unknown: the provider's own error stays the call's outcome.
+        async fn settle_refused_call_or_log(&self, error: &LlmError) {
+            if let Err(settle) = self.settle_refused_call(error).await {
+                tracing::warn!(
+                    error = %settle,
+                    "A refused provider call stays unsettled; its usage remains unknown"
+                );
+            }
+        }
+
+        /// A call the provider refused before any output generated nothing:
+        /// its receipt is complete with zero usage, so the spend is known and a
+        /// retry is not blocked by an unknown liability. A failure after output
+        /// began keeps its receipt unknown.
+        async fn settle_refused_call(&self, error: &LlmError) -> Result<(), LlmError> {
+            let Some(observer) = &self.context.observer else {
+                return Ok(());
+            };
+            if !refused_before_output(error) {
+                return Ok(());
+            }
+            let Some((call_id, provenance)) = self.last_call.lock().await.take() else {
+                return Ok(());
+            };
+            observer
+                .observe_usage(&call_id, &provenance, Some(0), Some(0))
+                .await
+                .map_err(refusal)?;
+            observer
+                .dispatch_finished(&call_id, &provenance)
+                .await
+                .map_err(refusal)
+        }
+
         async fn observe_event(&self, event: &LlmEvent) -> Result<(), LlmError> {
+            let output_before = self
+                .output_seen
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
+            // Providers report a refused request as the stream's terminal
+            // error event. Only a refusal that is the call's first event
+            // settles it; after any earlier event the usage stays unknown.
+            if let LlmEvent::Done {
+                outcome: meerkat::LlmDoneOutcome::Error { error },
+            } = event
+            {
+                if !output_before {
+                    self.settle_refused_call_or_log(error).await;
+                }
+                return Ok(());
+            }
             let Some(observer) = &self.context.observer else {
                 return Ok(());
             };
@@ -401,6 +474,8 @@ mod model {
                 .retain(|(name, _)| !name.eq_ignore_ascii_case(header));
             request.headers.push((header.into(), value));
             *self.last_call.lock().await = Some((call_id, observed_provenance));
+            self.output_seen
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
 
@@ -524,7 +599,15 @@ mod model {
                 let client = transport(&binding, guard.clone())?;
                 let mut response = client.stream(request);
                 while let Some(event) = response.next().await {
-                    let event = event?;
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(error) => {
+                            if !guard.output_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                                guard.settle_refused_call_or_log(&error).await;
+                            }
+                            Err(error)?
+                        }
+                    };
                     guard.observe_event(&event).await?;
                     yield event;
                 }

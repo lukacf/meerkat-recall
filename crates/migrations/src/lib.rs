@@ -127,6 +127,9 @@ pub mod schema {
     /// Keep evidence-only certification outside indexed content generations.
     pub const HISTORICAL_COVERAGE_VISIBILITY: &str =
         include_str!("../sql/048_historical_coverage_visibility.surql");
+    /// Retraction inverse and erasure release control tables.
+    pub const SOURCE_RETRACTION_INVERSE: &str =
+        include_str!("../sql/051_source_retraction_inverse.surql");
     /// Indexed complete revision membership for historical vector coverage.
     pub const HISTORICAL_NODE_REVISION_LOOKUP: &str =
         include_str!("../sql/047_historical_node_revision_lookup.surql");
@@ -266,6 +269,26 @@ const fn schema_files() -> &'static [(&'static str, &'static str)] {
             "historical_coverage_visibility",
             schema::HISTORICAL_COVERAGE_VISIBILITY,
         ),
+        // 049 and 050 are deliberately not registered, and never will be at
+        // those positions: receipts must stay contiguous in this list's order,
+        // so a schema added after a registered one is appended at the end under
+        // a new number (next free: 052), never inserted below the highest
+        // registered entry. Deployed stores of the consumer line hold the
+        // `source_retraction_inverse` receipt directly after 048 with this
+        // file's checksum; the name, the bytes and the position are fixed.
+        //
+        // Schema installed at runtime, outside this list and without receipts
+        // (earlier releases start on a store that has it and maintain it):
+        // - 049_reference_targets.surql, mode-gated by RECALL_FINALIZE_CLOSURE
+        //   (elephant_storage::reference_targets);
+        // - the doc_node index elephant_storage::doc_node_repository::
+        //   PENDING_EMBEDDING_INDEX (FIELDS embedding_model), defined
+        //   CONCURRENTLY by the embed loop at start.
+        (
+            "source_retraction_inverse",
+            schema::SOURCE_RETRACTION_INVERSE,
+        ),
+        // Append new schemas here only.
     ]
 }
 
@@ -398,6 +421,59 @@ mod tests {
     use elephant_types::records::truth::{ConflictGroup, TruthSlot};
     use elephant_types::records::{Doc, DocMediaAttachment, DocMediaKind, DocMediaLocation};
     use elephant_types::Link;
+
+    /// Deployed stores hold the `source_retraction_inverse` receipt directly
+    /// after `historical_coverage_visibility`, with the checksum of the
+    /// original file. Its name, bytes and position are fixed; 049 and 050 are
+    /// never registered.
+    #[test]
+    fn retraction_inverse_receipt_follows_048_with_the_original_checksum() {
+        let files = super::schema_files();
+        let names = files.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(names.len(), 49);
+        assert_eq!(names[47], "historical_coverage_visibility");
+        assert_eq!(names[48], "source_retraction_inverse");
+        assert_eq!(
+            super::checksum(files[48].1),
+            "e86d5c043298d029ebfe8363c30b178904a57f0263f48aac40374e38a6c83a22"
+        );
+        assert!(!names.iter().any(|name| name.contains("reference_targets")));
+        // The registered bytes are the file of exactly this name.
+        assert_eq!(
+            files[48].1,
+            include_str!("../sql/051_source_retraction_inverse.surql")
+        );
+        assert_eq!(
+            super::schema::SOURCE_RETRACTION_INVERSE,
+            include_str!("../sql/051_source_retraction_inverse.surql")
+        );
+        // On disk: 051 exists under exactly this name, 050 is reserved and
+        // never used, and an optional 049 is the mode-gated reference target
+        // schema, which has no receipt.
+        let sql = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql");
+        let on_disk = std::fs::read_dir(&sql)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "surql")
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(on_disk.contains("051_source_retraction_inverse.surql"));
+        assert!(on_disk.contains("048_historical_coverage_visibility.surql"));
+        assert!(!on_disk.iter().any(|name| name.starts_with("050_")));
+        for name in on_disk.iter().filter(|name| name.starts_with("049_")) {
+            assert_eq!(name, "049_reference_targets.surql");
+        }
+        assert_eq!(
+            on_disk
+                .iter()
+                .filter(|name| name.starts_with("051_"))
+                .count(),
+            1
+        );
+    }
 
     #[tokio::test]
     #[expect(

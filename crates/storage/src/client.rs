@@ -39,7 +39,7 @@ const MAX_CONFLICT_RETRIES: u32 = 3;
 /// This transaction can be retried"). Embedded engines deliver it as a typed
 /// `Db` error, the ws protocol only as display text — so detection is on the
 /// rendered message in both cases.
-fn is_retryable_conflict(message: &str) -> bool {
+pub(crate) fn is_retryable_conflict(message: &str) -> bool {
     message.contains("can be retried") || message.contains("read or write conflict")
 }
 
@@ -67,8 +67,34 @@ fn check_query_response(mut response: surrealdb::Response) -> Result<surrealdb::
 /// Short exponential backoff between conflict retries (25ms, 50ms, 100ms) —
 /// long enough to let the competing writer commit, short enough to keep
 /// pipeline latency flat.
+/// Exponential, plus up to the same again at random: two writers that conflict
+/// in lockstep (claimed together, failed together) must not retry together.
 fn conflict_backoff(attempt: u32) -> std::time::Duration {
-    std::time::Duration::from_millis(25u64 << (attempt.saturating_sub(1).min(4)))
+    let base = 25u64 << (attempt.saturating_sub(1).min(4));
+    let jitter = u64::try_from(uuid::Uuid::new_v4().as_u128() % u128::from(base + 1)).unwrap_or(0);
+    std::time::Duration::from_millis(base + jitter)
+}
+
+#[cfg(test)]
+mod conflict_backoff_tests {
+    /// Exponential base plus up to the base again, and not the same delay
+    /// for every caller.
+    #[test]
+    fn conflict_backoff_is_jittered_within_its_exponential_bound() {
+        for attempt in 1..=6u32 {
+            let base = 25u64 << (attempt - 1).min(4);
+            let delays = (0..64)
+                .map(|_| {
+                    u64::try_from(super::conflict_backoff(attempt).as_millis()).unwrap_or(u64::MAX)
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(
+                delays.iter().all(|delay| (base..=2 * base).contains(delay)),
+                "{attempt}: {delays:?}"
+            );
+            assert!(delays.len() > 1, "{attempt}: no jitter");
+        }
+    }
 }
 
 /// In-process SurrealDB engines have no auth layer; only remote protocol URLs
@@ -145,6 +171,39 @@ pub struct StorageConfig {
 pub const DEFAULT_DATABASE_TIMEOUT_SECS: u64 = 30;
 const MAX_DATABASE_TIMEOUT_SECS: u64 = 86_400;
 
+/// Operator override of one physical checkpoint's budget, in seconds.
+pub const PHYSICAL_CHECKPOINT_TIMEOUT_ENV: &str = "RECALL_PHYSICAL_CHECKPOINT_TIMEOUT_SECS";
+/// The engine's bound on a physical checkpoint or history budget, in
+/// milliseconds (vendored `rpc::recall_physical_checkpoint::MAX_TIMEOUT_MS`).
+pub(crate) const PHYSICAL_MAX_MS: u64 = 3_600_000;
+const PHYSICAL_MIN_SECS: u64 = 60;
+/// Without an override the budget follows the transaction timeout up to this.
+/// A checkpoint rewrites and verifies the whole store (tens of GB after an
+/// import), and overrunning its budget fails the datastore until restart.
+const PHYSICAL_DEFAULT_MAX_SECS: u64 = 1_800;
+
+fn parse_physical_checkpoint_timeout(value: &str) -> StorageResult<std::time::Duration> {
+    let max = PHYSICAL_MAX_MS / 1_000;
+    match value.parse::<u64>() {
+        Ok(seconds) if (PHYSICAL_MIN_SECS..=max).contains(&seconds) => {
+            Ok(std::time::Duration::from_secs(seconds))
+        }
+        _ => Err(StorageError::ConnectionError(format!(
+            "{PHYSICAL_CHECKPOINT_TIMEOUT_ENV} must be an integer between {PHYSICAL_MIN_SECS} and {max} seconds"
+        ))),
+    }
+}
+
+fn physical_checkpoint_override() -> StorageResult<Option<std::time::Duration>> {
+    match std::env::var(PHYSICAL_CHECKPOINT_TIMEOUT_ENV) {
+        Ok(value) => parse_physical_checkpoint_timeout(&value).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(StorageError::ConnectionError(format!(
+            "{PHYSICAL_CHECKPOINT_TIMEOUT_ENV}: {error}"
+        ))),
+    }
+}
+
 impl StorageConfig {
     /// Applies explicit operator timeout overrides without silently accepting
     /// malformed, zero, or effectively unbounded values.
@@ -165,6 +224,7 @@ impl StorageConfig {
             }
         }
         self.validate_timeouts()?;
+        physical_checkpoint_override()?;
         Ok(self)
     }
 
@@ -225,7 +285,10 @@ enum StorageClientInner {
 #[derive(Clone, Debug)]
 pub struct StorageClient {
     local_models: Arc<elephant_embeddings::local_model_cache::VerifiedLocalModelCache>,
+    provider_transports: Arc<elephant_embeddings::provider_transport::ProviderTransports>,
     pub(crate) support_validation: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Reverse reference index coverage and rebuild state of this store.
+    pub(crate) reference_targets: Arc<crate::reference_targets::State>,
     inner: StorageClientInner,
     config: StorageConfig,
     _store_writer: Option<Arc<crate::exclusive_store_lock::StoreWriterLock>>,
@@ -250,7 +313,7 @@ fn physical_remaining_ms(deadline: std::time::Instant) -> StorageResult<u64> {
         .ok_or_else(|| {
             StorageError::Conflict("original native maintenance deadline exhausted".into())
         })?;
-    if millis > 300_000 {
+    if millis > PHYSICAL_MAX_MS {
         return Err(StorageError::Conflict(
             "native maintenance deadline exceeds the original protocol bound".into(),
         ));
@@ -297,6 +360,15 @@ impl StorageClient {
         &self,
     ) -> Arc<elephant_embeddings::local_model_cache::VerifiedLocalModelCache> {
         self.local_models.clone()
+    }
+
+    /// Provider HTTP clients shared by fresh dispatch handles (R-O04). They
+    /// hold no space approval, request input or credentials.
+    #[must_use]
+    pub fn provider_transports(
+        &self,
+    ) -> Arc<elephant_embeddings::provider_transport::ProviderTransports> {
+        self.provider_transports.clone()
     }
 
     /// Creates a new storage client and connects to the database.
@@ -547,7 +619,9 @@ impl StorageClient {
 
                 Self {
                     local_models: Arc::default(),
+                    provider_transports: Arc::default(),
                     support_validation: Arc::default(),
+                    reference_targets: Arc::default(),
                     inner: StorageClientInner::Surreal { db: Arc::new(db) },
                     config,
                     _store_writer: store_writer,
@@ -579,7 +653,9 @@ impl StorageClient {
 
                 Self {
                     local_models: Arc::default(),
+                    provider_transports: Arc::default(),
                     support_validation: Arc::default(),
+                    reference_targets: Arc::default(),
                     inner: StorageClientInner::Embedded { store },
                     config,
                     _store_writer: store_writer,
@@ -1301,6 +1377,11 @@ impl StorageClient {
         Arc::ptr_eq(&self.recovery, &other.recovery)
     }
 
+    /// Identity of this client's datastore incarnation, as in [`Self::same_incarnation`].
+    pub(crate) fn incarnation_id(&self) -> usize {
+        Arc::as_ptr(&self.recovery) as usize
+    }
+
     /// Fail closed after an erasure intent was persisted but live cleanup failed.
     pub fn block_on_incomplete_erasure(&self) {
         self.recovery.set(
@@ -1605,14 +1686,31 @@ impl StorageClient {
         }
     }
 
+    /// Default physical checkpoint window: 60 s, or the transaction timeout
+    /// when an operator raised it for a large store, within the 300 s protocol
+    /// bound. A large initial transfer can need minutes to checkpoint after its
+    /// report is durable.
+    fn physical_window(&self) -> std::time::Duration {
+        // A malformed override was refused when the configuration was loaded.
+        physical_checkpoint_override()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                self.config.transaction_timeout.clamp(
+                    std::time::Duration::from_secs(PHYSICAL_MIN_SECS),
+                    std::time::Duration::from_secs(PHYSICAL_DEFAULT_MAX_SECS),
+                )
+            })
+    }
+
     fn physical_deadline(
         &self,
         supplied: Option<std::time::Instant>,
     ) -> StorageResult<std::time::Instant> {
         if !self.maintenance {
-            return Ok(supplied.unwrap_or_else(|| {
-                std::time::Instant::now() + std::time::Duration::from_secs(60)
-            }));
+            return Ok(
+                supplied.unwrap_or_else(|| std::time::Instant::now() + self.physical_window())
+            );
         }
         let mut original = self.native_maintenance_deadline.lock().map_err(|_| {
             StorageError::DataIntegrityError(
@@ -1623,7 +1721,7 @@ impl StorageClient {
             (Some(prior), Some(supplied)) => prior.min(supplied),
             (Some(prior), None) => prior,
             (None, Some(supplied)) => supplied,
-            (None, None) => std::time::Instant::now() + std::time::Duration::from_secs(60),
+            (None, None) => std::time::Instant::now() + self.physical_window(),
         };
         *original = Some(deadline);
         drop(original);
@@ -1802,6 +1900,49 @@ mod tests {
     use elephant_types::records::base::BaseFields;
     use elephant_types::records::{WorkItem, WorkItemStatus};
     use elephant_types::RecordId;
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the original client and guard lifetime through this operation and its teardown."
+    )]
+    async fn physical_checkpoint_window_follows_a_raised_transaction_timeout() {
+        let mut client = StorageClient::new_memory().await.unwrap();
+        assert_eq!(client.physical_window(), std::time::Duration::from_secs(60));
+        client.config.transaction_timeout = std::time::Duration::from_secs(120);
+        assert_eq!(
+            client.physical_window(),
+            std::time::Duration::from_secs(120)
+        );
+        // A whole-store checkpoint after an import needs more than the old
+        // 300 s engine bound (10-29 rehearsal: two S1 deltas failed there).
+        client.config.transaction_timeout = std::time::Duration::from_secs(3600);
+        assert_eq!(
+            client.physical_window(),
+            std::time::Duration::from_secs(1800)
+        );
+        let deadline = client.physical_deadline(None).unwrap();
+        assert!(physical_remaining_ms(deadline).unwrap() > 1_790_000);
+    }
+
+    #[test]
+    fn the_physical_checkpoint_override_is_bounded_by_the_engine() {
+        assert_eq!(
+            parse_physical_checkpoint_timeout("3600").unwrap(),
+            std::time::Duration::from_secs(3600)
+        );
+        assert_eq!(
+            parse_physical_checkpoint_timeout("60").unwrap(),
+            std::time::Duration::from_secs(60)
+        );
+        for value in ["", "0", "59", "3601", "-1", "1e3", "90s"] {
+            assert!(parse_physical_checkpoint_timeout(value).is_err(), "{value}");
+        }
+        let at_bound = std::time::Instant::now() + std::time::Duration::from_secs(3599);
+        assert!(physical_remaining_ms(at_bound).is_ok());
+        let past_bound = std::time::Instant::now() + std::time::Duration::from_secs(3601);
+        assert!(physical_remaining_ms(past_bound).is_err());
+    }
 
     #[tokio::test]
     #[expect(

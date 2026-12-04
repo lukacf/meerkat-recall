@@ -404,7 +404,7 @@ impl ErasureJournal {
         }
         let mut file = fs::File::open(&path).map_err(io_error)?;
         let before = file.metadata().map_err(io_error)?;
-        let mut hash = Sha256::new();
+        let mut hash = crate::digest::Sha256Stream::default();
         let mut bytes = 0_u64;
         let mut buffer = vec![0_u8; 65_536].into_boxed_slice();
         loop {
@@ -422,7 +422,7 @@ impl ErasureJournal {
             || before.len() != bytes
             || after.len() != bytes
             || before.modified().map_err(io_error)? != after.modified().map_err(io_error)?
-            || hex::encode(hash.finalize()) != evidence.file_sha256
+            || hash.hex() != evidence.file_sha256
         {
             return Err(io_error("archive sealed file changed"));
         }

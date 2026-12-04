@@ -80,6 +80,15 @@ pub(super) async fn close(
         .begin(&space)
         .await
         .map_err(super::super::source_intake::storage_error)?;
+    // A principal the grant gate did not attenuate holds only its token.
+    let authority = repository
+        .replan_authority(
+            &space,
+            &principal.subject,
+            principal.bypass_abac || principal.spaces.is_none(),
+        )
+        .await
+        .map_err(super::super::source_intake::storage_error)?;
     let id = parse_id(&id, TableName::Assertion).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -112,7 +121,7 @@ pub(super) async fn close(
             return Err(proposal_conflict());
         }
     }
-    Box::pin(repository.close(
+    Box::pin(repository.close_replanning(
         &space,
         epoch,
         &principal.subject,
@@ -124,6 +133,7 @@ pub(super) async fn close(
             effective_at: body.effective_at,
         },
         &authorization(&state, &principal),
+        &authority,
     ))
     .await
     .map(Json)
@@ -215,8 +225,10 @@ async fn proposal_with_storage(
         selected_proposal(state, principal, &artifact, &action_id).ok_or_else(proposal_conflict)?;
     let auth = authorization(state, principal);
     let reader = ReadEligibility::new(storage.clone());
-    let evidence =
-        proposal_evidence(state, &auth, space, storage, &reader, &action_id, &result).await?;
+    let evidence = Box::pin(proposal_evidence(
+        state, &auth, space, storage, &reader, &action_id, &result,
+    ))
+    .await?;
     verify_proposal_artifact(storage, space, &artifact, &result, &evidence).await?;
     // Work metadata cannot broaden current source or evidence visibility.
     for source_id in &artifact.base.provenance.sources {

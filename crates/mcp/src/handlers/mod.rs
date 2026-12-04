@@ -11,6 +11,7 @@ pub mod knowledge_views;
 pub mod predicates;
 pub mod processing;
 pub mod public_sources;
+pub mod record_status;
 pub mod relationships;
 pub mod reprocess;
 pub mod search;
@@ -100,6 +101,7 @@ pub struct ToolContext {
     verified_caller: Option<elephant_auth::VerifiedCallerContext>,
     snapshot_coordinator: Option<Arc<dyn crate::snapshot_control::SnapshotCoordinator>>,
     read_deadline: Option<std::time::Duration>,
+    withheld: WithheldCount,
 }
 
 impl ToolContext {
@@ -113,6 +115,7 @@ impl ToolContext {
             verified_caller: None,
             snapshot_coordinator: None,
             read_deadline: None,
+            withheld: WithheldCount::new(),
         }
     }
 
@@ -130,6 +133,7 @@ impl ToolContext {
             verified_caller: None,
             snapshot_coordinator: None,
             read_deadline: None,
+            withheld: WithheldCount::new(),
         }
     }
     /// Carry an already verified ingress context. Raw public policy principals
@@ -213,10 +217,123 @@ pub(crate) fn merge_base_fields(
     Ok(())
 }
 
+/// Records a read withheld on their own integrity verdict, for the tool
+/// result, per call: keyed by the task that runs the call, so concurrent
+/// calls through one context never mix their counts. Kept on the context,
+/// not in `execute`'s future: that future sits under the deepest reads, and
+/// growing it overflowed a deep search in test builds.
+#[derive(Debug, Default)]
+struct WithheldCount(std::sync::Mutex<Vec<(Option<tokio::task::Id>, usize)>>);
+
+impl WithheldCount {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// Add one to the current call's count.
+    fn add(&self) {
+        let task = tokio::task::try_id();
+        let mut counts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match counts.iter_mut().find(|(key, _)| *key == task) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((task, 1)),
+        }
+    }
+
+    /// Take (and clear) the current call's count.
+    fn take(&self) -> usize {
+        let task = tokio::task::try_id();
+        let mut counts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts
+            .iter()
+            .position(|(key, _)| *key == task)
+            .map_or(0, |index| counts.swap_remove(index).1)
+    }
+}
+
+impl Clone for WithheldCount {
+    /// A cloned context counts its own reads.
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl ToolContext {
+    /// Count one record the current read withheld (see `current_read`).
+    pub(crate) fn count_withheld(&self) {
+        self.withheld.add();
+    }
+}
+
+/// Tool result field counting the records the read withheld on their own
+/// integrity verdicts; absent when none.
+pub const INTEGRITY_WITHHELD_FIELD: &str = "integrity_withheld";
+
+/// Report a read's withheld records in its tool result and reset the count;
+/// each record was logged at ERROR with its id. Outside `execute`'s frame.
+#[inline(never)]
+fn report_withheld(result: &mut Value, context: &ToolContext) {
+    let withheld = context.withheld.take();
+    if withheld > 0 {
+        if let Some(object) = result.as_object_mut() {
+            object.insert(INTEGRITY_WITHHELD_FIELD.into(), withheld.into());
+        }
+    }
+}
+
+/// Start a request's count from zero. Outside `execute`'s frame.
+#[inline(never)]
+fn reset_withheld(context: &ToolContext) {
+    let _ = context.withheld.take();
+}
+
 /// Dispatcher for MCP tool execution.
 pub struct ToolDispatcher {
     handlers: std::collections::HashMap<String, Arc<dyn ToolHandler>>,
     context: ToolContext,
+}
+
+tokio::task_local! {
+    /// Set while a read re-runs after its final fence refused an attempt.
+    static READ_FENCE_RETRY: bool;
+}
+
+tokio::task_local! {
+    /// The transport's id of the request a tool call serves, for its log lines.
+    static REQUEST_ID: Arc<str>;
+}
+
+/// Whether `name` is a read tool: its call runs under the read fence and the
+/// read deadline.
+#[must_use]
+pub fn is_read_tool(name: &str) -> bool {
+    name.starts_with("search_")
+        || name.starts_with("get_")
+        || name.starts_with("list_")
+        || name == "query_timeline"
+}
+
+/// Runs `future` as the tool call of the transport request `request_id`, so
+/// its read deadline and not-ready lines name the request.
+pub async fn with_request_id<F: std::future::Future>(request_id: String, future: F) -> F::Output {
+    REQUEST_ID.scope(Arc::from(request_id), future).await
+}
+
+fn request_id() -> Arc<str> {
+    REQUEST_ID
+        .try_with(Arc::clone)
+        .unwrap_or_else(|_| Arc::from(""))
+}
+
+/// Whether this read is a fresh re-read after a fence refusal.
+pub(crate) fn read_fence_retry() -> bool {
+    READ_FENCE_RETRY.try_with(|retry| *retry).unwrap_or(false)
 }
 
 impl ToolDispatcher {
@@ -245,16 +362,23 @@ impl ToolDispatcher {
             .handlers
             .get(name)
             .ok_or_else(|| McpError::ToolNotFound(name.to_string()))?;
-        let read = name.starts_with("search_")
-            || name.starts_with("get_")
-            || name.starts_with("list_")
-            || name == "query_timeline";
+        reset_withheld(&self.context);
+        let read = is_read_tool(name);
         let mut result = if read {
+            // A read the final fence refuses (a publication landed while it was
+            // assembled) is re-read fresh, within the same deadline. Re-reads
+            // run under READ_FENCE_RETRY so view reads can serve the last
+            // published view instead of recompiling into the next publication.
+            let attempt = |attempt: usize| {
+                READ_FENCE_RETRY.scope(attempt > 0, handler.execute(&self.context, params.clone()))
+            };
+            let attempts = elephant_storage::read_eligibility::READ_FENCE_ATTEMPTS;
             let fenced = if let Some(deadline) = self.context.read_deadline {
-                elephant_storage::read_eligibility::with_bounded_read_fence(
+                elephant_storage::read_eligibility::with_bounded_read_fence_retry(
                     self.context.storage.clone(),
                     deadline,
-                    handler.execute(&self.context, params),
+                    attempts,
+                    attempt,
                 )
                 .await
                 .map_err(|elephant_storage::read_eligibility::ReadDeadlineExceeded| {
@@ -262,6 +386,7 @@ impl ToolDispatcher {
                         reason = elephant_storage::read_eligibility::READ_DEADLINE_REASON,
                         surface = "mcp",
                         tool = name,
+                        request_id = %request_id(),
                         deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
                         expiries_total = elephant_storage::read_eligibility::read_deadline_expiries(),
                         "Read deadline exceeded; returned typed unavailable without content"
@@ -272,13 +397,22 @@ impl ToolDispatcher {
                     ))
                 })?
             } else {
-                elephant_storage::read_eligibility::with_read_fence(
+                elephant_storage::read_eligibility::with_read_fence_retry(
                     self.context.storage.clone(),
-                    handler.execute(&self.context, params),
+                    attempts,
+                    attempt,
                 )
                 .await
             };
-            fenced.map_err(|_| {
+            fenced.map_err(|error| {
+                tracing::warn!(
+                    surface = "mcp",
+                    tool = name,
+                    request_id = %request_id(),
+                    reason = %error,
+                    exhausted_total = elephant_storage::read_eligibility::read_fence_exhausted(),
+                    "Read returned not_ready: its final fence failed"
+                );
                 McpError::Public(elephant_types::public_error::PublicError::new(
                     elephant_types::public_error::ErrorCode::NotReady,
                     "Source publication changed during read; retry",
@@ -287,18 +421,13 @@ impl ToolDispatcher {
         } else {
             handler.execute(&self.context, params).await?
         };
+        report_withheld(&mut result, &self.context);
         strip_embedding_vectors(&mut result);
-        if serde_json::to_vec(&result)
+        let bytes = serde_json::to_vec(&result)
             .map_err(|error| McpError::ExecutionError(error.to_string()))?
-            .len()
-            > crate::scoped_search::MAX_SEARCH_RESPONSE_BYTES
-        {
-            return Err(McpError::Public(
-                elephant_types::public_error::PublicError::new(
-                    elephant_types::public_error::ErrorCode::PayloadTooLarge,
-                    "Tool response exceeds 262144 bytes; request a smaller page",
-                ),
-            ));
+            .len();
+        if bytes > crate::scoped_search::MAX_SEARCH_RESPONSE_BYTES {
+            return Err(McpError::ResponseTooLarge { bytes });
         }
         Ok(result)
     }
@@ -507,6 +636,9 @@ pub fn create_dispatcher_with_context(context: ToolContext) -> ToolDispatcher {
 
     // Register domain event tools (timeline)
     dispatcher.register(events::AddTimelineEventHandler::new(storage.clone()));
+    dispatcher.register(record_status::GetRecordStatusHandler);
+    dispatcher.register(record_status::SetEventStatusHandler);
+    dispatcher.register(record_status::SetAssertionResolutionHandler);
     dispatcher.register(events::SearchEventsHandler::new(storage.clone()));
     dispatcher.register(events::GetEventHandler::new(storage.clone()));
     dispatcher.register(events::ListRecentEventsHandler::new(storage.clone()));
@@ -555,6 +687,10 @@ pub fn create_dispatcher_with_context(context: ToolContext) -> ToolDispatcher {
     dispatcher.register(processing::ReindexHandler::new(
         storage.clone(),
         processing::ReindexAction::Status,
+    ));
+    dispatcher.register(processing::ReindexHandler::new(
+        storage.clone(),
+        processing::ReindexAction::Plan,
     ));
     dispatcher.register(processing::ReindexHandler::new(
         storage.clone(),
@@ -660,6 +796,9 @@ pub fn create_default_dispatcher_with_context(context: ToolContext) -> ToolDispa
     ));
     dispatcher.register(entities::SearchEntitiesHandler::new(storage.clone()));
     dispatcher.register(events::AddTimelineEventHandler::new(storage.clone()));
+    dispatcher.register(record_status::GetRecordStatusHandler);
+    dispatcher.register(record_status::SetEventStatusHandler);
+    dispatcher.register(record_status::SetAssertionResolutionHandler);
     dispatcher.register(events::SearchEventsHandler::new(storage.clone()));
     dispatcher.register(events::GetEventHandler::new(storage.clone()));
     dispatcher.register(events::ListRecentEventsHandler::new(storage.clone()));
@@ -935,6 +1074,125 @@ mod tests {
     use crate::tools::ToolResponse;
     use elephant_policy::{Clearance, Principal};
     use std::collections::HashSet;
+
+    /// Observes one source like a read; changes it (so the final fence
+    /// refuses) on its first `refuse` calls.
+    struct FenceProbe {
+        source: elephant_types::records::Source,
+        refuse: usize,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl ToolHandler for FenceProbe {
+        fn name(&self) -> &'static str {
+            "get_fence_probe"
+        }
+        fn description(&self) -> &'static str {
+            "test read"
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({"type": "object"})
+        }
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "Keep the probe's repositories through its observation and change."
+        )]
+        async fn execute(&self, ctx: &ToolContext, _params: Value) -> McpResult<Value> {
+            use elephant_storage::Repository;
+            let attempt = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(read_fence_retry());
+                calls.len() - 1
+            };
+            let sources = elephant_storage::SourceRepository::new(ctx.storage.clone());
+            let current = sources
+                .get("default", &self.source.base.id)
+                .await?
+                .expect("source");
+            let reader =
+                elephant_storage::read_eligibility::ReadEligibility::new(ctx.storage.clone());
+            assert!(reader.source(&current, &|_| true).await?);
+            if attempt < self.refuse {
+                let mut changed = current;
+                changed.uri = Some(format!("changed during read {attempt}"));
+                changed.base.updated_at += chrono::Duration::seconds(5);
+                sources
+                    .update("default", &self.source.base.id, changed)
+                    .await?;
+            }
+            Ok(serde_json::json!({"attempt": attempt}))
+        }
+    }
+
+    /// A read its final fence refused is re-read fresh by the dispatcher (the
+    /// re-read knows it is one); after the last attempt the refusal is the
+    /// typed `NotReady`, never content.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the storage fixture owners through every dispatch checked."
+    )]
+    async fn a_fence_refused_read_is_reread_by_the_dispatcher() {
+        use elephant_storage::Repository;
+        let storage = elephant_storage::StorageClient::new_embedded()
+            .await
+            .expect("storage");
+        let source = elephant_storage::SourceRepository::new(storage.clone())
+            .create(elephant_types::records::Source::new(
+                BaseFields::new(
+                    RecordId::new_v4(TableName::Source),
+                    "default".into(),
+                    "test".into(),
+                ),
+                elephant_types::records::SourceType::Manual,
+                "observed".into(),
+            ))
+            .await
+            .expect("source");
+        let principal = Principal {
+            space_id: "default".to_string(),
+            scopes: HashSet::new(),
+            clearances: Vec::new(),
+            subject_allowlist: None,
+            purpose: HashSet::new(),
+        };
+        let attempts = elephant_storage::read_eligibility::READ_FENCE_ATTEMPTS;
+        for (refuse, deadline) in [
+            (1, None),
+            (1, Some(std::time::Duration::from_secs(30))),
+            (attempts, None),
+        ] {
+            let mut context = ToolContext::new(storage.clone(), principal.clone());
+            if let Some(deadline) = deadline {
+                context = context.with_read_deadline(deadline);
+            }
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut dispatcher = ToolDispatcher::new(context);
+            dispatcher.register(FenceProbe {
+                source: source.clone(),
+                refuse,
+                calls: calls.clone(),
+            });
+            let result = dispatcher
+                .execute("get_fence_probe", serde_json::json!({}))
+                .await;
+            let calls = calls.lock().unwrap().clone();
+            if refuse == 1 {
+                assert_eq!(result.expect("fresh re-read")["attempt"], 1);
+                assert_eq!(calls, vec![false, true]);
+            } else {
+                let Err(McpError::Public(error)) = result else {
+                    panic!("expected the typed fence refusal, got {result:?}");
+                };
+                assert_eq!(
+                    error.error_code,
+                    elephant_types::public_error::ErrorCode::NotReady
+                );
+                assert_eq!(calls.len(), attempts);
+            }
+        }
+    }
 
     #[test]
     fn test_tool_context_creation() {

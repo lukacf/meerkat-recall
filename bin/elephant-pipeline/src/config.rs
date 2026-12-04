@@ -387,6 +387,19 @@ pub struct WorkQueueWorkerConfig {
     /// Maximum delay for transient retry backoff.
     #[serde(default = "default_transient_retry_max_delay_secs")]
     pub transient_retry_max_delay_secs: i64,
+    /// Least time between the starts of two source recovery sweeps. The claim
+    /// poll stays at `poll_interval_secs`; recovery is a crash-gap backstop, and
+    /// this also paces its reprocess-handoff and reindex-enqueue recovery.
+    #[serde(default = "default_recovery_sweep_interval_secs")]
+    pub recovery_sweep_interval_secs: u64,
+    /// The longest a worker relies on unchanged epochs (every unit settled)
+    /// before it reads the recoverable rows again.
+    #[serde(default = "default_recovery_quiet_recheck_secs")]
+    pub recovery_quiet_recheck_secs: u64,
+    /// Least time between two expired-lease recoveries by the claim path. The
+    /// claim poll stays at `poll_interval_secs`; leases last minutes.
+    #[serde(default = "default_lease_recovery_interval_secs")]
+    pub lease_recovery_interval_secs: u64,
 }
 
 impl Default for WorkQueueWorkerConfig {
@@ -407,6 +420,9 @@ impl Default for WorkQueueWorkerConfig {
             transient_retry_max_attempts: default_transient_retry_max_attempts(),
             transient_retry_base_delay_secs: default_transient_retry_base_delay_secs(),
             transient_retry_max_delay_secs: default_transient_retry_max_delay_secs(),
+            recovery_sweep_interval_secs: default_recovery_sweep_interval_secs(),
+            recovery_quiet_recheck_secs: default_recovery_quiet_recheck_secs(),
+            lease_recovery_interval_secs: default_lease_recovery_interval_secs(),
             disambiguation_enabled: default_true(), // Changed per resolution redesign
             disambiguation_model: default_disambiguation_model(),
             disambiguation_max_tokens: default_disambiguation_max_tokens(),
@@ -475,6 +491,18 @@ impl WorkQueueWorkerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(default_transient_retry_max_delay_secs),
+            recovery_sweep_interval_secs: env::var("PIPELINE_SOURCE_RECOVERY_INTERVAL_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(default_recovery_sweep_interval_secs),
+            recovery_quiet_recheck_secs: env::var("PIPELINE_SOURCE_RECOVERY_QUIET_RECHECK_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(default_recovery_quiet_recheck_secs),
+            lease_recovery_interval_secs: env::var("PIPELINE_WORK_LEASE_RECOVERY_INTERVAL_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(default_lease_recovery_interval_secs),
             disambiguation_enabled: env::var("PIPELINE_RESOLUTION_DISAMBIGUATION_ENABLED")
                 .map_or(true, |s| s == "true" || s == "1"),
             disambiguation_model: env::var("PIPELINE_RESOLUTION_DISAMBIGUATION_MODEL")
@@ -496,6 +524,24 @@ impl WorkQueueWorkerConfig {
     #[must_use]
     pub const fn poll_interval(&self) -> Duration {
         Duration::from_secs(self.poll_interval_secs)
+    }
+
+    /// Least time between the starts of two source recovery sweeps.
+    #[must_use]
+    pub const fn recovery_sweep_interval(&self) -> Duration {
+        Duration::from_secs(self.recovery_sweep_interval_secs)
+    }
+
+    /// Least time between two expired-lease recoveries by the claim path.
+    #[must_use]
+    pub const fn lease_recovery_interval(&self) -> Duration {
+        Duration::from_secs(self.lease_recovery_interval_secs)
+    }
+
+    /// How long unchanged epochs may stand for a re-read of recoverable rows.
+    #[must_use]
+    pub const fn recovery_quiet_recheck(&self) -> Duration {
+        Duration::from_secs(self.recovery_quiet_recheck_secs)
     }
 
     /// Return whether this worker should claim a work item of the given kind.
@@ -590,6 +636,21 @@ const fn default_true() -> bool {
 
 const fn default_poll_interval() -> u64 {
     5
+}
+
+/// A recovery sweep re-checks every recoverable source unit; every 5 s claim
+/// poll ran one, which kept an idle worker at about two cores.
+const fn default_recovery_sweep_interval_secs() -> u64 {
+    300
+}
+
+const fn default_recovery_quiet_recheck_secs() -> u64 {
+    3600
+}
+
+/// Expired leases were recovered on every 5 s claim poll; leases last minutes.
+const fn default_lease_recovery_interval_secs() -> u64 {
+    30
 }
 
 fn env_list(name: &str) -> Vec<String> {

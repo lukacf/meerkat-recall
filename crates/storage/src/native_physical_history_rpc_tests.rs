@@ -156,7 +156,7 @@ fn expected() -> Value {
     fields.insert("protocol".into(), PROTOCOL.into());
     fields.insert("namespace".into(), "checkpoint-ns".into());
     fields.insert("database".into(), "checkpoint-db".into());
-    fields.insert("max_timeout_ms".into(), 300_000_i64.into());
+    fields.insert("max_timeout_ms".into(), 3_600_000_i64.into());
     fields.insert("authority_count".into(), 2_i64.into());
     fields.insert("complete".into(), true.into());
     fields.into()
@@ -300,7 +300,7 @@ async fn native_physical_history_rpc_refuses_malformed_native_authorities_and_bo
         (2, "wrong".into()),
         (3, 0_i64.into()),
         (3, (-1_i64).into()),
-        (3, 300_001_i64.into()),
+        (3, 3_600_001_i64.into()),
         (3, 1.0_f64.into()),
         (3, "1000".into()),
         (4, Value::Array(Array::default())),
@@ -383,7 +383,7 @@ async fn native_physical_history_sdk_preserves_owned_vector_and_checks_scope() {
         ("wrong", "checkpoint-db", 60_000),
         ("checkpoint-ns", "wrong", 60_000),
         ("checkpoint-ns", "checkpoint-db", 0),
-        ("checkpoint-ns", "checkpoint-db", 300_001),
+        ("checkpoint-ns", "checkpoint-db", 3_600_001),
     ] {
         assert!(db
             .recall_physical_checkpoint_with_history(
@@ -584,7 +584,7 @@ async fn native_history_inventory_rpc_denies_authority_scope_protocol_and_capabi
         (1, "wrong".into()),
         (2, "wrong".into()),
         (3, 0_i64.into()),
-        (3, 300_001_i64.into()),
+        (3, 3_600_001_i64.into()),
         (3, 10.0_f64.into()),
         (3, "1000".into()),
     ] {
@@ -620,7 +620,7 @@ async fn native_history_inventory_sdk_returns_verified_owned_snapshot_and_reject
         ("checkpoint-ns", "wrong", 60_000),
         ("", "checkpoint-db", 60_000),
         ("checkpoint-ns", "checkpoint-db", 0),
-        ("checkpoint-ns", "checkpoint-db", 300_001),
+        ("checkpoint-ns", "checkpoint-db", 3_600_001),
     ] {
         assert!(db
             .recall_source_history_inventory(ns, database, timeout)

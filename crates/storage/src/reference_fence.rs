@@ -475,6 +475,16 @@ pub async fn reference_guard_revision(
     })
 }
 
+/// The space's private erasure guard revision, a counter that advances on
+/// every fenced write; `None` before the space's first one. Read-only
+/// observability: nothing may be fenced on this value.
+pub async fn observed_reference_guard_revision(
+    client: &StorageClient,
+    space: &str,
+) -> StorageResult<Option<u64>> {
+    Ok(reference_guard_revision(client, space).await?.revision)
+}
+
 /// Compare and advance before any purge effects, under the kernel write lock.
 pub fn check_reference_guard_revision_tx(
     tx: &mut EmbeddedMutation<'_>,

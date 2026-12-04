@@ -7,6 +7,57 @@ use crate::canonical_commit::CanonicalRecord;
 pub fn historical_evidence_links(record: &CanonicalRecord) -> StorageResult<BTreeSet<RecordId>> {
     typed_links(record, false)
 }
+
+/// An original event participant is a retained reference, not live evidence.
+///
+/// A reference used in another role must still satisfy that role's live guard. Whether
+/// `id` is a subject of a live Event in the retained participant role.
+#[must_use]
+pub fn retained_event_subject(record: &CanonicalRecord, id: &RecordId) -> bool {
+    let CanonicalRecord::Event(event) = record else {
+        return false;
+    };
+    event.base.deleted_at.is_none()
+        && id.table() == TableName::Entity
+        && event.base.subjects.iter().any(|link| link.id() == id)
+        && !event.base.provenance.sources.contains(id)
+        && !event.assertion_refs.iter().any(|link| link.id() == id)
+        && !event.source_refs.iter().any(|link| link.id() == id)
+}
+
+/// Validate terminal historical dependencies in an already bounded, unique
+/// population. Deleted rows never become roots, evidence, or publication support.
+///
+/// # Errors
+/// Refuses a deleted non-entity, a tombstone in a live role, or one unreached.
+pub fn retained_tombstones(records: &[CanonicalRecord]) -> StorageResult<BTreeSet<RecordId>> {
+    let mut tombstones = BTreeSet::new();
+    for record in records {
+        if record.base().deleted_at.is_some() {
+            if !matches!(record, CanonicalRecord::Entity(_))
+                || record.base().id.table() != TableName::Entity
+            {
+                return Err(integrity("historical deleted dependency is not an entity"));
+            }
+            tombstones.insert(record.base().id.clone());
+        }
+    }
+    let mut reached = BTreeSet::new();
+    for record in records.iter().filter(|row| row.base().deleted_at.is_none()) {
+        for id in historical_snapshot_links(record)?.intersection(&tombstones) {
+            if !retained_event_subject(record, id) {
+                return Err(integrity("historical tombstone used as live evidence"));
+            }
+            reached.insert(id.clone());
+        }
+    }
+    if reached != tombstones {
+        return Err(integrity(
+            "historical tombstone lacks retained event reference",
+        ));
+    }
+    Ok(tombstones)
+}
 fn append_base_links(record: &CanonicalRecord, refs: &mut BTreeSet<RecordId>) -> StorageResult<()> {
     for subject in &record.base().subjects {
         if subject.id().table() != TableName::Entity {

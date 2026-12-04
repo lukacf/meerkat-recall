@@ -3,8 +3,8 @@
 use super::*;
 use elephant_embeddings::governed::CredentialResolver;
 use elephant_embeddings::{EmbeddingError, EmbeddingResult};
-use elephant_storage::{DocRepository, EntityRepository};
-use elephant_types::records::doc_node::TextSpan;
+use elephant_storage::{DocNodeRepository, DocRepository, DocRevisionRepository, EntityRepository};
+use elephant_types::records::doc_node::{NodeRole, TextSpan};
 use elephant_types::records::doc_revision::{RendererMetadata, RevisionStatus};
 use elephant_types::records::entity::EntityType;
 use elephant_types::records::{BaseFields, Doc, DocNode, DocRevision, Entity, SpaceConfig};
@@ -80,6 +80,14 @@ async fn request(socket: &mut tokio::net::TcpStream) -> Value {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::using_storage(StorageClient::new_embedded().await.unwrap()).await
+    }
+    async fn new_native() -> Self {
+        let client = StorageClient::new_memory().await.unwrap();
+        elephant_migrations::apply_schema(&client).await.unwrap();
+        Self::using_storage(client).await
+    }
+    async fn using_storage(client: StorageClient) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -100,7 +108,6 @@ impl Fixture {
                 }).await.expect("bounded local transport");
             }
         });
-        let client = StorageClient::new_embedded().await.unwrap();
         let configs = SpaceConfigRepository::new(client.clone());
         configs.create(SpaceConfig {
             base: base(TableName::SpaceConfig), embedding_provider: "openai".into(),
@@ -129,7 +136,11 @@ impl Fixture {
                 source: None,
                 media_attachments: vec![],
                 rendition_key: format!("fixture-{i}"),
-                metadata: Value::Null,
+                metadata: if client.is_embedded() {
+                    Value::Null
+                } else {
+                    json!({})
+                },
             };
             let revision = DocRevision {
                 base: base(TableName::DocRevision),
@@ -379,4 +390,129 @@ async fn content_change_restarts_coverage_before_next_page() {
         first_request,
         "restart starts at original node boundary"
     );
+}
+
+#[path = "embedding_reindex_plan_tests.rs"]
+mod baseline_planner_tests;
+
+#[tokio::test]
+async fn an_inexact_span_is_skipped_and_counted_never_embedded() {
+    let f = Fixture::new().await;
+    let text = "inexact original";
+    let doc = Doc {
+        base: base(TableName::Doc),
+        title: "inexact".into(),
+        text: text.into(),
+        sidecar_text: None,
+        source: None,
+        media_attachments: vec![],
+        rendition_key: "fixture-inexact".into(),
+        metadata: Value::Null,
+    };
+    let revision = DocRevision {
+        base: base(TableName::DocRevision),
+        doc: Link::new(doc.base.id.clone()),
+        text: text.into(),
+        text_hash: hex::encode(Sha256::digest(text.as_bytes())),
+        renderer: RendererMetadata {
+            name: "fixture".into(),
+            version: "1".into(),
+            config_hash: None,
+        },
+        manifest: None,
+        supersedes: None,
+        status: RevisionStatus::Active,
+        rendered_at: doc.base.created_at,
+    };
+    // The span runs past the revision text: no exact input exists.
+    let node = DocNode {
+        base: base(TableName::DocNode),
+        revision: Link::new(revision.base.id.clone()),
+        role: NodeRole::Chunk,
+        span: TextSpan::new(0, 1000),
+        node_key: "node-inexact".into(),
+        text: None,
+        parent: None,
+        position: 0,
+        depth: 0,
+        embedding_model: None,
+        collection: None,
+    };
+    DocRepository::new(f.client.clone())
+        .create(doc)
+        .await
+        .unwrap();
+    DocRevisionRepository::new(f.client.clone())
+        .create(revision)
+        .await
+        .unwrap();
+    DocNodeRepository::new(f.client.clone())
+        .create(node)
+        .await
+        .unwrap();
+    let original = f.config().await;
+    let restarted = f
+        .configs
+        .restart_embedding_reindex(&original)
+        .await
+        .unwrap();
+    let reindex_id = restarted
+        .processing
+        .as_ref()
+        .unwrap()
+        .pending_reindex
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let mut last = None;
+    for _ in 0..16 {
+        let page = f.page().await.unwrap();
+        let complete = page.ready_to_activate;
+        last = Some(page);
+        if complete {
+            break;
+        }
+    }
+    let last = last.unwrap();
+    assert!(last.ready_to_activate);
+    assert_eq!(
+        (
+            last.embedded_nodes,
+            last.skipped_inexact_nodes,
+            last.adopted_nodes
+        ),
+        (3, 1, 0)
+    );
+    let sent: Vec<String> = f
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    assert!(!sent.iter().any(|text| text.contains("inexact")));
+    let activated = f
+        .configs
+        .activate_embedding_reindex(&f.config().await, &reindex_id)
+        .await
+        .unwrap();
+    let coverage = activated
+        .processing
+        .unwrap()
+        .completed_embedding_reindex
+        .unwrap()
+        .coverage
+        .unwrap();
+    assert_eq!(
+        (
+            coverage.embedded_nodes,
+            coverage.skipped_inexact_nodes,
+            coverage.adopted_nodes,
+            coverage.embedded_entities
+        ),
+        (3, 1, 0, 3)
+    );
+    assert!(coverage.adoption_ids.is_empty());
 }

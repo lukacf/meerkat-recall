@@ -185,7 +185,22 @@ impl ToolHandler for ListAssertionsHandler {
 
             let batch_len = items.len();
             scan_cursor = items.last().map(|a| a.base.id.clone());
-            let items = crate::current_read::filter(ctx, items, "read:assertion").await?;
+            // Project only stored rows that pass the list filters, and only
+            // until enough visible matches are found. Projection keeps or
+            // drops an assertion and never changes the fields these filters
+            // read, so a row that fails them can never be listed; the exact
+            // filters still run on every projected row below.
+            let candidates: Vec<Assertion> = items
+                .into_iter()
+                .filter(|assertion| {
+                    assertion_matches_list_filter(assertion, &input)
+                        && !is_source_inventory_metadata_assertion(assertion)
+                })
+                .collect();
+            let wanted = page_limit.saturating_add(1).saturating_sub(filtered.len());
+            let items =
+                crate::current_read::filter_first(ctx, candidates, "read:assertion", wanted)
+                    .await?;
 
             for assertion in items {
                 if !assertion_matches_list_filter(&assertion, &input) {
@@ -379,6 +394,59 @@ pub struct SearchAssertionsInput {
     /// Maximum results.
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Opt-in partial validation for text queries. Default `false`: the
+    /// complete path, which projects every candidate it reads.
+    ///
+    /// With `true`, a word query (no ASCII digit) takes the ordered indexed
+    /// pass: index candidates are ordered by the final result order and only
+    /// text and status matches are projected, until `limit` visible results
+    /// are collected.
+    /// - Stopped early: `partial_validation: true`, `total_exact: false`, and
+    ///   `total` counts only the returned items (a lower bound). The items are
+    ///   the leading results of the complete answer.
+    /// - Not stopped (too few visible results): every text and status match
+    ///   was evaluated, so this is the complete answer, with the same items
+    ///   and `total` as the complete path and no markers.
+    ///
+    /// A query with a digit (literal-shaped), or a read whose index search
+    /// failed, takes the complete text path over the index page and then the
+    /// table scan. Under the opt-in, both the index page and the scan project
+    /// only stored rows whose text and status match. Matches are ranked after
+    /// collection, so a cut read is NOT a leading prefix of the complete
+    /// answer: unprojected candidates and unscanned rows may hold
+    /// higher-ranked matches. `total` then counts the matches found so far and
+    /// can exceed the returned items.
+    ///
+    /// The validation budget is half the server read deadline (20 s without
+    /// one). It is cooperative and checked at these points only:
+    /// - word queries (ordered pass): between projection batches, and the
+    ///   first batch always runs;
+    /// - digit queries and index failures: before every projection after the
+    ///   first of the index page and of each scan batch, and between scan
+    ///   batches;
+    /// - the semantic fill: before each anchor.
+    ///
+    /// So the read can still overrun the budget by the work that is not
+    /// interrupted: the first batch or first projection, the index search, a
+    /// scan page fetch, the store's match count where it runs, one semantic
+    /// anchor, and the final response fence, which always runs in full. A cut
+    /// sets three markers: `partial_validation: true`, `total_exact: false`
+    /// and `validation_budget_exhausted: true`.
+    ///
+    /// Everything that is projected is validated and fenced as on the
+    /// complete path, and its errors propagate. Rows that are not projected
+    /// are not validated: text or status non-matches, candidates after the
+    /// stopping point, and unscanned rows. A failure that projecting them
+    /// would raise is intentionally not observed by this read; the complete
+    /// path would observe it.
+    ///
+    /// On the ordered indexed path (word queries) the opt-in is also
+    /// count-free: the store's match count is not run, so a failure of that
+    /// count cannot send the read to the scan fallback. A digit query under
+    /// the opt-in still uses the counted index search, as the complete path
+    /// does.
+    #[serde(default)]
+    pub partial_validation: bool,
 }
 
 /// Search filters for assertions.
@@ -401,6 +469,25 @@ pub struct SearchAssertionsOutput {
     pub items: Vec<Assertion>,
     /// Total matches found.
     pub total: usize,
+    /// `false` only when partial validation stopped early or its budget cut
+    /// the read. After an ordered-pass stop `total` counts only the returned
+    /// items; after a scan cut it counts the matches found so far, which can
+    /// exceed the returned items. Absent on the complete path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_exact: Option<bool>,
+    /// `true` only when partial validation stopped early or its budget cut the
+    /// read: candidates it did not evaluate were not validated. Absent on the
+    /// complete path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_validation: Option<bool>,
+    /// `true` only when the validation budget cut the read. From the ordered
+    /// indexed pass, `items` are the leading results of the complete answer
+    /// validated in time, possibly fewer than `limit`. From the digit or
+    /// index-failure path (index page and table scan), `items` are correct,
+    /// current matches from the rows projected in time only, not a ranked
+    /// prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_budget_exhausted: Option<bool>,
 }
 
 /// Handler for `search_assertions` tool.
@@ -412,7 +499,12 @@ pub struct SearchAssertionsHandler {
     entity_vectors: EntityVectorCache,
     /// Rows the fallback table scan reads at most.
     scan_window: usize,
+    /// Rows the fallback table scan reads per batch.
+    scan_batch: usize,
 }
+
+/// Rows the fallback table scan reads per batch.
+const SCAN_BATCH: usize = 500;
 
 /// Default bound on the fallback table scan.
 const DEFAULT_SCAN_WINDOW: usize = 2_000;
@@ -441,6 +533,7 @@ impl SearchAssertionsHandler {
             _provider_cache: provider_cache,
             entity_vectors: EntityVectorCache::new(),
             scan_window: DEFAULT_SCAN_WINDOW,
+            scan_batch: SCAN_BATCH,
         }
     }
 
@@ -448,6 +541,13 @@ impl SearchAssertionsHandler {
     #[cfg(test)]
     const fn with_scan_window(mut self, scan_window: usize) -> Self {
         self.scan_window = scan_window;
+        self
+    }
+
+    /// Shrinks the fallback scan's batches (tests).
+    #[cfg(test)]
+    const fn with_scan_batch(mut self, scan_batch: usize) -> Self {
+        self.scan_batch = scan_batch;
         self
     }
 
@@ -585,6 +685,11 @@ impl ToolHandler for SearchAssertionsHandler {
                     "type": "integer",
                     "default": 50,
                     "maximum": 100
+                },
+                "partial_validation": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "true: partial validation. Word queries take an ordered indexed pass that projects only text/status matches until `limit` visible results; stopped early it returns the leading results of the complete answer with partial_validation: true and total_exact: false (total counts only the returned items); not stopped it is the complete answer. Digit (literal-shaped) queries and index failures take the index page plus a table scan, both projecting only stored text/status matches; a cut there is not a ranked prefix and total counts the matches found so far. A cooperative budget of half the server read deadline is checked between ordered-pass batches for word queries, before every projection after the first for digit queries and index failures, and before each semantic-fill anchor; the first batch or projection, the index search, scan page fetches, the match count and the final fence are not interrupted and can still overrun it. A cut adds validation_budget_exhausted: true. Rows not projected (non-matches, the unread tail, unscanned rows) are not validated, so their failures cannot fail the read. Default: the complete path."
                 }
             }
         })
@@ -661,7 +766,13 @@ impl ToolHandler for SearchAssertionsHandler {
             }
             let total = items.len();
             items.truncate(output_limit);
-            let output = SearchAssertionsOutput { items, total };
+            let output = SearchAssertionsOutput {
+                items,
+                total,
+                total_exact: None,
+                partial_validation: None,
+                validation_budget_exhausted: None,
+            };
             let response = ToolResponse::success(output);
             return serde_json::to_value(response)
                 .map_err(|e| McpError::ExecutionError(e.to_string()));
@@ -682,6 +793,21 @@ impl ToolHandler for SearchAssertionsHandler {
         let query_terms = assertion_search_terms(&query_lower);
 
         let candidate_target = output_limit.saturating_mul(10).clamp(50, 300);
+        // Literal-shaped queries also scan beyond the index page, so they
+        // always take the complete path.
+        let partial = input.partial_validation && !query.chars().any(|ch| ch.is_ascii_digit());
+        let mut stopped_early = false;
+        let mut budget_exhausted = false;
+        // Partial validation projects candidates only until this instant, so
+        // a read with few visible matches returns what it validated instead of
+        // running into the read deadline.
+        // The same budget also bounds the literal scan and the semantic fill of
+        // a partial-validation read whose query carries digits (those take the
+        // complete text path below).
+        let budget_deadline = input
+            .partial_validation
+            .then(|| std::time::Instant::now() + partial_validation_budget(ctx));
+        let validation_deadline = if partial { budget_deadline } else { None };
         let mut scored: Vec<(usize, Assertion)> = Vec::new();
         let mut considered: HashSet<String> = HashSet::new();
         let mut entity_link_cache: HashMap<RecordId, CachedEntityLink> = HashMap::new();
@@ -692,14 +818,85 @@ impl ToolHandler for SearchAssertionsHandler {
         // large space was unsearchable and every query paid for the full scan.
         // One page rather than several: the ranked query re-scores every match
         // per page and the repository adds a count query to each.
-        let criteria = SearchCriteria::new()
+        let mut criteria = SearchCriteria::new()
             .with_query(query)
             .with_space_id(space_id.clone())
             .with_limit(MAX_INDEX_CANDIDATES);
+        if partial {
+            // Partial validation is also count-free: the handler never reads
+            // the store's match count, so the opt-in skips that query, and a
+            // failure of that count no longer sends the read to the scan
+            // fallback. The complete path keeps the count and that fallback.
+            criteria = criteria.without_total();
+        }
         let index_failed = match self.repo.search(&criteria).await {
             Ok(page) => {
-                let items =
-                    crate::current_read::filter(ctx, page.results, "read:assertion").await?;
+                let mut complete = Some(page.results);
+                if partial {
+                    let candidates = complete.clone().unwrap_or_default();
+                    let collection = self
+                        .collect_in_result_order(
+                            ctx,
+                            &space_id,
+                            candidates,
+                            &query_lower,
+                            &query_terms,
+                            input.status.as_deref(),
+                            attributed_to,
+                            output_limit,
+                            validation_deadline,
+                            &mut entity_link_cache,
+                        )
+                        .await?;
+                    // Either way the partial pass is the text answer. When it
+                    // evaluated every text and status match, that answer is
+                    // complete: projecting the non-matches as well (the
+                    // complete path does) cannot add a result.
+                    stopped_early = collection.stopped;
+                    budget_exhausted = collection.budget_exhausted;
+                    scored = collection.results;
+                    complete = None;
+                }
+                let items = match complete {
+                    // A digit query under partial validation: the complete
+                    // index pass, but projecting only stored text and status
+                    // matches (projection never changes those fields), under
+                    // the validation budget checked before every projection.
+                    Some(results) if input.partial_validation => {
+                        let candidates: Vec<Assertion> = results
+                            .into_iter()
+                            .filter(|assertion| {
+                                search_assertion_score_if_match(
+                                    assertion,
+                                    &query_lower,
+                                    &query_terms,
+                                )
+                                .is_some()
+                                    && assertion_matches_search_status(
+                                        assertion,
+                                        input.status.as_deref(),
+                                    )
+                            })
+                            .collect();
+                        let (visible, cut) = crate::current_read::filter_bounded(
+                            ctx,
+                            candidates,
+                            "read:assertion",
+                            usize::MAX,
+                            budget_deadline,
+                        )
+                        .await?;
+                        if cut {
+                            stopped_early = true;
+                            budget_exhausted = true;
+                        }
+                        visible
+                    }
+                    Some(results) => {
+                        crate::current_read::filter(ctx, results, "read:assertion").await?
+                    }
+                    None => Vec::new(),
+                };
                 // Text score and status first: they need no reads. Then load
                 // every linked entity the survivors need in one batch.
                 let mut matched: Vec<(usize, Assertion)> = Vec::new();
@@ -749,9 +946,9 @@ impl ToolHandler for SearchAssertionsHandler {
         // unrelated text, so they also get the bounded scan. Word queries
         // with no index match return empty without paying for it.
         let literal_shaped = query.chars().any(|ch| ch.is_ascii_digit());
-        if index_failed || literal_shaped {
+        if (index_failed || literal_shaped) && !budget_exhausted {
             let max_scan_records = self.scan_window;
-            let fetch_limit = max_scan_records.clamp(1, 500);
+            let fetch_limit = max_scan_records.clamp(1, self.scan_batch.max(1));
             let mut scan_cursor: Option<RecordId> = None;
             let mut scanned = 0usize;
             loop {
@@ -767,7 +964,42 @@ impl ToolHandler for SearchAssertionsHandler {
                 let batch_len = page.len();
                 scanned = scanned.saturating_add(batch_len);
                 scan_cursor = page.last().map(|assertion| assertion.base.id.clone());
-                let items = crate::current_read::filter(ctx, page, "read:assertion").await?;
+                // Under partial validation, project only rows whose stored text
+                // and status match: projection keeps or drops an assertion and
+                // never changes those fields, so a non-match can never become a
+                // result, and the exact checks still run on every projected
+                // row below. The default path projects the whole page.
+                let page = if input.partial_validation {
+                    page.into_iter()
+                        .filter(|assertion| {
+                            !considered.contains(&assertion.base.id.to_string())
+                                && search_assertion_score_if_match(
+                                    assertion,
+                                    &query_lower,
+                                    &query_terms,
+                                )
+                                .is_some()
+                                && assertion_matches_search_status(
+                                    assertion,
+                                    input.status.as_deref(),
+                                )
+                        })
+                        .collect()
+                } else {
+                    page
+                };
+                let (items, cut) = crate::current_read::filter_bounded(
+                    ctx,
+                    page,
+                    "read:assertion",
+                    usize::MAX,
+                    budget_deadline,
+                )
+                .await?;
+                if cut {
+                    stopped_early = true;
+                    budget_exhausted = true;
+                }
 
                 for assertion in items {
                     if !considered.insert(assertion.base.id.to_string()) {
@@ -789,10 +1021,18 @@ impl ToolHandler for SearchAssertionsHandler {
                     }
                 }
 
-                if batch_len < fetch_limit
+                if budget_exhausted
+                    || batch_len < fetch_limit
                     || scanned >= max_scan_records
                     || scored.len() >= candidate_target
                 {
+                    break;
+                }
+                if budget_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    // The rows scanned so far, ranked: correct and current, but
+                    // matches in the unscanned rows may rank higher.
+                    stopped_early = true;
+                    budget_exhausted = true;
                     break;
                 }
             }
@@ -821,13 +1061,19 @@ impl ToolHandler for SearchAssertionsHandler {
         // entity similarity. With no stored embeddings (or provider down)
         // `semantic_entity_anchors` is None and this block is a no-op,
         // leaving today's behavior untouched.
-        if use_vector && items.len() < output_limit {
+        if use_vector && items.len() < output_limit && !budget_exhausted {
             if let Some(anchors) = self.semantic_entity_anchors(&space_id, query).await? {
                 let mut present: HashSet<String> = items
                     .iter()
                     .map(|assertion| assertion.base.id.to_string())
                     .collect();
                 'anchors: for (entity_id, _) in anchors {
+                    if budget_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    {
+                        stopped_early = true;
+                        budget_exhausted = true;
+                        break;
+                    }
                     let linked = match self
                         .repo
                         .find_by_resolved_entity(&space_id, &entity_id, SEMANTIC_LINK_FETCH_LIMIT)
@@ -874,11 +1120,162 @@ impl ToolHandler for SearchAssertionsHandler {
             }
         }
 
-        let output = SearchAssertionsOutput { items, total };
+        let output = SearchAssertionsOutput {
+            items,
+            total,
+            total_exact: stopped_early.then_some(false),
+            partial_validation: stopped_early.then_some(true),
+            validation_budget_exhausted: budget_exhausted.then_some(true),
+        };
 
         let response = ToolResponse::success(output);
         serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
     }
+}
+
+impl SearchAssertionsHandler {
+    /// The text-match part of a search under partial validation: evaluated in
+    /// final result order and stopped once `limit` visible, deduplicated results
+    /// are collected.
+    ///
+    /// The final order is (text score desc, `created_at` desc, index-page
+    /// order), and score and status depend only on fields current-source
+    /// projection never changes, so the order is known before any eligibility
+    /// read. Candidates are then projected in small batches; every evaluated
+    /// candidate gets the same projection, authorization, entity
+    /// canonicalization, result-key dedupe (a key is taken only by an eligible
+    /// representative) and fences as on the complete path, and their errors
+    /// propagate.
+    ///
+    /// Not evaluated, so not validated: text or status non-matches (the
+    /// complete path projects them before matching) and every candidate after
+    /// the stopping point. Returns the results in order and whether it stopped
+    /// before taking every candidate.
+    ///
+    /// Projection also stops between batches once `deadline` passes (the
+    /// first batch always runs). The results are then the leading results of
+    /// the complete answer: every unevaluated candidate ranks after all of
+    /// them and cannot displace a first eligible representative.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The complete path's own search state, passed through unchanged."
+    )]
+    async fn collect_in_result_order(
+        &self,
+        ctx: &ToolContext,
+        space_id: &str,
+        candidates: Vec<Assertion>,
+        query_lower: &str,
+        query_terms: &[String],
+        status: Option<&str>,
+        attributed_to: Option<&str>,
+        limit: usize,
+        deadline: Option<std::time::Instant>,
+        entity_link_cache: &mut HashMap<RecordId, CachedEntityLink>,
+    ) -> McpResult<Collection> {
+        let mut ids = HashSet::new();
+        let mut ranked: Vec<(usize, usize, Assertion)> = candidates
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, assertion)| {
+                if !ids.insert(assertion.base.id.to_string()) {
+                    return None;
+                }
+                let score = search_assertion_score_if_match(&assertion, query_lower, query_terms)?;
+                assertion_matches_search_status(&assertion, status)
+                    .then_some((score, index, assertion))
+            })
+            .collect();
+        ranked.sort_by(
+            |(left_score, left_index, left), (right_score, right_index, right)| {
+                right_score
+                    .cmp(left_score)
+                    .then_with(|| right.base.created_at.cmp(&left.base.created_at))
+                    .then_with(|| left_index.cmp(right_index))
+            },
+        );
+        let mut collected: Vec<(usize, Assertion)> = Vec::new();
+        let mut keys = HashSet::new();
+        let mut cut = false;
+        let mut budget_exhausted = false;
+        let mut first = true;
+        let mut remaining = ranked.into_iter().peekable();
+        while collected.len() < limit && remaining.peek().is_some() {
+            if !first && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                budget_exhausted = true;
+                break;
+            }
+            first = false;
+            let want = limit
+                .saturating_sub(collected.len())
+                .saturating_mul(2)
+                .max(8);
+            let batch: Vec<(usize, usize, Assertion)> = remaining.by_ref().take(want).collect();
+            let scores: HashMap<String, usize> = batch
+                .iter()
+                .map(|(score, _, assertion)| (assertion.base.id.to_string(), *score))
+                .collect();
+            let records = batch
+                .into_iter()
+                .map(|(_, _, assertion)| assertion)
+                .collect();
+            let visible = crate::current_read::filter(ctx, records, "read:assertion").await?;
+            let refs: Vec<&Assertion> = visible.iter().collect();
+            self.prefetch_entity_links(space_id, &refs, attributed_to, entity_link_cache)
+                .await?;
+            let mut visible = visible.into_iter();
+            while let Some(assertion) = visible.next() {
+                let score = scores
+                    .get(&assertion.base.id.to_string())
+                    .copied()
+                    .unwrap_or_default();
+                let Some(assertion) = self
+                    .canonicalize_and_filter_assertion(
+                        space_id,
+                        assertion,
+                        attributed_to,
+                        entity_link_cache,
+                    )
+                    .await?
+                else {
+                    continue;
+                };
+                if keys.insert(assertion_search_result_key(&assertion)) {
+                    collected.push((score, assertion));
+                    if collected.len() >= limit {
+                        // Visible candidates of this batch not yet taken
+                        // could still have been distinct matches.
+                        cut = visible.len() > 0;
+                        break;
+                    }
+                }
+            }
+        }
+        let stopped = cut || remaining.peek().is_some();
+        Ok(Collection {
+            results: collected,
+            stopped,
+            budget_exhausted: budget_exhausted && stopped,
+        })
+    }
+}
+
+/// The partial pass's text results, in final order.
+struct Collection {
+    results: Vec<(usize, Assertion)>,
+    /// Some text and status match was not evaluated (limit or budget).
+    stopped: bool,
+    /// The validation budget, not the limit, stopped it.
+    budget_exhausted: bool,
+}
+
+/// Validation budget of one partial-validation search: half the read deadline
+/// when one is set, leaving room for the final fence and the semantic fill.
+const DEFAULT_PARTIAL_VALIDATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn partial_validation_budget(ctx: &ToolContext) -> std::time::Duration {
+    ctx.read_deadline()
+        .map_or(DEFAULT_PARTIAL_VALIDATION_BUDGET, |deadline| deadline / 2)
 }
 
 /// Linked assertions fetched per semantic entity anchor.
@@ -2821,5 +3218,911 @@ mod tests {
                 .map(|a| a.subject_text.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn ranked_fixture_assertion(
+        subject: &str,
+        object: &str,
+        status: ResolutionStatus,
+        level: i32,
+        created_at: chrono::DateTime<Utc>,
+    ) -> Assertion {
+        let mut base = BaseFields::new(
+            RecordId::new_v4(TableName::Assertion),
+            "default".to_string(),
+            "tester".to_string(),
+        );
+        base.provenance = Provenance::default();
+        base.subjects_state = SubjectsState::Complete;
+        base.security.level = level;
+        base.created_at = created_at;
+        Assertion {
+            base,
+            subject_text: subject.to_string(),
+            predicate_raw: "visits".to_string(),
+            predicate_id: None,
+            object_text: Some(object.to_string()),
+            object_literal: None,
+            evidence: EvidenceSpan {
+                revision: Link::new(RecordId::new_v4(TableName::DocRevision)),
+                node: None,
+                start: 0,
+                end: 1,
+                quote_hash: "hash".to_string(),
+            },
+            source_event_time: None,
+            observed_at: Utc::now(),
+            asserted_at: Utc::now(),
+            assertion_key: format!("ranked-{subject}-{object}"),
+            resolution_status: status,
+            resolution_method: None,
+            resolution_confidence: None,
+            retry_state: AssertionRetryState::default(),
+            subject_entity: None,
+            object_entity: None,
+            confidence: 1.0,
+            subject_entity_type: None,
+            object_entity_type: None,
+            significance: None,
+            lifecycle_tier: "active".to_string(),
+        }
+    }
+
+    /// Thirty candidates with different text scores, ties on score and on
+    /// `created_at`, roots above the caller's clearance, unsupported passages
+    /// (a cited source that does not exist), the wrong status and duplicate
+    /// result keys, interleaved through the result order.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn ranked_fixture(storage: &StorageClient) {
+        let fixtures = FixtureAssertions::new(storage.clone());
+        let epoch = Utc::now();
+        let objects = ["wonder rabbit hole", "wonder rabbit", "rabbit", "wonder"];
+        for index in 0..30_i64 {
+            let i = usize::try_from(index).unwrap();
+            let subject = if i % 6 == 5 {
+                "Alice".to_string()
+            } else {
+                format!("Person {}", i % 11)
+            };
+            let status = if i % 5 == 4 {
+                ResolutionStatus::Pending
+            } else {
+                ResolutionStatus::Resolved
+            };
+            let level = if i % 7 == 6 { 5 } else { 0 };
+            let created_at = epoch - chrono::Duration::minutes(index / 3);
+            let assertion =
+                ranked_fixture_assertion(&subject, objects[i % 4], status, level, created_at);
+            let source = (i % 9 == 8).then(|| RecordId::new_v4(TableName::Source));
+            fixtures
+                .create_with_source(assertion, source)
+                .await
+                .unwrap();
+        }
+        // A denied duplicate that leads its key: it must not take the key from
+        // the eligible representative after it.
+        let leading = ranked_fixture_assertion(
+            "Person 0",
+            objects[0],
+            ResolutionStatus::Resolved,
+            5,
+            epoch + chrono::Duration::minutes(5),
+        );
+        fixtures.create(leading).await.unwrap();
+        // Visible duplicates of earlier result keys, older and newer.
+        for (index, minutes) in [(0_usize, 7_i64), (1, -3), (2, 2), (4, 0)] {
+            let subject = format!("Person {}", index % 11);
+            let assertion = ranked_fixture_assertion(
+                &subject,
+                objects[index % 4],
+                ResolutionStatus::Resolved,
+                0,
+                epoch - chrono::Duration::minutes(minutes),
+            );
+            fixtures.create(assertion).await.unwrap();
+        }
+    }
+
+    async fn ranked_search(
+        storage: &StorageClient,
+        limit: usize,
+        partial: Option<bool>,
+    ) -> McpResult<SearchAssertionsOutput> {
+        ranked_query(storage, "wonder rabbit hole", limit, partial, None).await
+    }
+
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn ranked_query(
+        storage: &StorageClient,
+        query: &str,
+        limit: usize,
+        partial: Option<bool>,
+        attributed_to: Option<&str>,
+    ) -> McpResult<SearchAssertionsOutput> {
+        let handler = SearchAssertionsHandler::new(storage.clone());
+        let ctx = read_assertion_ctx(storage.clone());
+        let mut params = serde_json::json!({
+            "use_vector": false, "query": query, "status": "resolved", "limit": limit,
+        });
+        if let Some(partial) = partial {
+            params["partial_validation"] = partial.into();
+        }
+        if let Some(attributed_to) = attributed_to {
+            params["filters"] = serde_json::json!({ "attributed_to": attributed_to });
+        }
+        let response = handler.execute(&ctx, params).await?;
+        let response: ToolResponse<SearchAssertionsOutput> =
+            serde_json::from_value(response).expect("decode response");
+        Ok(response.data.expect("tool data"))
+    }
+
+    /// Early termination returns exactly the complete path's items, byte for
+    /// byte, at every limit; `total` is exact unless it stopped early.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn early_stop_returns_the_complete_paths_items() {
+        let storage = indexed_memory_storage().await;
+        ranked_fixture(&storage).await;
+        let everything = ranked_search(&storage, 100, None).await.unwrap();
+        assert!(
+            everything.total > 5,
+            "fixture has visible matches: {}",
+            everything.total
+        );
+        let mut stopped = 0;
+        for attributed_to in [None, Some("child-a")] {
+            for limit in 1..=everything.total + 2 {
+                let complete =
+                    ranked_query(&storage, "wonder rabbit hole", limit, None, attributed_to)
+                        .await
+                        .unwrap();
+                let partial = ranked_query(
+                    &storage,
+                    "wonder rabbit hole",
+                    limit,
+                    Some(true),
+                    attributed_to,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&partial.items).unwrap(),
+                    serde_json::to_value(&complete.items).unwrap(),
+                    "limit {limit}"
+                );
+                assert_eq!(
+                    (complete.total_exact, complete.partial_validation),
+                    (None, None)
+                );
+                if partial.partial_validation == Some(true) {
+                    stopped += 1;
+                    assert_eq!(partial.total_exact, Some(false));
+                    assert_eq!(partial.total, partial.items.len(), "limit {limit}");
+                    // A lower bound: more matches may exist, never fewer.
+                    assert!(limit <= complete.total, "limit {limit}");
+                } else {
+                    // Too few visible results: the complete path, byte for byte.
+                    assert_eq!(
+                        serde_json::to_value(&partial).unwrap(),
+                        serde_json::to_value(&complete).unwrap(),
+                        "limit {limit}"
+                    );
+                }
+                // partial_validation: false is the default path.
+                let explicit = ranked_query(
+                    &storage,
+                    "wonder rabbit hole",
+                    limit,
+                    Some(false),
+                    attributed_to,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&explicit).unwrap(),
+                    serde_json::to_value(&complete).unwrap()
+                );
+            }
+        }
+        assert!(stopped > 0, "some limits stop early");
+    }
+
+    /// Fewer visible matches than `limit`: one pass over the text and status
+    /// matches, never a second complete pass over every candidate, and the
+    /// complete path's answer exactly.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn fewer_visible_than_limit_takes_one_pass_and_the_complete_answer() {
+        let storage = indexed_memory_storage().await;
+        ranked_fixture(&storage).await;
+        for attributed_to in [None, Some("child-a")] {
+            let projected = || crate::current_read::PROJECTED.with(std::cell::Cell::get);
+            let before = projected();
+            let complete = ranked_query(&storage, "wonder rabbit hole", 100, None, attributed_to)
+                .await
+                .unwrap();
+            let complete_projected = projected() - before;
+            assert!(complete.total < 100, "fewer visible than the limit");
+            let before = projected();
+            let partial = ranked_query(
+                &storage,
+                "wonder rabbit hole",
+                100,
+                Some(true),
+                attributed_to,
+            )
+            .await
+            .unwrap();
+            let partial_projected = projected() - before;
+            // Same total semantics: the count of visible deduplicated matches
+            // the complete path reports for the same request.
+            assert_eq!(partial.total, complete.total);
+            assert_eq!(partial.total, partial.items.len());
+            assert_eq!(
+                (partial.total_exact, partial.partial_validation),
+                (None, None)
+            );
+            assert_eq!(
+                serde_json::to_value(&partial).unwrap(),
+                serde_json::to_value(&complete).unwrap(),
+                "the complete answer, exact total, no partial markers"
+            );
+            // The complete path projects every index candidate; the single
+            // partial pass projects only text and status matches, once.
+            assert!(
+                partial_projected < complete_projected,
+                "{partial_projected} < {complete_projected}"
+            );
+        }
+    }
+
+    /// An exhausted validation budget returns the leading results of the
+    /// complete answer that were validated in time, marked, instead of
+    /// running on into the read deadline.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn an_exhausted_validation_budget_returns_a_marked_prefix() {
+        let storage = indexed_memory_storage().await;
+        ranked_fixture(&storage).await;
+        // The newest top-scoring matches are all hidden from this caller, so
+        // the first batches find nothing visible (a child's view of a search).
+        let fixtures = FixtureAssertions::new(storage.clone());
+        for minute in 0..24_i64 {
+            let hidden = ranked_fixture_assertion(
+                &format!("Hidden {minute}"),
+                "wonder rabbit hole",
+                ResolutionStatus::Resolved,
+                5,
+                Utc::now() + chrono::Duration::minutes(minute + 1),
+            );
+            fixtures.create(hidden).await.unwrap();
+        }
+        let handler = SearchAssertionsHandler::new(storage.clone());
+        let complete = ranked_query(&storage, "wonder rabbit hole", 100, None, None)
+            .await
+            .unwrap();
+        let mut exhausted = 0;
+        for limit in [3_usize, 5, 8, 12, 20, 40] {
+            // A zero deadline leaves a zero budget: only the first batch runs.
+            let ctx =
+                read_assertion_ctx(storage.clone()).with_read_deadline(std::time::Duration::ZERO);
+            let params = serde_json::json!({
+                "use_vector": false, "query": "wonder rabbit hole", "status": "resolved",
+                "limit": limit, "partial_validation": true,
+            });
+            let response: ToolResponse<SearchAssertionsOutput> =
+                serde_json::from_value(handler.execute(&ctx, params).await.unwrap()).unwrap();
+            let partial = response.data.unwrap();
+            let expected: Vec<_> = complete.items.iter().take(partial.items.len()).collect();
+            assert_eq!(
+                serde_json::to_value(&partial.items).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "limit {limit}: a prefix of the complete answer"
+            );
+            if partial.items.len() < limit.min(complete.items.len()) {
+                assert_eq!(
+                    partial.validation_budget_exhausted,
+                    Some(true),
+                    "limit {limit}"
+                );
+                assert_eq!(partial.partial_validation, Some(true));
+                assert_eq!(partial.total_exact, Some(false));
+                assert_eq!(partial.total, partial.items.len());
+                exhausted += 1;
+            } else {
+                assert_eq!(partial.validation_budget_exhausted, None, "limit {limit}");
+            }
+        }
+        assert!(exhausted > 0, "some limit needs more than the first batch");
+        assert!(
+            exhausted < 6,
+            "the first batch always runs: limit 40 covers every candidate"
+        );
+        // No budget pressure (no deadline: 20 s): never marked.
+        let relaxed = ranked_query(&storage, "wonder rabbit hole", 5, Some(true), None)
+            .await
+            .unwrap();
+        assert_eq!(relaxed.validation_budget_exhausted, None);
+    }
+
+    /// A mix of assertions for the list and literal-scan controls: every
+    /// seventh carries `requires_action`, every fifth is pending, every
+    /// fourth is hidden from the caller (level 5), the rest are visible.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture repository alive through every read."
+    )]
+    async fn list_fixture(storage: &StorageClient, count: i64) {
+        let fixtures = FixtureAssertions::new(storage.clone());
+        let epoch = Utc::now();
+        for index in 0..count {
+            let i = usize::try_from(index).unwrap();
+            let status = if i % 5 == 4 {
+                ResolutionStatus::Pending
+            } else {
+                ResolutionStatus::Resolved
+            };
+            let level = if i % 4 == 1 { 5 } else { 0 };
+            let mut assertion = ranked_fixture_assertion(
+                &format!("Thing {i}"),
+                if i % 3 == 0 {
+                    "rabbit hole"
+                } else {
+                    "nothing much"
+                },
+                status,
+                level,
+                epoch - chrono::Duration::minutes(index),
+            );
+            if i % 7 == 0 {
+                assertion.predicate_raw = "requires_action".to_string();
+            }
+            fixtures.create(assertion).await.unwrap();
+        }
+    }
+
+    /// `list_assertions` as it was before rows were filtered before
+    /// projection: project every row of each page, then filter.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture repository alive through every read."
+    )]
+    async fn former_list(
+        storage: &StorageClient,
+        ctx: &ToolContext,
+        params: serde_json::Value,
+    ) -> (Vec<String>, Option<String>, bool) {
+        let input: ListAssertionsInput = serde_json::from_value(params).unwrap();
+        let repo = AssertionRepository::new(storage.clone());
+        let page_limit = input.limit.min(100);
+        let fetch_limit = page_limit.saturating_add(1);
+        let mut scan_cursor = input
+            .cursor
+            .as_ref()
+            .map(|cursor| parse_id(cursor, TableName::Assertion).unwrap());
+        let mut filtered: Vec<Assertion> = Vec::new();
+        loop {
+            let items = repo
+                .list("default", fetch_limit, scan_cursor.as_ref())
+                .await
+                .unwrap();
+            if items.is_empty() {
+                break;
+            }
+            let batch_len = items.len();
+            scan_cursor = items.last().map(|a| a.base.id.clone());
+            let items = crate::current_read::filter(ctx, items, "read:assertion")
+                .await
+                .unwrap();
+            for assertion in items {
+                if !assertion_matches_list_filter(&assertion, &input)
+                    || is_source_inventory_metadata_assertion(&assertion)
+                {
+                    continue;
+                }
+                filtered.push(assertion);
+                if filtered.len() > page_limit {
+                    break;
+                }
+            }
+            if filtered.len() > page_limit || batch_len < fetch_limit {
+                break;
+            }
+        }
+        let has_more = filtered.len() > page_limit;
+        filtered.truncate(page_limit);
+        let next_cursor = has_more
+            .then(|| {
+                filtered.last().map(|a| {
+                    let id = a.base.id.to_string();
+                    id.strip_prefix("assertion:")
+                        .map_or_else(|| id.clone(), str::to_string)
+                })
+            })
+            .flatten();
+        (
+            filtered.iter().map(|a| a.base.id.to_string()).collect(),
+            next_cursor,
+            has_more,
+        )
+    }
+
+    /// The projections `list_assertions` needs: stored rows passing the list
+    /// filters, page by page in id order, until `limit + 1` are visible.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture repository alive through every read."
+    )]
+    async fn expected_list_projections(
+        storage: &StorageClient,
+        ctx: &ToolContext,
+        params: &serde_json::Value,
+    ) -> usize {
+        let input: ListAssertionsInput = serde_json::from_value(params.clone()).unwrap();
+        let repo = AssertionRepository::new(storage.clone());
+        let everything = repo.list("default", 10_000, None).await.unwrap();
+        let visible: HashSet<String> =
+            crate::current_read::filter(ctx, everything, "read:assertion")
+                .await
+                .unwrap()
+                .iter()
+                .map(|a| a.base.id.to_string())
+                .collect();
+        let page_limit = input.limit.min(100);
+        let fetch_limit = page_limit + 1;
+        let (mut cursor, mut found, mut projections) = (None::<RecordId>, 0, 0);
+        loop {
+            let page = repo
+                .list("default", fetch_limit, cursor.as_ref())
+                .await
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            let batch_len = page.len();
+            cursor = page.last().map(|a| a.base.id.clone());
+            for row in page {
+                if !assertion_matches_list_filter(&row, &input)
+                    || is_source_inventory_metadata_assertion(&row)
+                {
+                    continue;
+                }
+                if found > page_limit {
+                    break;
+                }
+                projections += 1;
+                if visible.contains(&row.base.id.to_string()) {
+                    found += 1;
+                }
+            }
+            if found > page_limit || batch_len < fetch_limit {
+                break;
+            }
+        }
+        projections
+    }
+
+    /// Filtering stored rows before projection lists exactly what projecting
+    /// every row then filtering listed (items, order, cursor, `has_more`, also
+    /// on the next page), and projects only rows that pass the filters, up to
+    /// `limit + 1` visible ones. Projection never changes the filtered
+    /// fields (an assertion is only kept or dropped), so no row's projected
+    /// status can differ from its stored one.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn list_filters_stored_rows_before_projection_with_the_same_pages() {
+        let storage = indexed_memory_storage().await;
+        list_fixture(&storage, 90).await;
+        let handler = ListAssertionsHandler::new(storage.clone());
+        let ctx = read_assertion_ctx(storage.clone());
+        let projected = || crate::current_read::PROJECTED.with(std::cell::Cell::get);
+        let mut fewer = 0;
+        for filters in [
+            serde_json::json!({ "predicate": "requires_action" }),
+            serde_json::json!({ "status": "resolved" }),
+            serde_json::json!({ "predicate": "requires_action", "status": "resolved" }),
+            serde_json::json!({}),
+        ] {
+            for limit in [1_usize, 2, 3, 5, 20, 100] {
+                let mut params = filters.clone();
+                params["limit"] = limit.into();
+                let before = projected();
+                let expected = former_list(&storage, &ctx, params.clone()).await;
+                let former_projected = projected() - before;
+                let before = projected();
+                let response: ToolResponse<ListAssertionsOutput> =
+                    serde_json::from_value(handler.execute(&ctx, params.clone()).await.unwrap())
+                        .unwrap();
+                let now_projected = projected() - before;
+                let output = response.data.unwrap();
+                let got = (
+                    output
+                        .items
+                        .iter()
+                        .map(|a| a.base.id.to_string())
+                        .collect::<Vec<_>>(),
+                    output.next_cursor.clone(),
+                    output.has_more,
+                );
+                assert_eq!(got, expected, "{params}");
+                assert!(now_projected <= former_projected, "{params}");
+                if now_projected < former_projected {
+                    fewer += 1;
+                }
+                // Exactly the stored matches, in id order, up to and including
+                // the (limit + 1)th visible one on the page that reaches it.
+                assert_eq!(
+                    now_projected,
+                    expected_list_projections(&storage, &ctx, &params).await,
+                    "{params}"
+                );
+                // The next page is the same too.
+                if let Some(cursor) = output.next_cursor {
+                    params["cursor"] = cursor.into();
+                    let expected = former_list(&storage, &ctx, params.clone()).await;
+                    let response: ToolResponse<ListAssertionsOutput> = serde_json::from_value(
+                        handler.execute(&ctx, params.clone()).await.unwrap(),
+                    )
+                    .unwrap();
+                    let output = response.data.unwrap();
+                    let got = (
+                        output
+                            .items
+                            .iter()
+                            .map(|a| a.base.id.to_string())
+                            .collect::<Vec<_>>(),
+                        output.next_cursor,
+                        output.has_more,
+                    );
+                    assert_eq!(got, expected, "next page of {params}");
+                }
+            }
+        }
+        assert!(fewer > 0, "selective filters project fewer rows");
+        // A selective predicate projects only its own stored matches.
+        let before = projected();
+        let _ = handler
+            .execute(
+                &ctx,
+                serde_json::json!({ "predicate": "requires_action", "limit": 100 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(projected() - before, 13, "the 13 requires_action rows only");
+    }
+
+    /// A digit query scans the table; under partial validation the scan
+    /// projects only stored rows whose text and status match, and returns the
+    /// complete path's answer exactly.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn digit_query_scan_projects_only_stored_matches() {
+        let storage = indexed_memory_storage().await;
+        list_fixture(&storage, 90).await;
+        let projected = || crate::current_read::PROJECTED.with(std::cell::Cell::get);
+        for limit in [1_usize, 3, 50] {
+            let before = projected();
+            let complete = ranked_query(&storage, "rabbit 42", limit, None, None)
+                .await
+                .unwrap();
+            let complete_projected = projected() - before;
+            let before = projected();
+            let partial = ranked_query(&storage, "rabbit 42", limit, Some(true), None)
+                .await
+                .unwrap();
+            let partial_projected = projected() - before;
+            assert_eq!(
+                serde_json::to_value(&partial).unwrap(),
+                serde_json::to_value(&complete).unwrap(),
+                "limit {limit}"
+            );
+            assert!(
+                partial_projected < complete_projected,
+                "limit {limit}: {partial_projected} < {complete_projected}"
+            );
+        }
+    }
+
+    /// Under partial validation a digit query projects exactly the stored text
+    /// and status matches: those of the index page, then those of the scanned
+    /// rows not already taken. Nothing else is projected, and the output equals
+    /// the complete path.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn a_digit_query_projects_exactly_the_stored_matches() {
+        let storage = indexed_memory_storage().await;
+        list_fixture(&storage, 90).await;
+        let ctx = read_assertion_ctx(storage.clone());
+        let query = "rabbit 42";
+        let query_lower = query.to_lowercase();
+        let terms = assertion_search_terms(&query_lower);
+        let matches = |assertion: &Assertion| {
+            search_assertion_score_if_match(assertion, &query_lower, &terms).is_some()
+                && assertion_matches_search_status(assertion, Some("resolved"))
+        };
+        let repo = AssertionRepository::new(storage.clone());
+        let index = repo
+            .search(
+                &SearchCriteria::new()
+                    .with_query(query)
+                    .with_space_id("default".to_string())
+                    .with_limit(MAX_INDEX_CANDIDATES)
+                    .without_total(),
+            )
+            .await
+            .unwrap()
+            .results;
+        let everything = repo.list("default", 10_000, None).await.unwrap();
+        let visible: HashSet<String> =
+            crate::current_read::filter(&ctx, everything.clone(), "read:assertion")
+                .await
+                .unwrap()
+                .iter()
+                .map(|a| a.base.id.to_string())
+                .collect();
+        let index_matches: Vec<String> = index
+            .iter()
+            .filter(|a| matches(a))
+            .map(|a| a.base.id.to_string())
+            .collect();
+        let taken: HashSet<&String> = index_matches
+            .iter()
+            .filter(|id| visible.contains(*id))
+            .collect();
+        let scan_matches = everything
+            .iter()
+            .filter(|a| matches(a) && !taken.contains(&a.base.id.to_string()))
+            .count();
+        let expected = index_matches.len() + scan_matches;
+        let projected = || crate::current_read::PROJECTED.with(std::cell::Cell::get);
+        let before = projected();
+        let partial = ranked_query(&storage, query, 3, Some(true), None)
+            .await
+            .unwrap();
+        assert_eq!(projected() - before, expected);
+        let complete = ranked_query(&storage, query, 3, None, None).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&partial).unwrap(),
+            serde_json::to_value(&complete).unwrap()
+        );
+    }
+
+    /// The budget bounds a digit read: checked before every projection of the
+    /// index pass and the scan (the first one always runs), it returns a
+    /// marked result instead of running on into the read deadline.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn the_budget_bounds_a_digit_read_before_the_deadline() {
+        let storage = indexed_memory_storage().await;
+        list_fixture(&storage, 90).await;
+        let complete = ranked_query(&storage, "rabbit 42", 100, None, None)
+            .await
+            .unwrap();
+        let all: HashSet<String> = complete
+            .items
+            .iter()
+            .map(|a| a.base.id.to_string())
+            .collect();
+        let handler = SearchAssertionsHandler::new(storage.clone());
+        let ctx = read_assertion_ctx(storage.clone()).with_read_deadline(std::time::Duration::ZERO);
+        let projected = || crate::current_read::PROJECTED.with(std::cell::Cell::get);
+        let before = projected();
+        let response: ToolResponse<SearchAssertionsOutput> = serde_json::from_value(
+            handler
+                .execute(
+                    &ctx,
+                    serde_json::json!({
+                        "use_vector": false, "query": "rabbit 42", "status": "resolved",
+                        "limit": 3, "partial_validation": true,
+                    }),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        // One projection, then the exhausted budget stops the index pass and
+        // the scan never starts.
+        assert_eq!(projected() - before, 1);
+        let cut = response.data.unwrap();
+        assert_eq!(cut.validation_budget_exhausted, Some(true));
+        assert_eq!(cut.partial_validation, Some(true));
+        assert_eq!(cut.total_exact, Some(false));
+        assert!(cut
+            .items
+            .iter()
+            .all(|a| all.contains(&a.base.id.to_string())));
+    }
+
+    /// The validation budget also bounds a digit query's scan: checked between
+    /// batches, it returns the matches found so far, marked.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn the_budget_cuts_a_digit_query_scan_between_batches() {
+        let storage = indexed_memory_storage().await;
+        list_fixture(&storage, 90).await;
+        let complete = ranked_query(&storage, "rabbit 42", 100, None, None)
+            .await
+            .unwrap();
+        let handler = SearchAssertionsHandler::new(storage.clone()).with_scan_batch(10);
+        let params = serde_json::json!({
+            "use_vector": false, "query": "rabbit 42", "status": "resolved",
+            "limit": 100, "partial_validation": true,
+        });
+        let ctx = read_assertion_ctx(storage.clone()).with_read_deadline(std::time::Duration::ZERO);
+        let response: ToolResponse<SearchAssertionsOutput> =
+            serde_json::from_value(handler.execute(&ctx, params.clone()).await.unwrap()).unwrap();
+        let cut = response.data.unwrap();
+        assert_eq!(cut.validation_budget_exhausted, Some(true));
+        assert_eq!(cut.partial_validation, Some(true));
+        assert_eq!(cut.total_exact, Some(false));
+        let all: HashSet<String> = complete
+            .items
+            .iter()
+            .map(|a| a.base.id.to_string())
+            .collect();
+        assert!(cut
+            .items
+            .iter()
+            .all(|a| all.contains(&a.base.id.to_string())));
+        // Without budget pressure the small batches change nothing.
+        let ctx = read_assertion_ctx(storage.clone());
+        let response: ToolResponse<SearchAssertionsOutput> =
+            serde_json::from_value(handler.execute(&ctx, params).await.unwrap()).unwrap();
+        let relaxed = response.data.unwrap();
+        assert_eq!(relaxed.validation_budget_exhausted, None);
+        assert_eq!(
+            serde_json::to_value(&relaxed.items).unwrap(),
+            serde_json::to_value(&complete.items).unwrap()
+        );
+    }
+
+    /// Literal-shaped queries and a failed index search take the complete path
+    /// under partial validation too.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn partial_validation_keeps_the_literal_and_index_failure_paths() {
+        let storage = indexed_memory_storage().await;
+        ranked_fixture(&storage).await;
+        for limit in [1, 3, 50] {
+            let complete = ranked_query(&storage, "rabbit 42", limit, None, None)
+                .await
+                .unwrap();
+            let partial = ranked_query(&storage, "rabbit 42", limit, Some(true), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&partial).unwrap(),
+                serde_json::to_value(&complete).unwrap()
+            );
+        }
+        // No search index: the repository search fails and both scan.
+        let unindexed = StorageClient::new_memory().await.unwrap();
+        unindexed
+            .query_checked(concat!(
+                include_str!("../../../migrations/sql/031_source_publication.surql"),
+                "\n",
+                include_str!("../../../migrations/sql/046_source_support_index_fence.surql")
+            ))
+            .await
+            .unwrap();
+        ranked_fixture(&unindexed).await;
+        for limit in [1, 3, 50] {
+            let complete = ranked_search(&unindexed, limit, None).await.unwrap();
+            let partial = ranked_search(&unindexed, limit, Some(true)).await.unwrap();
+            assert!(!complete.items.is_empty());
+            assert_eq!(
+                serde_json::to_value(&partial).unwrap(),
+                serde_json::to_value(&complete).unwrap()
+            );
+        }
+    }
+
+    /// A source observed while evaluating the result prefix fails the response
+    /// fence on both paths. A source cited only by a candidate after the
+    /// stopping point, or only by a status non-match, is never read by the
+    /// early path: since R-A18 B3 the fence rechecks what a read observed
+    /// instead of refusing on the moved space epoch alone, so deleting that
+    /// source leaves the early path's result standing. Its prefix does not
+    /// depend on the source; it is the read a moment earlier.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture stores and handlers alive through every comparison."
+    )]
+    async fn fence_failures_in_the_evaluated_prefix_fail_both_paths() {
+        // (object, status, limit, partial path fails too):
+        // - top of the result order, evaluated: both fail;
+        // - weakest match, after the stopping point: never read by the early
+        //   path, which stands;
+        // - a status non-match with too few visible results: the single
+        //   partial pass never projects a non-match (it cannot be a result),
+        //   and stands too.
+        for (sourced_object, status, limit, expect_early_error) in [
+            ("wonder rabbit hole", ResolutionStatus::Resolved, 3, true),
+            ("hole", ResolutionStatus::Resolved, 3, false),
+            ("wonder rabbit hole", ResolutionStatus::Pending, 100, false),
+        ] {
+            for partial in [None, Some(true)] {
+                let storage = indexed_memory_storage().await;
+                ranked_fixture(&storage).await;
+                let source = elephant_storage::Repository::create(
+                    &elephant_storage::SourceRepository::new(storage.clone()),
+                    elephant_types::records::Source::new(
+                        BaseFields::new(
+                            RecordId::new_v4(TableName::Source),
+                            "default".to_string(),
+                            "tester".to_string(),
+                        ),
+                        elephant_types::records::SourceType::Manual,
+                        "fenced".to_string(),
+                    ),
+                )
+                .await
+                .unwrap();
+                // Newest of the top-scoring ties, so first in result order;
+                // or the weakest match, so after any early stopping point.
+                let sourced = ranked_fixture_assertion(
+                    "Sourced",
+                    sourced_object,
+                    status,
+                    0,
+                    Utc::now() + chrono::Duration::minutes(1),
+                );
+                FixtureAssertions::new(storage.clone())
+                    .create_with_source(sourced, Some(source.base.id.clone()))
+                    .await
+                    .unwrap();
+                let storage_ref = &storage;
+                let source_id = source.base.id.clone();
+                let outcome = Box::pin(elephant_storage::read_eligibility::with_read_fence(
+                    storage.clone(),
+                    async move {
+                        let output = ranked_search(storage_ref, limit, partial).await;
+                        elephant_storage::SourceRepository::new(storage_ref.clone())
+                            .delete("default", &source_id)
+                            .await
+                            .unwrap();
+                        output
+                    },
+                ))
+                .await;
+                let failed = outcome.is_err() || outcome.as_ref().is_ok_and(Result::is_err);
+                let expected = partial.is_none() || expect_early_error;
+                assert_eq!(failed, expected, "{sourced_object} partial={partial:?}");
+            }
+        }
     }
 }

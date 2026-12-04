@@ -60,6 +60,8 @@ async fn legacy_native_literals_s1_updates_and_deletes_keep_original_baseline_ch
     let original_snapshot = file_sha(&root.join("literal-snapshot.json")).unwrap();
     successor(root);
     let args = DataMigrateDeltaArgs {
+        native_proof:
+            crate::data_migrate::native_baseline_proof_args::NativeBaselineProofArgs::default(),
         baseline_plan: root.join("literal-plan/plan.json"),
         baseline_report: root.join("initial.json"),
         baseline_receipts: root.join("initial.catchup-bindings.jsonl"),

@@ -24,6 +24,7 @@ fastembed = { version = "5", optional = true }
 fastembed = ["dep:fastembed"]
 
 [dev-dependencies]
+native-tls = "0.2"
 tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"] }
 tokio-test = { workspace = true }
 rstest = { workspace = true }

@@ -299,7 +299,37 @@ fn metadata_name(name: &str) -> bool {
 		})
 }
 
+/// Recall: RocksDB may still purge obsolete files of a just-opened generation
+/// in the background. A listing in which an entry vanished between `read_dir`
+/// and its metadata is discarded and taken again, so the recorded generations
+/// are one complete listing in which every entry existed. Each attempt lists
+/// the whole inventory afresh under the caller's deadline; no partial listing
+/// is returned or carried into the next attempt, and every other error fails.
 fn generations(path: &Path, deadline: Instant) -> Result<BTreeMap<String, Generation>, Error> {
+	generations_with(path, deadline, |entry| fs::symlink_metadata(entry))
+}
+
+fn generations_with(
+	path: &Path,
+	deadline: Instant,
+	mut read_metadata: impl FnMut(&Path) -> std::io::Result<fs::Metadata>,
+) -> Result<BTreeMap<String, Generation>, Error> {
+	loop {
+		if let Some(result) = generations_once(path, deadline, &mut read_metadata)? {
+			return Ok(result);
+		}
+	}
+}
+
+fn vanished(error: &std::io::Error) -> bool {
+	error.kind() == std::io::ErrorKind::NotFound
+}
+
+fn generations_once(
+	path: &Path,
+	deadline: Instant,
+	read_metadata: &mut impl FnMut(&Path) -> std::io::Result<fs::Metadata>,
+) -> Result<Option<BTreeMap<String, Generation>>, Error> {
 	let mut result = BTreeMap::new();
 	for directory in [path.to_path_buf(), path.join("archive")] {
 		remaining(deadline)?;
@@ -313,12 +343,20 @@ fn generations(path: &Path, deadline: Instant) -> Result<BTreeMap<String, Genera
 		}
 		for entry in fs::read_dir(&directory).map_err(io_error)? {
 			remaining(deadline)?;
-			let entry = entry.map_err(io_error)?;
+			let entry = match entry {
+				Ok(entry) => entry,
+				Err(error) if vanished(&error) => return Ok(None),
+				Err(error) => return Err(io_error(error)),
+			};
 			let name = entry
 				.file_name()
 				.into_string()
 				.map_err(|_| failure("unknown native file name"))?;
-			let metadata = fs::symlink_metadata(entry.path()).map_err(io_error)?;
+			let metadata = match read_metadata(&entry.path()) {
+				Ok(metadata) => metadata,
+				Err(error) if vanished(&error) => return Ok(None),
+				Err(error) => return Err(io_error(error)),
+			};
 			if directory == path && name == "archive" && metadata.is_dir() {
 				continue;
 			}
@@ -348,7 +386,7 @@ fn generations(path: &Path, deadline: Instant) -> Result<BTreeMap<String, Genera
 			);
 		}
 	}
-	Ok(result)
+	Ok(Some(result))
 }
 
 fn require_zero_property(db: &OptimisticTransactionDB, property: &str) -> Result<(), Error> {
@@ -394,7 +432,25 @@ struct LiveFingerprint {
 	sha256: String,
 }
 
-fn hash_live_row(digest: &mut Sha256, key: &[u8], value: &[u8]) -> Result<(), Error> {
+/// Recall: whole-store fingerprints use ring's SHA-256, which uses the CPU's
+/// SHA-256 instructions. The digest equals the sha2 one it replaces.
+struct LiveDigest(ring::digest::Context);
+
+impl LiveDigest {
+	fn new() -> Self {
+		Self(ring::digest::Context::new(&ring::digest::SHA256))
+	}
+
+	fn update(&mut self, data: impl AsRef<[u8]>) {
+		self.0.update(data.as_ref());
+	}
+
+	fn hex(self) -> String {
+		hex::encode(self.0.finish())
+	}
+}
+
+fn hash_live_row(digest: &mut LiveDigest, key: &[u8], value: &[u8]) -> Result<(), Error> {
 	digest.update(u64::try_from(key.len()).map_err(io_error)?.to_be_bytes());
 	digest.update(key);
 	digest.update(u64::try_from(value.len()).map_err(io_error)?.to_be_bytes());
@@ -406,7 +462,7 @@ fn live_fingerprint(
 	db: &OptimisticTransactionDB,
 	deadline: Instant,
 ) -> Result<LiveFingerprint, Error> {
-	let mut digest = Sha256::new();
+	let mut digest = LiveDigest::new();
 	digest.update(b"meerkat-recall/native-live-kv/v1\0");
 	let mut rows = 0_u64;
 	for item in db.iterator(IteratorMode::Start) {
@@ -420,7 +476,7 @@ fn live_fingerprint(
 	remaining(deadline)?;
 	Ok(LiveFingerprint {
 		rows,
-		sha256: format!("{:x}", digest.finalize()),
+		sha256: digest.hex(),
 	})
 }
 
@@ -429,7 +485,7 @@ fn protected_fingerprint(
 	selection: &PreparedSelection,
 	deadline: Instant,
 ) -> Result<LiveFingerprint, Error> {
-	let mut digest = Sha256::new();
+	let mut digest = LiveDigest::new();
 	digest.update(b"meerkat-recall/native-protected-kv/v1\0");
 	let mut rows = 0u64;
 	for item in db.iterator(IteratorMode::Start) {
@@ -445,7 +501,7 @@ fn protected_fingerprint(
 	}
 	Ok(LiveFingerprint {
 		rows,
-		sha256: format!("{:x}", digest.finalize()),
+		sha256: digest.hex(),
 	})
 }
 
@@ -455,7 +511,7 @@ fn copy_live_native(
 	deadline: Instant,
 	selection: Option<&PreparedSelection>,
 ) -> Result<LiveFingerprint, Error> {
-	let mut digest = Sha256::new();
+	let mut digest = LiveDigest::new();
 	digest.update(b"meerkat-recall/native-live-kv/v1\0");
 	let mut rows = 0_u64;
 	let mut writes = WriteOptions::default();
@@ -477,7 +533,7 @@ fn copy_live_native(
 	remaining(deadline)?;
 	let expected = LiveFingerprint {
 		rows,
-		sha256: format!("{:x}", digest.finalize()),
+		sha256: digest.hex(),
 	};
 	if live_fingerprint(replacement, deadline)? != expected {
 		return Err(failure(

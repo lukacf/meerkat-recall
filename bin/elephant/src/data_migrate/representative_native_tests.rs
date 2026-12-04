@@ -77,12 +77,14 @@ fn selection() -> Selection {
         let table = declaration["table"].as_str().unwrap();
         let record = typed(table, raw).unwrap_or_else(|error| panic!("{path}: {error}"));
         match record {
-            TypedRow::Ordinary(record) => {
+            TypedRow::Ordinary(paired) => {
+                let record = paired.record().clone();
                 assert_eq!(declaration["disposition"], "strict-typed-native-roundtrip");
                 assert_eq!(record.base().space_id, "default");
                 ordinary.entry(table.into()).or_default().push(record);
             }
-            TypedRow::Embedding(record) => {
+            TypedRow::Embedding(paired) => {
+                let record = paired.record().clone();
                 assert_eq!(
                     declaration["disposition"],
                     "partitioned-vector-native-roundtrip"

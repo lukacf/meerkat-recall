@@ -20,6 +20,21 @@ pub enum ErrorCode {
     CapabilityDisabled,
     /// The accepted source generation or immutable revision conflicts.
     ConflictGeneration,
+    /// A historical import's retraction has no recorded inverse, so it
+    /// cannot be restored.
+    RetractionNotReversible,
+    /// The source lifecycle request is refused for a reason re-reading and
+    /// retrying cannot clear; `details.reason` names it.
+    LifecycleRefused,
+    /// The idempotency key was already used for a different request.
+    IdempotencyConflict,
+    /// The retraction is older than its restore window (the retention
+    /// period); what it removed can no longer be put back.
+    RestoreWindowExpired,
+    /// Other sources depend on what this source request would remove;
+    /// `details.dependent_source_ids` names them. Retrying unchanged cannot
+    /// succeed.
+    SourceHasDependents,
     /// An input or output exceeds its published size limit.
     PayloadTooLarge,
     /// The selected space has no current approved processing binding.
@@ -47,7 +62,12 @@ impl ErrorCode {
             Self::ForbiddenSpace | Self::CapabilityDisabled | Self::ProviderUnapproved => 403,
             Self::UnknownSpace | Self::NotFound => 404,
             Self::NotReady | Self::Unavailable => 503,
-            Self::ConflictGeneration => 409,
+            Self::ConflictGeneration
+            | Self::SourceHasDependents
+            | Self::RetractionNotReversible
+            | Self::RestoreWindowExpired
+            | Self::LifecycleRefused
+            | Self::IdempotencyConflict => 409,
             Self::PayloadTooLarge => 413,
             Self::RateLimited => 429,
             Self::InvalidRequest => 400,
@@ -65,6 +85,9 @@ pub struct PublicError {
     pub message: String,
     /// Whether an unchanged request may succeed later.
     pub retryable: bool,
+    /// Machine-readable specifics for the classification (identifiers only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 impl PublicError {
@@ -75,7 +98,15 @@ impl PublicError {
             error_code,
             message: message.into().chars().take(512).collect(),
             retryable: error_code.retryable(),
+            details: None,
         }
+    }
+
+    /// Attaches machine-readable specifics (identifiers only, never content).
+    #[must_use]
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
     }
 }
 
@@ -97,6 +128,23 @@ mod tests {
                 "error_code": "conflict_generation",
                 "message": "Fetch the current source head.",
                 "retryable": false
+            }))
+        );
+    }
+
+    #[test]
+    fn dependents_refusal_names_them_and_is_not_retryable() {
+        let error = PublicError::new(ErrorCode::SourceHasDependents, "Retract them first.")
+            .with_details(serde_json::json!({"dependent_source_ids": ["source:b"]}));
+        assert_eq!(error.error_code.http_status(), 409);
+        assert!(!error.retryable);
+        assert_eq!(
+            serde_json::to_value(error).ok(),
+            Some(serde_json::json!({
+                "error_code": "source_has_dependents",
+                "message": "Retract them first.",
+                "retryable": false,
+                "details": {"dependent_source_ids": ["source:b"]}
             }))
         );
     }

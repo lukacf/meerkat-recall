@@ -206,6 +206,58 @@ pub struct EmbeddingReindex {
     pub phase: EmbeddingReindexPhase,
     /// Whether the staged scan finished; activation still requires checked coverage.
     pub complete: bool,
+    /// Rebuild of the active profile that keeps verified preserved-vector
+    /// adoption rows instead of re-embedding their nodes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_adopted: bool,
+    /// Document nodes whose verified adopted vector was kept (no provider call).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub adopted_nodes: u64,
+    /// Embeddable-role nodes skipped because their span is not exact text; the
+    /// profile cannot embed them and they are not coverage.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_inexact_nodes: u64,
+    /// Nodes skipped because their role is never embedded.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_role_nodes: u64,
+    /// Embeddable-role nodes skipped because their revision is absent or deleted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_missing_revision_nodes: u64,
+    /// Embeddable-role nodes read eligibility excluded (deleted, stale,
+    /// unsupported or not current).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_ineligible_nodes: u64,
+    /// Adoption identities of the kept vectors.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub adoption_ids: std::collections::BTreeSet<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Node and entity counts a completed reindex recorded at activation. Counts
+/// only: skipped nodes are not coverage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReindexCoverage {
+    /// Document nodes embedded through the provider.
+    pub embedded_nodes: u64,
+    /// Document nodes whose verified adopted vector was kept.
+    pub adopted_nodes: u64,
+    /// Embeddable-role nodes skipped because their span is not exact text.
+    pub skipped_inexact_nodes: u64,
+    /// Nodes skipped because their role is never embedded.
+    pub skipped_role_nodes: u64,
+    /// Embeddable-role nodes skipped because their revision is absent or deleted.
+    pub skipped_missing_revision_nodes: u64,
+    /// Embeddable-role nodes read eligibility excluded.
+    pub skipped_ineligible_nodes: u64,
+    /// Entities embedded through the provider.
+    pub embedded_entities: u64,
+    /// Adoption identities of the kept vectors.
+    pub adoption_ids: std::collections::BTreeSet<String>,
 }
 
 /// Repository-owned evidence of a completed scan and guarded activation.
@@ -222,6 +274,9 @@ pub struct CompletedEmbeddingReindex {
     pub partition: VectorPartition,
     /// Actual activation time, distinct from historical import time.
     pub activated_at: chrono::DateTime<chrono::Utc>,
+    /// Counts of a reindex that kept adopted vectors or skipped inexact spans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ReindexCoverage>,
 }
 
 /// Single per-space authority owned by the space config repository.

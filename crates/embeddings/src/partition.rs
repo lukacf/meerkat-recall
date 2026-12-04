@@ -150,6 +150,29 @@ impl PartitionManager {
         )
     }
 
+    /// Returns the DDL for a partition table without its HNSW index.
+    ///
+    /// Bulk loading stores vectors first and later executes
+    /// [`Self::create_partition_index_ddl`], which builds the index from them.
+    #[must_use]
+    pub fn create_partition_table_ddl(key: &PartitionKey) -> String {
+        format!(
+            "DEFINE TABLE IF NOT EXISTS {} SCHEMALESS;",
+            key.table_name()
+        )
+    }
+
+    /// Returns the HNSW index DDL that [`Self::create_partition_ddl`] defines
+    /// together with its table.
+    #[must_use]
+    pub fn create_partition_index_ddl(key: &PartitionKey) -> String {
+        let table_name = key.table_name();
+        format!(
+            "DEFINE INDEX IF NOT EXISTS {}_hnsw ON TABLE {} FIELDS vector HNSW DIMENSION {} TYPE F32 DIST COSINE;",
+            table_name, table_name, key.dims
+        )
+    }
+
     /// Returns the list of known partition table names.
     pub async fn known_partition_names(&self) -> Vec<String> {
         let partitions = self.known_partitions.read().await;
@@ -310,6 +333,21 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn deferred_partition_ddl_splits_the_combined_definition_exactly() {
+        let key =
+            PartitionKey::new("policy".into(), level_bucket(2), "model".into(), 3072).unwrap();
+        let combined = PartitionManager::create_partition_ddl(&key);
+        let statements: Vec<&str> = combined.split('\n').map(str::trim).collect();
+        assert_eq!(
+            statements,
+            [
+                PartitionManager::create_partition_table_ddl(&key).as_str(),
+                PartitionManager::create_partition_index_ddl(&key).as_str()
+            ]
+        );
+    }
 
     #[test]
     fn discover_accessible_partition_keys_uses_known_tables_instead_of_expanding_max_level() {

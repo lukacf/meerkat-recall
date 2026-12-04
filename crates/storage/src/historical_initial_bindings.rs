@@ -10,7 +10,10 @@ use crate::{StorageClient, StorageResult};
 use std::collections::BTreeSet;
 
 /// Maximum receipt count in one all-or-error initial binding batch.
-pub const MAX_INITIAL_BINDING_BATCH_RECEIPTS: usize = 256;
+///
+/// Every batch re-hashes the full operational archive at both boundaries, so the batch
+/// count, not the receipt count, dominates a large initial transfer.
+pub const MAX_INITIAL_BINDING_BATCH_RECEIPTS: usize = 1024;
 /// Maximum total encoded receipt bytes in one initial binding batch.
 pub const MAX_INITIAL_BINDING_BATCH_BYTES: usize = 16 * 1024 * 1024;
 

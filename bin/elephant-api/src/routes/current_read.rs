@@ -1,15 +1,42 @@
 //! Shared current-source projections for retained HTTP read routes.
 use super::entities::ApiError;
-use crate::{auth::Principal, authz::AuthzState};
+use crate::{
+    auth::Principal,
+    authz::{AuthzState, PreparedPrincipal},
+};
 use axum::{http::StatusCode, Json};
-use elephant_policy::RecordAttributes;
+use elephant_policy::RecordView;
 use elephant_storage::{
-    read_eligibility::{CurrentRead, ReadEligibility},
+    read_eligibility::{
+        count_integrity_withheld, withhold_on_integrity, CurrentRead, ReadEligibility,
+    },
     StorageClient,
 };
 use elephant_types::records::{BaseFields, HasSecurity};
 
 type ReadResult<T> = Result<T, (StatusCode, Json<ApiError>)>;
+
+/// Response header counting the records a read withheld on their own
+/// integrity verdicts (see [`withhold_on_integrity`]); absent when none.
+pub const INTEGRITY_WITHHELD_HEADER: &str = "x-recall-integrity-withheld";
+
+/// Middleware reporting [`INTEGRITY_WITHHELD_HEADER`] on every response whose
+/// handler withheld a record from a list read.
+pub async fn integrity_withheld_header(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut response = count_integrity_withheld(counter.clone(), next.run(request)).await;
+    let withheld = counter.load(std::sync::atomic::Ordering::Relaxed);
+    if withheld > 0 {
+        response.headers_mut().insert(
+            INTEGRITY_WITHHELD_HEADER,
+            axum::http::HeaderValue::from(withheld),
+        );
+    }
+    response
+}
 
 /// Evaluate a parent/current-source envelope with the existing requested scope.
 #[must_use]
@@ -19,13 +46,24 @@ pub fn authorized(
     base: &BaseFields,
     scope: &str,
 ) -> bool {
+    principal.bypass_abac || authorized_prepared(authz, &authz.prepare(principal), base, scope)
+}
+
+/// [`authorized`] for a principal prepared once for the request.
+#[must_use]
+pub fn authorized_prepared(
+    authz: &AuthzState,
+    prepared: &PreparedPrincipal,
+    base: &BaseFields,
+    scope: &str,
+) -> bool {
     authz
-        .evaluate(
-            principal,
-            &RecordAttributes {
-                space_id: base.space_id.clone(),
-                security: base.security.clone(),
-                subjects: base.subjects.clone(),
+        .evaluate_prepared(
+            prepared,
+            RecordView {
+                space_id: &base.space_id,
+                security: &base.security,
+                subjects: &base.subjects,
                 subjects_state: base.subjects_state,
             },
             scope,
@@ -47,14 +85,29 @@ pub async fn filter<T: CurrentRead + HasSecurity>(
     records: Vec<T>,
     scope: &str,
 ) -> ReadResult<Vec<T>> {
-    filter_up_to(storage, authz, principal, records, scope, usize::MAX).await
+    filter_prepared(storage, authz, &authz.prepare(principal), records, scope).await
+}
+
+/// [`filter`] for a principal prepared once for the request.
+///
+/// # Errors
+///
+/// As [`filter`].
+pub async fn filter_prepared<T: CurrentRead + HasSecurity>(
+    storage: Option<&StorageClient>,
+    authz: &AuthzState,
+    principal: &PreparedPrincipal,
+    records: Vec<T>,
+    scope: &str,
+) -> ReadResult<Vec<T>> {
+    filter_prepared_up_to(storage, authz, principal, records, scope, usize::MAX).await
 }
 
 /// Return up to `limit` authorized, currently supported rows in candidate order.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "Retain guard, repository and runtime owners through the original response or state transition scope"
-)]
+///
+/// # Errors
+///
+/// As [`filter`].
 pub(super) async fn filter_up_to<T: CurrentRead + HasSecurity>(
     storage: Option<&StorageClient>,
     authz: &AuthzState,
@@ -63,7 +116,33 @@ pub(super) async fn filter_up_to<T: CurrentRead + HasSecurity>(
     scope: &str,
     limit: usize,
 ) -> ReadResult<Vec<T>> {
+    filter_prepared_up_to(
+        storage,
+        authz,
+        &authz.prepare(principal),
+        records,
+        scope,
+        limit,
+    )
+    .await
+}
+
+/// [`filter_up_to`] for a principal prepared once for the request.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain guard, repository and runtime owners through the original response or state transition scope"
+)]
+pub(super) async fn filter_prepared_up_to<T: CurrentRead + HasSecurity>(
+    storage: Option<&StorageClient>,
+    authz: &AuthzState,
+    principal: &PreparedPrincipal,
+    records: Vec<T>,
+    scope: &str,
+    limit: usize,
+) -> ReadResult<Vec<T>> {
     if let Some(storage) = storage {
+        // Top-level records skip the per-record trailing recheck; the check after
+        // the loop covers every observation of the batch before any record is used.
         let reader = ReadEligibility::new(storage.clone());
         let unavailable = |_| {
             (
@@ -78,7 +157,7 @@ pub(super) async fn filter_up_to<T: CurrentRead + HasSecurity>(
             }
             let root = record.read_base().clone();
             let root_allowed = authz
-                .authorize_record_read(principal, &record, scope)
+                .authorize_prepared_read(principal, &record, scope)
                 .is_ok();
             // Root subjects may be derived from entity identity, relationship
             // endpoints or assertion links. Parent/source envelopes retain
@@ -92,28 +171,36 @@ pub(super) async fn filter_up_to<T: CurrentRead + HasSecurity>(
                     root_allowed
                         && (*base == root
                             || (base.id.table() == elephant_types::TableName::Source
-                                && authorized(authz, principal, base, scope)))
+                                && authorized_prepared(authz, principal, base, scope)))
                 } else {
-                    authorized(authz, principal, base, scope)
+                    authorized_prepared(authz, principal, base, scope)
                 }
             };
-            if let Some(mut record) = reader
-                .project(record, &authorize)
-                .await
-                .map_err(unavailable)?
-            {
-                record
-                    .project_action_state(&reader, &|base| {
-                        authorized(
-                            authz,
-                            principal,
-                            base,
-                            elephant_storage::action_disposition::dependency_scope(base.id.table()),
-                        )
-                    })
-                    .await
-                    .map_err(unavailable)?;
-                visible.push(record);
+            // One record's integrity verdict withholds that record only; the
+            // rest of the page is returned (see `withhold_on_integrity`).
+            match reader.project_in_batch(record, &authorize).await {
+                Ok(Some(mut record)) => {
+                    match record
+                        .project_action_state(&reader, &|base| {
+                            authorized_prepared(
+                                authz,
+                                principal,
+                                base,
+                                elephant_storage::action_disposition::dependency_scope(
+                                    base.id.table(),
+                                ),
+                            )
+                        })
+                        .await
+                    {
+                        Ok(()) => visible.push(record),
+                        Err(error) => {
+                            withhold_on_integrity(error, "rest", &root).map_err(unavailable)?;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => withhold_on_integrity(error, "rest", &root).map_err(unavailable)?,
             }
         }
         reader.verify_current().await.map_err(unavailable)?;
@@ -129,7 +216,7 @@ pub(super) async fn filter_up_to<T: CurrentRead + HasSecurity>(
                 .into_iter()
                 .filter(|record| {
                     authz
-                        .authorize_record_read(principal, record, scope)
+                        .authorize_prepared_read(principal, record, scope)
                         .is_ok()
                 })
                 .take(limit)
@@ -323,3 +410,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "current_read_withheld_tests.rs"]
+mod withheld_tests;

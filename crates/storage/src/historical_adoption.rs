@@ -68,6 +68,10 @@ pub struct HistoricalDocumentProof {
     pub doc_content_sha256: String,
     /// Exact node rows; no synthetic extraction windows are introduced.
     pub node_fingerprints: BTreeMap<RecordId, String>,
+    /// Present only when the published revision is not the single exact active
+    /// original; absent proofs keep their original bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_selection: Option<HistoricalRevisionSelection>,
 }
 
 /// Historical baseline retains uncertainty rather than inventing independent
@@ -97,6 +101,11 @@ pub struct HistoricalSnapshotGraphProof {
     pub typed_references: BTreeMap<RecordId, BTreeSet<RecordId>>,
     /// Complete retained typed reference closure, including non-root rows.
     pub reference_fingerprints: BTreeMap<RecordId, String>,
+    /// Typed references the target does not hold as live evidence: absent from
+    /// the target, or tombstoned outside the retained event-subject role.
+    /// Recorded, never followed; readers fail closed on them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unresolved_references: BTreeSet<RecordId>,
 }
 
 /// Certificate for adoption of existing records. This is not model provenance.
@@ -134,6 +143,14 @@ pub struct HistoricalAdoptionProof {
     pub original_sources: BTreeMap<RecordId, String>,
     /// This version never claims profile compatibility from model/dimensions.
     pub vector_state: HistoricalVectorState,
+    /// Declared transformation applied to some graph rows of this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transformation: Option<String>,
+    /// Every converted span per graph row, with its original stored value.
+    /// `graph_fingerprints` certify the converted rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quote_conversions:
+        BTreeMap<RecordId, Vec<crate::historical_quote_conversion::HistoricalQuoteConversion>>,
 }
 
 /// Preservation status of legacy vectors without inferred current-profile compatibility.
@@ -145,7 +162,7 @@ pub enum HistoricalVectorState {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::digest::sha256_hex(bytes)
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -219,6 +236,50 @@ impl HistoricalDocumentInput {
 }
 
 impl HistoricalAdoptionProof {
+    /// Whether a historical publication commit records exactly this group's
+    /// effects: every document, every converted graph row and the source, plus
+    /// the migration-derived revision of a document when this commit created
+    /// it. A derived revision the bulk transfer already copied is a dependency
+    /// instead (an S0 group); an S1 document's derived revision is new, so its
+    /// regeneration commit writes it. Each derived identity is the manifest's
+    /// mapped revision of a document whose selection is migration-derived.
+    pub(crate) fn commit_effects_match(
+        &self,
+        manifest: &SourcePublicationManifest,
+        source: &RecordId,
+        effect_ids: &[RecordId],
+    ) -> bool {
+        let required: BTreeSet<&RecordId> = self
+            .documents
+            .keys()
+            .chain(self.quote_conversions.keys())
+            .chain(std::iter::once(source))
+            .collect();
+        let derived: BTreeSet<&RecordId> = self
+            .documents
+            .iter()
+            .filter(|(_, proof)| {
+                proof.revision_selection.as_ref().is_some_and(|selection| {
+                    selection.disposition == HistoricalRevisionDisposition::MigrationDerived
+                })
+            })
+            .flat_map(|(doc, _)| {
+                manifest
+                    .documents
+                    .iter()
+                    .filter(move |mapping| &mapping.doc_id == doc)
+                    .map(|mapping| &mapping.doc_revision_id)
+            })
+            .filter(|revision| revision.table() == TableName::DocRevision)
+            .collect();
+        let actual: BTreeSet<&RecordId> = effect_ids.iter().collect();
+        actual.len() == effect_ids.len()
+            && required.is_subset(&actual)
+            && actual
+                .iter()
+                .all(|id| required.contains(id) || derived.contains(id))
+    }
+
     pub(crate) fn validate_manifest(
         &self,
         manifest: &SourcePublicationManifest,
@@ -276,6 +337,7 @@ impl HistoricalAdoptionProof {
         }) {
             return Err(integrity("historical graph proof invalid"));
         }
+        self.validate_quote_conversions()?;
         let mut seen_documents = BTreeSet::new();
         let mut seen_revisions = BTreeSet::new();
         for mapping in &manifest.documents {
@@ -305,8 +367,43 @@ impl HistoricalAdoptionProof {
                 || proof.node_fingerprints.iter().any(|(id, fingerprint)| {
                     id.table() != TableName::DocNode || !valid_fingerprint(fingerprint)
                 })
+                || proof
+                    .revision_selection
+                    .as_ref()
+                    .is_some_and(|selection| !selection.valid_for(&mapping.doc_revision_id))
             {
                 return Err(integrity("invalid historical document proof"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Converted spans belong to certified graph rows, under the one declared
+    /// version, from a non-SHA-256 original to SHA-256 hex.
+    fn validate_quote_conversions(&self) -> StorageResult<()> {
+        use crate::historical_quote_conversion::{
+            is_sha256_encoding, LEGACY_QUOTE_CONVERSION_VERSION,
+        };
+        let declared = self.transformation.as_deref() == Some(LEGACY_QUOTE_CONVERSION_VERSION);
+        if self.quote_conversions.is_empty() != self.transformation.is_none()
+            || (self.transformation.is_some() && !declared)
+        {
+            return Err(integrity("historical transformation declaration invalid"));
+        }
+        for (id, conversions) in &self.quote_conversions {
+            let mut paths = BTreeSet::new();
+            if !self.graph_fingerprints.contains_key(id)
+                || conversions.is_empty()
+                || conversions.iter().any(|conversion| {
+                    !paths.insert(&conversion.path)
+                        || conversion.path.is_empty()
+                        || conversion.revision.table() != TableName::DocRevision
+                        || is_sha256_encoding(&conversion.original)
+                        || conversion.converted.len() != 64
+                        || !is_sha256_encoding(&conversion.converted)
+                })
+            {
+                return Err(integrity("historical quote conversion proof invalid"));
             }
         }
         Ok(())
@@ -332,11 +429,11 @@ impl HistoricalAdoptionProof {
                     .graph_fingerprints
                     .keys()
                     .any(|id| !snapshot.typed_references.contains_key(id))
-                || snapshot
-                    .typed_references
-                    .values()
-                    .flatten()
-                    .any(|id| !snapshot.reference_fingerprints.contains_key(id))
+                || snapshot.typed_references.values().flatten().any(|id| {
+                    !snapshot.reference_fingerprints.contains_key(id)
+                        && !snapshot.unresolved_references.contains(id)
+                })
+                || snapshot.unresolved_references.len() > 8192
                 || snapshot
                     .reference_fingerprints
                     .values()
@@ -385,11 +482,16 @@ impl HistoricalAdoptionProof {
                 && proof.original_text_sha256 == sha256(document.text.as_bytes())
                 && proof.doc_content_sha256 == original_document_content_sha256(document)?
                 && document.text == revision.text
-                && revision
+                && sha256(revision.text.as_bytes()) == proof.original_text_sha256
+                && (revision
                     .text_hash
                     .strip_prefix("sha256:")
                     .unwrap_or(&revision.text_hash)
-                    == proof.original_text_sha256,
+                    == proof.original_text_sha256
+                    || proof
+                        .revision_selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.stored_hash_differs)),
         )
     }
 
@@ -491,9 +593,19 @@ impl HistoricalCommitProvenance {
     }
 }
 
+#[path = "historical_revision_selection.rs"]
+mod revision_selection;
+pub use revision_selection::{
+    choose_historical_revision, migration_derived_revision, node_addresses_revision,
+    verify_historical_lineage, verify_historical_selection, HistoricalRevisionChoice,
+    HistoricalRevisionDisposition, HistoricalRevisionSelection, MAX_DERIVED_TEXT_BYTES,
+    MIGRATION_DERIVED_CREATOR, MIGRATION_DERIVED_RENDERER,
+};
+
 #[path = "historical_adoption_links.rs"]
 mod links;
 pub use links::{historical_evidence_links, historical_snapshot_links};
+pub use links::{retained_event_subject, retained_tombstones};
 
 #[path = "historical_adoption_noop.rs"]
 mod noop;
@@ -503,6 +615,12 @@ pub use noop::{HistoricalNoopReceipt, HistoricalNoopRequest};
 #[cfg(test)]
 #[path = "historical_adoption_backend_tests.rs"]
 mod backend_tests;
+#[cfg(test)]
+#[path = "historical_adoption_evidence_read_tests.rs"]
+mod evidence_read_tests;
+#[cfg(test)]
+#[path = "historical_adoption_label_read_tests.rs"]
+mod label_read_tests;
 #[cfg(test)]
 #[path = "historical_adoption_tests.rs"]
 mod tests;
@@ -535,6 +653,12 @@ pub struct HistoricalAdoptionInput {
     /// Exact original source-less graph rows, partitioned before target writes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshot_groups: Vec<HistoricalSnapshotGraphGroup>,
+    /// Declared transformation of verified legacy evidence quote hashes in
+    /// document-group graph rows; only
+    /// [`crate::historical_quote_conversion::LEGACY_QUOTE_CONVERSION_VERSION`].
+    /// Absent: every graph row is adopted exactly as copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_conversion: Option<String>,
 }
 
 /// Bounded source-less graph group identified by complete original row hashes.
@@ -600,6 +724,11 @@ impl HistoricalAdoptionInput {
     }
 
     fn validate_population(&self, allow_empty: bool) -> StorageResult<()> {
+        if self.quote_conversion.as_deref().is_some_and(|version| {
+            version != crate::historical_quote_conversion::LEGACY_QUOTE_CONVERSION_VERSION
+        }) {
+            return Err(integrity("historical quote conversion version unknown"));
+        }
         if self.space_id.trim().is_empty()
             || self.source_space_id.trim().is_empty()
             || (!allow_empty && self.groups.is_empty() && self.snapshot_groups.is_empty())
@@ -673,6 +802,26 @@ impl HistoricalAdoptionInput {
         }
         Ok(())
     }
+}
+
+/// The snapshot-graph row of an exported record as the importer builds it:
+/// its original row in `source_space` and that row's canonical hash.
+///
+/// # Errors
+/// Refuses a record that cannot be encoded.
+pub fn snapshot_graph_row(
+    record: crate::canonical_commit::CanonicalRecord,
+    source_space: &str,
+) -> StorageResult<HistoricalSnapshotGraphRow> {
+    let mut original = serde_json::to_value(&record)
+        .map_err(|_| integrity("historical canonical encoding failed"))?["record"]
+        .clone();
+    original["space_id"] = source_space.into();
+    Ok(HistoricalSnapshotGraphRow {
+        original_row_sha256: canonical_sha256(&original)?,
+        original_row: original,
+        record,
+    })
 }
 
 fn canonical_sha256<T: Serialize>(value: &T) -> StorageResult<String> {

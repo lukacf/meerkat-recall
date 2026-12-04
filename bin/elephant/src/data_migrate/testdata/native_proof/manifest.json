@@ -1,0 +1,59 @@
+{
+  "scope": "Exact immutable synthetic packet3 fixtures; no household inputs or semantic edits",
+  "files": [
+    {
+      "path": "historical-config.json",
+      "source": "synthetic-fixtures/packet-3/historical-config.json",
+      "sha256": "d57dca7f68ebfde0e823858da2af09121c60e41d053ad8b3ab851ee01500d9d5",
+      "bytes": 1389
+    },
+    {
+      "path": "source-less.s0.snapshot.json",
+      "source": "synthetic-fixtures/packet-3/source-less.s0.snapshot.json",
+      "sha256": "f4925be352ed3acc6b7088586e43aa1b3914231ac7d0c02708f2c2cb4dde7536",
+      "bytes": 3863
+    },
+    {
+      "path": "source-less.s1.snapshot.json",
+      "source": "synthetic-fixtures/packet-3/source-less.s1.snapshot.json",
+      "sha256": "eca45f80d371b7a8d464d6b0a50376f5ea164bee0944a940eb1948fa6b77cea1",
+      "bytes": 3881
+    },
+    {
+      "path": "source-less.changes.jsonl",
+      "source": "synthetic-fixtures/packet-3/source-less.changes.jsonl",
+      "sha256": "7fa5cf9a68df7ec3c30222591206788e8b215cdf3384c1a8c3ed9cecb4a356dc",
+      "bytes": 3265
+    },
+    {
+      "path": "source-less.idmap.jsonl",
+      "source": "synthetic-fixtures/packet-3/source-less.idmap.jsonl",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "document-backed.s0.snapshot.json",
+      "source": "synthetic-fixtures/packet-3/document-backed.s0.snapshot.json",
+      "sha256": "aa8ea976e6c88a7460aa115825a598e49f99f81a4a1f090426674fcaa909b8d1",
+      "bytes": 6624
+    },
+    {
+      "path": "document-backed.s1.snapshot.json",
+      "source": "synthetic-fixtures/packet-3/document-backed.s1.snapshot.json",
+      "sha256": "afc65eef6ac2e1ed0e223f0a71b397662bc743b1c355874c8a7a4cefd2fd01e2",
+      "bytes": 6642
+    },
+    {
+      "path": "document-backed.changes.jsonl",
+      "source": "synthetic-fixtures/packet-3/document-backed.changes.jsonl",
+      "sha256": "7fa5cf9a68df7ec3c30222591206788e8b215cdf3384c1a8c3ed9cecb4a356dc",
+      "bytes": 3265
+    },
+    {
+      "path": "document-backed.idmap.jsonl",
+      "source": "synthetic-fixtures/packet-3/document-backed.idmap.jsonl",
+      "sha256": "5fe56aa845cb54e9d626e2469adfe65d2ce472590a1e6823c330b46752bb5039",
+      "bytes": 164
+    }
+  ]
+}

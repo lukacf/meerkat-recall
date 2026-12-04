@@ -94,6 +94,19 @@ envelope at that same commit, including restoration. Stale edits cannot revert
 a newer classification or subject change. Trusted internal maintenance retains the low-level update API
 for intentional security changes.
 
+Event participants retain their original identifiers, order, duplicate occurrences,
+subject completeness and security envelope. Source-paired historical migration and
+historical catch-up accept unique same-space entity tombstones without restoring
+them. Ordinary new links still require live entities. An event edit may retain
+its stored tombstone occurrences only under exact event and participant preimage
+guards; tombstones are identity dependencies, not current source evidence. The
+HTTP timeline detail and MCP `get_event` responses add `historical_participants`
+after event authorization and current-lineage checks. Each placeholder contains
+only the original subject index, its already-authorized identifier and the fixed
+status `deleted`. Entity fields and vectors are never included; active entity
+get/search behavior is unchanged. This is the API presentation contract; a
+separate client renderer must display the placeholder instead of dereferencing it.
+
 ## Public authorization boundaries
 
 Derived maintenance audits inherit the affected record's trusted before/after
@@ -614,12 +627,17 @@ Profiles served by API:
 - `/mcp/full` full tool surface.
 
 Current dispatcher counts are verified in CI by script:
-- Full: 100 tools.
-- Default: 26 tools.
+- Full: 104 tools.
+- Default: 29 tools.
 - Agent: 27 tools.
 - Maintenance: 46 tools.
 
 These are registered profile maxima. Caller scopes, runtime mode, backend capabilities and provider approval can reduce the visible set. New source head and operation tools are metadata reads in the default, agent and maintenance profiles. Source retract/erase and provider reindex administration are full-profile mutations. Scoped search is available in each read profile.
+
+Full and default include `get_record_status`, `set_event_status` and
+`set_assertion_resolution`. Full also includes the guarded reindex planning
+tool `plan_embedding_reindex`; these existing registrations are included in the
+counts above.
 
 Runtime-admin tools exposed by the managed API runtime:
 - `get_runtime_status` is always available on MCP, including bootstrap mode.
@@ -657,7 +675,8 @@ CI enforces this file and related docs with:
 
 ## Scheduler capacity and cold history
 
-Native lifecycle membership borrows the original native row while normalizing its physical identity and contents. They retain
+Native lifecycle membership and per-row memo extraction borrow the original
+native row while normalizing its physical identity and contents. They retain
 the virtual array's exact combined depth/node/decoded-byte budgets and token
 format, without constructing a cloned temporary native tree. Source authority,
 closure, erasure membership and commit fences are unchanged. Ordinary stack
@@ -677,6 +696,10 @@ not success or crash causality. Completed runs emit no record; failed diagnostic
 writes are ignored. Explicitly forgotten drivers bypass both cleanup and logging
 and retain the dependency's residual lifetime risk.
 See the [dependency repair and validation limits](../vendor/reblessive-0.4.3-backport.md).
+
+Source acceptance and canonical commit box their owned transaction futures at
+the call boundary. Awaited behavior and cancellation ownership are unchanged;
+large request state resides on the heap rather than inflating each caller future.
 
 Scheduler selection and counts read the active `work_item` table through the
 queue indexes introduced in migration 028. Runnable counts are exact aggregates,

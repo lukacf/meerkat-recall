@@ -174,7 +174,10 @@ const fn error_kind(error: &StorageError) -> StorageFailureKind {
         StorageError::QueryError(_) => StorageFailureKind::Query,
         StorageError::TransactionError(_) => StorageFailureKind::Transaction,
         StorageError::NotFound(_) => StorageFailureKind::NotFound,
-        StorageError::Conflict(_) => StorageFailureKind::Conflict,
+        StorageError::Conflict(_)
+        | StorageError::SourceHasDependents(_)
+        | StorageError::RetractionNotReversible
+        | StorageError::RestoreWindowExpired => StorageFailureKind::Conflict,
         StorageError::ErasureInProgress => StorageFailureKind::ErasureInProgress,
         StorageError::SerializationError(_) => StorageFailureKind::Serialization,
         StorageError::DataIntegrityError(_) => StorageFailureKind::DataIntegrity,

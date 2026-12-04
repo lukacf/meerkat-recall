@@ -298,14 +298,17 @@ async fn retry_work_item(
                 error @ elephant_storage::StorageError::ErasureInProgress => {
                     ApiError::storage(&error)
                 }
-                elephant_storage::StorageError::Conflict(message) => (
-                    StatusCode::CONFLICT,
-                    Json(ApiError {
-                        code: "CONFLICT".into(),
-                        message,
-                        details: None,
-                    }),
-                ),
+                elephant_storage::StorageError::Conflict(message) => {
+                    crate::public_error::log_conflict(&message);
+                    (
+                        StatusCode::CONFLICT,
+                        Json(ApiError {
+                            code: "CONFLICT".into(),
+                            message,
+                            details: None,
+                        }),
+                    )
+                }
                 error => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ApiError::internal(error.to_string())),

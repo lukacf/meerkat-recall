@@ -170,10 +170,6 @@ async fn fixture(embedded: bool) -> Fixture {
 }
 
 #[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
-#[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."
 )]
@@ -214,10 +210,6 @@ async fn original_watch_acceptance_and_historical_accounting(embedded: bool) {
         "direct retry cannot launder Watch origin"
     );
 }
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."
@@ -325,10 +317,6 @@ async fn surreal_changed_watch_authority_leaves_source_unchanged() {
 }
 
 #[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
-#[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."
 )]
@@ -375,10 +363,6 @@ async fn surreal_competing_watch_acceptance_classifies_actual_transaction() {
     competing_watch_acceptance_reports_one_actual_insert(false).await;
 }
 
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."
@@ -480,10 +464,6 @@ async fn register_local_delegation(
 }
 
 #[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
-#[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."
 )]
@@ -528,10 +508,6 @@ async fn replaced_delegation_fences_source_acceptance(embedded: bool) {
         .is_none());
 }
 
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."

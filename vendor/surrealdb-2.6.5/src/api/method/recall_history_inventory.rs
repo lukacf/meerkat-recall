@@ -72,7 +72,7 @@ impl<'r, C: Connection> IntoFuture for RecallHistoryInventory<'r, C> {
                 || !(1..=MAX_TIMEOUT_MS).contains(&self.timeout_ms)
             {
                 return Err(Error::InternalError(
-                    "Recall history inventory requires scope and timeout 1..=300000 milliseconds"
+                    "Recall history inventory requires scope and timeout 1..=3600000 milliseconds"
                         .into(),
                 )
                 .into());

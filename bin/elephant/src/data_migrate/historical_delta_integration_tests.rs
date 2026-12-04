@@ -17,6 +17,8 @@ async fn open(root: &Path) -> StorageClient {
 }
 fn args(root: &Path, attempt: &str) -> DataMigrateDeltaArgs {
     DataMigrateDeltaArgs {
+        native_proof:
+            crate::data_migrate::native_baseline_proof_args::NativeBaselineProofArgs::default(),
         baseline_plan: root.join("plan/plan.json"),
         baseline_report: root.join("initial.json"),
         baseline_receipts: root.join("initial.catchup-bindings.jsonl"),
@@ -91,9 +93,11 @@ pub async fn initial_population_fixture(root: &Path) -> StorageClient {
     let sha = spool.source_sha256.clone();
     client
         .with_transfer_barrier(&sha, move |exclusive| async move {
-            super::super::streaming::copy(&spool, &exclusive, &ledger, &report, adoption, &receipts)
-                .await
-                .map_err(storage_error)
+            Box::pin(super::super::streaming::copy(
+                &spool, &exclusive, &ledger, &report, adoption, &receipts,
+            ))
+            .await
+            .map_err(storage_error)
         })
         .await
         .unwrap();
@@ -106,11 +110,11 @@ pub async fn initial_population_fixture(root: &Path) -> StorageClient {
 async fn initial_and_interrupted(root: &Path) {
     let client = initial_population_fixture(root).await;
     make_delta(root);
-    let interrupted = run_inner(
+    let interrupted = Box::pin(run_inner(
         args(root, "attempt-1"),
         Some(client.clone()),
         DeltaFault::AfterDatabaseCommit,
-    )
+    ))
     .await
     .expect_err("the selected post-commit interruption must be reached");
     assert_eq!(
@@ -132,11 +136,11 @@ async fn resumed_before_report(root: &Path) {
     let client = open(root).await;
     assert!(!client.recovery_status().ready);
     let baseline = file_sha(&root.join("initial.sqlite")).unwrap();
-    let error = run_inner(
+    let error = Box::pin(run_inner(
         args(root, "attempt-2"),
         Some(client.clone()),
         DeltaFault::AfterRuntimeCompletion,
-    )
+    ))
     .await
     .expect_err("injected report gap");
     assert!(
@@ -182,11 +186,11 @@ async fn report_recovered_then_second_delta(root: &Path) {
     let original_completion = std::fs::read(&completed).unwrap();
     let receipt: serde_json::Value = serde_json::from_slice(&original_completion).unwrap();
     std::fs::write(&completed, b"corrupt completion").unwrap();
-    assert!(run_inner(
+    assert!(Box::pin(run_inner(
         args(root, "corrupt-ready"),
         Some(client.clone()),
         DeltaFault::None
-    )
+    ))
     .await
     .is_err());
     assert!(
@@ -197,11 +201,11 @@ async fn report_recovered_then_second_delta(root: &Path) {
     let pending = root.join("journal/historical-catchup-pending.json");
     std::fs::write(&pending, serde_json::to_vec(&receipt["marker"]).unwrap()).unwrap();
     std::fs::write(&completed, b"corrupt pending completion").unwrap();
-    assert!(run_inner(
+    assert!(Box::pin(run_inner(
         args(root, "corrupt-pending"),
         Some(client.clone()),
         DeltaFault::None
-    )
+    ))
     .await
     .is_err());
     assert!(
@@ -211,11 +215,11 @@ async fn report_recovered_then_second_delta(root: &Path) {
     assert!(pending.exists());
     std::fs::write(&completed, &original_completion).unwrap();
 
-    run_inner(
+    Box::pin(run_inner(
         args(root, "attempt-3"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(
@@ -265,7 +269,7 @@ async fn report_recovered_then_second_delta(root: &Path) {
     noop.baseline_receipts = root.join("attempt-3.catchup-bindings.jsonl");
     noop.delta_plan = root.join("noop/delta.json");
     noop.s1_plan = root.join("s1-plan/plan.json");
-    run_inner(noop, Some(client.clone()), DeltaFault::None)
+    Box::pin(run_inner(noop, Some(client.clone()), DeltaFault::None))
         .await
         .unwrap();
     assert_eq!(
@@ -282,7 +286,7 @@ async fn report_recovered_then_second_delta(root: &Path) {
     second.baseline_receipts = root.join("attempt-3.catchup-bindings.jsonl");
     second.delta_plan = root.join("delta2/delta.json");
     second.s1_plan = root.join("s2-plan/plan.json");
-    run_inner(second, Some(client.clone()), DeltaFault::None)
+    Box::pin(run_inner(second, Some(client.clone()), DeltaFault::None))
         .await
         .unwrap();
     assert!(client.recovery_status().ready);
@@ -389,9 +393,11 @@ pub async fn deleted_population_fixture(root: &Path) -> StorageClient {
     let digest = spool.source_sha256.clone();
     client
         .with_transfer_barrier(&digest, move |exclusive| async move {
-            super::super::streaming::copy(&spool, &exclusive, &ledger, &report, adoption, &receipts)
-                .await
-                .map_err(storage_error)
+            Box::pin(super::super::streaming::copy(
+                &spool, &exclusive, &ledger, &report, adoption, &receipts,
+            ))
+            .await
+            .map_err(storage_error)
         })
         .await
         .unwrap();
@@ -412,7 +418,7 @@ pub async fn deleted_population_fixture(root: &Path) -> StorageClient {
     remove.baseline_plan = initial_plan.clone();
     remove.delta_plan = root.join("remove-delta/delta.json");
     remove.s1_plan = empty_plan.clone();
-    let error = run_inner(remove, Some(client.clone()), DeltaFault::None)
+    let error = Box::pin(run_inner(remove, Some(client.clone()), DeltaFault::None))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("deletion"), "{error:#}");
@@ -422,7 +428,7 @@ pub async fn deleted_population_fixture(root: &Path) -> StorageClient {
     remove.delta_plan = root.join("remove-delta/delta.json");
     remove.s1_plan = empty_plan.clone();
     remove.accept_deletions = true;
-    run_inner(remove, Some(client.clone()), DeltaFault::None)
+    Box::pin(run_inner(remove, Some(client.clone()), DeltaFault::None))
         .await
         .unwrap();
     let empty_report = header(&root.join("delete-last.json")).unwrap();
@@ -456,7 +462,7 @@ async fn command_delete_last_group_then_create_from_completed_empty_baseline() {
     create.baseline_receipts = root.join("delete-last.catchup-bindings.jsonl");
     create.delta_plan = root.join("create-delta/delta.json");
     create.s1_plan = root.join("created-plan/plan.json");
-    run_inner(create, Some(client.clone()), DeltaFault::None)
+    Box::pin(run_inner(create, Some(client.clone()), DeltaFault::None))
         .await
         .unwrap();
     let created = header(&root.join("create-after-empty.json")).unwrap();
@@ -573,11 +579,11 @@ async fn command_fresh_zero_row_cut_regenerates_and_recovers_report() {
     let ledger_sha = file_sha(&root.join("initial.sqlite")).unwrap();
     let initial = header(&root.join("initial.json")).unwrap();
     make_fresh_zero_cut(root, "snapshot.json", "plan", "idmap.jsonl", "fresh");
-    let error = run_inner(
+    let error = Box::pin(run_inner(
         fresh_args(root, "fresh-prefix-gap"),
         Some(client.clone()),
         DeltaFault::AfterFirstRegenerationCommit,
-    )
+    ))
     .await
     .unwrap_err();
     assert!(
@@ -591,11 +597,11 @@ async fn command_fresh_zero_row_cut_regenerates_and_recovers_report() {
         .join("journal/historical-catchup-pending.json")
         .exists());
     assert!(!root.join("fresh-prefix-gap.json").exists());
-    let error = run_inner(
+    let error = Box::pin(run_inner(
         fresh_args(root, "fresh-report-gap"),
         Some(client.clone()),
         DeltaFault::AfterRuntimeCompletion,
-    )
+    ))
     .await
     .unwrap_err();
     assert!(
@@ -611,11 +617,11 @@ async fn command_fresh_zero_row_cut_regenerates_and_recovers_report() {
         .exists());
     let canonical = elephant_storage::canonical_commit::CanonicalRepository::new(client.clone());
     let completed_epoch = canonical.observe_epoch("household").await.unwrap();
-    run_inner(
+    Box::pin(run_inner(
         fresh_args(root, "fresh-complete"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(
@@ -669,11 +675,11 @@ async fn command_fresh_zero_row_cut_refuses_extra_target_row_at_inventory_prefli
         epoch,
         "fixture must reach the full inventory guard"
     );
-    let error = run_inner(
+    let error = Box::pin(run_inner(
         fresh_args(root, "fresh-refused"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap_err();
     assert!(
@@ -711,7 +717,7 @@ async fn command_certified_empty_fresh_cut_closes_new_baseline() {
     fresh.baseline_report = root.join("delete-last.json");
     fresh.baseline_ledger = root.join("delete-last.catchup.sqlite");
     fresh.baseline_receipts = root.join("delete-last.catchup-bindings.jsonl");
-    run_inner(fresh, Some(client.clone()), DeltaFault::None)
+    Box::pin(run_inner(fresh, Some(client.clone()), DeltaFault::None))
         .await
         .unwrap();
     let report = header(&root.join("fresh-empty.json")).unwrap();
@@ -752,20 +758,22 @@ async fn command_certified_empty_fresh_cut_closes_new_baseline() {
     };
     let mut forged_command = next("forged-empty-noop");
     forged_command.baseline_report = root.join("forged-empty.json");
-    assert!(
-        run_inner(forged_command, Some(client.clone()), DeltaFault::None)
-            .await
-            .is_err()
-    );
+    assert!(Box::pin(run_inner(
+        forged_command,
+        Some(client.clone()),
+        DeltaFault::None
+    ))
+    .await
+    .is_err());
     assert!(client.recovery_status().ready);
     assert!(!root
         .join("journal/historical-catchup-pending.json")
         .exists());
-    run_inner(
+    Box::pin(run_inner(
         next("fresh-empty-noop"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap();
     let unchanged = header(&root.join("fresh-empty-noop.json")).unwrap();
@@ -817,11 +825,11 @@ fn inherited_args(root: &Path, attempt: &str) -> DataMigrateDeltaArgs {
 async fn inherited_fixture(root: &Path) -> StorageClient {
     let client = initial_population_fixture(root).await;
     make_fresh_zero_cut(root, "snapshot.json", "plan", "idmap.jsonl", "fresh");
-    run_inner(
+    Box::pin(run_inner(
         fresh_args(root, "fresh-complete"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap();
     make_inherited_operational_delta(root);
@@ -885,11 +893,11 @@ async fn command_inherited_hold_and_event_cut_use_completed_baseline_and_replay(
     let mut foreign_before: Vec<String> = response.take(0).unwrap();
     foreign_before.sort();
     assert_eq!(foreign_before.len(), 3); // two consumers and the sequence floor
-    let error = run_inner(
+    let error = Box::pin(run_inner(
         inherited_args(root, "operational-gap"),
         Some(client.clone()),
         DeltaFault::AfterDatabaseCommit,
-    )
+    ))
     .await
     .unwrap_err();
     assert!(
@@ -897,11 +905,11 @@ async fn command_inherited_hold_and_event_cut_use_completed_baseline_and_replay(
         "{error:#}"
     );
     assert!(!client.recovery_status().ready);
-    run_inner(
+    Box::pin(run_inner(
         inherited_args(root, "operational-complete"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap();
     let mut response = client
@@ -980,11 +988,11 @@ async fn command_inherited_event_control_same_epoch_unknown_field_refuses() {
         epoch,
         "same-epoch fixture"
     );
-    let error = run_inner(
+    let error = Box::pin(run_inner(
         inherited_args(root, "operational-tampered"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap_err();
     assert!(
@@ -1014,21 +1022,21 @@ async fn command_inherited_control_refuses_foreign_completed_certificate() {
     let mut foreign: serde_json::Value = serde_json::from_slice(&original).unwrap();
     foreign["marker"]["journal_identity"] = "foreign-journal".into();
     std::fs::write(&certificate, serde_json::to_vec(&foreign).unwrap()).unwrap();
-    assert!(run_inner(
+    assert!(Box::pin(run_inner(
         inherited_args(root, "operational-forged"),
         Some(client.clone()),
         DeltaFault::None
-    )
+    ))
     .await
     .is_err());
     assert!(!client.recovery_status().ready);
     assert!(!root.join("operational-forged.json").exists());
     std::fs::write(&certificate, original).unwrap();
-    run_inner(
+    Box::pin(run_inner(
         inherited_args(root, "operational-restored"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap();
     assert!(client.recovery_status().ready);
@@ -1036,3 +1044,6 @@ async fn command_inherited_control_refuses_foreign_completed_certificate() {
 
 #[path = "historical_archive_delta_tests.rs"]
 mod archive_tests;
+
+#[path = "native_baseline_proof_integration_tests.rs"]
+mod complete_native_proof_tests;

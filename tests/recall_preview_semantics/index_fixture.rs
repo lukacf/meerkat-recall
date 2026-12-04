@@ -39,6 +39,20 @@ use elephant_types::{Link, RecordId, TableName};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+
+/// A boxed future built in this frame, not the awaiting one. Debug builds give
+/// every future built in an async body its own stack slot in that body's poll
+/// frame, so large awaits are built here and only the box reaches the caller.
+pub type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub fn boxed<'a, T, F>(make: impl FnOnce() -> F) -> Boxed<'a, T>
+where
+    F: Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
 
 pub fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
@@ -151,16 +165,16 @@ async fn finish_run(
 
 /// Split points are original UTF-8 byte offsets, selected by the test before
 /// retrieval. Each span is physically embedded by the production worker.
-pub async fn publish(
-    client: &StorageClient,
-    space: &str,
-    external: &str,
-    revision: &str,
-    text: &str,
+pub fn publish<'a>(
+    client: &'a StorageClient,
+    space: &'a str,
+    external: &'a str,
+    revision: &'a str,
+    text: &'a str,
     security: Security,
-    split_points: &[usize],
-) -> anyhow::Result<()> {
-    publish_with_rendered_input(
+    split_points: &'a [usize],
+) -> Boxed<'a, anyhow::Result<()>> {
+    Box::pin(publish_with_rendered_input(
         client,
         space,
         external,
@@ -170,25 +184,24 @@ pub async fn publish(
         security,
         split_points,
         false,
-    )
-    .await
+    ))
 }
 
 /// Actual default renderer with independently supplied expected rendered bytes
 /// and selected UTF-8 split points. Neither expectation comes from the renderer.
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)] // Coordinate target uses this; other targets share the fixture module.
-pub async fn publish_default_text(
-    client: &StorageClient,
-    space: &str,
-    external: &str,
-    revision: &str,
-    original: &str,
-    expected_rendered: &str,
+pub fn publish_default_text<'a>(
+    client: &'a StorageClient,
+    space: &'a str,
+    external: &'a str,
+    revision: &'a str,
+    original: &'a str,
+    expected_rendered: &'a str,
     security: Security,
-    split_points: &[usize],
-) -> anyhow::Result<()> {
-    publish_with_rendered_input(
+    split_points: &'a [usize],
+) -> Boxed<'a, anyhow::Result<()>> {
+    Box::pin(publish_with_rendered_input(
         client,
         space,
         external,
@@ -198,8 +211,7 @@ pub async fn publish_default_text(
         security,
         split_points,
         true,
-    )
-    .await
+    ))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -286,7 +298,7 @@ async fn publish_with_rendered_input(
         authorized,
         authorized_document: None,
     };
-    let accepted = publications.accept(request.clone()).await?;
+    let accepted = boxed(|| publications.accept(request.clone())).await?;
     let publication = PublicationFence {
         source_id: accepted.source_id.clone(),
         generation: accepted.source_generation.clone(),
@@ -299,7 +311,7 @@ async fn publish_with_rendered_input(
         .get(space, &accepted.source_id)
         .await?
         .context("accepted source missing")?;
-    stage_source_revision(client, &source, &publication).await?;
+    boxed(|| stage_source_revision(client, &source, &publication)).await?;
     let doc_id = accepted_document_id(&publication, &original_doc.to_string())?;
     let doc = DocRepository::new(client.clone())
         .get(space, &doc_id)
@@ -311,7 +323,8 @@ async fn publish_with_rendered_input(
     } else {
         renderers.register(Box::new(PassthroughRenderer::new()));
     }
-    let rendered = execute_render_doc(client, &renderers, &doc, Some("text/plain")).await?;
+    let rendered =
+        boxed(|| execute_render_doc(client, &renderers, &doc, Some("text/plain"))).await?;
     anyhow::ensure!(rendered.success);
     let rendered = DocRevisionRepository::new(client.clone())
         .get(space, &rendered.revision_id)
@@ -380,7 +393,9 @@ async fn publish_with_rendered_input(
             last_error: None,
         })
         .await?;
-    let claimed = queue.claim().await?.context("finalizer attempt absent")?;
+    let claimed = boxed(|| queue.claim())
+        .await?
+        .context("finalizer attempt absent")?;
     anyhow::ensure!(claimed.base.id == finalizer.base.id);
     let metadata = serde_json::to_value(SourceMetadataArtifactData::derive(&source))?;
     let mut candidate_data = metadata.clone();
@@ -445,10 +460,9 @@ async fn publish_with_rendered_input(
         queue,
         claimed,
     };
-    fixture.manifest = SourcePublicationManifestRepository::new(client.clone())
-        .set_operation_plan(fixture.manifest.clone())
-        .await?;
-    let stage = fixture.stage_pair_before_queue_completion(0).await?;
+    let manifests = SourcePublicationManifestRepository::new(client.clone());
+    fixture.manifest = boxed(|| manifests.set_operation_plan(fixture.manifest.clone())).await?;
+    let stage = boxed(|| fixture.stage_pair_before_queue_completion(0)).await?;
     let origin_run = WorkRunRepository::new(client.clone())
         .get(space, fixture.artifacts[0].0.work_run.id())
         .await?
@@ -464,36 +478,35 @@ async fn publish_with_rendered_input(
             "metadata fixture helper did not preserve its original plan context"
         );
     }
-    fixture
-        .queue
-        .for_attempt(&stage)?
-        .complete(space, &stage.base.id)
-        .await?;
+    let attempt = fixture.queue.for_attempt(&stage)?;
+    boxed(|| attempt.complete(space, &stage.base.id)).await?;
     let node_ids: Vec<_> = nodes.iter().map(|node| node.base.id.clone()).collect();
-    let work = fixture
-        .claim_fixture_work_with_id(
+    let work = boxed(|| {
+        fixture.claim_fixture_work_with_id(
             "embed_source_revision",
             "semantic-index-embedding",
             json!({"_publication":publication,"revision_id":rendered.base.id.to_string(),
                 "_source_plan":plan,"_source_configuration":source_configuration}),
             Some(embedding_work_id),
         )
-        .await?;
-    let run = begin_run(&fixture, &work).await?;
+    })
+    .await?;
+    let run = boxed(|| begin_run(&fixture, &work)).await?;
     // Follow the source runtime: capture the declared original claim before
     // inference. Generic embedding is correctly forbidden for managed nodes.
-    let authority = SourcePublicationManifestRepository::new(client.clone())
-        .prepare_embedding_write(
+    let fence = elephant_storage::work_attempt_repository::fence_from_claim(&work)?;
+    let authority = boxed(|| {
+        manifests.prepare_embedding_write(
             space,
             &publication,
             &fixture.manifest.configuration,
-            &elephant_storage::work_attempt_repository::fence_from_claim(&work)?,
+            &fence,
             &rendered.base.id,
         )
-        .await?;
-    let (_, provider, _) = spy::context(&configurations, space)
-        .embedding(ModelOperation::DocumentEmbedding)
-        .await?;
+    })
+    .await?;
+    let context = spy::context(&configurations, space);
+    let (_, provider, _) = boxed(|| context.embedding(ModelOperation::DocumentEmbedding)).await?;
     let worker = EmbedWorker::new(
         DocNodeRepository::new(client.clone()),
         DocRevisionRepository::new(client.clone()),
@@ -501,12 +514,12 @@ async fn publish_with_rendered_input(
         provider,
     )
     .with_source_authority(authority);
-    let embedded = worker.embed_exact_nodes(space, &node_ids).await?;
+    let embedded = boxed(|| worker.embed_exact_nodes(space, &node_ids)).await?;
     anyhow::ensure!(embedded.chunks_processed == node_ids.len());
-    finish_run(&fixture, &work, run).await?;
-    let finalizer_run = begin_run(&fixture, &fixture.claimed).await?;
-    fixture.finalize().await?;
-    finish_run(&fixture, &fixture.claimed, finalizer_run).await?;
+    boxed(|| finish_run(&fixture, &work, run)).await?;
+    let finalizer_run = boxed(|| begin_run(&fixture, &fixture.claimed)).await?;
+    boxed(|| fixture.finalize()).await?;
+    boxed(|| finish_run(&fixture, &fixture.claimed, finalizer_run)).await?;
     let head = publications
         .head(space, &publication.source_id)
         .await?

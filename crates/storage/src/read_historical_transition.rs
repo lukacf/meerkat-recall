@@ -2,11 +2,21 @@
 //! regrouping. Old attribution/support rows stay intact; arbitrary new support
 //! is never sufficient to suppress an old dependency.
 use super::{
-    ReadAuthorization, ReadEligibility, Repository, SourceEffectSupport,
-    SourcePublicationRepository, SourceRepository, SourceVisibility, StorageResult,
+    ReadAuthorization, ReadEligibility, SourceEffectSupport, SourcePublicationRepository,
+    SourceVisibility, StorageResult,
 };
 use crate::historical_adoption::HistoricalRetirementReceipt;
 use crate::source_publication::{operation_key, stable_key};
+
+/// The retirement a retired support's head names, shared within one request.
+type RetirementFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = StorageResult<Option<std::sync::Arc<HistoricalRetirementReceipt>>>,
+            > + Send
+            + 'a,
+    >,
+>;
 impl ReadEligibility {
     #[inline(never)]
     pub(super) fn historical_regrouped_support<'a>(
@@ -165,8 +175,8 @@ impl ReadEligibility {
         >,
     > {
         Box::pin(async move {
-            let Some(source) = SourceRepository::new(self.storage.clone())
-                .get(&old.space_id, &retired_support.source_id)
+            let Some(source) = self
+                .source_row(&old.space_id, &retired_support.source_id)
                 .await?
             else {
                 return Ok(None);
@@ -188,13 +198,7 @@ impl ReadEligibility {
         old: &'a SourceEffectSupport,
         retired_support: &'a SourceEffectSupport,
         head: &'a elephant_types::publication::SourceHead,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = StorageResult<Option<HistoricalRetirementReceipt>>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> RetirementFuture<'a> {
         Box::pin(async move {
             let repository = SourcePublicationRepository::new(self.storage.clone());
             // The current head identifies the exact retirement operation. Its
@@ -220,26 +224,29 @@ impl ReadEligibility {
             {
                 return Ok(None);
             }
-            let Some(commit) = repository
-                .read_control::<crate::canonical_commit::CanonicalCommitReceipt>(
-                    "source_commit_receipt",
-                    &stable_key(&[&old.space_id, commit_id]),
-                    &old.space_id,
-                )
+            // The receipt and its retirement decode once per exact payload in
+            // this request; every declaration below is still checked per use.
+            let row = stable_key(&[&old.space_id, commit_id]);
+            let Some(entry) = repository
+                .read_control_payload("source_commit_receipt", &row, &old.space_id)
                 .await?
+                .map(|payload| {
+                    self.pure_memo.receipt(
+                        self.storage.incarnation_id(),
+                        &old.space_id,
+                        &row,
+                        payload,
+                    )
+                })
+                .transpose()?
             else {
                 return Ok(None);
             };
             drop(repository);
-            let Some(output) = commit.replay_output.clone() else {
+            let commit = entry.receipt();
+            let Some(retirement) = self.pure_memo.retirement(&entry)? else {
                 return Ok(None);
             };
-            let retirement: HistoricalRetirementReceipt =
-                serde_json::from_value(output).map_err(|_| {
-                    crate::StorageError::DataIntegrityError(
-                        "historical retirement proof invalid".into(),
-                    )
-                })?;
             if commit.commit_id != *commit_id
                 || commit.space_id != old.space_id
                 || commit.source_id.as_ref() != Some(&retired_support.source_id)
@@ -309,9 +316,8 @@ impl ReadEligibility {
                     return Ok(Some(false));
                 }
                 if self.historical_support_is_current(candidate).await? {
-                    let Some(current) = SourceRepository::new(self.storage.clone())
-                        .get(&old.space_id, &candidate.source_id)
-                        .await?
+                    let Some(current) =
+                        self.source_row(&old.space_id, &candidate.source_id).await?
                     else {
                         return Ok(Some(false));
                     };

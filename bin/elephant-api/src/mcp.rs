@@ -207,6 +207,9 @@ pub struct McpState {
     default_space_id: String,
     policy_ids: Vec<String>,
     issuer_mappings: Option<Arc<IssuerMappings>>,
+    /// A slow read tool every dispatcher of this state also serves (tests).
+    #[cfg(test)]
+    slow_read_probe: Option<read_cancel_tests::SlowReadProbe>,
 }
 
 impl McpState {
@@ -272,6 +275,8 @@ impl McpState {
             default_space_id,
             policy_ids,
             issuer_mappings: None,
+            #[cfg(test)]
+            slow_read_probe: None,
         }
     }
 
@@ -478,7 +483,11 @@ async fn handle_runtime_tool(
                 ));
             }
             let status = state.runtime.get_readiness().await;
-            runtime_json_result(serde_json::to_value(status))
+            let warmup = state.runtime.warmup_report();
+            runtime_json_result(serde_json::to_value(status).and_then(|mut status| {
+                status["warmup"] = serde_json::to_value(warmup)?;
+                Ok(status)
+            }))
         }
         TOOL_INITIALIZE_RUNTIME => {
             if !can_manage_runtime(state, principal) {
@@ -728,12 +737,18 @@ async fn dispatcher_for(
         .with_verified_caller(caller.verified)
         .with_snapshot_coordinator(Arc::new(RuntimeSnapshotCoordinator(state.runtime.clone())))
         .with_read_deadline(state.runtime.read_deadline().await);
-    Some(match profile {
+    #[allow(unused_mut)]
+    let mut dispatcher = match profile {
         DispatcherProfile::Full => create_dispatcher_with_context(context),
         DispatcherProfile::Default => create_default_dispatcher_with_context(context),
         DispatcherProfile::Agent => create_agent_dispatcher_with_context(context),
         DispatcherProfile::Maintenance => create_maintenance_dispatcher_with_context(context),
-    })
+    };
+    #[cfg(test)]
+    if let Some(probe) = &state.slow_read_probe {
+        dispatcher.register(probe.clone());
+    }
+    Some(dispatcher)
 }
 
 fn runtime_tools_for_profile(
@@ -773,16 +788,129 @@ async fn list_tools_for_profile(
     Ok(ListToolsResult::with_all_items(tools))
 }
 
-#[expect(
-    clippy::large_futures,
-    clippy::too_many_lines,
-    reason = "Preserve the ordered profile authorization and dispatch flow with its original future layout."
-)]
+static MCP_CALLS_CANCELLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// MCP tool calls their client cancelled before they ended, since process start.
+#[must_use]
+pub fn mcp_calls_cancelled() -> u64 {
+    MCP_CALLS_CANCELLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 async fn call_tool_for_profile(
     state: &McpState,
     profile: DispatcherProfile,
     request: CallToolRequestParams,
     context: RequestContext<RoleServer>,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    let tool = request.name.clone();
+    let request_id = context.id.to_string();
+    let cancelled = context.ct.clone();
+    let client_gone = context
+        .extensions
+        .get::<Parts>()
+        .and_then(|parts| parts.extensions.get::<ClientGone>().cloned())
+        .unwrap_or_default();
+    let response_bytes = std::sync::atomic::AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+    let call = elephant_mcp::with_request_id(
+        request_id.clone(),
+        Box::pin(call_tool_for_profile_unlogged(
+            state,
+            profile,
+            request,
+            context,
+            &response_bytes,
+        )),
+    );
+    // A client that gave up (its connection closed, or in stateful mode a
+    // notifications/cancelled): drop the call so its read work stops, rather
+    // than running on to the read deadline for nobody.
+    let result = tokio::select! {
+        biased;
+        result = call => result,
+        () = async {
+            tokio::select! {
+                () = cancelled.cancelled() => {}
+                () = client_gone.wait() => {}
+            }
+        } => {
+            MCP_CALLS_CANCELLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                surface = "mcp",
+                tool = %tool,
+                request_id = %request_id,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                cancelled_total = mcp_calls_cancelled(),
+                "MCP tool call cancelled by its client; its work was dropped"
+            );
+            return Ok(public_tool_error(
+                elephant_types::public_error::PublicError::new(
+                    elephant_types::public_error::ErrorCode::Unavailable,
+                    "The tool call was cancelled by its client",
+                ),
+            ));
+        }
+    };
+    let response_bytes = response_bytes.into_inner();
+    log_tool_error(
+        &tool,
+        &result,
+        (response_bytes > 0).then_some(response_bytes),
+    );
+    result
+}
+
+/// Every tool call that ends in an error leaves one WARN line: tool, error
+/// code, retryable and, for an oversize response, its encoded size. Never
+/// arguments, messages or content.
+fn log_tool_error(
+    tool: &str,
+    result: &Result<CallToolResult, rmcp::ErrorData>,
+    response_bytes: Option<usize>,
+) {
+    let tool: String = tool.chars().take(64).collect();
+    match result {
+        Ok(result) if result.is_error == Some(true) => {
+            let error = result
+                .content
+                .first()
+                .and_then(|content| content.as_text())
+                .and_then(|text| serde_json::from_str::<Value>(&text.text).ok());
+            let field = |name: &str| error.as_ref().and_then(|error| error.get(name).cloned());
+            let error_code = field("error_code")
+                .as_ref()
+                .and_then(Value::as_str)
+                .map_or_else(|| "unclassified".to_owned(), str::to_owned);
+            let retryable = field("retryable").as_ref().and_then(Value::as_bool);
+            tracing::warn!(
+                tool = %tool,
+                error_code = %error_code,
+                retryable = ?retryable,
+                response_bytes = ?response_bytes,
+                "mcp_tool_error"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            tool = %tool,
+            error_code = %"protocol",
+            rpc_code = error.code.0,
+            "mcp_tool_error"
+        ),
+    }
+}
+
+#[expect(
+    clippy::large_futures,
+    clippy::too_many_lines,
+    reason = "Preserve the ordered profile authorization and dispatch flow with its original future layout."
+)]
+async fn call_tool_for_profile_unlogged(
+    state: &McpState,
+    profile: DispatcherProfile,
+    request: CallToolRequestParams,
+    context: RequestContext<RoleServer>,
+    response_bytes: &std::sync::atomic::AtomicUsize,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let params = request
         .arguments
@@ -851,6 +979,11 @@ async fn call_tool_for_profile(
             ),
         ));
     }
+    if elephant_mcp::is_read_tool(&request.name) {
+        if let Some(refusal) = state.runtime.warming_refusal().await {
+            return Ok(public_tool_error(refusal));
+        }
+    }
     let Some(dispatcher) = dispatcher_for(state, principal, profile).await else {
         return Ok(public_tool_error(
             elephant_types::public_error::PublicError::new(
@@ -898,13 +1031,23 @@ async fn call_tool_for_profile(
             }
             let result = match crate::mcp_output::bounded_response(result) {
                 Ok(result) => result,
-                Err(error) => return Ok(public_tool_error(error)),
+                Err((error, bytes)) => {
+                    if let Some(bytes) = bytes {
+                        response_bytes.store(bytes, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Ok(public_tool_error(error));
+                }
             };
             let content_item = Content::json(result)
                 .unwrap_or_else(|_| Content::text("Failed to serialize tool response"));
             Ok(CallToolResult::success(vec![content_item]))
         }
-        Err(error) => Ok(public_tool_error(classify_mcp_error(error))),
+        Err(error) => {
+            if let elephant_mcp::McpError::ResponseTooLarge { bytes } = &error {
+                response_bytes.store(*bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(public_tool_error(classify_mcp_error(error)))
+        }
     }
 }
 
@@ -927,6 +1070,21 @@ fn legacy_response_error(result: &Value) -> Option<elephant_types::public_error:
         }
         ErrorCode::ConflictGeneration => {
             "Record generation or immutable input changed; read current state"
+        }
+        ErrorCode::SourceHasDependents => {
+            "Other sources depend on this source; it cannot be removed while they exist"
+        }
+        ErrorCode::RetractionNotReversible => {
+            "This historical import's retraction recorded no inverse; it cannot be restored"
+        }
+        ErrorCode::LifecycleRefused => {
+            "This source request is refused; retrying unchanged will not succeed"
+        }
+        ErrorCode::IdempotencyConflict => {
+            "This idempotency key was already used for a different request"
+        }
+        ErrorCode::RestoreWindowExpired => {
+            "This retraction is older than its restore window; it cannot be restored"
         }
         ErrorCode::NotReady | ErrorCode::Unavailable => "Tool operation is not ready",
         ErrorCode::CapabilityDisabled => "Requested capability is unavailable in this runtime",
@@ -963,6 +1121,10 @@ fn classify_mcp_error(error: elephant_mcp::McpError) -> elephant_types::public_e
         elephant_mcp::McpError::ToolNotFound(_) => PublicError::new(
             ErrorCode::CapabilityDisabled,
             "Requested tool is not available in this profile",
+        ),
+        elephant_mcp::McpError::ResponseTooLarge { .. } => PublicError::new(
+            ErrorCode::PayloadTooLarge,
+            "Tool response exceeds 262144 bytes; request a smaller page",
         ),
         error => {
             tracing::warn!(error=%error,"MCP operation failed");
@@ -1134,7 +1296,67 @@ fn mcp_profile_routes(
             ),
         ),
     };
-    router.layer(middleware::from_fn_with_state(origins, enforce_mcp_origin))
+    router
+        .layer(middleware::from_fn(notice_client_gone))
+        .layer(middleware::from_fn_with_state(origins, enforce_mcp_origin))
+}
+
+/// Set once the HTTP response that carries an MCP request's answer is
+/// dropped. rmcp serves stateless MCP requests from detached tasks and ignores
+/// notifications there, so a client that disconnects is visible only through
+/// its response body going away (R-O01a).
+#[derive(Clone, Default)]
+struct ClientGone(Arc<ClientGoneState>);
+
+#[derive(Default)]
+struct ClientGoneState {
+    gone: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl ClientGone {
+    fn mark(&self) {
+        self.0.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.0.notify.notified();
+            if self.0.gone.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct MarkGoneOnDrop(ClientGone);
+
+impl Drop for MarkGoneOnDrop {
+    fn drop(&mut self) {
+        self.0.mark();
+    }
+}
+
+/// Gives each MCP request a [`ClientGone`] that its response body marks when
+/// it is dropped: when the body ends (the answer was sent) or when the client
+/// disconnected first.
+async fn notice_client_gone(
+    mut request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use futures::StreamExt as _;
+    let gone = ClientGone::default();
+    request.extensions_mut().insert(gone.clone());
+    let response = next.run(request).await;
+    let guard = MarkGoneOnDrop(gone);
+    response.map(|body| {
+        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+            let _alive = &guard;
+            chunk
+        }))
+    })
 }
 
 fn configured_mcp_routes(state: Arc<McpState>, profile: DispatcherProfile) -> Router {
@@ -1202,10 +1424,6 @@ impl ServerHandler for ElephantMcpServer {
         list_tools_for_profile(&self.state, DispatcherProfile::Full, context).await
     }
 
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original state owner lifetimes and dispatch future layout."
-    )]
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -1245,10 +1463,6 @@ impl ServerHandler for ElephantMcpDefaultServer {
         list_tools_for_profile(&self.state, DispatcherProfile::Default, context).await
     }
 
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original state owner lifetimes and dispatch future layout."
-    )]
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -1293,10 +1507,6 @@ impl ServerHandler for ElephantMcpAgentServer {
         list_tools_for_profile(&self.state, DispatcherProfile::Agent, context).await
     }
 
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original state owner lifetimes and dispatch future layout."
-    )]
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -1345,10 +1555,6 @@ impl ServerHandler for ElephantMcpMaintenanceServer {
         list_tools_for_profile(&self.state, DispatcherProfile::Maintenance, context).await
     }
 
-    #[expect(
-        clippy::large_futures,
-        reason = "Preserve the original state owner lifetimes and dispatch future layout."
-    )]
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -2926,12 +3132,17 @@ mod tests {
         Ok(())
     }
     include!("mcp_auth_context_tests.rs");
+    include!("mcp_tool_error_log_tests.rs");
     include!("mcp_asymmetric_auth_tests.rs");
 }
 
 #[cfg(test)]
 #[path = "mcp_read_deadline_tests.rs"]
 mod read_deadline_tests;
+
+#[cfg(test)]
+#[path = "mcp_read_cancel_tests.rs"]
+mod read_cancel_tests;
 
 #[cfg(test)]
 mod public_error_classification_tests {
@@ -2965,6 +3176,75 @@ mod public_error_classification_tests {
             "Source erasure is in progress; retry after cleanup"
         );
         assert_eq!(public_tool_error(error).is_error, Some(true));
+    }
+
+    /// A direct read that completes with no eligible record reaches the client
+    /// as the typed, non-retryable not-found tool error, not as a retryable
+    /// `unavailable`, and names nothing about the hidden record.
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        clippy::significant_drop_tightening,
+        reason = "Fixture setup in this protocol regression test; keep the store alive through the assertions."
+    )]
+    async fn completed_empty_direct_read_is_a_nonretryable_not_found_tool_error() {
+        use elephant_storage::{EntityRepository, Repository, StorageClient};
+        use elephant_types::records::{base::BaseFields, entity::EntityType, Entity};
+        use elephant_types::{RecordId, TableName};
+        use std::collections::HashSet;
+        let storage = StorageClient::new_embedded().await.unwrap();
+        let mut entity = Entity::new(
+            BaseFields::new(
+                RecordId::new_v4(TableName::Entity),
+                "fence".into(),
+                "fixture".into(),
+            ),
+            EntityType::new("person"),
+            "PRIVATE UNSUPPORTED CANARY".into(),
+        );
+        // The cited source does not exist, so the read completes empty.
+        entity
+            .base
+            .provenance
+            .sources
+            .push(RecordId::new_v4(TableName::Source));
+        let entity = EntityRepository::new(storage.clone())
+            .create(entity)
+            .await
+            .unwrap();
+        let context = ToolContext::new(
+            storage,
+            elephant_policy::Principal {
+                space_id: "fence".into(),
+                scopes: HashSet::from(["read:entity".into()]),
+                clearances: vec![elephant_policy::Clearance {
+                    policy_id: "default".into(),
+                    max_level: 0,
+                    labels: HashSet::new(),
+                    handling_allow: HashSet::new(),
+                }],
+                subject_allowlist: None,
+                purpose: HashSet::new(),
+            },
+        );
+        let error = create_dispatcher_with_context(context)
+            .execute(
+                "get_entity",
+                serde_json::json!({ "id": entity.base.id.to_string() }),
+            )
+            .await
+            .unwrap_err();
+        let error = classify_mcp_error(error);
+        assert_eq!(
+            error.error_code,
+            elephant_types::public_error::ErrorCode::NotFound
+        );
+        assert!(!error.retryable);
+        let result = public_tool_error(error);
+        assert_eq!(result.is_error, Some(true));
+        let shown = serde_json::to_string(&result).unwrap();
+        assert!(!shown.contains(&entity.base.id.to_string()), "{shown}");
+        assert!(!shown.contains("PRIVATE"), "{shown}");
     }
 
     #[test]

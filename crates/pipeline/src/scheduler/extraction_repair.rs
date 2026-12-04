@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::execution_contract::{AttemptUsage, UsageBasis};
-use super::extraction_work_kinds::{ExtractionArtifactData, KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE};
+use super::extraction_work_kinds::{
+    ExtractionArtifactData, WithheldAssertions, WithheldReason, KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE,
+};
 use super::grounding::{same_authorization_partition, GroundingLineage};
 use super::source_stage::SourceStageContext;
 use super::staged_commit::{validate_artifacts, StagedCommit};
@@ -24,6 +26,91 @@ use crate::PipelineError;
 /// Frozen execution input retained in the existing WorkRun metrics.
 pub const EXTRACTION_BUDGET_KEY: &str = "grounded_extraction_budget_v1";
 const REJECTION_KEY: &str = "grounded_extraction_rejection_v1";
+/// Execution time of the work's earlier runs, recorded on each run at prepare.
+/// Older releases ignore it and keep reading the anchored deadline.
+const EXECUTION_KEY: &str = "grounded_extraction_execution_v1";
+
+/// The wall time a run has to account for: its earlier runs' recorded
+/// execution and its own start. Queue and hold time between runs is not
+/// execution and never spends the allowance.
+#[derive(Debug, Clone, Copy)]
+struct Execution {
+    consumed_ms: u64,
+    started_at: DateTime<Utc>,
+}
+
+/// The run's recorded execution basis, or `None` for a run prepared by an
+/// older release (which then keeps the anchored deadline).
+fn execution(run: &WorkRun) -> Option<Execution> {
+    let consumed_ms = run
+        .metrics
+        .custom
+        .get(EXECUTION_KEY)?
+        .get("consumed_ms")?
+        .as_u64()?;
+    Some(Execution {
+        consumed_ms,
+        started_at: run.started_at,
+    })
+}
+
+/// Total execution time of earlier runs, from the run records Recall wrote.
+/// A run without a completion or with an impossible duration makes the total
+/// unknown: the caller treats that as the whole allowance spent.
+fn earlier_execution_ms(prior: &[WorkRun]) -> Option<u64> {
+    prior.iter().try_fold(0_u64, |total, run| {
+        let completed = run.completed_at?;
+        let millis = completed
+            .signed_duration_since(run.started_at)
+            .num_milliseconds();
+        total.checked_add(u64::try_from(millis).ok()?)
+    })
+}
+
+/// The typed cause of a node extraction that failed deterministically.
+const NODE_FAILURE_KEY: &str = "grounded_extraction_node_failure_v1";
+
+/// Whether a typed extraction cause belongs to the node's own content: the
+/// provider refused the request or its size, filtered the content, or the
+/// output could not be made valid within the turn and output limits. Retrying
+/// the same node cannot change it. Credentials, overloads, deadlines and spent
+/// budgets are environmental and never in this set.
+#[must_use]
+pub fn deterministic_node_failure(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_request_invalid"
+            | "provider_request_too_large"
+            | "provider_context_limit"
+            | "content_filtered"
+            | "structured_output_invalid"
+            | "output_token_limit"
+            | "turn_limit"
+    )
+}
+
+/// Record on the run the deterministic failure its withheld node stands on.
+///
+/// # Errors
+/// Returns storage failures, or `GroundingRepairExhausted` for an unknown run
+/// or a cause outside the deterministic set.
+pub(crate) async fn record_node_failure(
+    storage: &StorageClient,
+    space: &str,
+    run_id: &RecordId,
+    code: &str,
+) -> Result<(), PipelineError> {
+    if !deterministic_node_failure(code) {
+        return Err(exhausted());
+    }
+    let repository = WorkRunRepository::new(storage.clone());
+    let mut run = repository.get(space, run_id).await?.ok_or_else(exhausted)?;
+    run.metrics
+        .custom
+        .insert(NODE_FAILURE_KEY.into(), json!({"code": code}));
+    repository.update(space, run_id, run).await?;
+    Ok(())
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -245,7 +332,20 @@ fn elapsed_budget(
     original: &OriginalBudget,
     current: &ExtractionBudget,
     used: u64,
+    execution: Option<Execution>,
 ) -> Result<ExtractionBudget, PipelineError> {
+    remaining_budget(original, current, used, execution)?.ok_or_else(exhausted)
+}
+
+/// The original allowance still left, or `None` when its wall time or tokens
+/// are spent. Wall time is execution time when the run records it, else the
+/// anchored deadline. A missing, moved or future original limit is an error.
+fn remaining_budget(
+    original: &OriginalBudget,
+    current: &ExtractionBudget,
+    used: u64,
+    execution: Option<Execution>,
+) -> Result<Option<ExtractionBudget>, PipelineError> {
     let now = Utc::now();
     let hard = original.budget.as_ref().ok_or_else(exhausted)?;
     let expected = original
@@ -257,16 +357,31 @@ fn elapsed_budget(
     if original.started_at > now || original.deadline != Some(expected) {
         return Err(exhausted());
     }
-    let millis = expected.signed_duration_since(now).num_milliseconds();
+    let millis = match execution {
+        Some(execution) => {
+            let this_run = now
+                .signed_duration_since(execution.started_at)
+                .num_milliseconds();
+            if this_run < 0 {
+                return Err(exhausted());
+            }
+            i64::from(hard.max_wall_time_secs)
+                .saturating_mul(1000)
+                .saturating_sub(i64::try_from(execution.consumed_ms).unwrap_or(i64::MAX))
+                .saturating_sub(this_run)
+        }
+        None => expected.signed_duration_since(now).num_milliseconds(),
+    };
     // Round down: an integer-second context cannot extend the original deadline.
-    let seconds = u32::try_from(millis / 1000)
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(exhausted)?;
-    let tokens = u64::from(hard.max_tokens)
+    let Some(seconds) = u32::try_from(millis / 1000).ok().filter(|n| *n > 0) else {
+        return Ok(None);
+    };
+    let Some(tokens) = u64::from(hard.max_tokens)
         .checked_sub(used)
         .filter(|n| *n > 0)
-        .ok_or_else(exhausted)?;
+    else {
+        return Ok(None);
+    };
     let remaining = ExtractionBudget {
         max_tokens: u32::try_from(tokens)
             .map_err(|_| exhausted())?
@@ -276,7 +391,17 @@ fn elapsed_budget(
     if remaining.max_tokens == 0 || remaining.max_wall_time_secs == 0 {
         return Err(exhausted());
     }
-    Ok(remaining)
+    Ok(Some(remaining))
+}
+
+/// Whether a prepared extraction may call its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairAdmission {
+    /// An original extraction, or a repair within its original allowance.
+    Ready,
+    /// A repair of a rejected proposal whose original deadline or tokens are
+    /// already spent: no model call, and the node's grounding has ended.
+    AllowanceSpent,
 }
 
 /// Bind the actual original budget before dispatch and admit at most one complete
@@ -291,7 +416,7 @@ pub(crate) async fn prepare<E: Extractor + ?Sized>(
     window: [usize; 2],
     configured_max_attempts: u32,
     ctx: &mut ExtractionContext,
-) -> Result<(), PipelineError> {
+) -> Result<RepairAdmission, PipelineError> {
     let (mut run, item, fence) = current_run(storage, &ctx.space_id, run_id).await?;
     ctx.work_run_id = Some(run_id.clone());
     let mut input = json!({"work_item": item.base.id, "revision": ctx.revision_id,
@@ -407,7 +532,19 @@ pub(crate) async fn prepare<E: Extractor + ?Sized>(
             return Err(exhausted());
         }
         let used = complete_usage(storage, &item, &prior).await?;
-        ctx.budget = elapsed_budget(&original, effective.as_ref().ok_or_else(exhausted)?, used)?;
+        let hard = effective.as_ref().ok_or_else(exhausted)?;
+        // Unknown earlier execution counts as the whole allowance spent.
+        let Some(consumed_ms) = earlier_execution_ms(&prior) else {
+            return Ok(RepairAdmission::AllowanceSpent);
+        };
+        let execution = Execution {
+            consumed_ms,
+            started_at: run.started_at,
+        };
+        let Some(remaining) = remaining_budget(&original, hard, used, Some(execution))? else {
+            return Ok(RepairAdmission::AllowanceSpent);
+        };
+        ctx.budget = remaining;
         ctx.repair = repair;
     }
     let snapshot = RunBudget {
@@ -421,22 +558,37 @@ pub(crate) async fn prepare<E: Extractor + ?Sized>(
         EXTRACTION_BUDGET_KEY.into(),
         serde_json::to_value(snapshot).map_err(|_| exhausted())?,
     );
+    if let Some(consumed_ms) = earlier_execution_ms(&prior) {
+        run.metrics
+            .custom
+            .insert(EXECUTION_KEY.into(), json!({"consumed_ms": consumed_ms}));
+    }
     context.ensure_current(storage).await?;
     WorkRunRepository::new(storage.clone())
         .update(&ctx.space_id, run_id, run)
         .await?;
-    Ok(())
+    Ok(RepairAdmission::Ready)
 }
 
 /// Validate the exact complete producer batch durably before producer success.
 /// Unsupported interpretations remain rejected and use a typed charged failure.
+/// A source producer's validated outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProducerOutcome {
+    /// The candidate is validated for publication.
+    Validated,
+    /// Grounding failed terminally for the node: its assertions are withheld
+    /// and the document still publishes.
+    Withhold(WithheldReason),
+}
+
 pub(crate) async fn validate_producer(
     storage: &StorageClient,
     space: &str,
     run_id: &RecordId,
     artifact_id: &RecordId,
     configured_max_attempts: u32,
-) -> Result<(), PipelineError> {
+) -> Result<ProducerOutcome, PipelineError> {
     let (run, item, _) = current_run(storage, space, run_id).await?;
     let staged = StagedCommit::new(storage.clone());
     let artifacts = validate_artifacts::execute(&staged, space, run_id).await?;
@@ -455,15 +607,18 @@ pub(crate) async fn validate_producer(
     let repairing = has_prior_rejection(storage, &item, Some(run_id)).await?;
     if repairing {
         let hard = snapshot.original.budget.as_ref().ok_or_else(exhausted)?;
-        let _ = elapsed_budget(&snapshot.original, hard, 0)?;
+        let _ = elapsed_budget(&snapshot.original, hard, 0, execution(&run))?;
     }
     if artifact.status == ArtifactStatus::Validated {
         let data: ExtractionArtifactData =
             serde_json::from_value(artifact.data.clone()).map_err(|_| exhausted())?;
         if data.assertions.is_empty() && repairing {
-            return Err(PipelineError::GroundingRepairEmpty);
+            // Never accepted as "nothing to extract": the node is withheld.
+            return Ok(ProducerOutcome::Withhold(
+                WithheldReason::GroundingRepairEmpty,
+            ));
         }
-        return Ok(());
+        return Ok(ProducerOutcome::Validated);
     }
     if validate_artifacts::unsupported_proposal_indices(&staged, space, artifact)
         .await?
@@ -496,11 +651,207 @@ pub(crate) async fn validate_producer(
         .update(space, run_id, rejected_run)
         .await?;
     if item.attempts >= configured_max_attempts.min(2) {
-        return Err(exhausted());
+        // The recorded rejection is the last proposal this node gets. Its
+        // claims stay unpromoted and the node is withheld.
+        return Ok(ProducerOutcome::Withhold(
+            WithheldReason::GroundingRepairExhausted,
+        ));
     }
     let hard = snapshot.original.budget.as_ref().ok_or_else(exhausted)?;
-    let _ = elapsed_budget(&snapshot.original, hard, 0)?;
+    let _ = elapsed_budget(&snapshot.original, hard, 0, execution(&run))?;
     Err(PipelineError::GroundingRepairRequired)
+}
+
+/// Whether a withheld candidate records an actual terminal grounding failure
+/// of its own run: the run's recorded rejected proposal for the same node and
+/// window (exhausted), or the run's empty repair of a rejected proposal
+/// (empty). Any other empty candidate carrying the marker is refused.
+///
+/// # Errors
+/// Returns storage failures; malformed or foreign history is `false`.
+pub(crate) async fn withheld_failure_recorded(
+    storage: &StorageClient,
+    space: &str,
+    candidate: &WorkArtifact,
+    marker: &WithheldAssertions,
+) -> Result<bool, PipelineError> {
+    let data: ExtractionArtifactData = match serde_json::from_value(candidate.data.clone()) {
+        Ok(data) => data,
+        Err(_) => return Ok(false),
+    };
+    if !data.assertions.is_empty()
+        || candidate.data.get("_publication").is_none()
+        || marker.rejected_run != candidate.work_run.id().to_string()
+    {
+        return Ok(false);
+    }
+    let run_id = candidate.work_run.id();
+    let Some(run) = WorkRunRepository::new(storage.clone())
+        .get(space, run_id)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let Some(item) = WorkItemRepository::new(storage.clone())
+        .get(space, run.work_item.id())
+        .await?
+    else {
+        return Ok(false);
+    };
+    if run_fence(&run, &item).is_err() {
+        return Ok(false);
+    }
+    let same_input = |artifact: &WorkArtifact| {
+        artifact.base.id != candidate.base.id
+            && !artifact.base.is_deleted()
+            && artifact.work_run.id() == run_id
+            && artifact.artifact_type == KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
+            && artifact.data.get("_source_window") == candidate.data.get("_source_window")
+            && artifact.data.get("_source_plan") == candidate.data.get("_source_plan")
+            && artifact.data.get("node_id") == candidate.data.get("node_id")
+            && artifact.data.get("revision_id") == candidate.data.get("revision_id")
+            && artifact.data.get("withheld").is_none()
+    };
+    let artifacts = WorkArtifactRepository::new(storage.clone())
+        .find_by_work_run(run_id)
+        .await?;
+    match marker.reason {
+        WithheldReason::GroundingRepairExhausted => {
+            let Some(reference) = run.metrics.custom.get(REJECTION_KEY) else {
+                // A run that produced no candidate of its own: a repair that
+                // could not run or finish (an earlier run recorded the rejected
+                // proposal), or an original extraction whose recorded failure
+                // was the node's own content.
+                if artifacts.iter().any(same_input) {
+                    return Ok(false);
+                }
+                let recorded = run
+                    .metrics
+                    .custom
+                    .get(NODE_FAILURE_KEY)
+                    .and_then(|failure| failure.get("code"))
+                    .and_then(Value::as_str);
+                if let Some(code) = recorded {
+                    return Ok(deterministic_node_failure(code)
+                        && candidate.data["withheld_cause"]["code"].as_str() == Some(code));
+                }
+                return prior_rejection_recorded(storage, space, run_id).await;
+            };
+            let Ok(reference) = serde_json::from_value::<RejectedProposal>(reference.clone())
+            else {
+                return Ok(false);
+            };
+            Ok(artifacts.iter().any(|artifact| {
+                artifact.base.id == reference.artifact_id
+                    && same_input(artifact)
+                    && artifact.status == ArtifactStatus::Rejected
+                    && rejection_fingerprint(artifact).ok().as_ref() == Some(&reference.fingerprint)
+            }))
+        }
+        WithheldReason::GroundingRepairEmpty => {
+            let empty_repair = artifacts.iter().any(|artifact| {
+                same_input(artifact)
+                    && artifact.status == ArtifactStatus::Validated
+                    && artifact
+                        .data
+                        .get("assertions")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+            });
+            if !empty_repair {
+                return Ok(false);
+            }
+            match has_prior_rejection(storage, &item, Some(run_id)).await {
+                Ok(prior) => Ok(prior),
+                Err(PipelineError::GroundingRepairExhausted) => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+/// Whether an earlier run of this run's work item recorded a rejected
+/// proposal. Unreadable or inexact history is `false`, never a withholding.
+///
+/// # Errors
+/// Returns storage failures.
+/// Whether this work still owes the repair of a recorded rejected proposal.
+/// Unreadable or inexact history is `false`.
+///
+/// # Errors
+/// Returns storage failures.
+pub async fn repair_owed(storage: &StorageClient, item: &WorkItem) -> Result<bool, PipelineError> {
+    match has_prior_rejection(storage, item, None).await {
+        Ok(prior) => Ok(prior
+            && !consumed_semantic_repair(storage, item)
+                .await
+                .unwrap_or(true)),
+        Err(PipelineError::GroundingRepairExhausted) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether an earlier run of this run's work item recorded `code` as its
+/// node's own failure. Unreadable history is `true`: the one fresh attempt a
+/// sampling failure gets is never granted twice.
+///
+/// # Errors
+/// Returns storage failures.
+pub(crate) async fn prior_node_failure(
+    storage: &StorageClient,
+    space: &str,
+    run_id: &RecordId,
+    code: &str,
+) -> Result<bool, PipelineError> {
+    let Some(run) = WorkRunRepository::new(storage.clone())
+        .get(space, run_id)
+        .await?
+    else {
+        return Ok(true);
+    };
+    let Some(item) = WorkItemRepository::new(storage.clone())
+        .get(space, run.work_item.id())
+        .await?
+    else {
+        return Ok(true);
+    };
+    let Ok(runs) = history(storage, &item).await else {
+        return Ok(true);
+    };
+    Ok(runs.iter().any(|old| {
+        old.base.id != *run_id
+            && old
+                .metrics
+                .custom
+                .get(NODE_FAILURE_KEY)
+                .and_then(|failure| failure.get("code"))
+                .and_then(Value::as_str)
+                == Some(code)
+    }))
+}
+
+pub(crate) async fn prior_rejection_recorded(
+    storage: &StorageClient,
+    space: &str,
+    run_id: &RecordId,
+) -> Result<bool, PipelineError> {
+    let Some(run) = WorkRunRepository::new(storage.clone())
+        .get(space, run_id)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let Some(item) = WorkItemRepository::new(storage.clone())
+        .get(space, run.work_item.id())
+        .await?
+    else {
+        return Ok(false);
+    };
+    match has_prior_rejection(storage, &item, Some(run_id)).await {
+        Ok(prior) => Ok(prior),
+        Err(PipelineError::GroundingRepairExhausted) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 async fn has_prior_rejection(
@@ -646,6 +997,19 @@ pub(crate) async fn guard_physical_dispatch(
         // historical auxiliary usage disables automatic repair, not this path.
         return Ok(());
     }
+    // A call of this repair whose spend is unknown (it failed after output
+    // began) forbids another call. Deliberately Terminal, with its own code:
+    // the document is re-sent as a fresh operation rather than held forever.
+    if elephant_storage::provider_usage_repository::ProviderUsageRepository::new(storage.clone())
+        .for_scope(&item.base.space_id, &run_id.to_string())
+        .await?
+        .iter()
+        .any(|receipt| !receipt.usage_complete)
+    {
+        return Err(PipelineError::InvalidState(
+            "repair_spend_unknown: a repair call's spend is unknown".into(),
+        ));
+    }
     let current = measured_current_usage(storage, &item.base.space_id, run_id).await?;
     {
         let prior: Vec<_> = history(storage, item)
@@ -657,7 +1021,7 @@ pub(crate) async fn guard_physical_dispatch(
             .await?
             .checked_add(current)
             .ok_or_else(exhausted)?;
-        let _ = elapsed_budget(&snapshot.original, hard, used)?;
+        let _ = elapsed_budget(&snapshot.original, hard, used, execution(&run))?;
     }
     Ok(())
 }
@@ -710,9 +1074,198 @@ pub async fn consumed_semantic_repair(
                 return Err(exhausted());
             }
         }
-        if !receipts.is_empty() {
+        // A call the provider refused before any output (complete, zero
+        // usage) never reached the model: it does not use up the repair.
+        if receipts.iter().any(|receipt| {
+            !(receipt.usage_complete
+                && receipt.input_tokens == Some(0)
+                && receipt.output_tokens == Some(0))
+        }) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use elephant_storage::Repository;
+    use elephant_types::records::base::BaseFields;
+    use elephant_types::records::work::WorkItemStatus;
+    use elephant_types::{Link, TableName};
+
+    fn original(started_at: DateTime<Utc>, max_tokens: u32, secs: u32) -> OriginalBudget {
+        OriginalBudget {
+            input: json!({}),
+            original_run: RecordId::new_v4(TableName::WorkRun),
+            started_at,
+            deadline: started_at.checked_add_signed(chrono::Duration::seconds(i64::from(secs))),
+            budget: Some(ExtractionBudget {
+                max_tokens,
+                max_wall_time_secs: secs,
+            }),
+        }
+    }
+
+    fn current() -> ExtractionBudget {
+        ExtractionBudget {
+            max_tokens: 4_000,
+            max_wall_time_secs: 120,
+        }
+    }
+
+    #[test]
+    fn remaining_budget_reports_a_spent_allowance_and_refuses_moved_limits() {
+        let now = Utc::now();
+        // Within the allowance: the remainder, never more than the original.
+        let left = remaining_budget(&original(now, 450, 120), &current(), 300, None)
+            .unwrap()
+            .expect("allowance left");
+        assert_eq!(left.max_tokens, 150);
+        assert!(left.max_wall_time_secs <= 120);
+        // Deadline passed or tokens used up: spent, not an error.
+        let late = now - chrono::Duration::seconds(130);
+        assert_eq!(
+            remaining_budget(&original(late, 450, 120), &current(), 0, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            remaining_budget(&original(now, 300, 120), &current(), 300, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            remaining_budget(&original(now, 300, 120), &current(), 301, None).unwrap(),
+            None
+        );
+        // A moved deadline or a missing or future original limit is an error.
+        let mut moved = original(now, 450, 120);
+        moved.deadline = moved.deadline.map(|at| at + chrono::Duration::seconds(60));
+        assert!(remaining_budget(&moved, &current(), 0, None).is_err());
+        let mut absent = original(now, 450, 120);
+        absent.budget = None;
+        assert!(remaining_budget(&absent, &current(), 0, None).is_err());
+        let future = original(now + chrono::Duration::seconds(60), 450, 120);
+        assert!(remaining_budget(&future, &current(), 0, None).is_err());
+    }
+
+    #[test]
+    fn execution_time_ignores_waits_between_runs_and_fails_closed() {
+        let now = Utc::now();
+        // Anchored 130 s ago, so the anchor alone is spent; but only 30 s of
+        // earlier execution plus a fresh run: 90 s remain.
+        let anchor = original(now - chrono::Duration::seconds(130), 450, 120);
+        assert_eq!(
+            remaining_budget(&anchor, &current(), 0, None).unwrap(),
+            None
+        );
+        let execution = Execution {
+            consumed_ms: 30_000,
+            started_at: now,
+        };
+        let left = remaining_budget(&anchor, &current(), 0, Some(execution))
+            .unwrap()
+            .expect("execution allowance left");
+        assert!((89..=90).contains(&left.max_wall_time_secs));
+        // Earlier execution that used the whole allowance is spent.
+        let spent = Execution {
+            consumed_ms: 120_000,
+            started_at: now,
+        };
+        assert_eq!(
+            remaining_budget(&anchor, &current(), 0, Some(spent)).unwrap(),
+            None
+        );
+        // A run that started in the future is an error, never extra time.
+        let future = Execution {
+            consumed_ms: 0,
+            started_at: now + chrono::Duration::seconds(60),
+        };
+        assert!(remaining_budget(&anchor, &current(), 0, Some(future)).is_err());
+        // Durations come from the run records; an unfinished run is unknown.
+        let run = |started: DateTime<Utc>, completed: Option<DateTime<Utc>>| WorkRun {
+            base: BaseFields::new(RecordId::new_v4(TableName::WorkRun), "s".into(), "t".into()),
+            work_item: Link::new(RecordId::new_v4(TableName::WorkItem)),
+            attempt: 1,
+            started_at: started,
+            completed_at: completed,
+            success: false,
+            error: None,
+            metrics: elephant_types::records::work::WorkRunMetrics::default(),
+            worker_id: "t".into(),
+            worker_version: "1".into(),
+            model_version: None,
+            prompt_id: None,
+            config_hash: None,
+        };
+        let a = run(now, Some(now + chrono::Duration::seconds(2)));
+        let b = run(now, Some(now + chrono::Duration::seconds(3)));
+        assert_eq!(earlier_execution_ms(&[a.clone(), b]), Some(5_000));
+        assert_eq!(earlier_execution_ms(&[a.clone(), run(now, None)]), None);
+        assert_eq!(
+            earlier_execution_ms(&[a, run(now, Some(now - chrono::Duration::seconds(1)))]),
+            None
+        );
+        assert_eq!(earlier_execution_ms(&[]), Some(0));
+    }
+
+    #[tokio::test]
+    async fn prior_rejection_is_false_for_unreadable_history_on_both_backends() {
+        for embedded in [true, false] {
+            let storage = if embedded {
+                StorageClient::new_embedded().await.unwrap()
+            } else {
+                StorageClient::new_memory().await.unwrap()
+            };
+            let space = "repair-history";
+            let base =
+                |table| BaseFields::new(RecordId::new_v4(table), space.into(), "test".into());
+            let item = WorkItem {
+                base: base(TableName::WorkItem),
+                kind: super::super::extraction_work_kinds::EXTRACT_ASSERTIONS_KIND.into(),
+                payload: json!({"_source_plan": "plan"}),
+                status: WorkItemStatus::Running,
+                priority: 0,
+                idempotency_key: "repair-history".into(),
+                attempts: 2,
+                lease_expires_at: None,
+                leased_by: None,
+                run_after: None,
+                last_error: None,
+            };
+            WorkItemRepository::new(storage.clone())
+                .create(item.clone())
+                .await
+                .unwrap();
+            // A run with no attempt fence: its history cannot be read exactly.
+            let run = WorkRun {
+                base: base(TableName::WorkRun),
+                work_item: Link::new(item.base.id.clone()),
+                attempt: 1,
+                started_at: Utc::now(),
+                completed_at: None,
+                success: false,
+                error: None,
+                metrics: elephant_types::records::work::WorkRunMetrics::default(),
+                worker_id: "test".into(),
+                worker_version: "1".into(),
+                model_version: None,
+                prompt_id: None,
+                config_hash: None,
+            };
+            let run_id = run.base.id.clone();
+            WorkRunRepository::new(storage.clone())
+                .create(run)
+                .await
+                .unwrap();
+            let other = RecordId::new_v4(TableName::WorkRun);
+            assert!(!prior_rejection_recorded(&storage, space, &other)
+                .await
+                .unwrap());
+            assert!(!prior_rejection_recorded(&storage, space, &run_id)
+                .await
+                .unwrap());
+        }
+    }
 }

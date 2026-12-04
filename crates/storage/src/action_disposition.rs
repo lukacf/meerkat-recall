@@ -6,7 +6,9 @@ use crate::canonical_commit::{
 };
 use crate::read_eligibility::{ReadAuthorization, ReadEligibility};
 use crate::source_publication::{conflict, integrity, stable_key};
-use crate::{AssertionRepository, AuditLogRepository, Repository, StorageClient, StorageResult};
+use crate::{
+    AssertionRepository, AuditLogRepository, Repository, StorageClient, StorageError, StorageResult,
+};
 use chrono::{DateTime, Utc};
 use elephant_types::records::assertion::EvidenceSpan;
 use elephant_types::records::base::{BaseFields, Security};
@@ -149,11 +151,43 @@ impl LegacyPolicyJoin {
         baseline.is_baseline_of(&self.from) && other.policy_id == self.into.policy_id
     }
 }
+/// Bound on [`ActionDispositionRepository::close_replanning`] re-plans.
+pub const CLOSE_REPLANS: usize = 3;
+/// What an owner close rechecks before it re-plans at a newer space epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplanAuthority {
+    /// Never re-plan: a moved epoch fails the close.
+    Never,
+    /// The caller's signed token is its whole authority.
+    Token,
+    /// The caller's space grant must still be active at this generation.
+    Grant {
+        /// Authenticated subject the grant belongs to.
+        subject: String,
+        /// Grant generation the caller was attenuated by.
+        generation: String,
+    },
+}
+#[cfg(test)]
+type BeforeCommitHook =
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync;
+/// Test-only pause between a close's plan and its commit.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct BeforeCommit(Option<std::sync::Arc<BeforeCommitHook>>);
+#[cfg(test)]
+impl std::fmt::Debug for BeforeCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BeforeCommit")
+    }
+}
 /// Canonical, currently authorized owner closure and receipt reads.
 #[derive(Debug, Clone)]
 pub struct ActionDispositionRepository {
     client: StorageClient,
     legacy_join: Option<LegacyPolicyJoin>,
+    #[cfg(test)]
+    before_commit: BeforeCommit,
 }
 impl ActionDispositionRepository {
     /// Bind owner-action operations to an existing storage client.
@@ -162,7 +196,21 @@ impl ActionDispositionRepository {
         Self {
             client,
             legacy_join: None,
+            #[cfg(test)]
+            before_commit: BeforeCommit(None),
         }
+    }
+    /// Run `hook` after each close plan, just before its commit.
+    #[cfg(test)]
+    pub(crate) fn with_before_commit<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.before_commit = BeforeCommit(Some(std::sync::Arc::new(move || {
+            Box::pin(hook()) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        })));
+        self
     }
     /// New closures may read a declared legacy baseline inside another domain.
     /// Existing closures are verified against their stored audit, never this.
@@ -179,12 +227,115 @@ impl ActionDispositionRepository {
             .await?
             .ok_or_else(|| conflict("action space epoch absent"))
     }
+    /// [`Self::close`] that survives unrelated commits landing during the close.
+    ///
+    /// Any canonical commit in the space moves its epoch, so a slow close
+    /// starves under ordinary household writes. When only the epoch moved
+    /// after the plan, re-plan from a newly observed epoch, at most
+    /// [`CLOSE_REPLANS`] times, provided `authority` is still current then and
+    /// the new plan has exactly the first plan's dependency fingerprints. A
+    /// move before the first plan still fails: the caller authorized its
+    /// inputs at `epoch`.
+    ///
+    /// # Errors
+    /// As [`Self::close`]; a dependency that changed between plans is
+    /// `canonical_dependency_changed`, and a moved epoch that cannot re-plan
+    /// is `canonical_inputs_changed`.
+    pub async fn close_replanning(
+        &self,
+        space: &str,
+        epoch: String,
+        actor: &str,
+        input: CloseActionInput,
+        authorize: &ReadAuthorization<'_>,
+        authority: &ReplanAuthority,
+    ) -> StorageResult<ActionDisposition> {
+        let mut epoch = epoch;
+        let mut planned = None;
+        let mut replans = 0;
+        loop {
+            let closed = Box::pin(self.close_planned(
+                space,
+                epoch,
+                actor,
+                input.clone(),
+                authorize,
+                &mut planned,
+            ))
+            .await;
+            match closed {
+                // After the first plan, a move before a re-plan's own start
+                // check is the same race.
+                Err(StorageError::Conflict(code))
+                    if matches!(
+                        code.as_str(),
+                        "canonical_inputs_changed" | "action authorization changed"
+                    ) && planned.is_some()
+                        && replans < CLOSE_REPLANS =>
+                {
+                    // Observe first: authority read now stays current up to
+                    // the next commit, which rechecks this epoch.
+                    epoch = self.begin(space).await?;
+                    if !self.authority_current(space, authority).await? {
+                        return Err(StorageError::Conflict(code));
+                    }
+                    replans += 1;
+                }
+                closed => return closed,
+            }
+        }
+    }
+    /// The authority a caller re-plans under: its signed token alone, or its
+    /// space grant as it reads now. A caller whose grant cannot be read back
+    /// never re-plans.
+    ///
+    /// # Errors
+    /// Returns a storage error when the grant cannot be read.
+    pub async fn replan_authority(
+        &self,
+        space: &str,
+        subject: &str,
+        token_only: bool,
+    ) -> StorageResult<ReplanAuthority> {
+        if token_only {
+            return Ok(ReplanAuthority::Token);
+        }
+        Ok(
+            match crate::space_grant_repository::SpaceGrantRepository::new(self.client.clone())
+                .get(space, subject)
+                .await?
+            {
+                Some(grant) if grant.active => ReplanAuthority::Grant {
+                    subject: subject.to_owned(),
+                    generation: grant.generation,
+                },
+                _ => ReplanAuthority::Never,
+            },
+        )
+    }
+    async fn authority_current(
+        &self,
+        space: &str,
+        authority: &ReplanAuthority,
+    ) -> StorageResult<bool> {
+        Ok(match authority {
+            ReplanAuthority::Never => false,
+            ReplanAuthority::Token => true,
+            ReplanAuthority::Grant {
+                subject,
+                generation,
+            } => crate::space_grant_repository::SpaceGrantRepository::new(self.client.clone())
+                .get(space, subject)
+                .await?
+                .is_some_and(|grant| grant.active && grant.generation == *generation),
+        })
+    }
     /// Close one exactly authorized action and atomically retain its audit and receipt.
     /// Refuses changed epochs, dependencies, target identity or conflicting prior closure.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep the ordered read, authorization and commit sequence in one place."
-    )]
+    ///
+    /// # Errors
+    /// Returns a conflict when the space epoch moved since `epoch`, an input
+    /// changed or another disposition closed the action first.
     pub async fn close(
         &self,
         space: &str,
@@ -192,6 +343,23 @@ impl ActionDispositionRepository {
         actor: &str,
         input: CloseActionInput,
         authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<ActionDisposition> {
+        Box::pin(self.close_planned(space, epoch, actor, input, authorize, &mut None)).await
+    }
+    /// One close attempt. `planned` holds the first attempt's dependency
+    /// fingerprints; a later attempt must plan exactly the same ones.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the ordered read, authorization and commit sequence in one place."
+    )]
+    async fn close_planned(
+        &self,
+        space: &str,
+        epoch: String,
+        actor: &str,
+        input: CloseActionInput,
+        authorize: &ReadAuthorization<'_>,
+        planned: &mut Option<BTreeMap<RecordId, String>>,
     ) -> StorageResult<ActionDisposition> {
         validate_close_input(actor, &input)?;
         let canonical = CanonicalRepository::new(self.client.clone());
@@ -245,6 +413,13 @@ impl ActionDispositionRepository {
         let (sources, observed_sources) = reader.action_source_fences(space).await?;
         dependencies.extend(observed_sources);
         let (dependencies, dependency_fingerprints) = unique_dependencies(dependencies)?;
+        match planned {
+            Some(first) if *first != dependency_fingerprints => {
+                return Err(conflict("canonical_dependency_changed"));
+            }
+            Some(_) => {}
+            None => *planned = Some(dependency_fingerprints.clone()),
+        }
         let (commit_id, result, audit) = make_disposition(
             space,
             actor,
@@ -257,6 +432,10 @@ impl ActionDispositionRepository {
         )?;
         reader.verify_current().await?;
         drop(reader);
+        #[cfg(test)]
+        if let Some(hook) = &self.before_commit.0 {
+            hook().await;
+        }
         let receipt = canonical
             .commit(CanonicalCommit {
                 space_id: space.into(),

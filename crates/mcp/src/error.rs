@@ -31,6 +31,14 @@ pub enum McpError {
     /// Policy error.
     #[error("Policy error: {0}")]
     PolicyError(#[from] elephant_policy::PolicyError),
+
+    /// A complete tool response over the published byte limit. Nothing
+    /// partial is returned; the size is kept for the operator's error log.
+    #[error("Tool response of {bytes} bytes exceeds the published limit")]
+    ResponseTooLarge {
+        /// Encoded size of the refused response.
+        bytes: usize,
+    },
 }
 
 impl From<elephant_pipeline::PipelineError> for McpError {

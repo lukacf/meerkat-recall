@@ -538,8 +538,8 @@ async fn owner_closure_response_preserves_legacy_nonobject_event_metadata() {
     }
 }
 
-const DOMAIN_B: &str = "domain-b";
-const DECLARED: &str = r#"{"from":"default","into":{"policy_id":"domain-b","level":2,"labels":["audience:owner"],"handling":["no_voice"]}}"#;
+const HOUSEHOLD: &str = "household-v1";
+const DECLARED: &str = r#"{"from":"default","into":{"policy_id":"household-v1","level":2,"labels":["audience:owner"],"handling":["no_voice"]}}"#;
 
 fn declared() -> LegacyPolicyJoin {
     LegacyPolicyJoin::parse(DECLARED).unwrap()
@@ -547,9 +547,9 @@ fn declared() -> LegacyPolicyJoin {
 fn baseline() -> Security {
     base(TableName::Assertion).security
 }
-fn domain_b(level: i32, labels: &[&str], handling: &[&str]) -> Security {
+fn household(level: i32, labels: &[&str], handling: &[&str]) -> Security {
     Security {
-        policy_id: DOMAIN_B.into(),
+        policy_id: HOUSEHOLD.into(),
         level,
         labels: labels.iter().map(ToString::to_string).collect(),
         handling: handling.iter().map(ToString::to_string).collect(),
@@ -560,9 +560,9 @@ fn secured(table: TableName, security: &Security) -> BaseFields {
     base.security = security.clone();
     base
 }
-/// The envelope a declared closure must carry for an editors statement.
-fn owner_only_with_editors() -> Security {
-    domain_b(2, &["audience:editors", "audience:owner"], &["no_voice"])
+/// The envelope a declared closure must carry for an adults statement.
+fn owner_only_with_adults() -> Security {
+    household(2, &["audience:adults", "audience:owner"], &["no_voice"])
 }
 
 async fn document(storage: &StorageClient, security: &Security, text: &str) -> EvidenceSpan {
@@ -684,7 +684,7 @@ async fn audit_count(storage: &StorageClient) -> usize {
 )]
 async fn declared_join_closes_imported_baseline_action_with_new_statement_both_backends() {
     for embedded in [true, false] {
-        let statement = domain_b(1, &["audience:editors"], &[]);
+        let statement = household(1, &["audience:adults"], &[]);
         let (storage, input) = envelope_fixture(embedded, &baseline(), &statement).await;
         let result = close_with(&storage, Some(declared()), &input)
             .await
@@ -692,7 +692,7 @@ async fn declared_join_closes_imported_baseline_action_with_new_statement_both_b
         assert_eq!(result.state, "closed_by_owner");
         assert_eq!(
             audit_security(&storage, &result).await,
-            owner_only_with_editors()
+            owner_only_with_adults()
         );
         let repository = ActionDispositionRepository::new(storage.clone());
         let epoch = repository.begin(SPACE).await.unwrap();
@@ -717,7 +717,7 @@ async fn declared_join_closes_imported_baseline_action_with_new_statement_both_b
 #[tokio::test]
 async fn undeclared_join_keeps_the_exact_cross_domain_refusal_both_backends() {
     for embedded in [true, false] {
-        let statement = domain_b(1, &["audience:editors"], &[]);
+        let statement = household(1, &["audience:adults"], &[]);
         for (action, statement) in [(baseline(), statement.clone()), (statement, baseline())] {
             let (storage, input) = envelope_fixture(embedded, &action, &statement).await;
             let error = close_with(&storage, None, &input).await.unwrap_err();
@@ -747,7 +747,7 @@ async fn declared_join_refuses_any_restricted_default_row_both_backends() {
     handled.handling = vec!["no_voice".into()];
     for embedded in [true, false] {
         for restricted in [&leveled, &labelled, &handled] {
-            let statement = domain_b(1, &["audience:editors"], &[]);
+            let statement = household(1, &["audience:adults"], &[]);
             for (action, statement) in [(restricted, &statement), (&statement, restricted)] {
                 let (storage, input) = envelope_fixture(embedded, action, statement).await;
                 assert!(close_with(&storage, Some(declared()), &input)
@@ -762,14 +762,14 @@ async fn declared_join_refuses_any_restricted_default_row_both_backends() {
 #[tokio::test]
 async fn declared_join_closes_the_mirror_order_both_backends() {
     for embedded in [true, false] {
-        let action = domain_b(1, &["audience:editors"], &[]);
+        let action = household(1, &["audience:adults"], &[]);
         let (storage, input) = envelope_fixture(embedded, &action, &baseline()).await;
         let result = close_with(&storage, Some(declared()), &input)
             .await
             .unwrap();
         assert_eq!(
             audit_security(&storage, &result).await,
-            owner_only_with_editors()
+            owner_only_with_adults()
         );
         assert!(ActionDispositionRepository::new(storage.clone())
             .current(SPACE, &input.action_id, &|_| true)
@@ -792,7 +792,7 @@ fn clearance(
         handling_allow: handling.iter().map(ToString::to_string).collect(),
     }
 }
-/// The real ABAC rules for one consumer-shaped class.
+/// The real ABAC rules for one HomeCore-shaped class.
 fn reader(
     clearances: Vec<elephant_policy::Clearance>,
 ) -> impl Fn(&BaseFields) -> bool + Send + Sync {
@@ -823,19 +823,19 @@ fn reader(
     reason = "Retain the repository through every closure readback on both backends."
 )]
 async fn declared_join_audit_reads_only_for_a_class_cleared_for_every_input_both_backends() {
-    let all = ["audience:group", "audience:editors", "audience:owner"];
+    let all = ["audience:household", "audience:adults", "audience:owner"];
     let owner = reader(vec![
-        clearance(DOMAIN_B, 2, &all, &["no_voice"]),
+        clearance(HOUSEHOLD, 2, &all, &["no_voice"]),
         clearance("default", 0, &[], &[]),
     ]);
-    let editors = reader(vec![
-        clearance(DOMAIN_B, 1, &all[..2], &["no_voice"]),
+    let adults = reader(vec![
+        clearance(HOUSEHOLD, 1, &all[..2], &["no_voice"]),
         clearance("default", 0, &[], &[]),
     ]);
-    let owner_without_legacy = reader(vec![clearance(DOMAIN_B, 2, &all, &["no_voice"])]);
-    let child = reader(vec![clearance(DOMAIN_B, 0, &all[..1], &[])]);
+    let owner_without_legacy = reader(vec![clearance(HOUSEHOLD, 2, &all, &["no_voice"])]);
+    let child = reader(vec![clearance(HOUSEHOLD, 0, &all[..1], &[])]);
     for embedded in [true, false] {
-        let statement = domain_b(1, &["audience:editors"], &[]);
+        let statement = household(1, &["audience:adults"], &[]);
         let (storage, input) = envelope_fixture(embedded, &baseline(), &statement).await;
         let result = close_with(&storage, Some(declared()), &input)
             .await
@@ -848,10 +848,10 @@ async fn declared_join_audit_reads_only_for_a_class_cleared_for_every_input_both
                 .unwrap(),
             Some(result)
         );
-        // Editors read every input, yet the closure is owner-only; a class
+        // Adults read every input, yet the closure is owner-only; a class
         // without the legacy clearance never sees it through the action.
         for denied in [
-            &editors as &(dyn Fn(&BaseFields) -> bool + Send + Sync),
+            &adults as &(dyn Fn(&BaseFields) -> bool + Send + Sync),
             &owner_without_legacy,
             &child,
         ] {
@@ -873,7 +873,7 @@ async fn closed_disposition_stays_current_when_the_declaration_changes_both_back
     let mut stricter = declared();
     stricter.into.level = 3;
     for embedded in [true, false] {
-        let statement = domain_b(1, &["audience:editors"], &[]);
+        let statement = household(1, &["audience:adults"], &[]);
         let (storage, input) = envelope_fixture(embedded, &baseline(), &statement).await;
         let result = close_with(&storage, Some(declared()), &input)
             .await
@@ -892,7 +892,7 @@ async fn closed_disposition_stays_current_when_the_declaration_changes_both_back
         }
         assert_eq!(
             audit_security(&storage, &result).await,
-            owner_only_with_editors()
+            owner_only_with_adults()
         );
         assert_eq!(audit_count(&storage).await, 1);
     }
@@ -901,11 +901,11 @@ async fn closed_disposition_stays_current_when_the_declaration_changes_both_back
 #[tokio::test]
 async fn declared_join_refuses_other_policies_both_backends() {
     let mut other_into = declared();
-    other_into.into.policy_id = "domain-c".into();
+    other_into.into.policy_id = "household-v2".into();
     let mut other_from = declared();
     other_from.from = "legacy".into();
     for embedded in [true, false] {
-        let statement = domain_b(1, &["audience:editors"], &[]);
+        let statement = household(1, &["audience:adults"], &[]);
         for join in [&other_into, &other_from] {
             let (storage, input) = envelope_fixture(embedded, &baseline(), &statement).await;
             assert!(close_with(&storage, Some(join.clone()), &input)
@@ -920,22 +920,22 @@ async fn declared_join_refuses_other_policies_both_backends() {
 fn legacy_join_declaration_parses_strictly() {
     let join = declared();
     assert_eq!(join.from, "default");
-    assert_eq!(join.into, domain_b(2, &["audience:owner"], &["no_voice"]));
+    assert_eq!(join.into, household(2, &["audience:owner"], &["no_voice"]));
     for invalid in [
         "",
         "not json",
         r#"{"from":"default"}"#,
-        r#"{"from":"default","into":{"policy_id":"domain-b","level":2,"labels":[],"handling":[]},"extra":1}"#,
-        r#"{"from":"","into":{"policy_id":"domain-b","level":2,"labels":[],"handling":[]}}"#,
-        r#"{"from":" ","into":{"policy_id":"domain-b","level":2,"labels":[],"handling":[]}}"#,
+        r#"{"from":"default","into":{"policy_id":"household-v1","level":2,"labels":[],"handling":[]},"extra":1}"#,
+        r#"{"from":"","into":{"policy_id":"household-v1","level":2,"labels":[],"handling":[]}}"#,
+        r#"{"from":" ","into":{"policy_id":"household-v1","level":2,"labels":[],"handling":[]}}"#,
         r#"{"from":"default","into":{"policy_id":"","level":2,"labels":[],"handling":[]}}"#,
         r#"{"from":"default","into":{"policy_id":"default","level":2,"labels":[],"handling":[]}}"#,
-        r#"{"from":"default","into":{"policy_id":"domain-b","level":-1,"labels":[],"handling":[]}}"#,
+        r#"{"from":"default","into":{"policy_id":"household-v1","level":-1,"labels":[],"handling":[]}}"#,
     ] {
         assert!(LegacyPolicyJoin::parse(invalid).is_err(), "{invalid}");
     }
     assert!(LegacyPolicyJoin::parse(
-        r#"{"from":"default","into":{"policy_id":"domain-b","level":0,"labels":[],"handling":[]}}"#
+        r#"{"from":"default","into":{"policy_id":"household-v1","level":0,"labels":[],"handling":[]}}"#
     )
     .is_ok());
 }
@@ -1001,7 +1001,7 @@ fn closure_join_lifts_only_security_in_either_order() {
     legacy.subjects = vec![Link::new(RecordId::new_v4(TableName::Entity))];
     legacy.subjects_state = SubjectsState::Complete;
     legacy.provenance.sources = vec![RecordId::new_v4(TableName::Source)];
-    let mut current = secured(TableName::Doc, &domain_b(1, &["audience:editors"], &[]));
+    let mut current = secured(TableName::Doc, &household(1, &["audience:adults"], &[]));
     current.subjects = vec![Link::new(RecordId::new_v4(TableName::Entity))];
     current.subjects_state = SubjectsState::Complete;
     current.provenance.sources = vec![RecordId::new_v4(TableName::Source)];
@@ -1010,7 +1010,7 @@ fn closure_join_lifts_only_security_in_either_order() {
         let mut output = first.clone();
         inherit_closure_envelope(&mut output, second, Some(&join)).unwrap();
         output.security.labels.sort();
-        assert_eq!(output.security, owner_only_with_editors());
+        assert_eq!(output.security, owner_only_with_adults());
         assert_eq!(output.subjects_state, SubjectsState::Complete);
         for expected in [&legacy, &current] {
             assert!(output.subjects.contains(&expected.subjects[0]));
@@ -1030,4 +1030,255 @@ fn closure_join_lifts_only_security_in_either_order() {
     let mut output = legacy;
     inherit_closure_envelope(&mut output, &base(TableName::Entity), Some(&join)).unwrap();
     assert_eq!(output.security, baseline());
+}
+
+/// An owner close that pauses after its plan and runs `write` there, at most
+/// `times` times.
+fn pausing(
+    storage: &StorageClient,
+    times: usize,
+    write: impl Fn(StorageClient) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync
+        + 'static,
+) -> (
+    ActionDispositionRepository,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let paused = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = paused.clone();
+    let client = storage.clone();
+    let write = std::sync::Arc::new(write);
+    let repository =
+        ActionDispositionRepository::new(storage.clone()).with_before_commit(move || {
+            let run = count.fetch_add(1, Ordering::SeqCst) < times;
+            let write = write.clone();
+            let client = client.clone();
+            async move {
+                if run {
+                    write(client).await;
+                }
+            }
+        });
+    (repository, paused)
+}
+
+fn unrelated_write(
+    storage: StorageClient,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        EntityRepository::new(storage)
+            .create(Entity::new(
+                base(TableName::Entity),
+                EntityType::new("person"),
+                "Unrelated household write".into(),
+            ))
+            .await
+            .unwrap();
+    })
+}
+
+fn conflict_code(error: &crate::StorageError) -> Option<&str> {
+    match error {
+        crate::StorageError::Conflict(code) => Some(code),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn an_unrelated_commit_during_the_close_does_not_fail_it_both_backends() {
+    for embedded in [true, false] {
+        let (storage, action, _, input) = fixture(embedded).await;
+        let (repository, paused) = pausing(&storage, 1, unrelated_write);
+        let epoch = repository.begin(SPACE).await.unwrap();
+        let closed = Box::pin(repository.close_replanning(
+            SPACE,
+            epoch,
+            "owner",
+            input,
+            &|_| true,
+            &ReplanAuthority::Token,
+        ))
+        .await
+        .expect("an unrelated commit must not fail the close");
+        assert_eq!(paused.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            repository
+                .current(SPACE, &action.base.id, &|_| true)
+                .await
+                .unwrap(),
+            Some(closed)
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Hold one entity repository across the read and the edit."
+)]
+async fn a_changed_dependency_during_the_close_still_fails_it_both_backends() {
+    for embedded in [true, false] {
+        let (storage, action, _, input) = fixture(embedded).await;
+        let subject = input.subject_entity.clone();
+        let (repository, _) = pausing(&storage, 1, move |storage| {
+            let subject = subject.clone();
+            Box::pin(async move {
+                let entities = EntityRepository::new(storage);
+                let mut edited = entities.get(SPACE, &subject).await.unwrap().unwrap();
+                edited.display_name = "Renamed owner".into();
+                entities.update(SPACE, &subject, edited).await.unwrap();
+            })
+        });
+        let epoch = repository.begin(SPACE).await.unwrap();
+        let error = Box::pin(repository.close_replanning(
+            SPACE,
+            epoch,
+            "owner",
+            input,
+            &|_| true,
+            &ReplanAuthority::Token,
+        ))
+        .await
+        .expect_err("a changed dependency must fail the close");
+        assert_eq!(
+            conflict_code(&error),
+            Some("canonical_dependency_changed"),
+            "{error}"
+        );
+        assert_eq!(
+            repository
+                .current(SPACE, &action.base.id, &|_| true)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn re_planning_is_bounded_both_backends() {
+    for embedded in [true, false] {
+        let (storage, action, _, input) = fixture(embedded).await;
+        let (repository, paused) = pausing(&storage, usize::MAX, unrelated_write);
+        let epoch = repository.begin(SPACE).await.unwrap();
+        let error = Box::pin(repository.close_replanning(
+            SPACE,
+            epoch,
+            "owner",
+            input,
+            &|_| true,
+            &ReplanAuthority::Token,
+        ))
+        .await
+        .expect_err("a space that never settles fails the close");
+        assert_eq!(
+            conflict_code(&error),
+            Some("canonical_inputs_changed"),
+            "{error}"
+        );
+        assert_eq!(paused.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(
+            repository
+                .current(SPACE, &action.base.id, &|_| true)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Hold the grant repository through the grant's creation."
+)]
+async fn a_grant_change_during_the_close_fails_it_both_backends() {
+    use crate::space_grant_repository::SpaceGrantRepository;
+    use elephant_types::space_grant::SpaceGrant;
+    for embedded in [true, false] {
+        let (storage, action, _, input) = fixture(embedded).await;
+        let grants = SpaceGrantRepository::new(storage.clone());
+        let grant = grants
+            .replace(
+                SpaceGrant {
+                    space_id: SPACE.into(),
+                    subject: "owner".into(),
+                    generation: String::new(),
+                    active: true,
+                    scopes: ["manage:action".to_owned()].into(),
+                    updated_by: "operator".into(),
+                    updated_at: Utc::now(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let held = grant.clone();
+        let (repository, _) = pausing(&storage, 1, move |storage| {
+            let mut revoked = held.clone();
+            Box::pin(async move {
+                let generation = revoked.generation.clone();
+                revoked.active = false;
+                SpaceGrantRepository::new(storage.clone())
+                    .replace(revoked, Some(&generation))
+                    .await
+                    .unwrap();
+                // Not every backend moves the space epoch on a grant write.
+                unrelated_write(storage).await;
+            })
+        });
+        let epoch = repository.begin(SPACE).await.unwrap();
+        let error = Box::pin(repository.close_replanning(
+            SPACE,
+            epoch,
+            "owner",
+            input,
+            &|_| true,
+            &ReplanAuthority::Grant {
+                subject: "owner".into(),
+                generation: grant.generation,
+            },
+        ))
+        .await
+        .expect_err("a revoked grant must fail the close");
+        assert_eq!(
+            conflict_code(&error),
+            Some("canonical_inputs_changed"),
+            "{error}"
+        );
+        assert_eq!(
+            repository
+                .current(SPACE, &action.base.id, &|_| true)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn never_keeps_the_moved_epoch_refusal_both_backends() {
+    for embedded in [true, false] {
+        let (storage, _, _, input) = fixture(embedded).await;
+        let (repository, paused) = pausing(&storage, 1, unrelated_write);
+        let epoch = repository.begin(SPACE).await.unwrap();
+        let error = Box::pin(repository.close_replanning(
+            SPACE,
+            epoch,
+            "owner",
+            input,
+            &|_| true,
+            &ReplanAuthority::Never,
+        ))
+        .await
+        .expect_err("no re-plan without a declared authority");
+        assert_eq!(
+            conflict_code(&error),
+            Some("canonical_inputs_changed"),
+            "{error}"
+        );
+        assert_eq!(paused.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

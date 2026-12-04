@@ -91,7 +91,19 @@ pub(super) async fn assertions(
                 .push(row);
         }
     }
-    for mut group in groups.into_values().filter(|group| group.len() > 1) {
+    for group in groups.into_values().filter(|group| group.len() > 1) {
+        // An imported fact read eligibility refuses is neither superseded nor
+        // the survivor that would supersede readable duplicates.
+        let mut usable = Vec::with_capacity(group.len());
+        for row in group {
+            if !planning.unreadable_import(&row).await? {
+                usable.push(row);
+            }
+        }
+        let mut group = usable;
+        if group.len() < 2 {
+            continue;
+        }
         group.sort_by(assertion_winner_order);
         planning.observe(&group.remove(0))?;
         result.duplicate_slots += 1;
@@ -327,6 +339,14 @@ pub(super) async fn hygiene(
         if before.resolution_status == ResolutionStatus::Superseded {
             continue;
         }
+        let references_retired_or_redirected = [&before.subject_entity, &before.object_entity]
+            .into_iter()
+            .flatten()
+            .any(|link| retired.contains(link.id()) || checked.contains_key(link.id()));
+        // Imported facts read eligibility refuses stay exactly as imported.
+        if references_retired_or_redirected && planning.unreadable_import(&before).await? {
+            continue;
+        }
         let mut after = before.clone();
         let references_retired = after
             .subject_entity
@@ -382,6 +402,71 @@ pub(super) async fn hygiene(
     Ok(result)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test control: refuse these predicate contributors' evidence with an
+    /// `InvalidState` of the given message.
+    pub(crate) static REFUSE_CONTRIBUTOR: std::cell::RefCell<Vec<(RecordId, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A contributor refused by its own evidence rather than by the store, a
+/// concurrent commit or the sweep-level evidence-authorization stop.
+fn contributor_refusal(error: &PipelineError) -> bool {
+    !crate::maintenance::lost_to_concurrent_commit(error)
+        && !crate::maintenance::control::is_evidence_authorization_failure(error)
+        && matches!(
+            error,
+            PipelineError::InvalidState(_) | PipelineError::ValidationError(_)
+        )
+}
+
+/// The first contributor whose evidence verifies, checked as the commit will
+/// check it. One record whose evidence no longer verifies leaves its name
+/// unregistered (counted) instead of failing every predicate sweep.
+///
+/// `inputs` are in discovery order: assertions, then relationships, each in
+/// record-id order, so the chosen contributor is the same in every sweep
+/// until the records themselves change. `checked` counts the evidence checks.
+async fn verified_contributor(
+    planning: &PlanningTruthMaintenanceStorage,
+    space: &str,
+    inputs: Vec<elephant_storage::canonical_commit::CanonicalRecord>,
+    checked: &mut usize,
+) -> PipelineResult<Option<elephant_storage::canonical_commit::CanonicalRecord>> {
+    for input in inputs {
+        *checked += 1;
+        #[cfg(test)]
+        let refused_by_test = REFUSE_CONTRIBUTOR.with(|refuse| {
+            refuse
+                .borrow()
+                .iter()
+                .find(|(id, _)| *id == input.base().id)
+                .map(|(_, message)| *message)
+        });
+        #[cfg(not(test))]
+        let refused_by_test: Option<&str> = None;
+        let outcome = if let Some(message) = refused_by_test {
+            Err(PipelineError::InvalidState(message.into()))
+        } else {
+            Box::pin(planning.validate_contributor_evidence(&input)).await
+        };
+        match outcome {
+            Ok(()) => return Ok(Some(input)),
+            Err(error) if contributor_refusal(&error) => {
+                tracing::warn!(
+                    space,
+                    contributor = %input.base().id,
+                    %error,
+                    "predicate contributor skipped: its evidence does not verify"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
 /// Discover every graph predicate without manufacturing a public registry
 /// authority. A new unique registry name inherits one actual deterministic
 /// contributor; another partition cannot broaden that row's source envelope.
@@ -401,27 +486,37 @@ pub(super) async fn predicates(
     .into_iter()
     .map(|row| row.predicate_id)
     .collect();
-    let mut discovered = BTreeMap::new();
+    // Every contributor of each name, in discovery order: a registration
+    // inherits the first one whose evidence verifies.
+    let mut discovered: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for row in rows(planning, &AssertionRepository::new(storage.clone()), space).await? {
         let name = row.predicate_raw.trim().to_owned();
         if !name.is_empty() {
-            discovered.entry(name).or_insert_with(|| row.record());
+            discovered.entry(name).or_default().push(row.record());
         }
     }
     for row in rows(planning, &RelRepository::new(storage.clone()), space).await? {
         let name = row.rel_type.trim().to_owned();
         if !name.is_empty() {
-            discovered.entry(name).or_insert_with(|| row.record());
+            discovered.entry(name).or_default().push(row.record());
         }
     }
     let mut result = PredicateSweepResult {
         scanned: discovered.len(),
         ..Default::default()
     };
-    for (name, input) in discovered {
+    for (name, inputs) in discovered {
         if !known.insert(name.clone()) {
             continue;
         }
+        let mut checked = 0;
+        let chosen = Box::pin(verified_contributor(planning, space, inputs, &mut checked)).await?;
+        result.contributors_checked += checked;
+        result.contributors_checked_max = result.contributors_checked_max.max(checked);
+        let Some(input) = chosen else {
+            result.unverifiable += 1;
+            continue;
+        };
         match &input {
             elephant_storage::canonical_commit::CanonicalRecord::Assertion(row) => {
                 planning.observe(row.as_ref())?

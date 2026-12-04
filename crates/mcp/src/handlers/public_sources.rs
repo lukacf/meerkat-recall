@@ -61,6 +61,34 @@ fn storage_error(failure: StorageError) -> McpError {
         StorageError::Conflict(code) if code.starts_with("unknown_space") => {
             error(ErrorCode::UnknownSpace, "Unknown space")
         }
+        StorageError::SourceHasDependents(ids) => McpError::Public(
+            PublicError::new(
+                ErrorCode::SourceHasDependents,
+                "Other sources depend on this source (details.dependent_source_ids), so it cannot be retracted or erased while they exist. Retrying unchanged will not succeed.",
+            )
+            .with_details(serde_json::json!({ "dependent_source_ids": ids })),
+        ),
+        StorageError::RetractionNotReversible => error(
+            ErrorCode::RetractionNotReversible,
+            "This source's publication is a historical import and its retraction recorded no inverse, so it cannot be restored.",
+        ),
+        StorageError::RestoreWindowExpired => error(
+            ErrorCode::RestoreWindowExpired,
+            "This source was retracted longer ago than its restore window; it can no longer be restored.",
+        ),
+        StorageError::Conflict(ref code) if failure.lifecycle_refusal().is_some() => {
+            McpError::Public(
+                PublicError::new(
+                    ErrorCode::LifecycleRefused,
+                    "This source request is refused for the reason in details.reason. Re-reading the source or retrying unchanged will not succeed.",
+                )
+                .with_details(serde_json::json!({ "reason": code })),
+            )
+        }
+        StorageError::Conflict(_) if failure.is_idempotency_conflict() => error(
+            ErrorCode::IdempotencyConflict,
+            "This idempotency key was already used for a different request; use a new key.",
+        ),
         StorageError::Conflict(_) => error(
             ErrorCode::ConflictGeneration,
             "Source generation or authorized envelope changed; read the current head",
@@ -388,5 +416,37 @@ mod erasure_error_tests {
             "Source erasure is in progress; retry after cleanup"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_lifecycle_refusals_are_typed_and_terminal() {
+        let McpError::Public(error) = storage_error(StorageError::Conflict(
+            "source_erasure_shared_semantic_reference".into(),
+        )) else {
+            unreachable!("a lifecycle refusal is a public error")
+        };
+        assert_eq!(error.error_code, ErrorCode::LifecycleRefused);
+        assert!(!error.retryable);
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({"reason": "source_erasure_shared_semantic_reference"}))
+        );
+        let McpError::Public(error) =
+            storage_error(StorageError::Conflict("conflict_generation".into()))
+        else {
+            unreachable!("a head conflict is a public error")
+        };
+        assert_eq!(error.error_code, ErrorCode::ConflictGeneration);
+        let McpError::Public(error) =
+            storage_error(StorageError::Conflict("idempotency_conflict".into()))
+        else {
+            unreachable!("an idempotency conflict is a public error")
+        };
+        assert_eq!(error.error_code, ErrorCode::IdempotencyConflict);
     }
 }

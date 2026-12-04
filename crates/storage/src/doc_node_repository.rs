@@ -17,6 +17,303 @@ use crate::client::StorageClient;
 use crate::error::{StorageError, StorageResult};
 use crate::repository::Repository;
 
+/// A position in the pending-embedding order `(created_at, id)`. A page
+/// starts strictly after it; without an id, strictly after the instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingEmbeddingCursor {
+    pub(crate) created_at: chrono::DateTime<Utc>,
+    pub(crate) id: Option<RecordId>,
+}
+
+impl PendingEmbeddingCursor {
+    pub(crate) fn after(node: &DocNode) -> Self {
+        Self {
+            created_at: node.base.created_at,
+            id: Some(node.base.id.clone()),
+        }
+    }
+}
+
+/// The background embed loop's place in one space's pending nodes.
+///
+/// Passes alternate between two cursors, each reading one page. The walk
+/// goes through the whole pending set oldest first and starts over after a
+/// short page; source-managed nodes it meets stay pending for their own job,
+/// so a backlog of them costs a lap, not a pass. The fresh cursor follows
+/// nodes created since the walk began, so a new node is examined within two
+/// passes however long the lap is, and the walk still moves every other pass.
+/// That bound is for nodes that become visible in `created_at` order: a node
+/// stamped earlier than one the fresh cursor already passed (clock skew,
+/// writers committing out of order, imports keeping their original time)
+/// waits for the walk's lap instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEmbeddingWalk {
+    walk: Option<PendingEmbeddingCursor>,
+    fresh: PendingEmbeddingCursor,
+    fresh_turn: bool,
+}
+
+/// One `SurrealDB` pending-embedding page part, shared with its plan test.
+/// `created_at` is projected as [`PENDING_CREATED_AT`], so a row whose
+/// creation time is not a datetime sorts first and cannot fail the page;
+/// `keyset` must stay AND-only to keep the pending index.
+pub(crate) fn pending_page_sql(with: &str, keyset: &str, order: &str, limit: usize) -> String {
+    let projection = DOC_NODE_PROJECTION.replacen(
+        "\n    created_at,\n",
+        &format!("\n    {PENDING_CREATED_AT} AS created_at,\n"),
+        1,
+    );
+    debug_assert!(projection.contains(PENDING_CREATED_AT));
+    format!(
+        "SELECT {projection} FROM doc_node {with} \
+         WHERE space_id = $space_id \
+           AND role IN ['chunk', 'paragraph', 'summary'] \
+           AND embedding_model IS NONE \
+           AND deleted_at IS NONE \
+           {keyset} \
+         ORDER BY {order} \
+         LIMIT {limit}"
+    )
+}
+
+impl PendingEmbeddingWalk {
+    /// A walk from the oldest pending node, following new nodes from now.
+    #[must_use]
+    pub fn starting_now() -> Self {
+        Self {
+            walk: None,
+            fresh: PendingEmbeddingCursor {
+                created_at: Utc::now(),
+                id: None,
+            },
+            fresh_turn: false,
+        }
+    }
+}
+
+/// Stored `created_at`, or the epoch for a row whose `created_at` is not a
+/// datetime, so the pending order never fails on such a row (it sorts first;
+/// see [`warn_untyped_created_at`]). The keyset compares the stored value,
+/// which such a row never passes, so these rows are examined on a lap's first
+/// page only: at most one page of them per lap. Pending nodes carry the
+/// epoch for such rows: never write one back whole.
+pub(crate) const PENDING_CREATED_AT: &str = "(IF type::is::datetime(created_at) THEN created_at \
+     ELSE <datetime>'1970-01-01T00:00:00Z' END)";
+
+/// Index that serves the pending-embedding page: `SurrealDB` plans
+/// `embedding_model IS NONE` from a single-field index (`NONE` is indexed),
+/// where a composite with `space_id` first only narrows by space.
+pub const PENDING_EMBEDDING_INDEX: &str = "doc_node_pending_embedding";
+
+/// Datastore incarnations whose pending index this process has seen
+/// complete. The pending page uses the index only for these and reads
+/// `WITH NOINDEX` (a scan) otherwise, so a missing, partial or rebuilding
+/// index never hides a pending row; it is only slower until verified.
+static PENDING_INDEX_VERIFIED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<usize>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn set_pending_index_verified(client: &StorageClient, verified: bool) {
+    let mut set = PENDING_INDEX_VERIFIED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if verified {
+        set.insert(client.incarnation_id());
+    } else {
+        set.remove(&client.incarnation_id());
+    }
+}
+
+/// Whether the pending page may use the pending index for this datastore.
+pub(crate) fn pending_index_verified(client: &StorageClient) -> bool {
+    PENDING_INDEX_VERIFIED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&client.incarnation_id())
+}
+
+/// What [`ensure_pending_embedding_index`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingIndexAction {
+    /// The embedded store pages in memory and has no index.
+    NotApplicable,
+    /// The index existed and holds every pending row.
+    Present,
+    /// The index was missing and is now built.
+    Defined,
+    /// The index existed but missed pending rows, and is now rebuilt.
+    Rebuilt,
+}
+
+/// Installs [`PENDING_EMBEDDING_INDEX`] if it is missing, rebuilds it if it
+/// misses pending rows, and waits for any build it starts.
+///
+/// Not a schema migration: no receipt is written (like the reference-target
+/// index, see `reference_targets.rs`), so earlier releases still start on a
+/// store that has it and simply maintain it on writes. The build runs
+/// `CONCURRENTLY`, so the definition returns at once and no query deadline
+/// bounds the build; until it is ready the pending page may see only the
+/// rows indexed so far, which delays their embedding and loses nothing.
+///
+/// `SurrealDB` 2.6.5 does not resume a concurrent build that a stop
+/// interrupted: the definition survives over a partial index and reports
+/// ready. So an existing index is checked once: its pending rows are counted
+/// through the index and by a table scan in one statement (one transaction,
+/// one snapshot, so concurrent writes cannot make them differ), and a
+/// difference rebuilds it. The scan is one pass over doc_node per start, off
+/// the readiness path. Until this returns, the pending page scans (see
+/// [`pending_index_verified`]).
+///
+/// # Errors
+///
+/// Returns an error if a query fails or a build reports an error.
+pub async fn ensure_pending_embedding_index(
+    client: &StorageClient,
+) -> StorageResult<PendingIndexAction> {
+    if client.embedded_store().is_some() {
+        return Ok(PendingIndexAction::NotApplicable);
+    }
+    let mut response = client.query_checked("INFO FOR TABLE doc_node").await?;
+    let info = native_value(&mut response, "doc_node table info")?;
+    let defined = matches!(
+        &info,
+        surrealdb::sql::Value::Object(info) if matches!(
+            info.get("indexes"),
+            Some(surrealdb::sql::Value::Object(indexes)) if indexes.contains_key(PENDING_EMBEDDING_INDEX)
+        )
+    );
+    if defined {
+        let (indexed, scanned) = pending_row_counts(client).await?;
+        if indexed == scanned {
+            set_pending_index_verified(client, true);
+            return Ok(PendingIndexAction::Present);
+        }
+        set_pending_index_verified(client, false);
+        tracing::warn!(
+            indexed,
+            scanned,
+            "pending-embedding index misses pending rows (an interrupted build?); rebuilding it"
+        );
+        client
+            .query_checked(&format!(
+                "REMOVE INDEX IF EXISTS {PENDING_EMBEDDING_INDEX} ON doc_node;"
+            ))
+            .await?;
+    }
+    client
+        .query_checked(&format!(
+            "DEFINE INDEX IF NOT EXISTS {PENDING_EMBEDDING_INDEX} ON doc_node \
+             FIELDS embedding_model CONCURRENTLY;"
+        ))
+        .await?;
+    loop {
+        let mut response = client
+            .query_checked(&format!(
+                "INFO FOR INDEX {PENDING_EMBEDDING_INDEX} ON doc_node"
+            ))
+            .await?;
+        let info = native_value(&mut response, "pending index info")?;
+        let status = match &info {
+            surrealdb::sql::Value::Object(info) => match info.get("building") {
+                Some(surrealdb::sql::Value::Object(building)) => match building.get("status") {
+                    Some(surrealdb::sql::Value::Strand(status)) => Some(status.0.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        match status.as_deref() {
+            Some("ready") | None => {
+                set_pending_index_verified(client, true);
+                return Ok(if defined {
+                    PendingIndexAction::Rebuilt
+                } else {
+                    PendingIndexAction::Defined
+                });
+            }
+            Some("error") => {
+                return Err(StorageError::QueryError(format!(
+                    "pending embedding index build failed: {info:?}"
+                )))
+            }
+            Some(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+        }
+    }
+}
+
+/// Pending rows (`embedding_model IS NONE`) counted through the pending
+/// index and by a table scan, in one statement: one transaction, so both
+/// counts read the same snapshot.
+pub(crate) async fn pending_row_counts(client: &StorageClient) -> StorageResult<(i64, i64)> {
+    let mut response = client
+        .query_checked(&format!(
+            "RETURN [\
+                array::len((SELECT VALUE id FROM doc_node WITH INDEX {PENDING_EMBEDDING_INDEX} \
+                    WHERE embedding_model IS NONE)), \
+                array::len((SELECT VALUE id FROM doc_node WITH NOINDEX \
+                    WHERE embedding_model IS NONE))\
+             ];"
+        ))
+        .await?;
+    match native_value(&mut response, "pending row counts")? {
+        surrealdb::sql::Value::Array(counts) => match counts.as_slice() {
+            [surrealdb::sql::Value::Number(indexed), surrealdb::sql::Value::Number(scanned)] => {
+                Ok((indexed.as_int(), scanned.as_int()))
+            }
+            other => Err(StorageError::QueryError(format!(
+                "pending row counts are not two numbers: {other:?}"
+            ))),
+        },
+        other => Err(StorageError::QueryError(format!(
+            "pending row counts are not an array: {other}"
+        ))),
+    }
+}
+
+fn native_value(
+    response: &mut surrealdb::Response,
+    what: &str,
+) -> StorageResult<surrealdb::sql::Value> {
+    response
+        .take::<crate::canonical_extension::NativeQueryValue>(0)
+        .map(crate::canonical_extension::NativeQueryValue::into_inner)
+        .map_err(|e| StorageError::QueryError(format!("{what}: {e}")))
+}
+
+/// One warning per space for pending nodes whose `created_at` is not a
+/// datetime: they are ordered as the epoch.
+fn warn_untyped_created_at(space_id: &str, nodes: &[DocNode]) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let Some(node) = nodes
+        .iter()
+        .find(|node| node.base.created_at == chrono::DateTime::UNIX_EPOCH)
+    else {
+        return;
+    };
+    let mut warned = WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if warned.insert(space_id.to_owned()) {
+        tracing::warn!(
+            space_id,
+            node = %node.base.id,
+            "pending doc_node created_at is not a datetime; it is ordered as the epoch"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pending-embedding pages read on this thread, for the idle-cost tests.
+    pub(crate) static PENDING_EMBEDDING_PAGES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub(crate) const DOC_NODE_PROJECTION: &str = r"
     id,
     space_id,
@@ -32,7 +329,7 @@ pub(crate) const DOC_NODE_PROJECTION: &str = r"
         work_run_id: provenance.work_run_id,
         prompt_id: provenance.prompt_id,
         config_id: provenance.config_id,
-        chain: provenance.chain
+        chain: IF type::is::array(provenance.chain) THEN provenance.chain ELSE [] END
     } ELSE NONE END AS provenance,
     subjects,
     subjects_state,
@@ -140,6 +437,14 @@ impl TryFrom<DocNodeDb> for DocNode {
 /// send a repaired node back.
 pub const UNEMBEDDABLE_EMBEDDING_MODEL: &str = "unembeddable";
 
+/// [`UNEMBEDDABLE_EMBEDDING_MODEL`], alone or followed by `:` and the kind of
+/// failure that made the node unembeddable.
+fn is_unembeddable_marker(model: &str) -> bool {
+    model
+        .strip_prefix(UNEMBEDDABLE_EMBEDDING_MODEL)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
 /// Embedding progress of one space.
 ///
 /// Produced by [`DocNodeRepository::count_embedding_progress`].
@@ -166,7 +471,7 @@ impl EmbeddingProgressCounts {
     fn record(&mut self, model: Option<&str>, count: usize) {
         match model {
             None => self.pending += count,
-            Some(UNEMBEDDABLE_EMBEDDING_MODEL) => self.unembeddable += count,
+            Some(model) if is_unembeddable_marker(model) => self.unembeddable += count,
             Some(model) => *self.embedded_by_model.entry(model.to_string()).or_insert(0) += count,
         }
     }
@@ -566,10 +871,13 @@ impl DocNodeRepository {
             return Ok(Vec::new());
         }
         let mut selected = Vec::with_capacity(limit);
-        let mut offset = 0usize;
+        let mut after = None;
         loop {
-            let candidates = self.pending_embedding_page(space_id, limit, offset).await?;
+            let candidates = self
+                .pending_embedding_page(space_id, limit, after.as_ref())
+                .await?;
             let count = candidates.len();
+            after = candidates.last().map(PendingEmbeddingCursor::after);
             for node in candidates {
                 if crate::unmanaged_embedding::is_unmanaged(&self.client, space_id, &node).await? {
                     selected.push(node);
@@ -581,10 +889,57 @@ impl DocNodeRepository {
             if count < limit {
                 return Ok(selected);
             }
-            offset = offset.checked_add(count).ok_or_else(|| {
-                StorageError::DataIntegrityError("pending embedding cursor overflow".into())
-            })?;
         }
+    }
+
+    /// One bounded pass of the background embed loop: reads a single page of
+    /// pending nodes at `walk`'s turn (see [`PendingEmbeddingWalk`]), moves
+    /// `walk` past it, and returns its unmanaged nodes.
+    ///
+    /// Source-managed nodes stay pending until their own job embeds them; a
+    /// pass reads one page however many there are, where
+    /// [`Self::find_pending_embedding`] reads every one of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or deserialization fails.
+    pub async fn next_pending_embedding(
+        &self,
+        space_id: &str,
+        limit: usize,
+        walk: &mut PendingEmbeddingWalk,
+    ) -> StorageResult<Vec<DocNode>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let fresh_turn = walk.fresh_turn;
+        let after = if fresh_turn {
+            Some(&walk.fresh)
+        } else {
+            walk.walk.as_ref()
+        };
+        let candidates = self.pending_embedding_page(space_id, limit, after).await?;
+        if fresh_turn {
+            // The fresh cursor stays at the newest node it saw: it never wraps.
+            if let Some(last) = candidates.last() {
+                walk.fresh = PendingEmbeddingCursor::after(last);
+            }
+        } else {
+            walk.walk = if candidates.len() < limit {
+                None
+            } else {
+                candidates.last().map(PendingEmbeddingCursor::after)
+            };
+        }
+        walk.fresh_turn = !fresh_turn;
+        warn_untyped_created_at(space_id, &candidates);
+        let mut selected = Vec::with_capacity(candidates.len());
+        for node in candidates {
+            if crate::unmanaged_embedding::is_unmanaged(&self.client, space_id, &node).await? {
+                selected.push(node);
+            }
+        }
+        Ok(selected)
     }
 
     /// Recheck generic embedding ownership after text resolution and immediately
@@ -652,12 +1007,14 @@ impl DocNodeRepository {
             .map(|_| ())
     }
 
-    async fn pending_embedding_page(
+    pub(crate) async fn pending_embedding_page(
         &self,
         space_id: &str,
         limit: usize,
-        offset: usize,
+        after: Option<&PendingEmbeddingCursor>,
     ) -> StorageResult<Vec<DocNode>> {
+        #[cfg(test)]
+        PENDING_EMBEDDING_PAGES.with(|pages| pages.set(pages.get() + 1));
         if let Some(store) = self.client.embedded_store() {
             let mut items: Vec<_> = store
                 .scan::<DocNode>()
@@ -671,6 +1028,14 @@ impl DocNodeRepository {
                             NodeRole::Chunk | NodeRole::Paragraph | NodeRole::Summary
                         )
                         && item.embedding_model.is_none()
+                        && after.is_none_or(|after| {
+                            after.id.as_ref().map_or_else(
+                                || item.base.created_at > after.created_at,
+                                |id| {
+                                    (&item.base.created_at, &item.base.id) > (&after.created_at, id)
+                                },
+                            )
+                        })
                 })
                 .collect();
             items.sort_by(|left, right| {
@@ -679,22 +1044,85 @@ impl DocNodeRepository {
                     .cmp(&right.base.created_at)
                     .then_with(|| left.base.id.cmp(&right.base.id))
             });
-            return Ok(items.into_iter().skip(offset).take(limit).collect());
+            items.truncate(limit);
+            return Ok(items);
         }
 
+        // The keyset (created_at, id) > after is read as two AND-only pages:
+        // SurrealDB plans a WHERE holding an OR (the lexicographic keyset) as
+        // a table scan, while each of these keeps the pending index. Q1 takes
+        // the rest of the cursor's own instant by id, Q2 what is strictly
+        // later. A row whose created_at is not a datetime matches neither:
+        // it sorts first as the epoch and is reached on a lap's first page.
+        let Some(after) = after else {
+            return self
+                .pending_page_part(space_id, "", "created_at, id", limit, None)
+                .await;
+        };
+        let mut items = if after.id.is_some() {
+            self.pending_page_part(
+                space_id,
+                "AND created_at = $after_created_at AND id > $after_id",
+                "id",
+                limit,
+                Some(after),
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        if items.len() < limit {
+            items.extend(
+                self.pending_page_part(
+                    space_id,
+                    "AND created_at > $after_created_at",
+                    "created_at, id",
+                    limit - items.len(),
+                    Some(after),
+                )
+                .await?,
+            );
+        }
+        Ok(items)
+    }
+
+    /// One AND-only part of a `SurrealDB` pending page (see
+    /// [`Self::pending_embedding_page`]).
+    async fn pending_page_part(
+        &self,
+        space_id: &str,
+        keyset: &str,
+        order: &str,
+        limit: usize,
+        after: Option<&PendingEmbeddingCursor>,
+    ) -> StorageResult<Vec<DocNode>> {
+        let mut bindings = crate::bindings! { "space_id" => space_id };
+        if let Some(after) = after {
+            bindings.insert(
+                "after_created_at".into(),
+                crate::surreal::datetime_from_chrono(after.created_at).into(),
+            );
+            if let Some(id) = &after.id {
+                bindings.insert(
+                    "after_id".into(),
+                    crate::surreal::thing_from_record_id(id).into(),
+                );
+            }
+        }
         let mut response = self
             .client
             .query_bind(
-                &format!(
-                    "SELECT {DOC_NODE_PROJECTION} FROM doc_node \
-                     WHERE space_id = $space_id \
-                       AND role IN ['chunk', 'paragraph', 'summary'] \
-                       AND embedding_model IS NONE \
-                       AND deleted_at IS NONE \
-                     ORDER BY created_at, id \
-                     LIMIT {limit} START {offset}"
+                &pending_page_sql(
+                    if pending_index_verified(&self.client) {
+                        ""
+                    } else {
+                        "WITH NOINDEX"
+                    },
+                    keyset,
+                    order,
+                    limit,
                 ),
-                crate::bindings! { "space_id" => space_id },
+                bindings,
             )
             .await?;
 
@@ -926,6 +1354,16 @@ mod tests {
         client.query(DOC_NODE_SCHEMA).await.unwrap();
 
         DocNodeRepository::new(client)
+    }
+
+    /// The pending page casts `created_at` by rewriting this projection line;
+    /// a reformat that drops it would silently drop the cast.
+    #[test]
+    fn projection_keeps_the_created_at_line_the_pending_page_casts() {
+        assert_eq!(
+            DOC_NODE_PROJECTION.matches("\n    created_at,\n").count(),
+            1
+        );
     }
 
     async fn setup_embedded_repo() -> DocNodeRepository {

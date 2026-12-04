@@ -626,7 +626,6 @@ async fn drive_pipeline(
                 | work_kinds::TM_RESOLVE_SLOT_KIND
                 | work_kinds::TM_COMMIT_KIND
                 | work_kinds::TM_RECOMPUTE_KIND
-                | work_kinds::EMBED_CHUNKS_KIND
                 | work_kinds::BUILD_DOC_TREE_KIND
                 | work_kinds::WORK_KIND_FRESHNESS_SWEEP
                 | work_kinds::experimental::validate_artifacts::KIND

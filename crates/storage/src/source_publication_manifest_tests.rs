@@ -192,10 +192,6 @@ enum EmbeddingWait {
     reason = "Keep local fixture and row helpers with the conformance phase whose inputs they describe."
 )]
 #[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
-#[expect(
     clippy::too_many_lines,
     reason = "Keep the complete fault and recovery sequence together with its original assertions."
 )]
@@ -3825,10 +3821,6 @@ async fn publish_actual_metadata_acceptance(
 }
 
 #[tokio::test]
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."

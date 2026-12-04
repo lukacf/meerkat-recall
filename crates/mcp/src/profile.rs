@@ -192,6 +192,10 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "search_entities",
     "add_timeline_event",
     "search_events",
+    // Status-only changes to existing events and assertions
+    "get_record_status",
+    "set_event_status",
+    "set_assertion_resolution",
     "get_source_head",
     "get_source_operation",
     // Inspect (provenance)
@@ -380,8 +384,8 @@ mod tests {
     fn test_default_tools_count() {
         assert_eq!(
             DEFAULT_TOOLS.len(),
-            26,
-            "Default profile should have exactly 26 tools, found {}",
+            29,
+            "Default profile should have exactly 29 tools, found {}",
             DEFAULT_TOOLS.len()
         );
     }

@@ -39,10 +39,17 @@ pub struct HistoricalOriginalDocument {
     pub document: Doc,
     /// Exact decoded original row; raw policy/provenance hashes use this representation.
     pub original_document: serde_json::Value,
-    /// Immutable original revision with its unchanged text and evidence offsets.
+    /// Published revision: an unchanged original, or a migration-derived
+    /// revision made from the exact document bytes (see `selection`).
     pub revision: DocRevision,
     /// Complete original node population for this document revision.
     pub nodes: Vec<DocNode>,
+    /// Shared-rule selection; `None` only for the single exact active original.
+    pub selection: Option<super::HistoricalRevisionSelection>,
+    /// Every other live original revision and its complete node population.
+    /// Guarded unchanged; never rewritten, retargeted or re-statused. Empty
+    /// when `selection` is `None`.
+    pub retained: Vec<(DocRevision, Vec<DocNode>)>,
 }
 
 /// Original rows remain unchanged apart from the explicit Doc.source association.
@@ -114,6 +121,18 @@ struct HistoricalDocumentEffects {
     before_after: Vec<(Option<CanonicalRecord>, CanonicalRecord)>,
     dependencies: Vec<CanonicalRecord>,
     seen: BTreeSet<RecordId>,
+    quote_conversions:
+        BTreeMap<RecordId, Vec<crate::historical_quote_conversion::HistoricalQuoteConversion>>,
+}
+
+/// The group's graph as certified: converted rows replaced by their after
+/// image, with the fingerprints and the per-row conversions.
+#[derive(Default)]
+struct PreparedGraph {
+    graph: Vec<CanonicalRecord>,
+    graph_fingerprints: BTreeMap<RecordId, String>,
+    quote_conversions:
+        BTreeMap<RecordId, Vec<crate::historical_quote_conversion::HistoricalQuoteConversion>>,
 }
 
 struct HistoricalGroupCommit<'a> {
@@ -121,6 +140,7 @@ struct HistoricalGroupCommit<'a> {
     source: &'a RecordId,
     dependencies: &'a [CanonicalRecord],
     effects: &'a [(Option<CanonicalRecord>, CanonicalRecord)],
+    source_pairs: &'a [crate::historical_source_pair::PairTransition],
     controls: &'a [Control],
     control_before: &'a BTreeMap<(String, String), super::catchup::HistoricalControlImage>,
     epoch: Option<String>,
@@ -512,7 +532,7 @@ impl PreparedHistoricalAuthority {
             external_source_id,
             now,
         };
-        let (mut rows, graph_fingerprints) = self
+        let (mut rows, graph) = self
             .prepare_group_rows(
                 &context,
                 &original.original_sources,
@@ -524,7 +544,8 @@ impl PreparedHistoricalAuthority {
         let manifest = self.assemble_group_manifest(
             &context,
             &mut rows,
-            graph_fingerprints,
+            graph.graph_fingerprints,
+            graph.quote_conversions,
             &original.original_sources,
             token,
         )?;
@@ -534,7 +555,7 @@ impl PreparedHistoricalAuthority {
         self.append_group_membership_controls(
             &context,
             &manifest,
-            &original.graph,
+            &graph.graph,
             &receipts.result.commit_id,
             &mut controls,
         )?;
@@ -575,7 +596,7 @@ impl PreparedHistoricalAuthority {
         context: &HistoricalDocumentPreparation<'a>,
         state: &mut HistoricalDocumentEffects,
         row: &HistoricalOriginalDocument,
-    ) -> StorageResult<&'a HistoricalDocumentInput> {
+    ) -> StorageResult<(&'a HistoricalDocumentInput, bool)> {
         let space = &self.input.space_id;
         let declaration = context
             .group
@@ -599,7 +620,17 @@ impl PreparedHistoricalAuthority {
             .get_or_try_init(|| self.prepare_population())
             .await?;
         population.verify_epoch(context.observed_epoch)?;
-        population.verify(row)?;
+        let derived = super::verify_historical_selection(
+            &row.document,
+            &row.revision,
+            &row.nodes,
+            row.selection.as_ref(),
+            &row.retained,
+        )?;
+        let derived_present = population.verify(row, derived)?;
+        if row.selection.is_none() && !row.retained.is_empty() {
+            return Err(integrity("historical retained revisions lack a selection"));
+        }
 
         if !state.seen.insert(row.document.base.id.clone())
             || row.document.base.space_id != *space
@@ -617,18 +648,23 @@ impl PreparedHistoricalAuthority {
             || row.revision.base.deleted_at.is_some()
             || row.revision.status != RevisionStatus::Active
             || row.revision.text != row.document.text
-            || row
+            || sha256(row.revision.text.as_bytes()) != declaration.original_text_sha256
+            || (row
                 .revision
                 .text_hash
                 .strip_prefix("sha256:")
                 .unwrap_or(&row.revision.text_hash)
                 != declaration.original_text_sha256
+                && !row
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.stored_hash_differs))
         {
             return Err(integrity(
                 "historical document policy, lineage or original text differs",
             ));
         }
-        Ok(declaration)
+        Ok((declaration, derived && !derived_present))
     }
     fn prepare_original_document(
         &self,
@@ -636,21 +672,23 @@ impl PreparedHistoricalAuthority {
         state: &mut HistoricalDocumentEffects,
         row: HistoricalOriginalDocument,
         declaration: &HistoricalDocumentInput,
+        create_derived: bool,
     ) -> StorageResult<()> {
         let space = &self.input.space_id;
         let mut after = row.document.clone();
         after.source = Some(Link::new(context.source.base.id.clone()));
         let mut node_fingerprints = BTreeMap::new();
+        let unaddressable: BTreeSet<&RecordId> = row
+            .selection
+            .iter()
+            .flat_map(|selection| &selection.unaddressable_nodes)
+            .collect();
         for node in row.nodes {
             if node.base.space_id != *space
                 || node.base.deleted_at.is_some()
                 || node.revision.id() != &row.revision.base.id
-                || node.span.start >= node.span.end
-                || row
-                    .revision
-                    .text
-                    .get(node.span.start as usize..node.span.end as usize)
-                    .is_none()
+                || (!unaddressable.contains(&node.base.id)
+                    && !super::node_addresses_revision(&node, &row.revision))
                 || node_fingerprints
                     .insert(node.base.id.clone(), node_input_fingerprint(&node)?)
                     .is_some()
@@ -663,6 +701,17 @@ impl PreparedHistoricalAuthority {
                 .dependencies
                 .push(CanonicalRecord::DocNode(Box::new(node)));
         }
+        // Retained originals keep their exact rows and statuses under guard.
+        for (revision, nodes) in row.retained {
+            for node in nodes {
+                state
+                    .dependencies
+                    .push(CanonicalRecord::DocNode(Box::new(node)));
+            }
+            state
+                .dependencies
+                .push(CanonicalRecord::DocRevision(Box::new(revision)));
+        }
         state.documents.insert(
             after.base.id.clone(),
             HistoricalDocumentProof {
@@ -673,6 +722,7 @@ impl PreparedHistoricalAuthority {
                 original_text_sha256: declaration.original_text_sha256.clone(),
                 doc_content_sha256: declaration.doc_content_sha256.clone(),
                 node_fingerprints,
+                revision_selection: row.selection,
             },
         );
         state.mappings.push(SourceDocumentMapping {
@@ -681,9 +731,16 @@ impl PreparedHistoricalAuthority {
             doc_revision_id: row.revision.base.id.clone(),
             publication: context.publication.clone(),
         });
-        state
-            .dependencies
-            .push(CanonicalRecord::DocRevision(Box::new(row.revision)));
+        if create_derived {
+            // The only new content row: absent before, guarded after-image.
+            state
+                .before_after
+                .push((None, CanonicalRecord::DocRevision(Box::new(row.revision))));
+        } else {
+            state
+                .dependencies
+                .push(CanonicalRecord::DocRevision(Box::new(row.revision)));
+        }
         let mut expected_current = row.document;
         if self.catchup.is_some() {
             if let Some(group) = self.original_document_groups.get(&expected_current.base.id) {
@@ -696,26 +753,84 @@ impl PreparedHistoricalAuthority {
         ));
         Ok(())
     }
-    fn prepare_original_graph(
+    /// Certify the group's graph rows. Without a declared conversion every row
+    /// is an unchanged dependency. With it, each row's evidence spans are
+    /// converted against the exact copied original revisions they cite
+    /// (immutable rows of this store), so a row shared by several groups
+    /// converts identically in each. The group that finds the copied row
+    /// unchanged makes the conversion an effect: the copied row is the before
+    /// image, the converted row the after image, and its proof records every
+    /// converted span with the original value. A later group finds the row
+    /// already converted and certifies it as an unchanged dependency. The
+    /// proof and the support rows certify the converted row either way.
+    async fn prepare_original_graph(
         &self,
         graph: &[CanonicalRecord],
-        dependencies: &mut Vec<CanonicalRecord>,
-    ) -> StorageResult<BTreeMap<RecordId, String>> {
+        rows: &mut HistoricalDocumentEffects,
+    ) -> StorageResult<PreparedGraph> {
         let space = &self.input.space_id;
-        let mut graph_fingerprints = BTreeMap::new();
+        let mut prepared = PreparedGraph::default();
+        let tombstones = crate::historical_adoption::retained_tombstones(graph)?;
+        let mut identities = BTreeSet::new();
+        let mut loaded: BTreeMap<RecordId, Option<DocRevision>> = BTreeMap::new();
         for record in graph {
             if !crate::canonical_commit::is_derived_graph_table(record.base().id.table())
                 || record.base().space_id != *space
-                || record.base().deleted_at.is_some()
-                || graph_fingerprints
-                    .insert(record.base().id.clone(), record.fingerprint()?)
-                    .is_some()
+                || !identities.insert(record.base().id.clone())
             {
                 return Err(integrity("historical graph closure invalid"));
             }
-            dependencies.push(record.clone());
+            let mut after = record.clone();
+            let mut written = false;
+            if self.input.quote_conversion.is_some() && !tombstones.contains(&record.base().id) {
+                for id in crate::historical_quote_conversion::span_revisions(record) {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = loaded.entry(id) {
+                        let revision = crate::DocRevisionRepository::new(self.client.clone())
+                            .get(space, entry.key())
+                            .await?;
+                        entry.insert(revision);
+                    }
+                }
+                let revisions: BTreeMap<RecordId, &DocRevision> = loaded
+                    .iter()
+                    .filter_map(|(id, revision)| revision.as_ref().map(|r| (id.clone(), r)))
+                    .collect();
+                let result = crate::historical_quote_conversion::convert_record(record, &revisions);
+                if !result.conversions.is_empty() {
+                    let current =
+                        CanonicalRecord::load(&self.client, space, &record.base().id).await?;
+                    let current = current
+                        .as_ref()
+                        .map(crate::source_publication::encode_payload)
+                        .transpose()?;
+                    if current == Some(crate::source_publication::encode_payload(record)?) {
+                        rows.before_after
+                            .push((Some(record.clone()), result.after.clone()));
+                        rows.quote_conversions
+                            .insert(record.base().id.clone(), result.conversions.clone());
+                        prepared
+                            .quote_conversions
+                            .insert(record.base().id.clone(), result.conversions);
+                        written = true;
+                    } else if current
+                        != Some(crate::source_publication::encode_payload(&result.after)?)
+                    {
+                        return Err(integrity("historical converted graph row differs"));
+                    }
+                    after = result.after;
+                }
+            }
+            if !written {
+                rows.dependencies.push(after.clone());
+            }
+            if !tombstones.contains(&after.base().id) {
+                prepared
+                    .graph_fingerprints
+                    .insert(after.base().id.clone(), after.fingerprint()?);
+            }
+            prepared.graph.push(after);
         }
-        Ok(graph_fingerprints)
+        Ok(prepared)
     }
     async fn prepare_group_source<'a>(
         &self,
@@ -810,7 +925,7 @@ impl PreparedHistoricalAuthority {
         original_documents: Vec<HistoricalOriginalDocument>,
         graph: &[CanonicalRecord],
         observed_epoch: Option<&str>,
-    ) -> StorageResult<(HistoricalDocumentEffects, BTreeMap<RecordId, String>)> {
+    ) -> StorageResult<(HistoricalDocumentEffects, PreparedGraph)> {
         let mut prepared_documents = HistoricalDocumentEffects {
             dependencies: original_sources
                 .iter()
@@ -827,7 +942,7 @@ impl PreparedHistoricalAuthority {
             observed_epoch,
         };
         for row in original_documents {
-            let declaration = self
+            let (declaration, create_derived) = self
                 .validate_original_document(&document_context, &mut prepared_documents, &row)
                 .await?;
             self.prepare_original_document(
@@ -835,17 +950,23 @@ impl PreparedHistoricalAuthority {
                 &mut prepared_documents,
                 row,
                 declaration,
+                create_derived,
             )?;
         }
-        let graph_fingerprints =
-            self.prepare_original_graph(graph, &mut prepared_documents.dependencies)?;
-        Ok((prepared_documents, graph_fingerprints))
+        let graph = self
+            .prepare_original_graph(graph, &mut prepared_documents)
+            .await?;
+        Ok((prepared_documents, graph))
     }
     fn assemble_group_manifest(
         &self,
         context: &GroupAssembly<'_>,
         rows: &mut HistoricalDocumentEffects,
         graph_fingerprints: BTreeMap<RecordId, String>,
+        quote_conversions: BTreeMap<
+            RecordId,
+            Vec<crate::historical_quote_conversion::HistoricalQuoteConversion>,
+        >,
         original_sources: &[Source],
         token: SpaceConfigToken,
     ) -> StorageResult<SourcePublicationManifest> {
@@ -878,6 +999,10 @@ impl PreparedHistoricalAuthority {
                 })
                 .collect::<StorageResult<_>>()?,
             vector_state: HistoricalVectorState::PreservedUnverified,
+            transformation: (!quote_conversions.is_empty()).then(|| {
+                crate::historical_quote_conversion::LEGACY_QUOTE_CONVERSION_VERSION.to_owned()
+            }),
+            quote_conversions,
         };
         let manifest = SourcePublicationManifest {
             historical_adoption: Some(proof),
@@ -1150,12 +1275,18 @@ impl PreparedHistoricalAuthority {
         let source_id = &context.source.source_id;
         let revision_id = &context.source.revision_id;
         for record in graph {
+            // prepare_original_graph validated these exact terminal dependencies;
+            // their full preimages remain guarded by the same group commit.
+            if record.base().deleted_at.is_some() {
+                continue;
+            }
             let support = crate::canonical_commit::SourceEffectSupport {
                 space_id: space.clone(),
                 source_id: source_id.clone(),
                 source_revision: revision_id.clone(),
                 record_id: record.base().id.clone(),
                 independent: false,
+                historical_origin: None,
                 historical_unknown: Some(HistoricalUnknownOwnership {
                     snapshot_sha256: self.input.snapshot_sha256.clone(),
                     plan_id: self.input.plan_id.clone(),
@@ -1198,6 +1329,36 @@ impl PreparedHistoricalAuthority {
         observed_epoch: Option<String>,
         result: HistoricalAdoptionReceipt,
     ) -> StorageResult<HistoricalCommittedGroup> {
+        let writes = historical_effect_writes(&rows.before_after)?;
+        let source_pairs = if self.client.embedded_store().is_some() {
+            Vec::new()
+        } else {
+            crate::historical_source_pair::prepare_projection_rebindings(
+                &self.client,
+                &self.input.space_id,
+                &rows.before_after,
+                &writes,
+                &rows.quote_conversions,
+            )
+            .await?
+        };
+        if !source_pairs.is_empty() {
+            let key = stable_key(&[&self.input.space_id, &result.commit_id]);
+            let control = controls
+                .iter_mut()
+                .find(|control| control.table == "source_commit_receipt" && control.key == key)
+                .ok_or_else(|| integrity("source projection primary receipt absent"))?;
+            let mut receipt: CanonicalCommitReceipt = serde_json::from_value(control.state.clone())
+                .map_err(|_| integrity("source projection primary receipt invalid"))?;
+            if !receipt.extension_ids.is_empty() {
+                return Err(integrity("source projection receipt already bound"));
+            }
+            receipt.extension_ids = source_pairs
+                .iter()
+                .flat_map(|pair| pair.effects.iter().map(|effect| effect.id.clone()))
+                .collect();
+            *control = Control::new("source_commit_receipt", key, &receipt)?;
+        }
         let progress = self.prepare_regeneration_control(
             &context.source.source_id,
             Some(context.external_source_id),
@@ -1228,6 +1389,7 @@ impl PreparedHistoricalAuthority {
                 source: &context.source.source_id,
                 dependencies: &rows.dependencies,
                 effects: &rows.before_after,
+                source_pairs: &source_pairs,
                 controls: &controls,
                 control_before: &control_before,
                 epoch: observed_epoch.clone(),
@@ -1372,12 +1534,6 @@ impl PreparedHistoricalAuthority {
             &proof.commit_id(&manifest),
         )
         .await?;
-        let expected_effects: BTreeSet<_> = proof
-            .documents
-            .keys()
-            .cloned()
-            .chain(std::iter::once(publication.source_id.clone()))
-            .collect();
         if commit.historical_import.as_ref()
             != Some(&HistoricalCommitProvenance::for_manifest(&manifest)?)
             || commit.publication_authority.as_ref() != Some(&publication)
@@ -1386,15 +1542,14 @@ impl PreparedHistoricalAuthority {
             || commit.source_revision.as_ref() != Some(&publication.revision_id)
             || commit.plan_fingerprint != manifest.digest()?
             || !commit.maintenance_authority.is_empty()
-            || !commit.extension_ids.is_empty()
             || !commit.outbox_ids.is_empty()
-            || commit.effect_ids.iter().cloned().collect::<BTreeSet<_>>() != expected_effects
-            || commit.effect_ids.len() != expected_effects.len()
+            || !proof.commit_effects_match(&manifest, &publication.source_id, &commit.effect_ids)
             || proof.documents.keys().collect::<BTreeSet<_>>()
                 != group.documents.iter().map(|d| &d.legacy_doc_id).collect()
         {
             return Err(integrity("historical replay original commit differs"));
         }
+        crate::historical_source_pair::replay_projection_identities(&self.client, &commit).await?;
         let head = SourcePublicationRepository::new(self.client.clone())
             .head(&self.input.space_id, &operation.source_id)
             .await?
@@ -1448,32 +1603,43 @@ impl PreparedHistoricalAuthority {
         // Keep unchanged rows in the exact guarded inventory, but do not issue
         // a write or count its events. SurrealDB skips every table event when
         // the persisted before/after images are equal (doc/event.rs).
-        let effect_writes = effects
-            .iter()
-            .map(|(before, after)| {
-                Ok(match before {
-                    Some(before) => {
-                        crate::source_publication::encode_payload(before)?
-                            != crate::source_publication::encode_payload(after)?
-                    }
-                    None => true,
-                })
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
+        let effect_writes = historical_effect_writes(effects)?;
         if let Some(store) = self.client.embedded_store() {
+            if !request.source_pairs.is_empty() {
+                return Err(integrity("native projection pairs on embedded target"));
+            }
             return store
                 .mutate(|tx| self.commit_group_tx(tx, &request, &effect_writes))
                 .await;
         }
+        let source_pairs = request.source_pairs;
+        let pair_writes = source_pairs
+            .iter()
+            .map(|pair| pair.effects.len())
+            .sum::<usize>();
         let mut sql = String::from("BEGIN TRANSACTION;\n");
         let mut bindings = crate::bindings! { "space"=>space.clone(), "historical_epoch_id"=>control_thing("canonical_epoch",space), "historical_epoch"=>request.epoch.clone().map_or(surrealdb::sql::Value::None,Into::into), "historical_config_id"=>crate::surreal::thing_from_record_id(&config.base.id), "historical_config"=>crate::canonical_commit::native_expected_fields(crate::surreal::space_config_to_value(config)?) };
         sql.push_str("IF (SELECT VALUE epoch FROM ONLY $historical_epoch_id) != $historical_epoch { THROW 'historical epoch changed'; }; IF !recall::original_row_matches((SELECT * FROM ONLY $historical_config_id), $space, $historical_config) { THROW 'historical configuration changed'; };\n");
         self.append_group_before_guards(&request, &mut sql, &mut bindings)?;
-        self.append_group_event_counts(&request, &mut sql, &mut bindings, &effect_writes)?;
-        let inventory = self.append_group_inventory(&request, &mut sql, &mut bindings)?;
+        self.append_group_event_counts(
+            &request,
+            &mut sql,
+            &mut bindings,
+            &effect_writes,
+            pair_writes,
+        )?;
+        let inventory =
+            self.append_group_inventory(&request, &mut sql, &mut bindings, source_pairs)?;
         let durable_effects =
             self.append_group_durable_effects(&request, &mut sql, &mut bindings, &inventory)?;
+        crate::historical_source_pair::append_preimages_sql(&mut sql, &mut bindings, source_pairs)?;
         Self::append_group_writes(&request, &mut sql, &mut bindings, &effect_writes)?;
+        crate::historical_source_pair::append_transitions_sql(
+            &mut sql,
+            &mut bindings,
+            space,
+            source_pairs,
+        )?;
         self.append_group_after_guards(&request, &mut sql, &mut bindings, &inventory)?;
         if let Some((prepared, _)) = &durable_effects {
             crate::historical_native_effects::finish(&mut sql, prepared)?;
@@ -1629,6 +1795,7 @@ impl PreparedHistoricalAuthority {
         sql: &mut String,
         bindings: &mut BTreeMap<String, surrealdb::sql::Value>,
         effect_writes: &[bool],
+        pair_writes: usize,
     ) -> StorageResult<()> {
         let controls = request.controls;
         let effects = request.effects;
@@ -1684,7 +1851,8 @@ impl PreparedHistoricalAuthority {
             i64::try_from(
                 effect_writes.iter().filter(|write| **write).count()
                     + guarded_controls
-                    + visibility_writes,
+                    + visibility_writes
+                    + pair_writes,
             )
             .map_err(|_| integrity("historical reference count"))?
             .into(),
@@ -1701,6 +1869,7 @@ impl PreparedHistoricalAuthority {
         request: &HistoricalGroupCommit<'_>,
         sql: &mut String,
         bindings: &mut BTreeMap<String, surrealdb::sql::Value>,
+        source_pairs: &[crate::historical_source_pair::PairTransition],
     ) -> StorageResult<NativeGroupInventory> {
         let config = request.config;
         let controls = request.controls;
@@ -1762,6 +1931,12 @@ impl PreparedHistoricalAuthority {
                 control_thing("native_read_fence", key),
             )
         }));
+        inventory.extend(
+            source_pairs
+                .iter()
+                .flat_map(|pair| pair.effects.iter())
+                .map(|effect| (effect.id.tb.clone(), effect.id.clone())),
+        );
         for (index, (_, id)) in inventory.iter().enumerate() {
             bindings.insert(
                 format!("historical_inventory_{index}_id"),
@@ -1990,3 +2165,20 @@ mod population;
 #[path = "historical_snapshot_graph.rs"]
 mod snapshot_graph;
 pub use snapshot_graph::HistoricalSnapshotGraphRow;
+
+fn historical_effect_writes(
+    effects: &[(Option<CanonicalRecord>, CanonicalRecord)],
+) -> StorageResult<Vec<bool>> {
+    effects
+        .iter()
+        .map(|(before, after)| {
+            Ok(match before {
+                Some(before) => {
+                    crate::source_publication::encode_payload(before)?
+                        != crate::source_publication::encode_payload(after)?
+                }
+                None => true,
+            })
+        })
+        .collect()
+}

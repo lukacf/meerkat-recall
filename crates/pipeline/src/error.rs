@@ -122,6 +122,11 @@ pub enum PipelineError {
     /// Invalid state (for state machine violations).
     #[error("Invalid state: {0}")]
     InvalidState(String),
+
+    /// Shutdown reached a maintenance sweep at this checkpoint. Nothing after
+    /// the checkpoint ran; the worker acknowledges it as a stop, not a failure.
+    #[error("Cancelled by shutdown at {0}")]
+    Cancelled(&'static str),
 }
 
 /// Result type for pipeline operations.

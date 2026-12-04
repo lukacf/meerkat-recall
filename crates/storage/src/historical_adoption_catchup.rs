@@ -34,6 +34,7 @@ pub struct PreparedHistoricalEffects {
     pub(crate) original_receipts: Vec<HistoricalControlEffect>,
     /// Exact declared S0/S1 rows projected into the current imported namespace.
     pub(crate) projected_rows: Vec<crate::historical_delta::HistoricalDeltaRow>,
+    pub(crate) source_effects: crate::historical_source_pair_delta::PreparedSourceEffects,
     /// Legacy vectors stay under their original model/identity; only namespace projects.
     pub(crate) projected_embeddings: Vec<crate::historical_delta::HistoricalEmbeddingDelta>,
     pub(crate) batch_digest: String,
@@ -53,6 +54,15 @@ pub struct PreparedHistoricalEffectIndex {
     original_receipts: BTreeMap<RecordId, HistoricalControlEffect>,
     /// Identity bound by every original manifest and its immutable commit receipt.
     original_configuration_id: RecordId,
+    /// Rows whose legacy quote hashes the original adoption converted: the
+    /// recorded conversions and the certified graph fingerprint of the result.
+    quote_conversions: BTreeMap<RecordId, RecordedQuoteConversion>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RecordedQuoteConversion {
+    conversions: Vec<crate::historical_quote_conversion::HistoricalQuoteConversion>,
+    certified: String,
 }
 
 pub async fn full_control(
@@ -150,6 +160,7 @@ struct EffectIndexAssembly {
     snapshot: Option<String>,
     original_receipts: BTreeMap<RecordId, HistoricalControlEffect>,
     original_configuration_id: Option<RecordId>,
+    quote_conversions: BTreeMap<RecordId, RecordedQuoteConversion>,
     cached_bytes: usize,
     membership_count: usize,
 }
@@ -189,6 +200,7 @@ impl PreparedHistoricalEffectIndex {
                 bindings: BTreeMap::new(),
                 original_receipts: BTreeMap::new(),
                 original_configuration_id: configuration_id,
+                quote_conversions: BTreeMap::new(),
             });
         }
         if bindings.len() > 100_000 {
@@ -216,6 +228,7 @@ impl PreparedHistoricalEffectIndex {
             snapshot,
             original_receipts,
             original_configuration_id,
+            quote_conversions,
             ..
         } = state;
         Ok(Self {
@@ -229,6 +242,7 @@ impl PreparedHistoricalEffectIndex {
             original_receipts,
             original_configuration_id: original_configuration_id
                 .ok_or_else(|| integrity("historical original configuration absent"))?,
+            quote_conversions,
         })
     }
 
@@ -334,6 +348,7 @@ impl PreparedHistoricalEffectIndex {
             memberships,
             membership_count,
             exact,
+            quote_conversions,
             ..
         } = state;
         let configuration_id: RecordId = manifest
@@ -360,6 +375,21 @@ impl PreparedHistoricalEffectIndex {
             return Err(integrity("historical catch-up original spaces differ"));
         }
         *source_space = Some(proof.source_space_id.clone());
+        // Exactly one group records a row's conversion; a later group sharing
+        // the row certifies it unchanged and records nothing.
+        for (id, conversions) in &proof.quote_conversions {
+            let recorded = RecordedQuoteConversion {
+                conversions: conversions.clone(),
+                certified: proof
+                    .graph_fingerprints
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| integrity("historical converted row uncertified"))?,
+            };
+            if quote_conversions.insert(id.clone(), recorded).is_some() {
+                return Err(integrity("historical quote conversion recorded twice"));
+            }
+        }
         for (id, original) in &proof.documents {
             if documents
                 .insert(
@@ -414,7 +444,7 @@ impl PreparedHistoricalEffectIndex {
         ids: &mut Vec<surrealdb::sql::Thing>,
         semantic_ids: &mut BTreeSet<RecordId>,
     ) -> StorageResult<()> {
-        for row in &batch.input.rows {
+        for row in &batch.native_rows {
             semantic_ids.insert(row.id.clone());
             ids.push(crate::surreal::thing_from_record_id(&row.id));
             if let Some(sources) = self.memberships.get(&row.id) {
@@ -460,6 +490,8 @@ impl PreparedHistoricalEffectIndex {
 
     /// Reconstruct only identities justified by the immutable typed batch and
     /// original source index. Current destination heads are not replay input.
+    // Keep every physical replay identity and coverage check in one bounded inventory proof.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn replay_inventory(
         &self,
         authority: &PreparedHistoricalCatchupAuthority,
@@ -497,6 +529,26 @@ impl PreparedHistoricalEffectIndex {
             return Err(integrity("historical replay duplicate controls"));
         }
         let mut required = operational.clone();
+        let mut pair_affected = BTreeSet::new();
+        let projected_rows = self.project_delta_rows(batch, &mut pair_affected)?;
+        let projected_embeddings = self.project_delta_embeddings(batch, &mut pair_affected)?;
+        let pair_ids = crate::historical_source_pair_delta::replay_identities(
+            authority.client()?,
+            batch,
+            &projected_rows,
+            &projected_embeddings,
+            &declared,
+        )
+        .await?;
+        required.extend(pair_ids);
+        required.extend(
+            crate::historical_source_global::replay_identities(
+                authority.client()?,
+                batch,
+                &declared,
+            )
+            .await?,
+        );
         let mut optional = Vec::new();
         for source in affected {
             let binding = self
@@ -587,6 +639,20 @@ impl PreparedHistoricalEffectIndex {
         let mut affected = BTreeSet::new();
         let projected_rows = self.project_delta_rows(batch, &mut affected)?;
         let projected_embeddings = self.project_delta_embeddings(batch, &mut affected)?;
+        let mut source_effects =
+            crate::historical_source_pair_delta::prepare_effects(client, batch, &projected_rows)
+                .await?;
+        crate::historical_source_embedding_delta::prepare_effects(
+            client,
+            batch,
+            &projected_embeddings,
+            &mut source_effects,
+        )
+        .await?;
+        if let Some(pair) = crate::historical_source_global::prepare_effect(client, batch).await? {
+            source_effects.pairs.push(pair);
+        }
+        crate::historical_source_pair::validate_transition_budget(&source_effects.pairs)?;
         let mut controls = Vec::new();
         let mut original_receipts = Vec::new();
         for id in &affected {
@@ -608,6 +674,7 @@ impl PreparedHistoricalEffectIndex {
             controls,
             original_receipts,
             projected_rows,
+            source_effects,
             projected_embeddings,
             batch_digest: batch.digest.clone(),
             expected_epoch: batch.input.expected_epoch.clone(),
@@ -619,12 +686,25 @@ impl PreparedHistoricalEffectIndex {
         affected: &mut BTreeSet<RecordId>,
     ) -> StorageResult<Vec<crate::historical_delta::HistoricalDeltaRow>> {
         let mut projected_rows = Vec::new();
-        for row in &batch.input.rows {
+        for row in &batch.native_rows {
             let mut projected = row.clone();
             for (is_before, image) in [(true, &mut projected.before), (false, &mut projected.after)]
             {
                 if let Some(image) = image {
                     image.relocate_space(&self.source_space, &self.space)?;
+                    // The original adoption stored this row converted; the
+                    // before image must be that stored row, not the legacy
+                    // original. The after image stays the exact S1 row, which
+                    // regeneration converts like any copied legacy row.
+                    if is_before {
+                        if let Some(recorded) = self.quote_conversions.get(&row.id) {
+                            crate::historical_quote_conversion::apply_recorded_transfer(
+                                image,
+                                &recorded.conversions,
+                                &recorded.certified,
+                            )?;
+                        }
+                    }
                     if let crate::transfer_batch::TransferRecord::Doc(doc) = image {
                         if let Some((group, original_source)) = self.documents.get(&doc.base.id) {
                             if is_before

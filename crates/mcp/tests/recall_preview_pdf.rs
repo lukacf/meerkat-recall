@@ -355,8 +355,15 @@ async fn pdf_active_intake_retains_exact_immutable_text_without_publication() ->
             .execute(&context, json!({"id": staged.base.id.to_string()}))
             .await
             .expect_err("normal get_doc cannot expose accepted-only input");
+        // A completed read with no eligible record is the generic,
+        // non-retryable not-found (7a468a9); it names no cause.
         assert!(
-            unavailable.to_string().contains("current source support"),
+            matches!(
+                &unavailable,
+                elephant_mcp::McpError::Public(error)
+                    if error.error_code == elephant_types::public_error::ErrorCode::NotFound
+                        && !error.retryable
+            ),
             "{unavailable}"
         );
         assert!(

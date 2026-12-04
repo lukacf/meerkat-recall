@@ -50,7 +50,7 @@ pub(super) fn plan(docs: Vec<HistoricalDocumentInput>) -> HistoricalAdoptionInpu
     };
     let mut ordered: Vec<_> = group.documents.iter().collect();
     ordered.sort_by_key(|d| d.legacy_doc_id.to_string());
-    HistoricalAdoptionInput { source_space_id:"history-test".into(), space_id:"history-test".into(),snapshot_sha256:"b".repeat(64),idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:jsonl_sha256(ordered).unwrap(),groups_sha256:jsonl_sha256([serde_json::json!({"external_source_id":group.external_source_id,"documents":group.documents.len(),"document_mapping_sha256":group.document_mapping_sha256})]).unwrap(),groups:vec![group],snapshot_groups:vec![] }
+    HistoricalAdoptionInput { source_space_id:"history-test".into(), space_id:"history-test".into(),snapshot_sha256:"b".repeat(64),idmap_sha256:"c".repeat(64),plan_id:"d".repeat(64),documents_sha256:jsonl_sha256(ordered).unwrap(),groups_sha256:jsonl_sha256([serde_json::json!({"external_source_id":group.external_source_id,"documents":group.documents.len(),"document_mapping_sha256":group.document_mapping_sha256})]).unwrap(),groups:vec![group],snapshot_groups:vec![], quote_conversion: None }
 }
 #[test]
 fn historical_input_binds_original_text_policy_provenance_and_no_fake_acceptance() {
@@ -125,6 +125,7 @@ fn historical_manifest_refuses_duplicate_doc_mapping_and_worker_claims() {
                     original_text_sha256: d.original_text_sha256.clone(),
                     doc_content_sha256: d.doc_content_sha256.clone(),
                     node_fingerprints: BTreeMap::new(),
+                    revision_selection: None,
                 },
             )
         })
@@ -171,6 +172,8 @@ fn historical_manifest_refuses_duplicate_doc_mapping_and_worker_claims() {
             graph_fingerprints: BTreeMap::new(),
             original_sources: BTreeMap::new(),
             vector_state: HistoricalVectorState::PreservedUnverified,
+            transformation: None,
+            quote_conversions: BTreeMap::new(),
         }),
     };
     manifest.validate().unwrap();
@@ -271,4 +274,127 @@ fn historical_typed_links_do_not_treat_metadata_or_text_as_membership() {
         .unwrap(),
         BTreeSet::from([bait])
     );
+}
+
+/// Two documents; the second has no usable original revision (migration-derived).
+fn derived_revision_manifest() -> (SourcePublicationManifest, [RecordId; 2]) {
+    let first = document();
+    let second = document();
+    let input = plan(vec![declaration(&first), declaration(&second)]);
+    let publication = PublicationFence {
+        source_id: RecordId::new_v4(TableName::Source),
+        generation: "generation".into(),
+        revision_id: "revision".into(),
+        operation_id: "operation".into(),
+    };
+    let derived = HistoricalRevisionSelection {
+        version: 1,
+        disposition: HistoricalRevisionDisposition::MigrationDerived,
+        tied_candidates: Vec::new(),
+        stored_hash_differs: false,
+        retained_revisions: BTreeMap::new(),
+        derived_superseded: Vec::new(),
+        unaddressable_nodes: Vec::new(),
+    };
+    let documents = input.groups[0]
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(index, d)| {
+            (
+                d.legacy_doc_id.clone(),
+                HistoricalDocumentProof {
+                    original_row_sha256: d.original_row_sha256.clone(),
+                    original_source_id: None,
+                    document_fingerprint: stable_key(&["row-proof"]),
+                    revision_fingerprint: stable_key(&["revision-proof"]),
+                    original_text_sha256: d.original_text_sha256.clone(),
+                    doc_content_sha256: d.doc_content_sha256.clone(),
+                    node_fingerprints: BTreeMap::new(),
+                    // The second document has no usable original revision.
+                    revision_selection: (index == 1).then(|| derived.clone()),
+                },
+            )
+        })
+        .collect();
+    let mappings: Vec<_> = [&first, &second]
+        .iter()
+        .map(|doc| SourceDocumentMapping {
+            space_id: input.space_id.clone(),
+            doc_id: doc.base.id.clone(),
+            doc_revision_id: RecordId::new_v4(TableName::DocRevision),
+            publication: publication.clone(),
+        })
+        .collect();
+    let manifest = SourcePublicationManifest {
+        space_id: input.space_id.clone(),
+        publication,
+        mode: IngestMode::Graph,
+        configuration: SpaceConfigToken {
+            space_id: input.space_id.clone(),
+            config_id: RecordId::new_v4(TableName::SpaceConfig).to_string(),
+            generation: 1,
+            policy_id: "test-policy".into(),
+        },
+        embedding_profile: None,
+        documents: mappings,
+        metadata_artifact_ids: vec![],
+        planning_artifact_ids: vec![],
+        bundles: vec![],
+        embeddings: vec![],
+        embedding_work_item_ids: vec![],
+        historical_adoption: Some(HistoricalAdoptionProof {
+            snapshot_graph: None,
+            version: 1,
+            source_space_id: "history-test".into(),
+            snapshot_sha256: input.snapshot_sha256,
+            idmap_sha256: input.idmap_sha256,
+            plan_id: input.plan_id,
+            documents_sha256: input.documents_sha256,
+            groups_sha256: input.groups_sha256,
+            document_mapping_sha256: input.groups[0].document_mapping_sha256.clone(),
+            external_source_id: input.groups[0].external_source_id.clone(),
+            imported_at: Utc::now(),
+            documents,
+            graph_fingerprints: BTreeMap::new(),
+            original_sources: BTreeMap::new(),
+            vector_state: HistoricalVectorState::PreservedUnverified,
+            transformation: None,
+            quote_conversions: BTreeMap::new(),
+        }),
+    };
+    manifest.validate().unwrap();
+    (manifest, [first.base.id, second.base.id])
+}
+
+#[test]
+fn commit_effects_allow_a_created_derived_revision_and_nothing_else() {
+    let (manifest, docs) = derived_revision_manifest();
+    let proof = manifest.historical_adoption.as_ref().unwrap();
+    let source = manifest.publication.source_id.clone();
+    let original_revision = manifest.documents[0].doc_revision_id.clone();
+    let derived_revision = manifest.documents[1].doc_revision_id.clone();
+    let effects = |extra: &[&RecordId]| {
+        let mut ids: Vec<RecordId> = docs.to_vec();
+        ids.push(source.clone());
+        ids.extend(extra.iter().map(|id| (*id).clone()));
+        ids
+    };
+    // S0: the bulk transfer copied the derived revision; it is a dependency.
+    assert!(proof.commit_effects_match(&manifest, &source, &effects(&[])));
+    // S1: this commit created it.
+    assert!(proof.commit_effects_match(&manifest, &source, &effects(&[&derived_revision])));
+    // An original (non-derived) revision, an unrelated revision, a duplicate
+    // or a missing document is still refused.
+    assert!(!proof.commit_effects_match(&manifest, &source, &effects(&[&original_revision])));
+    let unrelated = RecordId::new_v4(TableName::DocRevision);
+    assert!(!proof.commit_effects_match(&manifest, &source, &effects(&[&unrelated])));
+    assert!(!proof.commit_effects_match(
+        &manifest,
+        &source,
+        &effects(&[&derived_revision, &derived_revision])
+    ));
+    let mut missing = effects(&[&derived_revision]);
+    missing.remove(0);
+    assert!(!proof.commit_effects_match(&manifest, &source, &missing));
 }

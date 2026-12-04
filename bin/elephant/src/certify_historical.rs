@@ -271,7 +271,7 @@ async fn activated(
     Ok(config)
 }
 pub async fn run(args: CertifyHistoricalArgs) -> anyhow::Result<()> {
-    run_inner(args, None).await
+    Box::pin(run_inner(args, None)).await
 }
 async fn run_inner(
     args: CertifyHistoricalArgs,

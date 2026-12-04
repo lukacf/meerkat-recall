@@ -178,6 +178,7 @@ impl GraphFixture {
             tokens_used: 0,
             model: "independent-deterministic-support-fixture".into(),
             revision_text_len: u32::try_from(lineage.revision.text.len())?,
+            withheld: None,
         };
         let knowledge_id = source_bundle_id(
             &publication,

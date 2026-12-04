@@ -46,6 +46,11 @@ fn run_code(error: &AgentError) -> &'static str {
         AgentError::AuthReauthRequired { .. } => "provider_authentication",
         AgentError::ContentFiltered { .. } => "content_filtered",
         AgentError::Cancelled => "cancelled",
+        AgentError::TerminalFailure {
+            cause_kind: meerkat_core::turn_execution_authority::TurnTerminalCauseKind::LlmFailure,
+            message,
+            ..
+        } => terminal_llm_code(message).unwrap_or("provider_error"),
         AgentError::TerminalFailure { cause_kind, .. } => terminal_code(*cause_kind),
         _ => "agent_run",
     }
@@ -84,6 +89,36 @@ fn llm_code(reason: &LlmFailureReason) -> &'static str {
         },
         _ => "provider_error",
     }
+}
+
+/// The provider cause of an LLM-failure terminal turn. The SDK keeps only the
+/// text of the failed call: "LLM failure terminal turn: LLM error (<provider>):
+/// <cause>". Only that SDK-written head is read, never the provider's body.
+fn terminal_llm_code(message: &str) -> Option<&'static str> {
+    let rest = message.strip_prefix("LLM failure terminal turn: LLM error (")?;
+    let (_, cause) = rest.split_once("): ")?;
+    // Recall's own dispatch guard refused the call; its marker is Recall text.
+    if cause.starts_with("Authentication failed: ")
+        && cause.contains("recall_dispatch_terminal: Invalid state: repair_spend_unknown:")
+    {
+        return Some("repair_spend_unknown");
+    }
+    [
+        ("Rate limited", "provider_rate_limit"),
+        ("Server overloaded", "provider_server_error"),
+        ("Server error: ", "provider_server_error"),
+        ("Network timeout after ", "provider_network_timeout"),
+        ("Connection reset", "provider_connection_reset"),
+        ("Invalid request: ", "provider_request_invalid"),
+        ("Request too large: ", "provider_request_too_large"),
+        ("Context length exceeded: ", "provider_context_limit"),
+        ("Content filtered: ", "content_filtered"),
+        ("Authentication failed: ", "provider_authentication"),
+        ("Invalid API key", "provider_authentication"),
+        ("Model not found: ", "provider_model_invalid"),
+    ]
+    .into_iter()
+    .find_map(|(head, code)| cause.starts_with(head).then_some(code))
 }
 
 pub(super) const fn terminal_code(
@@ -134,6 +169,69 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Recall review R-B01 (2026-11-05, acceptance test for the fix release).
+    /// A provider overload, server error, reset, incomplete response or stalled
+    /// stream is transient: the stage must be retried, not fail the whole
+    /// publication. The typed cause (see `llm_code`) already says so; the retry
+    /// class must follow it rather than keywords in the provider's message.
+    /// RED on 31f4936 and candidate-1 4f403ac: classified Terminal.
+    #[test]
+    fn review_b01_provider_transient_failures_are_retried_not_terminal() {
+        use crate::scheduler::execution_contract::FailureClass;
+        use meerkat_core::error::LlmProviderError;
+        let cases = [
+            (
+                LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                    LlmProviderErrorKind::ServerOverloaded,
+                    serde_json::json!({"type": "overloaded_error"}),
+                )),
+                "Overloaded",
+            ),
+            (
+                LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                    LlmProviderErrorKind::ServerError,
+                    serde_json::json!({"status": 500}),
+                )),
+                "The server had an error while processing your request",
+            ),
+            (
+                LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                    LlmProviderErrorKind::ConnectionReset,
+                    serde_json::json!({}),
+                )),
+                "error sending request for url",
+            ),
+            (
+                LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                    LlmProviderErrorKind::IncompleteResponse,
+                    serde_json::json!({}),
+                )),
+                "stream ended before the response completed",
+            ),
+            (
+                LlmFailureReason::StreamStalled {
+                    inactivity_ms: 60_000,
+                },
+                "no stream events for 60000 ms",
+            ),
+        ];
+        let mut not_retried = Vec::new();
+        for (reason, message) in cases {
+            let error = AgentError::llm("openai", reason.clone(), message);
+            let code = run_code(&error);
+            let failure = anyhow::Error::new(run("agent_run", "Agent run failed", &error))
+                .context("extract_assertions failed");
+            let class = classify_failure(&failure);
+            if !matches!(class, FailureClass::Transient | FailureClass::Timeout) {
+                not_retried.push(format!("{code} ({message}) -> {class:?}"));
+            }
+        }
+        assert!(
+            not_retried.is_empty(),
+            "transient provider failures that fail the whole publication: {not_retried:#?}"
+        );
     }
 
     #[test]

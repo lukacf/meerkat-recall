@@ -41,12 +41,18 @@ pub struct SourceViewLimits {
     pub revisions_per_document: usize,
 }
 
+impl SourceViewLimits {
+    /// The only bounds a source view is published with. Every reader shares
+    /// the published view, so no caller's own limit may change it.
+    pub const PUBLICATION: Self = Self {
+        documents: 25,
+        revisions_per_document: 10,
+    };
+}
+
 impl Default for SourceViewLimits {
     fn default() -> Self {
-        Self {
-            documents: 25,
-            revisions_per_document: 10,
-        }
+        Self::PUBLICATION
     }
 }
 
@@ -1011,8 +1017,7 @@ mod tests {
             content_length: None,
             error: None,
         };
-        let (watch, check) = watch_repository
-            .record_check(watch, check)
+        let (watch, check) = Box::pin(watch_repository.record_check(watch, check))
             .await
             .expect("record check");
 

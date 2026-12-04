@@ -265,6 +265,10 @@ fn independent_boundaries(
                 || support.last_commit_id.as_deref() != Some(history.commit_id.as_str())
                 || history.snapshot_sha256.len() != 64
                 || history.plan_id.len() != 64
+        }) || support.historical_origin.as_ref().is_some_and(|origin| {
+            support.historical_unknown.is_some()
+                || origin.snapshot_sha256.len() != 64
+                || origin.plan_id.len() != 64
         }) {
             return Err(invalid(
                 "historical unknown support is not an independent baseline",

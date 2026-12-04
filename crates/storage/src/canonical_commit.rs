@@ -492,7 +492,6 @@ impl CanonicalRepository {
         space: &str,
         commit_id: &str,
     ) -> StorageResult<Option<CanonicalCommitReceipt>> {
-        use crate::Repository;
         let publication = SourcePublicationRepository::new(self.client.clone());
         let receipt: Option<CanonicalCommitReceipt> = publication
             .read_control(
@@ -501,7 +500,60 @@ impl CanonicalRepository {
                 space,
             )
             .await?;
-        if let Some(receipt) = &receipt {
+        Box::pin(self.check_receipt_authority(&publication, space, commit_id, receipt.as_ref()))
+            .await?;
+        drop(publication);
+        Ok(receipt)
+    }
+
+    /// [`Self::receipt_read_only`] for a request reader: the same fresh receipt
+    /// read, decoded through the request memo. The receipt's current source and
+    /// head authority are checked through the reader, which records them as
+    /// observations (so final fences recheck them) and may serve them from its
+    /// epoch cache.
+    pub(crate) async fn receipt_read_only_memo(
+        &self,
+        space: &str,
+        commit_id: &str,
+        reader: &crate::read_eligibility::ReadEligibility,
+        memo: &crate::read_pure_memo::PureMemo,
+    ) -> StorageResult<Option<std::sync::Arc<crate::read_pure_memo::ReceiptEntry>>> {
+        let publication = SourcePublicationRepository::new(self.client.clone());
+        let row = stable_key(&[space, commit_id]);
+        let receipt = publication
+            .read_control_payload("source_commit_receipt", &row, space)
+            .await?
+            .map(|payload| memo.receipt(self.client.incarnation_id(), space, &row, payload))
+            .transpose()?;
+        drop(publication);
+        if let Some(entry) = receipt.as_deref() {
+            let receipt = entry.receipt();
+            if receipt.space_id != space || receipt.commit_id != commit_id {
+                return Err(integrity("receipt_identity_mismatch"));
+            }
+            for fence in receipt_authority(receipt) {
+                let source = reader
+                    .source_row(space, fence.source_id())
+                    .await?
+                    .ok_or_else(|| conflict("receipt_source_not_current"))?;
+                let head = reader.head(space, fence.source_id()).await?;
+                check_replay_source(&source, head.as_ref(), &fence)?;
+            }
+        }
+        Ok(receipt)
+    }
+
+    /// The identity and current-authority half of [`Self::receipt_read_only`]:
+    /// always fresh reads, never memoized.
+    async fn check_receipt_authority(
+        &self,
+        publication: &SourcePublicationRepository,
+        space: &str,
+        commit_id: &str,
+        receipt: Option<&CanonicalCommitReceipt>,
+    ) -> StorageResult<()> {
+        use crate::Repository;
+        if let Some(receipt) = receipt {
             if receipt.space_id != space || receipt.commit_id != commit_id {
                 return Err(integrity("receipt_identity_mismatch"));
             }
@@ -514,8 +566,53 @@ impl CanonicalRepository {
                 check_replay_source(&source, head.as_ref(), &fence)?;
             }
         }
-        drop(publication);
-        Ok(receipt)
+        Ok(())
+    }
+
+    /// Every space's canonical epoch, one read for all spaces: the value
+    /// [`Self::observe_epoch`] returns for each space that has one. The global
+    /// support-index fence row carries no epoch and is not a space.
+    ///
+    /// # Errors
+    /// Refuses malformed epoch rows.
+    pub async fn observe_all_epochs(
+        &self,
+    ) -> StorageResult<std::collections::BTreeMap<String, String>> {
+        #[derive(Deserialize)]
+        struct EpochDb {
+            space_id: Option<String>,
+            epoch: Option<String>,
+        }
+        let rows: Vec<EpochDb> = if let Some(store) = self.client.embedded_store() {
+            store
+                .mutate(|tx| {
+                    tx.scan_extension_rows("canonical_epoch")?
+                        .into_iter()
+                        .map(|(_, row)| {
+                            serde_json::from_value(row)
+                                .map_err(|error| integrity(&error.to_string()))
+                        })
+                        .collect::<StorageResult<Vec<_>>>()
+                })
+                .await?
+        } else {
+            let mut response = self
+                .client
+                .query_checked("SELECT space_id, epoch FROM canonical_epoch;")
+                .await?;
+            response
+                .take(0)
+                .map_err(|error| integrity(&error.to_string()))?
+        };
+        let mut epochs = std::collections::BTreeMap::new();
+        for row in rows {
+            if let (Some(space), Some(epoch)) = (row.space_id, row.epoch) {
+                if epoch.is_empty() || epochs.insert(space, epoch).is_some() {
+                    return Err(integrity("canonical epoch scope or value invalid"));
+                }
+            }
+        }
+        Ok(epochs)
     }
 
     /// Observes original canonical membership, including physical absence.
@@ -694,6 +791,11 @@ pub struct SourceEffectSupport {
     /// replacement/erasure requires a separately proved baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub historical_unknown: Option<crate::historical_adoption::HistoricalUnknownOwnership>,
+    /// The imported ownership a native write retired from this support: the
+    /// row was imported historically and has since been rewritten natively.
+    /// Lineage only; set only when `historical_unknown` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_origin: Option<crate::historical_adoption::HistoricalUnknownOwnership>,
     /// The row already had independently authoritative content before this source.
     pub independent: bool,
     /// Verified canonical content; a direct unverified mutation invalidates this proof.
@@ -719,18 +821,23 @@ pub enum CanonicalFault {
 
 impl CanonicalRepository {
     /// Commits a complete effect set or leaves every affected row unchanged.
-    pub async fn commit(&self, request: CanonicalCommit) -> StorageResult<CanonicalCommitReceipt> {
-        Box::pin(self.commit_inner(request, CanonicalFault::None)).await
+    pub fn commit(
+        &self,
+        request: CanonicalCommit,
+    ) -> impl std::future::Future<Output = StorageResult<CanonicalCommitReceipt>> + '_ {
+        // Boxing before returning avoids retaining the large owned request in
+        // an outer async wrapper and every future that awaits that wrapper.
+        Box::pin(self.commit_inner(request, CanonicalFault::None))
     }
 
     /// Injects failure in the actual transaction for independent rollback oracles.
     #[cfg(any(test, feature = "test-utils"))]
-    pub async fn commit_with_fault(
+    pub fn commit_with_fault(
         &self,
         request: CanonicalCommit,
         fault: CanonicalFault,
-    ) -> StorageResult<CanonicalCommitReceipt> {
-        Box::pin(self.commit_inner(request, fault)).await
+    ) -> impl std::future::Future<Output = StorageResult<CanonicalCommitReceipt>> + '_ {
+        Box::pin(self.commit_inner(request, fault))
     }
 
     #[allow(
@@ -843,7 +950,18 @@ impl CanonicalRepository {
             }
             None => Vec::new(),
         };
-        let support_updates = self.prepare_support_updates(&request).await?;
+        let (support_updates, retired_supports) = self.prepare_support_updates(&request).await?;
+        let mut retired_controls = retired_controls;
+        for control in retired_supports {
+            if !retired_controls.contains(&control) {
+                retired_controls.push(control);
+            }
+        }
+        // A support key this commit writes afresh (publication or maintenance
+        // support of an after-row) ends as that fresh row: retiring the old
+        // value must not delete its replacement at the same key.
+        let rewritten = rewritten_support_controls(&request);
+        retired_controls.retain(|control| !rewritten.contains(control));
         let mut contact_lineage =
             crate::source_contact_lineage::ContactLineage::prepare(&self.client, &request).await?;
         if let Some(continuations) = &replacement_continuations {
@@ -1765,6 +1883,102 @@ pub(crate) fn support_key(
     ])
 }
 
+/// What a native write does to a historical (imported) support of a record it
+/// rewrites. Leaving the support historical with a refreshed fingerprint or
+/// commit would fail its manifest proof and hide the record, so every touched
+/// historical support is retired in the same commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoricalRetirement {
+    /// The support names its source's published revision: it becomes an
+    /// ordinary support of that revision (lineage kept in `historical_origin`).
+    Convert,
+    /// An older revision of a source that has since published another one:
+    /// the current revision's support carries the record, this one goes.
+    Delete,
+    /// Regroup lineage (retracted or unpublished source): not retired here.
+    Unresolved,
+}
+
+/// Classify a historical support for retirement by its source head.
+pub(crate) async fn classify_historical_support(
+    client: &StorageClient,
+    support: &SourceEffectSupport,
+) -> StorageResult<HistoricalRetirement> {
+    let Some(head) = SourcePublicationRepository::new(client.clone())
+        .head(&support.space_id, &support.source_id)
+        .await?
+    else {
+        return Ok(HistoricalRetirement::Unresolved);
+    };
+    if head.lifecycle != SourceVisibility::Active {
+        return Ok(HistoricalRetirement::Unresolved);
+    }
+    Ok(match head.published_revision.as_deref() {
+        Some(published) if published == support.source_revision => HistoricalRetirement::Convert,
+        Some(_) => HistoricalRetirement::Delete,
+        None => HistoricalRetirement::Unresolved,
+    })
+}
+
+/// Turn a historical support into an ordinary one, keeping its imported
+/// ownership as lineage.
+pub(crate) fn retire_historical_ownership(support: &mut SourceEffectSupport) {
+    if let Some(origin) = support.historical_unknown.take() {
+        support.historical_origin = Some(origin);
+    }
+}
+
+/// Support control rows a commit writes afresh for its after-rows: the
+/// publication's own support and each maintenance source support.
+fn rewritten_support_controls(request: &CanonicalCommit) -> Vec<(String, String)> {
+    let mut controls = Vec::new();
+    for effect in &request.plan.effects {
+        let Some(after) = effect
+            .after
+            .as_ref()
+            .filter(|row| row.base().deleted_at.is_none())
+        else {
+            continue;
+        };
+        let record = &after.base().id;
+        let mut written = Vec::new();
+        if let Some(publication) = &request.publication {
+            if effect_attributes_source(effect, &publication.source.source_id) {
+                written.push((
+                    publication.source.source_id.clone(),
+                    publication.source.revision_id.clone(),
+                ));
+            }
+        }
+        if let Some(maintenance) = &request.maintenance {
+            written.extend(maintenance_supports(maintenance, effect));
+        }
+        for (source_id, revision_id) in written {
+            let key = support_key(&request.space_id, &source_id, &revision_id, record);
+            controls.push((
+                "source_effect_support".to_owned(),
+                format!("source_effect_support:{key}"),
+            ));
+        }
+    }
+    controls
+}
+
+/// The control row identity of a support, in the retired-controls form
+/// (`table`, `table:key`) both commit backends delete by.
+pub(crate) fn support_control(support: &SourceEffectSupport) -> (String, String) {
+    let key = support_key(
+        &support.space_id,
+        &support.source_id,
+        &support.source_revision,
+        &support.record_id,
+    );
+    (
+        "source_effect_support".to_owned(),
+        format!("source_effect_support:{key}"),
+    )
+}
+
 fn write_support_tx(
     tx: &mut EmbeddedMutation<'_>,
     space: &str,
@@ -1789,12 +2003,8 @@ fn write_support_tx(
                 .and_then(crate::source_publication::decode_payload)
         })
         .collect::<StorageResult<_>>()?;
-    if prior
-        .iter()
-        .any(|support| support.historical_unknown.is_some())
-    {
-        return Err(conflict("source_write_historical_baseline_unresolved"));
-    }
+    // Historical priors of this record are retired (converted or deleted)
+    // by prepare_support_updates in this same commit.
     let created_by_decision = tx
         .scan_extension_rows(crate::source_decision::DECISION_TABLE)?
         .iter()
@@ -1835,6 +2045,7 @@ fn write_support_tx(
         source_id: source_id.clone(),
         source_revision: revision_id.to_owned(),
         record_id: row.base().id.clone(),
+        historical_origin: None,
         historical_unknown: None,
         independent,
         record_fingerprint: row.fingerprint()?,
@@ -1874,6 +2085,7 @@ fn append_support(
         source_id: source_id.clone(),
         source_revision: revision_id.to_owned(),
         record_id: row.base().id.clone(),
+        historical_origin: None,
         historical_unknown: None,
         independent: false,
         record_fingerprint: row.fingerprint()?,
@@ -1913,7 +2125,7 @@ fn append_support(
         .before
         .as_ref()
         .is_some_and(|row| row.base().deleted_at.is_none());
-    writeln!(sql, "LET ${prefix}_supports = SELECT * FROM source_effect_support WHERE space_id = $space AND record_id = ${prefix}_support_record;\nIF array::any(array::map(${prefix}_supports, |$support| $support.historical_unknown != NONE AND $support.historical_unknown != NULL)) {{ THROW 'source_write_historical_baseline_unresolved'; }};\nLET ${prefix}_decision_owners = SELECT id FROM source_decision_receipt WHERE space_id = $space AND ${prefix}_support_record IN array::map(state.effects, |$effect| IF $effect.before = NULL THEN $effect.after.record.id ELSE NONE END);\nLET ${prefix}_independent = (array::len(${prefix}_supports) = 0 AND array::len(${prefix}_decision_owners) = 0 AND {was_existing}) OR array::any(array::map(${prefix}_supports, |$support| $support.independent));\nUPSERT ${prefix}_support_id SET space_id = $space, source_id = ${prefix}_support_source, record_id = ${prefix}_support_record, source_revision = ${prefix}_support_revision, independent = ${prefix}_independent, payload = IF ${prefix}_independent THEN ${prefix}_support_independent_payload ELSE ${prefix}_support_dependent_payload END;").map_err(|error| crate::StorageError::DataIntegrityError(error.to_string()))?;
+    writeln!(sql, "LET ${prefix}_supports = SELECT * FROM source_effect_support WHERE space_id = $space AND record_id = ${prefix}_support_record;\nLET ${prefix}_decision_owners = SELECT id FROM source_decision_receipt WHERE space_id = $space AND ${prefix}_support_record IN array::map(state.effects, |$effect| IF $effect.before = NULL THEN $effect.after.record.id ELSE NONE END);\nLET ${prefix}_independent = (array::len(${prefix}_supports) = 0 AND array::len(${prefix}_decision_owners) = 0 AND {was_existing}) OR array::any(array::map(${prefix}_supports, |$support| $support.independent));\nUPSERT ${prefix}_support_id SET space_id = $space, source_id = ${prefix}_support_source, record_id = ${prefix}_support_record, source_revision = ${prefix}_support_revision, independent = ${prefix}_independent, payload = IF ${prefix}_independent THEN ${prefix}_support_independent_payload ELSE ${prefix}_support_dependent_payload END;").map_err(|error| crate::StorageError::DataIntegrityError(error.to_string()))?;
     Ok(())
 }
 
@@ -2825,16 +3037,6 @@ impl CanonicalRepository {
             .filter(|support| ids.contains(&support.record_id))
             .collect::<Vec<_>>();
         for support in &input_supports {
-            if let Some(record) = records
-                .iter()
-                .find(|record| record.base().id == support.record_id)
-            {
-                if is_derived_graph_table(record.base().id.table())
-                    && record.fingerprint()? != support.record_fingerprint
-                {
-                    return Err(conflict("canonical_support_content_changed"));
-                }
-            }
             sources.insert(support.source_id.clone());
         }
         let optional_revisions = records
@@ -2888,6 +3090,8 @@ impl CanonicalRepository {
                 extension_source_refs(before, &mut sources);
             }
         }
+        let mut heads = std::collections::BTreeMap::new();
+        let mut inactive = std::collections::BTreeSet::new();
         let mut fences = Vec::new();
         for source_id in sources {
             let source = crate::SourceRepository::new(self.client.clone())
@@ -2896,31 +3100,70 @@ impl CanonicalRepository {
                 .ok_or_else(|| conflict("maintenance_source_missing"))?;
             if let Some(head) = publication.head(space, &source_id).await? {
                 if head.lifecycle != SourceVisibility::Active {
-                    return Err(conflict("maintenance_source_not_active"));
+                    // Only an imported record's earlier lineage may name a
+                    // retracted source, and only beside a current support
+                    // (checked with the supports below). The decision does not
+                    // rest on it: the current support carries the record and the
+                    // rewrite retires the stale one, so it takes no fence.
+                    if !input_supports.iter().any(|support| {
+                        support.source_id == source_id && support.historical_unknown.is_some()
+                    }) {
+                        tracing::warn!(source = %source_id, "maintenance input names a source that is not active");
+                        return Err(conflict("maintenance_source_not_active"));
+                    }
+                    inactive.insert(source_id.clone());
+                    continue;
                 }
                 let published_revision = head
                     .published_revision
                     .ok_or_else(|| conflict("maintenance_source_not_published"))?;
-                if input_supports.iter().any(|support| {
-                    support.source_id == source_id && support.source_revision != published_revision
-                }) {
-                    return Err(conflict("maintenance_support_revision_changed"));
-                }
+                heads.insert(source_id.clone(), published_revision.clone());
                 fences.push(PublishedSourceFence::Head {
                     source_id,
                     generation: head.generation,
                     published_revision,
                 });
             } else {
-                if input_supports
-                    .iter()
-                    .any(|support| support.source_id == source_id)
-                {
-                    return Err(conflict("maintenance_support_head_missing"));
-                }
                 fences.push(PublishedSourceFence::Legacy {
                     source: Box::new(source),
                 });
+            }
+        }
+        let current = |support: &SourceEffectSupport| {
+            heads.get(&support.source_id) == Some(&support.source_revision)
+        };
+        for support in &input_supports {
+            // A native support always carries the current content of its
+            // source's published revision.
+            if support.historical_unknown.is_none() && !current(support) {
+                warn_support_not_published(support, &heads, &inactive);
+                return Err(conflict(if heads.contains_key(&support.source_id) {
+                    "maintenance_support_revision_changed"
+                } else {
+                    "maintenance_support_head_missing"
+                }));
+            }
+        }
+        for record in records {
+            let of_record = input_supports
+                .iter()
+                .filter(|support| support.record_id == record.base().id)
+                .map(|support| (support, current(support)))
+                .collect::<Vec<_>>();
+            if of_record.is_empty() {
+                continue;
+            }
+            let witnessed = if is_derived_graph_table(record.base().id.table()) {
+                historical_witness(&record.fingerprint()?, &of_record)
+            } else {
+                of_record
+                    .iter()
+                    .all(|(support, current)| support.historical_unknown.is_none() || *current)
+                    || of_record.iter().any(|(_, current)| *current)
+            };
+            if !witnessed {
+                warn_support_content_changed(&record.base().id, &of_record, "evidence_inputs");
+                return Err(conflict("canonical_support_content_changed"));
             }
         }
         Ok(fences)
@@ -3028,6 +3271,76 @@ impl CanonicalRecord {
     }
 }
 
+/// Whether a record's supports witness its current content. Every native
+/// support must carry the current fingerprint (a direct unverified mutation
+/// invalidates it). An imported record keeps the support of each source group
+/// and revision it was adopted under, so some of its historical supports are
+/// stale (older content, an older revision, a retracted source). Those are
+/// accepted only when ONE support carries both the current content and its
+/// source's active publication; content is never taken from one support and
+/// authority from another. `published` is that support's publication state.
+pub(crate) fn historical_witness(
+    fingerprint: &str,
+    supports: &[(&SourceEffectSupport, bool)],
+) -> bool {
+    let carries = |(support, published): &(&SourceEffectSupport, bool)| {
+        *published && support.record_fingerprint == fingerprint
+    };
+    supports.is_empty()
+        || (supports
+            .iter()
+            .filter(|(support, _)| support.historical_unknown.is_none())
+            .all(|(support, _)| support.record_fingerprint == fingerprint)
+            && (supports
+                .iter()
+                .filter(|(support, _)| support.historical_unknown.is_some())
+                .all(carries)
+                || supports.iter().any(carries)))
+}
+
+/// Whether the support names its source's active, published revision.
+async fn support_is_published(
+    client: &StorageClient,
+    support: &SourceEffectSupport,
+) -> StorageResult<bool> {
+    Ok(SourcePublicationRepository::new(client.clone())
+        .head(&support.space_id, &support.source_id)
+        .await?
+        .is_some_and(|head| {
+            head.lifecycle == SourceVisibility::Active
+                && head.published_revision.as_deref() == Some(support.source_revision.as_str())
+        }))
+}
+
+fn warn_support_content_changed(
+    record: &RecordId,
+    supports: &[(&SourceEffectSupport, bool)],
+    check: &'static str,
+) {
+    tracing::warn!(
+        %record,
+        check,
+        supports = supports.len(),
+        historical = supports.iter().filter(|(s, _)| s.historical_unknown.is_some()).count(),
+        published = supports.iter().filter(|(_, published)| *published).count(),
+        "no single support witnesses the record's current content and publication"
+    );
+}
+
+fn warn_support_not_published(
+    support: &SourceEffectSupport,
+    heads: &std::collections::BTreeMap<RecordId, String>,
+    inactive: &std::collections::BTreeSet<RecordId>,
+) {
+    tracing::warn!(
+        record = %support.record_id,
+        source = %support.source_id,
+        head = heads.contains_key(&support.source_id),
+        inactive = inactive.contains(&support.source_id),
+        "native maintenance input support is not of its source's published revision"
+    );
+}
+
 pub(crate) fn write_existing_support_tx(
     tx: &mut EmbeddedMutation<'_>,
     support: &SourceEffectSupport,
@@ -3065,30 +3378,23 @@ pub(crate) fn append_existing_support_sql(
 }
 
 impl CanonicalRepository {
+    /// Support rows this commit refreshes, and the historical support rows it
+    /// retires (see [`classify_historical_support`]).
     async fn prepare_support_updates(
         &self,
         request: &CanonicalCommit,
-    ) -> StorageResult<Vec<SourceEffectSupport>> {
+    ) -> StorageResult<(Vec<SourceEffectSupport>, Vec<(String, String)>)> {
         if request
             .maintenance
             .as_ref()
             .is_some_and(|context| context.origin == CanonicalMaintenanceOrigin::ControlOnly)
         {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let supports: Vec<SourceEffectSupport> =
             SourcePublicationRepository::new(self.client.clone())
                 .list_controls("source_effect_support", Some(&request.space_id))
                 .await?;
-        if request.plan.effects.iter().any(|effect| {
-            effect.row().is_ok_and(|row| {
-                supports.iter().any(|support| {
-                    support.record_id == row.base().id && support.historical_unknown.is_some()
-                })
-            })
-        }) {
-            return Err(conflict("source_write_historical_baseline_unresolved"));
-        }
         for observed in request.plan.dependencies.iter().chain(
             request
                 .plan
@@ -3100,9 +3406,15 @@ impl CanonicalRepository {
                 continue;
             }
             let fingerprint = observed.fingerprint()?;
-            if supports.iter().any(|support| {
-                support.record_id == observed.base().id && support.record_fingerprint != fingerprint
-            }) {
+            let mut of_record = Vec::new();
+            for support in supports
+                .iter()
+                .filter(|support| support.record_id == observed.base().id)
+            {
+                of_record.push((support, support_is_published(&self.client, support).await?));
+            }
+            if !historical_witness(&fingerprint, &of_record) {
+                warn_support_content_changed(&observed.base().id, &of_record, "observed_inputs");
                 return Err(conflict("canonical_support_content_changed"));
             }
         }
@@ -3114,22 +3426,49 @@ impl CanonicalRepository {
             }
         }
         let mut updates = Vec::new();
+        let mut retired = Vec::new();
         for effect in &request.plan.effects {
             let Some(after) = effect.after.as_ref() else {
                 continue;
             };
             let fingerprint = after.fingerprint()?;
+            let before = effect
+                .before
+                .as_ref()
+                .map(CanonicalRecord::fingerprint)
+                .transpose()?;
+            let mut of_record = Vec::new();
             for support in supports
                 .iter()
                 .filter(|support| support.record_id == after.base().id)
             {
-                let mut support = support.clone();
+                of_record.push((support, support_is_published(&self.client, support).await?));
+            }
+            // Only a support that carries both the exact rewritten content and
+            // its source's active publication carries the record on; every
+            // other historical support of it is retired with the rewrite.
+            let witness = |(support, published): &(&SourceEffectSupport, bool)| {
+                *published && before.as_deref() == Some(support.record_fingerprint.as_str())
+            };
+            let carried = of_record.iter().any(witness);
+            for entry in &of_record {
+                let mut support = entry.0.clone();
+                if support.historical_unknown.is_some() {
+                    if witness(entry) {
+                        retire_historical_ownership(&mut support);
+                    } else if carried {
+                        retired.push(support_control(&support));
+                        continue;
+                    } else {
+                        return Err(conflict("source_write_historical_lineage_unresolved"));
+                    }
+                }
                 support.record_fingerprint.clone_from(&fingerprint);
                 support.last_commit_id = Some(request.commit_id.clone());
                 updates.push(support);
             }
         }
-        Ok(updates)
+        Ok((updates, retired))
     }
 }
 

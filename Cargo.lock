@@ -2117,6 +2117,7 @@ dependencies = [
  "elephant-db",
  "elephant-types",
  "fastembed",
+ "native-tls",
  "reqwest 0.12.28",
  "rstest",
  "serde",
@@ -2287,6 +2288,7 @@ dependencies = [
  "tokio-test",
  "toml 0.8.23",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -2388,6 +2390,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "num-traits",
+ "ring",
  "rstest",
  "rusqlite 0.37.0",
  "rustix 1.1.6",
@@ -4767,6 +4770,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "reqwest 0.12.28",
+ "ring",
  "rusqlite 0.37.0",
  "serde",
  "serde_json",

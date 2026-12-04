@@ -19,7 +19,7 @@ use elephant_embeddings::EmbeddingProviderCache;
 use elephant_storage::public_mutation::PublicMutation;
 use elephant_storage::{
     is_source_inventory_entity, parse_id, EntityRepository, EntityVectorCache, Repository,
-    SearchCriteria, SearchRepository, SpaceConfigRepository, StorageClient,
+    SearchCriteria, SpaceConfigRepository, StorageClient,
 };
 use elephant_types::ids::TableName;
 use elephant_types::mcp_simple::CreateEntitySimpleInput;
@@ -502,7 +502,16 @@ impl ToolHandler for SearchEntitiesHandler {
         let mut collected: Vec<Entity> = Vec::new();
         let mut page_cursor = criteria.cursor.clone();
         let mut has_more = true;
+        // A visible row of the last page read is left uncollected: the result
+        // continues even when the repository has nothing after that page.
+        let mut visible_left = false;
         let mut safety_limit = 0usize;
+        // Pages start at the requested limit and double (up to a cap) while
+        // the visible rows of a page do not fill the request, so a sparsely
+        // visible space needs fewer round trips. Order, cursor and the
+        // visibility filter are unchanged; the total is never reported here,
+        // so the repository does not count.
+        let mut page_size = input.limit;
 
         while collected.len() < input.limit && has_more {
             safety_limit += 1;
@@ -514,28 +523,37 @@ impl ToolHandler for SearchEntitiesHandler {
 
             let mut page_criteria = criteria.clone();
             page_criteria.cursor.clone_from(&page_cursor);
+            page_criteria.limit = page_size;
 
             let page = self
                 .repo
-                .search(&page_criteria)
+                .search_page(&page_criteria)
                 .await
                 .map_err(|e| McpError::ExecutionError(e.to_string()))?;
 
             has_more = page.has_more;
             page_cursor.clone_from(&page.cursor);
 
-            if page.results.is_empty() {
-                break;
+            let filtered = if page.results.is_empty() {
+                // Every row read was a source inventory entity; more may follow.
+                Vec::new()
+            } else {
+                crate::current_read::filter(ctx, page.results, "read:entity").await?
+            };
+            if filtered.len() < input.limit - collected.len() {
+                page_size = page_size
+                    .saturating_mul(2)
+                    .min(SPARSE_PAGE_CAP.max(input.limit));
             }
 
-            let filtered = crate::current_read::filter(ctx, page.results, "read:entity").await?;
-
-            for entity in filtered {
+            let mut filtered = filtered.into_iter();
+            for entity in filtered.by_ref() {
+                collected.push(entity);
                 if collected.len() >= input.limit {
                     break;
                 }
-                collected.push(entity);
             }
+            visible_left = filtered.next().is_some();
 
             if has_more && page_cursor.is_none() {
                 break;
@@ -544,7 +562,7 @@ impl ToolHandler for SearchEntitiesHandler {
 
         // The cursor stays a lexical id-ordered cursor: it is computed from
         // the lexical result stream before any semantic re-ranking below.
-        let next_cursor = if has_more && collected.len() >= input.limit {
+        let next_cursor = if (has_more || visible_left) && collected.len() >= input.limit {
             collected.last().map(|e| {
                 e.base
                     .id
@@ -636,6 +654,10 @@ impl ToolHandler for SearchEntitiesHandler {
         serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
     }
 }
+
+/// The largest repository page `search_entities` reads while visible rows
+/// are sparse.
+const SPARSE_PAGE_CAP: usize = 1000;
 
 /// Handler for `get_entity` tool.
 pub struct GetEntityHandler {
@@ -2292,6 +2314,72 @@ mod tests {
         let response: ToolResponse<SearchEntitiesOutput> =
             serde_json::from_value(value).expect("response");
         response.data.expect("search output")
+    }
+
+    /// Paging a sparsely visible space returns every visible entity once, in
+    /// id order, with full pages until the last: denied rows, source
+    /// inventory rows (skipped by the repository) and visible rows left in the
+    /// last repository page never end or skip the result.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the original client and handlers alive through every visibility page."
+    )]
+    async fn sparse_visible_paging_returns_every_visible_entity_in_order() {
+        use elephant_storage::Repository;
+        for embedded in [false, true] {
+            let storage = if embedded {
+                StorageClient::new_embedded().await.unwrap()
+            } else {
+                StorageClient::new_memory().await.unwrap()
+            };
+            canonical_test_space(&storage, "test_space").await;
+            let repo = EntityRepository::new(storage.clone());
+            let visible_security = security_test_entity().base.security;
+            let mut expected = Vec::new();
+            for i in 0..240 {
+                let name = if i % 7 == 3 {
+                    format!("Email message {i}")
+                } else {
+                    format!("Person {i}")
+                };
+                let mut entity = semantic_test_entity(&name, None);
+                let visible = i % 9 == 0 || i % 7 == 3;
+                if visible {
+                    entity.base.security = visible_security.clone();
+                }
+                if visible && i % 7 != 3 {
+                    expected.push(entity.base.id.to_string());
+                }
+                repo.create(entity).await.unwrap();
+            }
+            expected.sort();
+            let ctx = security_test_context(storage.clone());
+            let handler = SearchEntitiesHandler::new(storage);
+            for limit in [1_usize, 4, 7, 50] {
+                let mut seen = Vec::new();
+                let mut cursor: Option<String> = None;
+                loop {
+                    let mut params = json!({"limit": limit, "use_vector": false});
+                    if let Some(cursor) = &cursor {
+                        params["cursor"] = json!(cursor);
+                    }
+                    let value = handler.execute(&ctx, params).await.unwrap();
+                    let response: ToolResponse<SearchEntitiesOutput> =
+                        serde_json::from_value(value).unwrap();
+                    let page = response.data.unwrap();
+                    if page.next_cursor.is_some() {
+                        assert_eq!(page.items.len(), limit, "embedded {embedded} limit {limit}");
+                    }
+                    seen.extend(page.items.iter().map(|e| e.base.id.to_string()));
+                    match page.next_cursor {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                assert_eq!(seen, expected, "embedded {embedded} limit {limit}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -101,7 +101,7 @@ pub struct FreshnessFactors {
     pub corroboration_count: u32,
 
     /// Custom factors from plugins.
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::sorted_map::serialize")]
     pub custom: std::collections::HashMap<String, f64>,
 }
 

@@ -124,7 +124,7 @@ pub(super) fn identity(
     })
 }
 
-fn tagged(
+pub(super) fn tagged(
     value: &Value,
     budget: &mut Budget<'_>,
     depth: usize,

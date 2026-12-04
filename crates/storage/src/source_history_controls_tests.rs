@@ -941,6 +941,7 @@ fn historical_import_migrations_require_exact_receipt_identity_checksum_and_shap
         "source_support_index_fence",
         "historical_node_revision_lookup",
         "historical_coverage_visibility",
+        "source_retraction_inverse",
     ] {
         check_semantic_migration_receipt(name);
     }

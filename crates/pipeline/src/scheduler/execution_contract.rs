@@ -139,10 +139,19 @@ pub fn classify_failure(error: &anyhow::Error) -> FailureClass {
                 PipelineError::InvalidInput(message) if message.starts_with("stale_input:") => {
                     FailureClass::StaleInput
                 }
-                PipelineError::ExtractionError(message)
-                | PipelineError::ExtractionFailure {
-                    detail: message, ..
+                PipelineError::ExtractionFailure { code, detail, .. } => {
+                    // A local dispatch marker already decided this attempt's
+                    // physical retry; otherwise the SDK's typed cause decides,
+                    // never keywords in the provider's message.
+                    if detail.contains("recall_dispatch_")
+                        || detail.contains("configuration_blocked:")
+                    {
+                        classify_untyped(detail)
+                    } else {
+                        classify_extraction_code(code).unwrap_or_else(|| classify_untyped(detail))
+                    }
                 }
+                PipelineError::ExtractionError(message)
                 | PipelineError::IngestionError(message) => classify_untyped(message),
                 _ => FailureClass::Terminal,
             };
@@ -167,6 +176,36 @@ pub fn classify_failure(error: &anyhow::Error) -> FailureClass {
         }
     }
     classify_untyped(&error.to_string())
+}
+
+/// The retry class a typed extraction cause decides by itself. A provider
+/// overload, server error, reset, incomplete response, stalled stream or rate
+/// limit is transient; a network or call deadline is a timeout; rejected
+/// provider credentials or model hold the work until the configuration is
+/// repaired; a cause in the node's own content is terminal. Every other cause
+/// defers to the diagnostic text.
+#[must_use]
+pub fn classify_extraction_code(code: &str) -> Option<FailureClass> {
+    match code {
+        "provider_server_error"
+        | "provider_connection_reset"
+        | "provider_response_incomplete"
+        | "provider_stream_stalled"
+        | "provider_rate_limit" => Some(FailureClass::Transient),
+        "provider_network_timeout" | "provider_call_timeout" => Some(FailureClass::Timeout),
+        "provider_authentication" | "provider_model_invalid" => {
+            Some(FailureClass::ConfigurationBlocked)
+        }
+        // The node's own content: never retried on words in the provider body.
+        "provider_request_invalid"
+        | "provider_request_too_large"
+        | "provider_context_limit"
+        | "content_filtered"
+        | "structured_output_invalid"
+        | "output_token_limit"
+        | "turn_limit" => Some(FailureClass::Terminal),
+        _ => None,
+    }
 }
 
 fn classify_storage(error: &StorageError) -> FailureClass {
@@ -259,6 +298,10 @@ fn classify_untyped(message: &str) -> FailureClass {
         "too many requests",
         "connection reset",
         "broken pipe",
+        // Provider overload or gateway failure (HTTP 502/503/529).
+        "overloaded",
+        "service unavailable",
+        "bad gateway",
     ]
     .iter()
     .any(|term| text.contains(term))
@@ -562,6 +605,70 @@ mod tests {
             Some(usage)
         );
     }
+    /// Recall review R-B01 (2026-11-05, acceptance test for the fix release).
+    /// An embedding provider's 503 / overload and an untyped extraction error
+    /// carrying a provider overload are transient. RED on 31f4936: the keyword
+    /// list misses them and the default is Terminal, which fails the whole
+    /// publication.
+    #[test]
+    fn review_b01_untyped_provider_overload_is_transient() {
+        let cases = [
+            anyhow::Error::new(PipelineError::EmbeddingError(
+                elephant_embeddings::EmbeddingError::ProviderError(
+                    "HTTP 503 Service Unavailable".into(),
+                ),
+            ))
+            .context("embed_doc failed"),
+            anyhow::Error::new(PipelineError::EmbeddingError(
+                elephant_embeddings::EmbeddingError::ProviderError("HTTP 529: Overloaded".into()),
+            ))
+            .context("embed_doc failed"),
+            anyhow::Error::new(PipelineError::ExtractionError(
+                "Agent run failed: LLM error (anthropic): Overloaded".into(),
+            ))
+            .context("extract_assertions failed"),
+            anyhow::Error::new(PipelineError::ExtractionError(
+                "Agent run failed: LLM error (openai): 502 Bad Gateway".into(),
+            ))
+            .context("extract_assertions failed"),
+        ];
+        let not_retried: Vec<_> = cases
+            .iter()
+            .map(|error| (format!("{error:#}"), classify_failure(error)))
+            .filter(|(_, class)| !matches!(class, FailureClass::Transient | FailureClass::Timeout))
+            .collect();
+        assert!(
+            not_retried.is_empty(),
+            "provider overloads classified as non-retryable: {not_retried:#?}"
+        );
+    }
+
+    #[test]
+    fn a_content_failure_is_terminal_whatever_its_provider_body_says() {
+        for code in [
+            "provider_request_invalid",
+            "provider_request_too_large",
+            "provider_context_limit",
+            "content_filtered",
+            "structured_output_invalid",
+            "output_token_limit",
+            "turn_limit",
+        ] {
+            let error = anyhow::Error::new(PipelineError::ExtractionFailure {
+                stage: "agent_run",
+                code,
+                detail: "Invalid request: model is overloaded; rate limit; timeout".into(),
+            });
+            assert_eq!(classify_failure(&error), FailureClass::Terminal, "{code}");
+        }
+        let error = anyhow::Error::new(PipelineError::ExtractionFailure {
+            stage: "agent_run",
+            code: "provider_model_invalid",
+            detail: "Model not found: overloaded".into(),
+        });
+        assert_eq!(classify_failure(&error), FailureClass::ConfigurationBlocked);
+    }
+
     #[test]
     fn storage_decorated_incomplete_proof_keeps_pending_without_retry_exhaustion() {
         let error = anyhow::Error::new(PipelineError::InvalidState(

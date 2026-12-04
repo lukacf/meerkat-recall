@@ -569,6 +569,7 @@ async fn read_only_runtime_rejects_mutations_even_for_bypass_principals() {
         ("PUT", "/v1/timeline/missing"),
         ("DELETE", "/v1/timeline/missing"),
         ("POST", "/v1/timeline/missing/restore"),
+        ("POST", "/v1/timeline/missing/status"),
         ("POST", "/v1/docs/ingest"),
         ("PUT", "/v1/docs/missing"),
         ("DELETE", "/v1/docs/missing"),

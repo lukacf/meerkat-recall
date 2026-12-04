@@ -15,6 +15,8 @@ const MAX_RECEIPT: u64 = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Baseline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_physical_proof: Option<crate::baseline_physical_proof::Receipt>,
     pub format: String,
     pub bindings_sha256: String,
     pub bindings_count: usize,
@@ -44,7 +46,7 @@ pub(super) struct Receipt {
 }
 pub fn file_sha(path: &Path) -> StorageResult<String> {
     let mut file = File::open(path).map_err(io_error)?;
-    let mut hash = Sha256::new();
+    let mut hash = crate::digest::Sha256Stream::default();
     let mut buffer = vec![0; 65_536];
     loop {
         let read = file.read(&mut buffer).map_err(io_error)?;
@@ -53,7 +55,7 @@ pub fn file_sha(path: &Path) -> StorageResult<String> {
         }
         hash.update(&buffer[..read]);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(hash.hex())
 }
 fn conflict() -> StorageError {
     StorageError::Conflict("historical completion binding differs".into())
@@ -147,6 +149,7 @@ pub fn retain_baseline(
         Ok(())
     })?;
     Ok(Baseline {
+        native_physical_proof: None,
         format: "recall-initial-catchup-bindings-v1".into(),
         bindings_sha256,
         bindings_count: sources.len(),
@@ -623,6 +626,7 @@ mod tests {
         )
         .expect("retain exact empty S1");
         let baseline = Baseline {
+            native_physical_proof: None,
             receipt_source_id: Some(elephant_types::RecordId::new_v4(
                 elephant_types::TableName::Source,
             )),

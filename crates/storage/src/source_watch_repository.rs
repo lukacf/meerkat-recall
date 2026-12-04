@@ -919,8 +919,7 @@ mod tests {
         assert_eq!(due.len(), 1);
 
         let check = test_check(&watch);
-        let (updated, persisted_check) = repository
-            .record_check(watch, check)
+        let (updated, persisted_check) = Box::pin(repository.record_check(watch, check))
             .await
             .expect("record check");
         assert_eq!(

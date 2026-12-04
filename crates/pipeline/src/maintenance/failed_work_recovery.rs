@@ -42,6 +42,15 @@ const RECOVERABLE_KINDS: &[&str] = &[
     "extract_assertions",
     "commit_artifacts",
     "validate_artifacts",
+    // A source revision's embedding and finalizer jobs are the only path that
+    // embeds and publishes its source-managed nodes, and once failed nothing
+    // re-creates them: the idempotent re-enqueue returns the failed row.
+    "embed_source_revision",
+    crate::source_finalization::FINALIZE_SOURCE_REVISION_KIND,
+    // Conflict detection is driven by system events that the outbox cursor has
+    // already passed: a failed item is never re-delivered, so its stale-marking
+    // is lost unless the item itself is requeued.
+    "tm_detect_conflicts",
 ];
 
 /// How many items of each kind one pass will requeue.
@@ -104,6 +113,15 @@ pub(crate) fn recovery_error_match_from_env() -> Option<String> {
     let raw = std::env::var("PIPELINE_REQUEUE_FAILED_ERROR_MATCH").ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Whether `error` contains any of the `|`-separated causes in `needles`.
+fn error_matches(error: &str, needles: &str) -> bool {
+    needles
+        .split('|')
+        .map(str::trim)
+        .filter(|needle| !needle.is_empty())
+        .any(|needle| error.contains(needle))
 }
 
 /// Parses a cutoff, warning on anything it cannot read.
@@ -203,10 +221,10 @@ async fn recover_kind(
             stats.too_recent += 1;
             continue;
         }
-        let infrastructure_cause = error_match.is_some_and(|needle| {
+        let infrastructure_cause = error_match.is_some_and(|needles| {
             item.last_error
                 .as_deref()
-                .is_some_and(|error| error.contains(needle))
+                .is_some_and(|error| error_matches(error, needles))
         });
         if item.attempts >= MAX_RECOVERY_ATTEMPTS && !infrastructure_cause {
             stats.attempts_exhausted += 1;
@@ -278,6 +296,19 @@ mod tests {
     }
 
     #[test]
+    fn an_error_match_names_one_or_more_causes() {
+        let timeout = "Timeout: execution deadline exceeded after 420s";
+        let conflict = "Storage error: Conflict: canonical_inputs_changed";
+        let both = "execution deadline exceeded | canonical_inputs_changed";
+        assert!(error_matches(timeout, both));
+        assert!(error_matches(conflict, both));
+        assert!(error_matches(timeout, "execution deadline exceeded"));
+        assert!(!error_matches(conflict, "execution deadline exceeded"));
+        assert!(!error_matches("model unavailable", both));
+        assert!(!error_matches(timeout, " | "));
+    }
+
+    #[test]
     fn recoverable_kinds_cover_the_whole_derivation_chain() {
         // extract_assertions is the one that actually failed 470 times; the
         // earlier stages matter because a doc that failed triage never reached
@@ -288,9 +319,10 @@ mod tests {
                 "{required} must be recoverable"
             );
         }
-        // Maintenance and truth-maintenance kinds are deliberately absent: they
-        // regenerate themselves on the next sweep, so requeuing them would
-        // duplicate work rather than recover it.
+        // Conflict detection is not regenerated: its outbox events are past.
+        assert!(RECOVERABLE_KINDS.contains(&"tm_detect_conflicts"));
+        // Maintenance and truth-maintenance kinds that regenerate themselves on
+        // the next sweep stay absent; requeuing them would duplicate work.
         for excluded in ["tm_resolve_slot", "tm_commit", "ingest_metadata"] {
             assert!(
                 !RECOVERABLE_KINDS.contains(&excluded),
@@ -507,6 +539,30 @@ mod tests {
             .await
             .expect("second");
         assert_eq!(second.requeued, 0, "already runnable, no longer failed");
+    }
+
+    /// A source revision's embedding and finalizer jobs are the only path that
+    /// embeds and publishes source-managed nodes; once failed, nothing else
+    /// re-creates them (the idempotent re-enqueue returns the failed row), so
+    /// the operator pass must requeue them too (R-C14).
+    #[tokio::test]
+    async fn failed_source_embedding_and_finalizer_jobs_are_requeued() {
+        let failed_at = "2026-07-30T19:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        let cutoff = "2026-07-30T21:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let (storage, ids) = store_with(vec![
+            failed_item("embed_source_revision", failed_at, 1),
+            failed_item("finalize_source_revision", failed_at, 1),
+        ])
+        .await;
+
+        let stats = run_failed_work_recovery(&storage, SPACE, cutoff)
+            .await
+            .expect("recovery");
+
+        assert_eq!(stats.requeued, 2);
+        for id in &ids {
+            assert_eq!(status_of(&storage, id).await, WorkItemStatus::Runnable);
+        }
     }
 
     /// Kinds that regenerate themselves must not be requeued, or recovery would

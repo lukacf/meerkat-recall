@@ -223,10 +223,13 @@ async fn source_http_observation_retry_keeps_operation_and_queue_identity_but_ch
             serde_json::to_vec(&request)?,
         )
         .await?;
+        // A reused idempotency key with different bytes is its own typed
+        // refusal (R-A01); compare-and-swap conflicts keep conflict_generation.
         anyhow::ensure!(
             status == StatusCode::CONFLICT
-                && error["error_code"] == "conflict_generation"
-                && error["retryable"] == false
+                && error["error_code"] == "idempotency_conflict"
+                && error["retryable"] == false,
+            "{status} {error}"
         );
         anyhow::ensure!(
             repository

@@ -243,6 +243,42 @@ mod tests {
         );
     }
 
+    /// Render projections written concurrently all land: a conflicting
+    /// projection write is retried (render items of one source are claimed
+    /// and retried together and used to fail together on every attempt).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the original client and guard lifetime through this operation and its teardown."
+    )]
+    async fn concurrent_render_projections_retry_their_conflicts() {
+        let repo = DocRepository::new(StorageClient::new_memory().await.expect("memory client"));
+        let mut docs = Vec::new();
+        for title in ["first", "second"] {
+            docs.push(
+                repo.create(test_doc("render", title, "unrendered"))
+                    .await
+                    .expect("create document"),
+            );
+        }
+        for round in 0..20 {
+            let writes = docs.iter().flat_map(|doc| {
+                (0..4).map(|writer| {
+                    let (repo, id) = (repo.clone(), doc.base.id.clone());
+                    tokio::spawn(async move {
+                        repo.update_render_projection("render", &id, &format!("r{round} w{writer}"))
+                            .await
+                    })
+                })
+            });
+            // Start every task before awaiting any one of them.
+            let writes = writes.collect::<Vec<_>>();
+            for write in writes {
+                write.await.expect("task").expect("projection written");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_document_space_discovery_surreal_memory() {
         assert_document_space_discovery(StorageClient::new_memory().await.expect("memory client"))
@@ -555,6 +591,143 @@ mod tests {
             loaded.sidecar_text, doc.sidecar_text,
             "get roundtrip should preserve sidecar text"
         );
+    }
+
+    /// The ranked doc search with its matches in a subquery returns exactly
+    /// what the replaced single-WHERE query returned (ids in order, has_more,
+    /// total) for 1-3 term queries, page sizes and offsets, over two spaces
+    /// with deleted docs.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+    )]
+    async fn ranked_search_by_index_subquery_equals_the_single_where_query() {
+        let client = crate::StorageClient::new_memory().await.unwrap();
+        client
+            .query_checked(
+                "DEFINE ANALYZER simple TOKENIZERS blank, class FILTERS lowercase, ascii;
+                 DEFINE INDEX doc_title_search ON TABLE doc FIELDS title SEARCH ANALYZER simple BM25;
+                 DEFINE INDEX doc_text_search ON TABLE doc FIELDS text SEARCH ANALYZER simple BM25;",
+            )
+            .await
+            .unwrap();
+        let repo = DocRepository::new(client);
+        let words = [
+            "white",
+            "rabbit",
+            "wonderland",
+            "queen",
+            "white rabbit",
+            "rabbit queen wonderland",
+        ];
+        for index in 0..40usize {
+            let space = if index % 5 == 4 { "other" } else { "default" };
+            let doc = test_doc_with_id(
+                space,
+                &format!("doc:00000000-0000-0000-0000-{index:012}"),
+                &format!("{} title {index}", words[index % words.len()]),
+                &format!(
+                    "{} text {}",
+                    words[(index * 7) % words.len()],
+                    words[(index * 3) % words.len()]
+                ),
+            );
+            let created = repo.create(doc).await.unwrap();
+            if index % 11 == 0 {
+                repo.delete(space, &created.base.id).await.unwrap();
+            }
+        }
+        async fn old_search(
+            repo: &DocRepository,
+            query: &str,
+            limit: usize,
+            offset: usize,
+        ) -> (Vec<String>, bool, usize) {
+            let tokens = lexical_query_tokens(query);
+            let mut bindings = std::collections::BTreeMap::new();
+            bindings.insert(
+                "space_id".to_string(),
+                surrealdb::sql::Value::from("default"),
+            );
+            let (mut predicate_parts, mut score_parts) = (Vec::new(), Vec::new());
+            for (index, token) in tokens.iter().enumerate() {
+                bindings.insert(
+                    format!("query_{index}"),
+                    surrealdb::sql::Value::from(token.as_str()),
+                );
+                let (t, x) = (index * 2, index * 2 + 1);
+                predicate_parts.push(format!(
+                    "(title @{t}@ $query_{index} OR text @{x}@ $query_{index})"
+                ));
+                score_parts.push(format!("search::score({t})"));
+                score_parts.push(format!("search::score({x})"));
+            }
+            let where_clause = format!(
+                "WHERE deleted_at IS NONE AND space_id = $space_id AND ({})",
+                predicate_parts.join(" OR ")
+            );
+            let sql = format!(
+                "SELECT {DOC_PROJECTION}, ({}) AS lexical_score FROM doc {where_clause} ORDER BY lexical_score DESC, id ASC START {offset} LIMIT {}",
+                score_parts.join(" + "),
+                limit + 1
+            );
+            let mut response = repo
+                .client
+                .query_bind(&sql, bindings.clone())
+                .await
+                .unwrap();
+            let rows: Vec<DocDb> = response.take(0).unwrap();
+            let mut ids: Vec<String> = rows
+                .into_iter()
+                .map(|row| Doc::try_from(row).unwrap().base.id.to_string())
+                .collect();
+            let has_more = ids.len() > limit;
+            ids.truncate(limit);
+            let mut count = repo
+                .client
+                .query_bind(
+                    &format!("SELECT count() as total FROM doc {where_clause} GROUP ALL"),
+                    bindings,
+                )
+                .await
+                .unwrap();
+            let total: Vec<serde_json::Value> = count.take(0).unwrap();
+            let total = total
+                .first()
+                .and_then(|row| row["total"].as_u64())
+                .unwrap_or(0);
+            let total = usize::try_from(total).unwrap();
+            (ids, has_more, total)
+        }
+        let mut compared = 0;
+        for query in [
+            "white",
+            "rabbit queen",
+            "white wonderland rabbit",
+            "missing",
+        ] {
+            for limit in [1, 3, 50] {
+                for offset in [0, 2, 7] {
+                    let criteria = SearchCriteria::new()
+                        .with_space_id("default")
+                        .with_query(query)
+                        .with_limit(limit)
+                        .with_cursor(offset.to_string());
+                    let new = repo.search(&criteria).await.unwrap();
+                    let new_ids: Vec<String> =
+                        new.results.iter().map(|d| d.base.id.to_string()).collect();
+                    let old = old_search(&repo, query, limit, offset).await;
+                    assert_eq!(
+                        (new_ids.clone(), new.has_more, new.total),
+                        old,
+                        "{query} {limit} {offset}"
+                    );
+                    compared += new_ids.len();
+                }
+            }
+        }
+        assert!(compared > 40, "the fixture matches: {compared}");
     }
 
     #[tokio::test]
@@ -1124,9 +1297,11 @@ impl DocRepository {
                 .map(|_: Doc| ());
         }
 
-        let response = self
-            .client
-            .query_bind(
+        // Checked: a read-or-write conflict is retried with jittered backoff.
+        // Render items of one source are claimed and retried together, so an
+        // unretried conflict failed both on every attempt.
+        self.client
+            .query_bind_checked(
                 "UPDATE $id SET text = $text, updated_at = time::now() WHERE space_id = $space_id AND deleted_at IS NONE;",
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),
@@ -1140,11 +1315,6 @@ impl DocRepository {
                     "Failed to update doc render projection: {e}"
                 ))
             })?;
-        response.check().map_err(|e| {
-            StorageError::classify_query_error(format!(
-                "Failed to update doc render projection: {e}"
-            ))
-        })?;
 
         self.get(space_id, id)
             .await?
@@ -1446,10 +1616,12 @@ impl DocRepository {
             return store.get::<Doc>(space_id, id, true).await;
         }
 
+        // Record access: `FROM doc WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {DOC_PROJECTION} FROM doc WHERE id = $id AND space_id = $space_id"),
+                &format!("SELECT {DOC_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'doc'"),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
             .await?;
@@ -1960,6 +2132,9 @@ impl Repository<Doc> for DocRepository {
 impl SearchRepository<Doc> for DocRepository {
     async fn search(&self, criteria: &SearchCriteria) -> StorageResult<PaginatedResult<Doc>> {
         if let Some(store) = self.client.embedded_store() {
+            if let (Some(space_id), Some(collection)) = (&criteria.space_id, &criteria.collection) {
+                return embedded_collection_page(&store, space_id, collection, criteria).await;
+            }
             if let Some(space_id) = &criteria.space_id {
                 if criteria.query.is_some() {
                     let offset = ranked_search_offset(criteria.cursor.as_deref())?;
@@ -2085,11 +2260,16 @@ impl SearchRepository<Doc> for DocRepository {
             );
         }
 
-        let where_prefix = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("{} AND ", conditions.join(" AND "))
-        };
+        // One collection: applied with the space and deleted conditions, to
+        // the full-text matches (ranked path), the listing and the count, so
+        // ranking, paging and the total see only that collection.
+        if let Some(ref collection) = criteria.collection {
+            conditions.push("metadata.collection = $collection".to_string());
+            bindings.insert(
+                "collection".to_string(),
+                surrealdb::sql::Value::from(collection.clone()),
+            );
+        }
 
         if let Some(ref query) = criteria.query {
             let tokens = lexical_query_tokens(query);
@@ -2119,14 +2299,24 @@ impl SearchRepository<Doc> for DocRepository {
 
             let search_predicate = predicate_parts.join(" OR ");
             let score_expression = score_parts.join(" + ");
-            // Parenthesised: AND binds tighter than OR, so without them every
-            // term after the first escaped the space and deleted filters.
-            let where_clause = format!("WHERE {where_prefix}({search_predicate})");
+            // The full-text matches alone, in a subquery, as in the assertion
+            // search: beside the space and deleted conditions the planner
+            // iterated the doc table instead of the title and text indexes.
+            // The conditions apply to the matches outside, before the order
+            // and the page.
+            let filter = if conditions.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", conditions.join(" AND "))
+            };
+            let matches = format!(
+                "SELECT *, ({score_expression}) AS lexical_score FROM doc WHERE {search_predicate}"
+            );
             let offset = ranked_search_offset(criteria.cursor.as_deref())?;
 
             let query = format!(
-                "SELECT {DOC_PROJECTION}, ({score_expression}) AS lexical_score \
-                 FROM doc {where_clause} \
+                "SELECT {DOC_PROJECTION}, lexical_score \
+                 FROM ({matches}) {filter} \
                  ORDER BY lexical_score DESC, id ASC START {offset} LIMIT {}",
                 criteria.limit + 1
             );
@@ -2149,8 +2339,15 @@ impl SearchRepository<Doc> for DocRepository {
 
                 let next_cursor = has_more.then(|| (offset + criteria.limit).to_string());
 
-                let count_query =
-                    format!("SELECT count() as total FROM doc {where_clause} GROUP ALL");
+                // The count reads the matches' fields its conditions name.
+                let count_fields = if criteria.collection.is_some() {
+                    "space_id, deleted_at, metadata.collection"
+                } else {
+                    "space_id, deleted_at"
+                };
+                let count_query = format!(
+                    "SELECT count() as total FROM (SELECT {count_fields} FROM doc WHERE {search_predicate}) {filter} GROUP ALL"
+                );
                 let mut count_response = self
                     .client
                     .query_bind(&count_query, bindings.clone())
@@ -2316,6 +2513,94 @@ fn lexical_query_tokens(query: &str) -> Vec<String> {
 
 fn missing_doc_search_index(message: &str) -> bool {
     message.contains("There was no suitable index supporting the expression")
+}
+
+/// The embedded backend's one-collection search: the same ranking (or id
+/// order without a query) over only the space's documents in `collection`,
+/// then the same cursor, page and total. The in-memory index has no
+/// collection, so the space's matches are read and filtered here.
+async fn embedded_collection_page(
+    store: &crate::EmbeddedStore,
+    space_id: &str,
+    collection: &str,
+    criteria: &SearchCriteria,
+) -> StorageResult<PaginatedResult<Doc>> {
+    let (ids, _) = store
+        .search_doc_ids_page(
+            space_id,
+            criteria.query.as_deref(),
+            criteria.include_deleted,
+            None,
+            usize::MAX,
+        )
+        .await?;
+    let mut by_id: std::collections::HashMap<RecordId, Doc> = store
+        .get_many::<Doc>(space_id, &ids, criteria.include_deleted)
+        .await?
+        .into_iter()
+        .map(|doc| (doc.base.id.clone(), doc))
+        .collect();
+    let docs: Vec<Doc> = ids
+        .iter()
+        .filter_map(|id| by_id.remove(id))
+        .filter(|doc| {
+            doc.metadata
+                .get("collection")
+                .and_then(serde_json::Value::as_str)
+                == Some(collection)
+        })
+        .collect();
+    let total = docs.len();
+    if criteria.query.is_some() {
+        let offset = ranked_search_offset(criteria.cursor.as_deref())?;
+        let has_more = total > offset.saturating_add(criteria.limit);
+        let next_cursor = has_more.then(|| (offset + criteria.limit).to_string());
+        let page = docs.into_iter().skip(offset).take(criteria.limit).collect();
+        return Ok(PaginatedResult::new(page, next_cursor, has_more, total));
+    }
+    let after = match criteria.cursor.as_ref() {
+        Some(cursor) => {
+            let cursor = crate::parse_id(cursor, TableName::Doc)
+                .map_err(|e| StorageError::QueryError(e.to_string()))?;
+            // The listing's own cursor order: the ids after it, as the
+            // unfiltered listing pages them.
+            let (after, _) = store
+                .search_doc_ids_page(
+                    space_id,
+                    None,
+                    criteria.include_deleted,
+                    Some(&cursor),
+                    usize::MAX,
+                )
+                .await?;
+            Some(after.into_iter().collect::<std::collections::HashSet<_>>())
+        }
+        None => None,
+    };
+    let mut page: Vec<Doc> = docs
+        .into_iter()
+        .filter(|doc| {
+            after
+                .as_ref()
+                .is_none_or(|after| after.contains(&doc.base.id))
+        })
+        .take(criteria.limit.saturating_add(1))
+        .collect();
+    let has_more = page.len() > criteria.limit;
+    if has_more {
+        page.pop();
+    }
+    let next_cursor = if has_more {
+        page.last().map(|doc| {
+            let id = doc.base.id.to_string();
+            id.split(':')
+                .nth(1)
+                .map_or_else(|| id.clone(), str::to_string)
+        })
+    } else {
+        None
+    };
+    Ok(PaginatedResult::new(page, next_cursor, has_more, total))
 }
 
 fn ranked_search_offset(cursor: Option<&str>) -> StorageResult<usize> {

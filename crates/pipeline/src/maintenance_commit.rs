@@ -5,13 +5,15 @@
 //! live records, outbox events and the durable receipt. An error at any point
 //! in preparation discards the overlay.
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use elephant_outbox::{EventOperation, OutboxPayload, RecordRef};
-use elephant_storage::canonical_commit::{CanonicalPlan, CanonicalRecord, CanonicalRepository};
+use elephant_storage::canonical_commit::{
+    CanonicalEffect, CanonicalPlan, CanonicalRecord, CanonicalRepository,
+};
 use elephant_storage::{Repository, StorageClient};
 use elephant_types::publication::AttemptFence;
 use elephant_types::records::base::BaseFields;
@@ -22,6 +24,30 @@ use sha2::{Digest, Sha256};
 
 use crate::error::PipelineError;
 use crate::truth_maintenance::{RepositoryTruthMaintenanceStorage, TruthMaintenanceStorage};
+
+/// Records validated between stop checks in `validate_decision_evidence`.
+const EVIDENCE_CANCEL_STRIDE: usize = 256;
+
+/// The outcome of checking an assertion against its import certification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportCertification {
+    /// Imported and used exactly as stored (read or cited, not rewritten).
+    UnchangedInput,
+    /// Imported, rewritten with unchanged evidence and an envelope at least as
+    /// strict, and the stored row is readable.
+    Certified,
+    /// No current or retired historical import support.
+    NoImportLineage,
+    /// The row is not stored (or not in this space).
+    NotStored,
+    /// This plan changes the evidence span.
+    EvidenceChanged,
+    /// This plan widens the envelope beyond the stored one.
+    EnvelopeWidened,
+    /// The stored row does not project through read eligibility and this
+    /// plan rewrites it.
+    StoredRowUnreadable,
+}
 
 fn invalid(message: impl Into<String>) -> PipelineError {
     PipelineError::InvalidState(message.into())
@@ -205,6 +231,16 @@ pub struct PlanningTruthMaintenanceStorage {
     attempt: Option<AttemptFence>,
     plan: Mutex<CanonicalPlan>,
     classification_repairs: Mutex<BTreeMap<RecordId, ClassificationRepair>>,
+    /// A worker's stop request: checked within evidence validation, and the
+    /// canonical commit never starts once it is raised.
+    cancel: Option<crate::maintenance::control::MaintenanceCancel>,
+    /// Import certification per assertion and candidate row, for this plan.
+    /// The stored rows it reads are fenced by the plan's epoch.
+    import_certifications: Mutex<HashMap<RecordId, (Assertion, ImportCertification)>>,
+    /// The space's stored truth slots, listed once per plan: the stored rows
+    /// are fenced by the plan's epoch and the prepared overlay is applied on
+    /// every use. A tm_detect_conflicts item carries ~100 triggers.
+    live_truth_slots: Mutex<Option<Arc<Vec<TruthSlot>>>>,
 }
 
 #[derive(Clone)]
@@ -239,7 +275,23 @@ impl PlanningTruthMaintenanceStorage {
                 ..CanonicalPlan::default()
             }),
             classification_repairs: Mutex::new(BTreeMap::new()),
+            import_certifications: Mutex::new(HashMap::new()),
+            live_truth_slots: Mutex::new(None),
+            cancel: None,
         })
+    }
+
+    /// Honour `cancel` within evidence validation and around the canonical commit.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: crate::maintenance::control::MaintenanceCancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn checkpoint(&self, phase: &'static str) -> Result<(), PipelineError> {
+        self.cancel
+            .as_ref()
+            .map_or(Ok(()), |cancel| cancel.checkpoint(phase))
     }
 
     pub(crate) fn has_attempt(&self) -> bool {
@@ -261,6 +313,9 @@ impl PlanningTruthMaintenanceStorage {
                     .map_err(|_| invalid("classification plan lock poisoned"))?
                     .clone(),
             ),
+            cancel: self.cancel.clone(),
+            import_certifications: Mutex::new(HashMap::new()),
+            live_truth_slots: Mutex::new(None),
         })
     }
 
@@ -791,6 +846,20 @@ impl PlanningTruthMaintenanceStorage {
     }
 
     async fn all_slots(&self) -> Result<Vec<TruthSlot>, PipelineError> {
+        let rows = self.live_slots().await?;
+        self.selected(rows.as_ref().clone(), |_| true)
+    }
+
+    /// Every stored truth slot of the space, unobserved and shared.
+    async fn live_slots(&self) -> Result<Arc<Vec<TruthSlot>>, PipelineError> {
+        if let Some(rows) = self
+            .live_truth_slots
+            .lock()
+            .map_err(|_| invalid("truth slot list poisoned"))?
+            .as_ref()
+        {
+            return Ok(Arc::clone(rows));
+        }
         // Page through every affected row; never silently truncate invalidation.
         let repo = elephant_storage::TruthSlotRepository::new(self.client.clone());
         let mut rows = Vec::new();
@@ -808,20 +877,129 @@ impl PlanningTruthMaintenanceStorage {
             }
             cursor = next;
         }
-        self.selected(rows, |_| true)
+        let rows = Arc::new(rows);
+        *self
+            .live_truth_slots
+            .lock()
+            .map_err(|_| invalid("truth slot list poisoned"))? = Some(Arc::clone(&rows));
+        Ok(rows)
     }
 
+    /// Stage every prepared slot matching `predicate` stale, in one pass.
+    ///
+    /// The plan is the one `selected` + `stage` would prepare: the stored slots
+    /// whose prepared value matches are observed exactly as `observe` does (in
+    /// stored order), and each matching prepared value (including a slot this
+    /// plan created) is staged stale in id order. Going through those helpers
+    /// cloned every stored slot and scanned the plan's effects and dependencies
+    /// once per slot, per trigger; a tm_detect_conflicts item of ~100 triggers
+    /// over the household's slots outlived its 420 s deadline that way.
     async fn stale_slots(
         &self,
         reason: &str,
         predicate: impl Fn(&TruthSlot) -> bool,
     ) -> Result<(), PipelineError> {
-        for before in self.all_slots().await?.into_iter().filter(predicate) {
+        let live = self.live_slots().await?;
+        for row in live.iter() {
+            self.require_space(&row.base.space_id)?;
+        }
+        let mut guard = self.lock()?;
+        let plan = &mut *guard;
+        // First effect per row id, as `observe` and `CanonicalPlan::push` find it.
+        let mut effect_at = HashMap::new();
+        for (index, effect) in plan.effects.iter().enumerate() {
+            if let Some(row) = effect.after.as_ref().or(effect.before.as_ref()) {
+                effect_at.entry(row.base().id.clone()).or_insert(index);
+            }
+        }
+        let prepared = |row_id: &RecordId, stored: &TruthSlot| -> Option<TruthSlot> {
+            match effect_at.get(row_id) {
+                Some(&index) => plan.effects[index]
+                    .after
+                    .as_ref()
+                    .and_then(TruthSlot::from_record),
+                None => Some(stored.clone()),
+            }
+        };
+        let matches = |row: &TruthSlot| row.base.deleted_at.is_none() && predicate(row);
+        let mut chosen = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for stored in live.iter() {
+            if let Some(row) = prepared(&stored.base.id, stored).filter(|row| matches(row)) {
+                inputs.push(stored);
+                chosen.insert(row.base.id.to_string(), row);
+            }
+        }
+        let stored_ids = live
+            .iter()
+            .map(|row| &row.base.id)
+            .collect::<std::collections::HashSet<_>>();
+        for (row_id, &index) in &effect_at {
+            if stored_ids.contains(row_id) {
+                continue;
+            }
+            if let Some(row) = plan.effects[index]
+                .after
+                .as_ref()
+                .and_then(TruthSlot::from_record)
+                .filter(|row| matches(row))
+            {
+                chosen.insert(row.base.id.to_string(), row);
+            }
+        }
+        // Observe the stored inputs (see `observe`).
+        let mut dependency_at = HashMap::new();
+        for (index, row) in plan.dependencies.iter().enumerate() {
+            dependency_at.entry(row.base().id.clone()).or_insert(index);
+        }
+        for stored in inputs {
+            let record = stored.clone().record();
+            if let Some(&index) = effect_at.get(&stored.base.id) {
+                let effect = &plan.effects[index];
+                if let Some(after) = &effect.after {
+                    if same(after, &record)? {
+                        continue;
+                    }
+                }
+                if !effect
+                    .before
+                    .as_ref()
+                    .is_some_and(|before| same(before, &record).unwrap_or(false))
+                {
+                    return Err(invalid(
+                        "observed row is neither original nor currently prepared",
+                    ));
+                }
+            }
+            match dependency_at.get(&stored.base.id) {
+                Some(&index) => {
+                    if !same(&plan.dependencies[index], &record)? {
+                        return Err(invalid(
+                            "maintenance input changed while preparing; reprepare",
+                        ));
+                    }
+                }
+                None => {
+                    dependency_at.insert(stored.base.id.clone(), plan.dependencies.len());
+                    plan.dependencies.push(record);
+                }
+            }
+        }
+        // Stage (see `stage_checked`): only the stale fields change, so the
+        // identity, security partition and source ownership are unchanged; an
+        // existing effect's after-image is exactly the before-image here.
+        for (_, before) in chosen {
             let mut after = before.clone();
             after.stale = true;
             after.stale_reason = Some(reason.to_owned());
             after.base.updated_at = Utc::now();
-            self.stage(Some(before), after)?;
+            match effect_at.get(&before.base.id) {
+                Some(&index) => plan.effects[index].after = Some(after.record()),
+                None => plan.effects.push(CanonicalEffect {
+                    before: Some(before.record()),
+                    after: Some(after.record()),
+                }),
+            }
         }
         Ok(())
     }
@@ -1790,6 +1968,9 @@ impl PlanningTruthMaintenanceStorage {
                     "claim evidence differs from its immutable assertion span",
                 ));
             }
+            if self.certified_imported_pair(base, &assertion).await? {
+                continue;
+            }
             if !contains_authorization(base, &assertion.base)?
                 || assertion
                     .base
@@ -1811,13 +1992,195 @@ impl PlanningTruthMaintenanceStorage {
         Ok(())
     }
 
+    /// An imported assertion whose evidence the import certified: it carries
+    /// (or carried, before a native write retired it) a historical import
+    /// support, this row keeps the stored evidence span and at least the
+    /// stored envelope, and the stored row either projects through read
+    /// eligibility or is used here exactly as stored. Imported rows that read
+    /// eligibility still refuses (legacy evidence forms) are inputs maintenance
+    /// may consult; the planners never rewrite them (see `unreadable_import`).
+    /// The native evidence rules (which source-less snapshot rows cannot
+    /// meet) are not applied to it; a row whose evidence or envelope this
+    /// plan changes is still validated natively. Native writers that changed
+    /// an imported row's evidence earlier validated it themselves.
+    pub(crate) async fn certified_import(
+        &self,
+        assertion: &Assertion,
+    ) -> Result<bool, PipelineError> {
+        Ok(matches!(
+            self.import_certification(assertion).await?,
+            ImportCertification::Certified | ImportCertification::UnchangedInput
+        ))
+    }
+
+    /// Whether `row` is an imported assertion that read eligibility refuses.
+    /// Maintenance may read or cite it unchanged but never rewrites it: a
+    /// rewrite would retire its import support and change its visibility.
+    pub(crate) async fn unreadable_import(&self, row: &Assertion) -> Result<bool, PipelineError> {
+        if !self.imported_lineage(&row.base.id).await? {
+            return Ok(false);
+        }
+        let Some(stored) = elephant_storage::AssertionRepository::new(self.client.clone())
+            .get(&self.space_id, &row.base.id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(
+            elephant_storage::read_eligibility::ReadEligibility::new(self.client.clone())
+                .project(stored, &|_| true)
+                .await?
+                .is_none(),
+        )
+    }
+
+    /// Why an assertion is or is not covered by its import certification.
+    pub(crate) async fn import_certification(
+        &self,
+        assertion: &Assertion,
+    ) -> Result<ImportCertification, PipelineError> {
+        let cached = self
+            .import_certifications
+            .lock()
+            .map_err(|_| invalid("import certification memo poisoned"))?
+            .get(&assertion.base.id)
+            .filter(|(candidate, _)| candidate == assertion)
+            .map(|(_, outcome)| *outcome);
+        if let Some(outcome) = cached {
+            return Ok(outcome);
+        }
+        let outcome = self.certify_import(assertion).await?;
+        self.import_certifications
+            .lock()
+            .map_err(|_| invalid("import certification memo poisoned"))?
+            .insert(assertion.base.id.clone(), (assertion.clone(), outcome));
+        Ok(outcome)
+    }
+
+    async fn certify_import(
+        &self,
+        assertion: &Assertion,
+    ) -> Result<ImportCertification, PipelineError> {
+        if !self.imported_lineage(&assertion.base.id).await? {
+            return Ok(ImportCertification::NoImportLineage);
+        }
+        let Some(stored) = elephant_storage::AssertionRepository::new(self.client.clone())
+            .get(&self.space_id, &assertion.base.id)
+            .await?
+        else {
+            return Ok(ImportCertification::NotStored);
+        };
+        if stored.evidence != assertion.evidence {
+            return Ok(ImportCertification::EvidenceChanged);
+        }
+        if !contains_authorization(&assertion.base, &stored.base)? {
+            return Ok(ImportCertification::EnvelopeWidened);
+        }
+        // A row this plan only reads or cites keeps exactly what the import
+        // certified; readability matters only to a row the plan rewrites.
+        if &stored == assertion {
+            return Ok(ImportCertification::UnchangedInput);
+        }
+        Ok(
+            if elephant_storage::read_eligibility::ReadEligibility::new(self.client.clone())
+                .project(stored, &|_| true)
+                .await?
+                .is_some()
+            {
+                ImportCertification::Certified
+            } else {
+                ImportCertification::StoredRowUnreadable
+            },
+        )
+    }
+
+    /// Whether the record has, or had before a native write retired it, a
+    /// historical import support.
+    async fn imported_lineage(&self, id: &RecordId) -> Result<bool, PipelineError> {
+        Ok(
+            elephant_storage::source_publication::SourcePublicationRepository::new(
+                self.client.clone(),
+            )
+            .support_for_record(&self.space_id, id)
+            .await?
+            .iter()
+            .any(|support| {
+                support.historical_unknown.is_some() || support.historical_origin.is_some()
+            }),
+        )
+    }
+
+    /// Whether `base` is an imported claim or event whose authorization the
+    /// sweep leaves exactly as stored: it has (or had) a historical import
+    /// support, and the stored row carries this same envelope. Such a row may
+    /// keep citing certified imported evidence as the import certified it.
+    async fn imported_envelope_unchanged(&self, base: &BaseFields) -> Result<bool, PipelineError> {
+        if !self.imported_lineage(&base.id).await? {
+            return Ok(false);
+        }
+        let stored = match base.id.table() {
+            TableName::Rel => elephant_storage::RelRepository::new(self.client.clone())
+                .get(&self.space_id, &base.id)
+                .await?
+                .map(|row| row.base),
+            TableName::Attribute => elephant_storage::AttributeRepository::new(self.client.clone())
+                .get(&self.space_id, &base.id)
+                .await?
+                .map(|row| row.base),
+            TableName::Event => elephant_storage::EventRepository::new(self.client.clone())
+                .get(&self.space_id, &base.id)
+                .await?
+                .map(|row| row.base),
+            _ => None,
+        };
+        Ok(stored.is_some_and(|stored| same_authorization(&stored, base).unwrap_or(false)))
+    }
+
+    /// An imported claim/event keeping its stored envelope may cite a
+    /// certified imported assertion without the native containment and
+    /// support checks (the import certified that pairing).
+    async fn certified_imported_pair(
+        &self,
+        base: &BaseFields,
+        assertion: &Assertion,
+    ) -> Result<bool, PipelineError> {
+        Ok(self.certified_import(assertion).await?
+            && self.imported_envelope_unchanged(base).await?)
+    }
+
     /// Verify an existing source-backed assertion against accepted immutable input.
     /// Current source intake may contain a pending newer revision; it does not
     /// replace the published revision as evidence authority.
+    /// Validate a predicate contributor's evidence exactly as the commit
+    /// validates an observed dependency.
+    pub(crate) async fn validate_contributor_evidence(
+        &self,
+        record: &CanonicalRecord,
+    ) -> Result<(), PipelineError> {
+        match record {
+            CanonicalRecord::Assertion(row) => {
+                let mut row = row.as_ref().clone();
+                self.evidence_classification(&mut row.base)?;
+                self.validate_assertion_evidence(&row).await
+            }
+            CanonicalRecord::Rel(row) => {
+                let mut row = row.as_ref().clone();
+                self.evidence_classification(&mut row.base)?;
+                self.validate_rel_evidence_at(&row, false).await
+            }
+            _ => Err(PipelineError::InvalidState(
+                "Invalid predicate discovery contributor".into(),
+            )),
+        }
+    }
+
     pub(crate) async fn validate_assertion_evidence(
         &self,
         assertion: &Assertion,
     ) -> Result<(), PipelineError> {
+        if self.certified_import(assertion).await? {
+            return Ok(());
+        }
         let revision = elephant_storage::DocRevisionRepository::new(self.client.clone())
             .get_by_id(assertion.evidence.revision.id())
             .await?;
@@ -1843,9 +2206,22 @@ impl PlanningTruthMaintenanceStorage {
             .await?
             .ok_or_else(|| invalid("maintenance evidence document is missing"))?;
         self.observe(&doc)?;
-        for base in [&revision.base, &doc.base] {
+        for (kind, base) in [("revision", &revision.base), ("doc", &doc.base)] {
             if !contains_authorization(&assertion.base, base)? || base.deleted_at.is_some() {
-                return Err(invalid("maintenance evidence authorization changed"));
+                let certification = self.import_certification(assertion).await?;
+                tracing::warn!(
+                    space = %self.space_id,
+                    assertion = %assertion.base.id,
+                    revision = %revision.base.id,
+                    doc = %doc.base.id,
+                    refused_by = kind,
+                    deleted = base.deleted_at.is_some(),
+                    ?certification,
+                    "maintenance evidence refused: the assertion's envelope does not contain its evidence"
+                );
+                return Err(invalid(
+                    crate::maintenance::control::EVIDENCE_AUTHORIZATION_CHANGED,
+                ));
             }
         }
         if let Some(reference) = &doc.source {
@@ -1974,9 +2350,10 @@ impl PlanningTruthMaintenanceStorage {
                 .await?
                 .ok_or_else(|| invalid("maintenance evidence node is missing"))?;
             self.observe(&node)?;
-            if node.revision.id() != &revision.base.id
-                || !contains_authorization(&assertion.base, &node.base)?
-                || !elephant_storage::read_eligibility::evidence_within_accepted_window(
+            let same_revision = node.revision.id() == &revision.base.id;
+            let authorized = contains_authorization(&assertion.base, &node.base)?;
+            let window = if same_revision && authorized {
+                elephant_storage::read_eligibility::evidence_window_refusal(
                     &self.client,
                     &self.space_id,
                     &revision,
@@ -1984,7 +2361,21 @@ impl PlanningTruthMaintenanceStorage {
                     span,
                 )
                 .await?
-            {
+            } else {
+                None
+            };
+            if !same_revision || !authorized || window.is_some() {
+                tracing::warn!(
+                    space = %self.space_id,
+                    assertion = %assertion.base.id,
+                    revision = %revision.base.id,
+                    node = %node.base.id,
+                    node_revision = %node.revision.id(),
+                    same_revision,
+                    authorized,
+                    window = ?window,
+                    "maintenance evidence refused: its node is outside the assertion's accepted lineage"
+                );
                 return Err(invalid("maintenance evidence node lineage differs"));
             }
         }
@@ -2330,6 +2721,13 @@ impl PlanningTruthMaintenanceStorage {
         )
         .await?;
         let canonical = CanonicalRepository::new(self.client.clone());
+        // One store transaction: once it starts it runs to completion, and a
+        // worker that sees it in flight waits for it instead of dropping it.
+        let _in_commit = self
+            .cancel
+            .as_ref()
+            .map(crate::maintenance::control::MaintenanceCancel::enter_commit)
+            .transpose()?;
         boxed_maintenance_phase("maintenance.commit.canonical", canonical.commit(request)).await?;
         tracing::debug!(phase = "maintenance.commit.done");
         Ok(())
@@ -2467,6 +2865,9 @@ impl PlanningTruthMaintenanceStorage {
                 .await?
                 .ok_or_else(|| invalid("event evidence assertion is missing"))?;
             self.evidence_classification(&mut assertion.base)?;
+            if self.certified_imported_pair(&row.base, &assertion).await? {
+                continue;
+            }
             if !contains_authorization(&row.base, &assertion.base)?
                 || assertion
                     .base
@@ -2515,7 +2916,12 @@ impl PlanningTruthMaintenanceStorage {
             records.extend(effect.before.into_iter().map(|record| (record, false)));
             records.extend(effect.after.into_iter().map(|record| (record, prepared)));
         }
-        for (record, prepared) in records {
+        for (index, (record, prepared)) in records.into_iter().enumerate() {
+            // Validation reads two rows per record; a stop must not wait for
+            // the whole plan (tens of thousands of records on imported data).
+            if index % EVIDENCE_CANCEL_STRIDE == 0 {
+                self.checkpoint("maintenance.evidence")?;
+            }
             boxed_maintenance_phase(
                 "maintenance.evidence.classification",
                 self.validate_classification_documents(&record),

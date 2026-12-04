@@ -51,9 +51,9 @@ p.inventory(s,r/'idmap.jsonl',r/'archive-plan',space='default',target_space='hou
     let sha = spool.source_sha256.clone();
     client
         .with_transfer_barrier(&sha, move |exclusive| async move {
-            super::super::super::streaming::copy(
+            Box::pin(super::super::super::streaming::copy(
                 &spool, &exclusive, &ledger, &report, adoption, &receipts,
-            )
+            ))
             .await
             .map_err(storage_error)
         })
@@ -155,11 +155,11 @@ fn command_archive_partial_payload_commit_ledger_gap_and_three_cut_tail_preserva
             let client = initial(&first).await;
             assert_floor(&client, 100).await;
             cut(&first, "snapshot.json", "archive-plan", "s1", true);
-            let e = run_inner(
+            let e = Box::pin(run_inner(
                 command(&first, "partial", "s1", "archive-plan", "initial.json"),
                 Some(client.clone()),
                 DeltaFault::AfterArchiveCandidate,
-            )
+            ))
             .await
             .unwrap_err();
             assert!(e.to_string().contains("after candidate payload"), "{e:#}");
@@ -183,11 +183,11 @@ fn command_archive_partial_payload_commit_ledger_gap_and_three_cut_tail_preserva
     run(Box::new(move |rt| {
         rt.block_on(async {
             let client = open(&db_gap).await;
-            let error = run_inner(
+            let error = Box::pin(run_inner(
                 command(&db_gap, "db-gap", "s1", "archive-plan", "initial.json"),
                 Some(client.clone()),
                 DeltaFault::AfterArchiveDatabaseCommit,
-            )
+            ))
             .await
             .unwrap_err();
             assert!(error.to_string().contains("before registry"), "{error:#}");
@@ -198,11 +198,11 @@ fn command_archive_partial_payload_commit_ledger_gap_and_three_cut_tail_preserva
     run(Box::new(move |rt| {
         rt.block_on(async {
             let client = open(&second).await;
-            let e = run_inner(
+            let e = Box::pin(run_inner(
                 command(&second, "committed", "s1", "archive-plan", "initial.json"),
                 Some(client.clone()),
                 DeltaFault::AfterArchiveCommit,
-            )
+            ))
             .await
             .unwrap_err();
             assert!(e.to_string().contains("after archive DB"), "{e:#}");
@@ -212,11 +212,11 @@ fn command_archive_partial_payload_commit_ledger_gap_and_three_cut_tail_preserva
     run(Box::new(move |rt| {
         rt.block_on(async {
             let client = open(&root).await;
-            run_inner(
+            Box::pin(run_inner(
                 command(&root, "s1-complete", "s1", "archive-plan", "initial.json"),
                 Some(client.clone()),
                 DeltaFault::None,
-            )
+            ))
             .await
             .unwrap();
             assert_floor(&client, 100).await;
@@ -235,11 +235,11 @@ fn command_archive_partial_payload_commit_ledger_gap_and_three_cut_tail_preserva
             .unwrap();
             assert!(rows.is_empty());
             cut(&root, "s1.json", "s1-plan", "s2", false);
-            run_inner(
+            Box::pin(run_inner(
                 command(&root, "s2-complete", "s2", "s1-plan", "s1-complete.json"),
                 Some(client.clone()),
                 DeltaFault::None,
-            )
+            ))
             .await
             .unwrap();
             assert_floor(&client, 100).await;
@@ -266,11 +266,11 @@ async fn command_archive_same_epoch_unknown_cursor_field_refuses_without_publica
     let epoch = canonical.observe_epoch("household").await.unwrap();
     client.query_checked("UPDATE outbox_checkpoint SET unrecognized_archive_authority=true WHERE space_id='household' AND consumer='knowledge_views'").await.unwrap();
     assert_eq!(canonical.observe_epoch("household").await.unwrap(), epoch);
-    let error = run_inner(
+    let error = Box::pin(run_inner(
         command(root, "tampered", "s1", "archive-plan", "initial.json"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap_err();
     assert!(
@@ -390,7 +390,7 @@ async fn command_mixed_native_archive_soft_delete_requires_intent_then_restore_p
         "initial.json",
     );
     refused.accept_deletions = false;
-    let error = run_inner(refused, Some(client.clone()), DeltaFault::None)
+    let error = Box::pin(run_inner(refused, Some(client.clone()), DeltaFault::None))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("accept-deletions"), "{error:#}");
@@ -399,7 +399,7 @@ async fn command_mixed_native_archive_soft_delete_requires_intent_then_restore_p
         "intent refusal precedes custody"
     );
     assert!(!root.join("missing-intent.json").exists());
-    run_inner(
+    Box::pin(run_inner(
         command(
             root,
             "mixed1-done",
@@ -409,7 +409,7 @@ async fn command_mixed_native_archive_soft_delete_requires_intent_then_restore_p
         ),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap();
     assert_mixed_cut(&client, root, "mixed1.json", "mixed1-done.json").await;
@@ -422,7 +422,7 @@ async fn command_mixed_native_archive_soft_delete_requires_intent_then_restore_p
         "mixed1-done.json",
     );
     restore.accept_deletions = false;
-    run_inner(restore, Some(client.clone()), DeltaFault::None)
+    Box::pin(run_inner(restore, Some(client.clone()), DeltaFault::None))
         .await
         .unwrap();
     assert_mixed_cut(&client, root, "mixed2.json", "mixed2-done.json").await;
@@ -459,11 +459,11 @@ async fn command_archive_refuses_target_events_written_after_initial_cut() {
         .unwrap()
         .unwrap();
     cut(root, "snapshot.json", "archive-plan", "s1", true);
-    let error = run_inner(
+    let error = Box::pin(run_inner(
         command(root, "post-live", "s1", "archive-plan", "initial.json"),
         Some(client.clone()),
         DeltaFault::None,
-    )
+    ))
     .await
     .unwrap_err();
     // The native producer floor changed. Admission can reject at the current

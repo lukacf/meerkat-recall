@@ -582,10 +582,12 @@ pub struct DocSearchResponse {
     pub results: Vec<Doc>,
     /// Next page cursor.
     pub cursor: Option<String>,
-    /// Whether more results exist.
+    /// Whether more results exist. In semantic mode, within the searched
+    /// candidate window, which is capped.
     pub has_more: bool,
-    /// Total count. Exact for text search; in semantic mode a lower bound
-    /// (the search stops once the requested page is settled).
+    /// Total count. Exact for text search. In semantic mode the visible
+    /// results known up to one past the requested page: a lower bound that
+    /// never depends on how many hidden candidates the window held.
     pub total: usize,
     /// Retrieval mode used to produce these results.
     pub mode: String,
@@ -961,6 +963,185 @@ const fn semantic_expansion_action(
     }
 }
 
+/// At most this many doublings of the first semantic candidate window: each
+/// pass re-runs every partition's nearest-neighbour walk, and a page that
+/// never settles doubled the window until it had read the whole space.
+const SEMANTIC_MAX_DOUBLINGS: usize = 3;
+
+/// One semantic search page, or the signal to fall back to text search.
+enum SemanticPage {
+    Page(DocSearchResponse),
+    FallbackToText { partition_error: bool },
+}
+
+/// The semantic page at `offset`: widen the candidate window until the page
+/// is settled, no partition has more, or [`SEMANTIC_MAX_DOUBLINGS`] is
+/// reached, then return what is visible. `windows` runs one pass's
+/// nearest-neighbour query over every partition at the given limit.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn semantic_search_page<F, Fut>(
+    state: &DocsState,
+    principal: &AuthPrincipal,
+    space_id: &str,
+    semantic_offset: usize,
+    page_limit: usize,
+    mut candidate_limit: usize,
+    include_deleted: bool,
+    windows: F,
+) -> Result<SemanticPage, (StatusCode, Json<ApiError>)>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<
+        Output = Vec<(
+            String,
+            elephant_storage::StorageResult<elephant_storage::PartitionWindow>,
+        )>,
+    >,
+{
+    let mut doublings = 0usize;
+    loop {
+        let mut best_scores: HashMap<RecordId, f64> = HashMap::new();
+        let mut had_partition_error = false;
+        let mut may_have_more = false;
+        let mut full_partition_floor: Option<f64> = None;
+
+        for (table, window) in windows(candidate_limit).await {
+            match window {
+                Ok(window) => {
+                    if window.full {
+                        may_have_more = true;
+                        full_partition_floor = window.raise_floor(full_partition_floor);
+                    }
+                    for hit in window.hits {
+                        best_scores
+                            .entry(hit.doc_id)
+                            .and_modify(|score| {
+                                if hit.score > *score {
+                                    *score = hit.score;
+                                }
+                            })
+                            .or_insert(hit.score);
+                    }
+                }
+                Err(err) => {
+                    had_partition_error = true;
+                    warn!("Vector search partition {table} failed: {err}");
+                }
+            }
+        }
+
+        if best_scores.is_empty() {
+            match semantic_empty_result_disposition(semantic_offset, had_partition_error) {
+                SemanticEmptyResultDisposition::FallbackToText => {
+                    return Ok(SemanticPage::FallbackToText {
+                        partition_error: had_partition_error,
+                    });
+                }
+                SemanticEmptyResultDisposition::EmptyPage => {
+                    let mut response = semantic_empty_page_response(semantic_offset);
+                    response.mode = "semantic".to_string();
+                    return Ok(SemanticPage::Page(response));
+                }
+                SemanticEmptyResultDisposition::ServiceUnavailable => {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(ApiError::internal(
+                            "Semantic search is temporarily unavailable for paginated results; retry from the first page or try again later",
+                        )),
+                    ));
+                }
+            }
+        }
+
+        let mut doc_ids: Vec<(RecordId, f64)> = best_scores.into_iter().collect();
+        doc_ids.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.to_string().cmp(&right.0.to_string()))
+        });
+        let ordered_ids: Vec<RecordId> = doc_ids.iter().map(|(id, _)| id.clone()).collect();
+        let doc_scores: HashMap<RecordId, f64> = doc_ids.iter().cloned().collect();
+
+        let docs = state
+            .doc_repo
+            .get_by_ids(space_id, &ordered_ids, include_deleted)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiError::internal(e.to_string())),
+                )
+            })?;
+
+        let mut doc_map: HashMap<RecordId, Doc> = docs
+            .into_iter()
+            .map(|doc| (doc.base.id.clone(), doc))
+            .collect();
+        let ordered_docs: Vec<Doc> = ordered_ids
+            .into_iter()
+            .filter_map(|id| doc_map.remove(&id))
+            .collect();
+
+        let filtered = super::current_read::filter(
+            Some(&state.storage),
+            &state.authz,
+            principal,
+            ordered_docs,
+            DOC_SEARCH_SCOPE,
+        )
+        .await?;
+
+        // The page needs `offset + limit` documents, plus one more to know
+        // whether a next page exists.
+        let needed = semantic_offset.saturating_add(page_limit).saturating_add(1);
+        let nth_visible_score = needed
+            .checked_sub(1)
+            .and_then(|index| filtered.get(index))
+            .and_then(|doc| doc_scores.get(&doc.base.id).copied());
+        let settled = elephant_storage::semantic_window_settled(
+            filtered.len(),
+            needed,
+            nth_visible_score,
+            full_partition_floor,
+        );
+
+        let (filtered, total, cursor, has_more) =
+            semantic_page_metadata(filtered, semantic_offset, page_limit);
+        // Visible documents past the one that decides `has_more` came from a
+        // window widened by hidden candidates; counting them made the total
+        // depend on how many hidden documents matched.
+        let total = total.min(needed);
+        let page = DocSearchResponse {
+            results: filtered,
+            cursor,
+            has_more,
+            total,
+            mode: "semantic".to_string(),
+        };
+
+        match semantic_expansion_action(had_partition_error, may_have_more && !settled) {
+            SemanticExpansionAction::ReturnPage => return Ok(SemanticPage::Page(page)),
+            SemanticExpansionAction::ServiceUnavailable => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ApiError::internal(
+                        "Semantic search is temporarily unavailable; one or more vector partitions failed",
+                    )),
+                ));
+            }
+            SemanticExpansionAction::ExpandCandidates => {
+                let next_candidate_limit = candidate_limit.saturating_mul(2);
+                if doublings >= SEMANTIC_MAX_DOUBLINGS || next_candidate_limit == candidate_limit {
+                    return Ok(SemanticPage::Page(page));
+                }
+                doublings += 1;
+                candidate_limit = next_candidate_limit;
+            }
+        }
+    }
+}
+
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 
 fn work_item_matches_revision(
@@ -1098,8 +1279,7 @@ async fn search_docs_unredacted(
             Err(error) => return Err((StatusCode::BAD_REQUEST, Json(error))),
         };
         let requested_visible = semantic_offset.saturating_add(page_limit);
-        let mut candidate_limit =
-            semantic_candidate_limit(requested_visible.max(page_limit).max(1));
+        let candidate_limit = semantic_candidate_limit(requested_visible.max(page_limit).max(1));
         let (policy, provider) = resolve_query_embedding(state.as_ref(), &space_id).await?;
 
         let embeddings = match provider.embed(std::slice::from_ref(&query)).await {
@@ -1146,171 +1326,55 @@ async fn search_docs_unredacted(
         };
 
         let keys = build_partition_keys(&state.storage, &policy, &principal).await;
-
-        loop {
-            let mut best_scores: HashMap<RecordId, f64> = HashMap::new();
-            let mut had_partition_error = false;
-            let mut may_have_more = false;
-            let mut full_partition_floor: Option<f64> = None;
-
-            for key in &keys {
-                match state
-                    .embedding_repo
-                    .search_partition_window(
-                        key,
-                        &space_id,
-                        &vector,
-                        candidate_limit,
-                        None,
-                        req.include_deleted,
-                    )
-                    .await
-                {
-                    Ok(window) => {
-                        if window.full {
-                            may_have_more = true;
-                            full_partition_floor = window.raise_floor(full_partition_floor);
-                        }
-                        for hit in window.hits {
-                            best_scores
-                                .entry(hit.doc_id)
-                                .and_modify(|score| {
-                                    if hit.score > *score {
-                                        *score = hit.score;
-                                    }
-                                })
-                                .or_insert(hit.score);
-                        }
-                    }
-                    Err(err) => {
-                        had_partition_error = true;
-                        warn!("Vector search partition {} failed: {err}", key.table_name());
-                    }
-                }
-            }
-
-            if best_scores.is_empty() {
-                match semantic_empty_result_disposition(semantic_offset, had_partition_error) {
-                    SemanticEmptyResultDisposition::FallbackToText => {
-                        if had_partition_error {
-                            warn!("Vector search failed for all partitions; falling back to text search");
-                        }
-
-                        return run_text_search_for_semantic_fallback(
-                            state.as_ref(),
-                            &principal,
-                            &space_id,
-                            &query,
-                            req.limit,
-                            req.k,
-                            req.include_deleted,
-                            req.cursor,
-                        )
-                        .await;
-                    }
-                    SemanticEmptyResultDisposition::EmptyPage => {
-                        let mut response = semantic_empty_page_response(semantic_offset);
-                        response.mode = "semantic".to_string();
-                        return Ok(Json(response));
-                    }
-                    SemanticEmptyResultDisposition::ServiceUnavailable => {
-                        return Err((
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(ApiError::internal(
-                                "Semantic search is temporarily unavailable for paginated results; retry from the first page or try again later",
-                            )),
-                        ));
-                    }
-                }
-            }
-
-            let mut doc_ids: Vec<(RecordId, f64)> = best_scores.into_iter().collect();
-            doc_ids.sort_by(|left, right| {
-                right
-                    .1
-                    .total_cmp(&left.1)
-                    .then_with(|| left.0.to_string().cmp(&right.0.to_string()))
-            });
-            let ordered_ids: Vec<RecordId> = doc_ids.iter().map(|(id, _)| id.clone()).collect();
-            let doc_scores: HashMap<RecordId, f64> = doc_ids.iter().cloned().collect();
-
-            let docs = state
-                .doc_repo
-                .get_by_ids(&space_id, &ordered_ids, req.include_deleted)
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ApiError::internal(e.to_string())),
-                    )
-                })?;
-
-            let mut doc_map: HashMap<RecordId, Doc> = docs
-                .into_iter()
-                .map(|doc| (doc.base.id.clone(), doc))
-                .collect();
-            let ordered_docs: Vec<Doc> = ordered_ids
-                .into_iter()
-                .filter_map(|id| doc_map.remove(&id))
-                .collect();
-
-            let filtered = super::current_read::filter(
-                Some(&state.storage),
-                &state.authz,
-                &principal,
-                ordered_docs,
-                DOC_SEARCH_SCOPE,
-            )
-            .await?;
-
-            // The page needs `offset + limit` documents, plus one more to know
-            // whether a next page exists.
-            let needed = semantic_offset.saturating_add(page_limit).saturating_add(1);
-            let nth_visible_score = needed
-                .checked_sub(1)
-                .and_then(|index| filtered.get(index))
-                .and_then(|doc| doc_scores.get(&doc.base.id).copied());
-            let settled = elephant_storage::semantic_window_settled(
-                filtered.len(),
-                needed,
-                nth_visible_score,
-                full_partition_floor,
-            );
-
-            let (filtered, total, cursor, has_more) =
-                semantic_page_metadata(filtered, semantic_offset, page_limit);
-
-            match semantic_expansion_action(had_partition_error, may_have_more && !settled) {
-                SemanticExpansionAction::ReturnPage => {
-                    return Ok(Json(DocSearchResponse {
-                        results: filtered,
-                        cursor,
-                        has_more,
-                        total,
-                        mode: "semantic".to_string(),
-                    }));
-                }
-                SemanticExpansionAction::ServiceUnavailable => {
-                    return Err((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(ApiError::internal(
-                            "Semantic search is temporarily unavailable; one or more vector partitions failed",
-                        )),
+        let (keys_ref, vector_ref, space_ref) = (&keys, &vector, &space_id);
+        let embedding_repo = &state.embedding_repo;
+        let include_deleted = req.include_deleted;
+        match semantic_search_page(
+            state.as_ref(),
+            &principal,
+            &space_id,
+            semantic_offset,
+            page_limit,
+            candidate_limit,
+            include_deleted,
+            |limit| async move {
+                let mut windows = Vec::with_capacity(keys_ref.len());
+                for key in keys_ref {
+                    windows.push((
+                        key.table_name(),
+                        embedding_repo
+                            .search_partition_window(
+                                key,
+                                space_ref,
+                                vector_ref,
+                                limit,
+                                None,
+                                include_deleted,
+                            )
+                            .await,
                     ));
                 }
-                SemanticExpansionAction::ExpandCandidates => {
-                    let next_candidate_limit = candidate_limit.saturating_mul(2);
-                    if next_candidate_limit == candidate_limit {
-                        return Ok(Json(DocSearchResponse {
-                            results: filtered,
-                            cursor,
-                            has_more,
-                            total,
-                            mode: "semantic".to_string(),
-                        }));
-                    }
-                    candidate_limit = next_candidate_limit;
+                windows
+            },
+        )
+        .await?
+        {
+            SemanticPage::Page(response) => return Ok(Json(response)),
+            SemanticPage::FallbackToText { partition_error } => {
+                if partition_error {
+                    warn!("Vector search failed for all partitions; falling back to text search");
                 }
+                return run_text_search_for_semantic_fallback(
+                    state.as_ref(),
+                    &principal,
+                    &space_id,
+                    &query,
+                    req.limit,
+                    req.k,
+                    req.include_deleted,
+                    req.cursor,
+                )
+                .await;
             }
         }
     }
@@ -1998,14 +2062,17 @@ async fn restore_doc(
             }
             match mutation.restore(&existing, &principal.subject).await {
                 Ok(restored) => Ok(Json(crate::redact_doc(&principal, restored).data)),
-                Err(elephant_storage::StorageError::Conflict(_)) => Err((
-                    StatusCode::CONFLICT,
-                    Json(ApiError {
-                        code: "CONFLICT".to_string(),
-                        message: "record changed since it was authorized; retry".to_string(),
-                        details: None,
-                    }),
-                )),
+                Err(elephant_storage::StorageError::Conflict(code)) => {
+                    crate::public_error::log_conflict(&code);
+                    Err((
+                        StatusCode::CONFLICT,
+                        Json(ApiError {
+                            code: "CONFLICT".to_string(),
+                            message: "record changed since it was authorized; retry".to_string(),
+                            details: None,
+                        }),
+                    ))
+                }
                 Err(error) => Err(super::source_intake::storage_error(error)),
             }
         }
@@ -4339,5 +4406,147 @@ mod tests {
             assert!(work_item_matches_source_lifecycle(&item, "source:1"));
             assert!(!work_item_matches_source_lifecycle(&item, "source:2"));
         }
+    }
+
+    /// A page that never settles widens at most three times: four passes,
+    /// then the visible documents in hand (none here) are the page.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage and route state through the assertions"
+    )]
+    async fn semantic_page_widening_stops_after_three_doublings() {
+        let storage = intake_test_storage().await;
+        let state = DocsState::new(&storage, Arc::new(AuthzService::new()));
+        let principal = AuthPrincipal {
+            subject: "tester".to_string(),
+            space_id: Some("default".to_string()),
+            scopes: vec!["read:doc".to_string()],
+            bypass_abac: true,
+            ..AuthPrincipal::default()
+        };
+        // Every window is full of chunks whose documents are gone.
+        let orphans: Vec<_> = (0..10_000)
+            .map(|index| elephant_storage::NodeEmbeddingVectorHit {
+                node_id: RecordId::new_v4(TableName::DocNode),
+                doc_id: RecordId::new_v4(TableName::Doc),
+                score: f64::from(index).mul_add(-1e-5, 1.0),
+            })
+            .collect();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let page = semantic_search_page(&state, &principal, "default", 0, 5, 40, false, |limit| {
+            asked.lock().expect("asked").push(limit);
+            let hits: Vec<_> = orphans.iter().take(limit).cloned().collect();
+            let window = vec![(
+                "emb_fixture".to_string(),
+                Ok(elephant_storage::PartitionWindow {
+                    floor: hits.last().map(|hit| hit.score),
+                    full: hits.len() >= limit,
+                    hits,
+                }),
+            )];
+            async move { window }
+        })
+        .await
+        .expect("semantic page");
+        let SemanticPage::Page(page) = page else {
+            panic!("a page expected");
+        };
+        assert!(page.results.is_empty());
+        assert_eq!(*asked.lock().expect("asked"), [40, 80, 160, 320]);
+    }
+
+    /// The semantic total counts the visible results up to one past the page,
+    /// so the same visible page gives the same total whether or not hidden
+    /// candidates widened the window and brought more visible ones into it.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage and route state through the assertions"
+    )]
+    async fn semantic_total_does_not_count_what_hidden_candidates_widened_into() {
+        let storage = intake_test_storage().await;
+        let state = DocsState::new(&storage, Arc::new(AuthzService::new()));
+        let principal = AuthPrincipal {
+            subject: "tester".to_string(),
+            space_id: Some("default".to_string()),
+            scopes: vec!["read:doc".to_string()],
+            security_level: 10,
+            security_labels: vec![],
+            ..AuthPrincipal::default()
+        };
+        let mut visible = Vec::new();
+        let mut hidden = Vec::new();
+        for index in 0..150 {
+            let mut base = BaseFields::new(
+                RecordId::new_v4(TableName::Doc),
+                "default".to_string(),
+                "tester".to_string(),
+            );
+            let hide = index < 50;
+            if hide {
+                base.security.labels = vec!["restricted".to_string()];
+            }
+            let doc = Doc {
+                base,
+                title: format!("doc {index}"),
+                text: format!("text {index}"),
+                sidecar_text: None,
+                source: None,
+                media_attachments: Vec::new(),
+                rendition_key: format!("total-{index}"),
+                metadata: serde_json::json!({}),
+            };
+            let doc = state.doc_repo.create(doc).await.expect("create doc");
+            let score = f64::from(index).mul_add(-0.001, 0.99);
+            if hide {
+                hidden.push((doc.base.id, score));
+            } else {
+                visible.push((doc.base.id, score));
+            }
+        }
+        let mut pages = Vec::new();
+        for candidates in [visible.clone(), [hidden.clone(), visible.clone()].concat()] {
+            let page =
+                semantic_search_page(&state, &principal, "default", 0, 3, 40, false, |limit| {
+                    let hits: Vec<_> = candidates
+                        .iter()
+                        .take(limit)
+                        .map(|(doc_id, score)| elephant_storage::NodeEmbeddingVectorHit {
+                            node_id: RecordId::new_v4(TableName::DocNode),
+                            doc_id: doc_id.clone(),
+                            score: *score,
+                        })
+                        .collect();
+                    let window = vec![(
+                        "emb_fixture".to_string(),
+                        Ok(elephant_storage::PartitionWindow {
+                            floor: hits.last().map(|hit| hit.score),
+                            full: hits.len() >= limit,
+                            hits,
+                        }),
+                    )];
+                    async move { window }
+                })
+                .await
+                .expect("semantic page");
+            let SemanticPage::Page(page) = page else {
+                panic!("a page expected");
+            };
+            pages.push((
+                page.results
+                    .iter()
+                    .map(|doc| doc.base.id.clone())
+                    .collect::<Vec<_>>(),
+                page.total,
+                page.has_more,
+                page.cursor,
+            ));
+        }
+        assert_eq!(pages[0].0.len(), 3);
+        assert_eq!(
+            pages[0], pages[1],
+            "same visible page, same total and flags"
+        );
     }
 }

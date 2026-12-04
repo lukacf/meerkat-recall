@@ -87,6 +87,14 @@ fn projected_identities(
             )
         })
         .collect::<Vec<_>>();
+    identities.extend(
+        effects
+            .source_effects
+            .pairs
+            .iter()
+            .flat_map(|pair| pair.effects.iter())
+            .map(|effect| (effect.id.tb.clone(), effect.id.clone())),
+    );
     let mut vector_writes = 0_u64;
     for row in &effects.projected_embeddings {
         let before = row
@@ -167,14 +175,19 @@ fn generated_write_counts(
         .projected_rows
         .iter()
         .filter(|row| {
-            matches!(
-                row.id.table(),
-                elephant_types::TableName::Source
-                    | elephant_types::TableName::Doc
-                    | elephant_types::TableName::DocRevision
-                    | elephant_types::TableName::DocNode
-                    | elephant_types::TableName::Entity
-            )
+            effects
+                .source_effects
+                .native
+                .get(&row.id)
+                .is_none_or(|images| !images.unchanged())
+                && matches!(
+                    row.id.table(),
+                    elephant_types::TableName::Source
+                        | elephant_types::TableName::Doc
+                        | elephant_types::TableName::DocRevision
+                        | elephant_types::TableName::DocNode
+                        | elephant_types::TableName::Entity
+                )
         })
         .count();
     // Source effects contain only changed controls; operation has no visibility
@@ -184,26 +197,66 @@ fn generated_write_counts(
         .iter()
         .filter(|row| {
             matches!(row.table, "source_head" | "source_publication_completion")
-                && row.after.as_ref() != Some(&row.before)
+                && writes_change(Some(&row.before), row.after.as_ref())
         })
         .count();
     let visibility = visibility_rows + visibility_controls;
     // Original schema guards every typed row, each dynamic vector write, changed
     // head/completion, work origin, config invalidation and the primary receipt.
-    let guards = effects.projected_rows.len() as u64
+    let guards = effects
+        .projected_rows
+        .iter()
+        .filter(|row| {
+            effects
+                .source_effects
+                .native
+                .get(&row.id)
+                .is_none_or(|images| !images.unchanged())
+        })
+        .count() as u64
+        + effects
+            .source_effects
+            .pairs
+            .iter()
+            .map(|pair| pair.effects.len() as u64)
+            .sum::<u64>()
         + vector_writes
         + effects
             .controls
             .iter()
-            .filter(|row| row.table != "source_operation")
+            .filter(|row| {
+                row.table != "source_operation"
+                    && writes_change(Some(&row.before), row.after.as_ref())
+            })
             .count() as u64
         + operational
             .iter()
-            .filter(|row| matches!(row.table, "work_producer_origin" | "outbox_checkpoint"))
+            .filter(|row| {
+                matches!(row.table, "work_producer_origin" | "outbox_checkpoint")
+                    && writes_change(row.before.as_ref(), row.after.as_ref())
+            })
             .count() as u64
         + visibility as u64
         + 1;
     (visibility, guards)
+}
+
+/// The guard and visibility events fire only when a write changes the stored
+/// row; an UPDATE to identical content (e.g. a source head a previous batch
+/// already advanced) is not a guarded write. Compare in stored form, as the
+/// post-write check does.
+fn writes_change(
+    before: Option<&crate::historical_adoption::catchup::HistoricalControlImage>,
+    after: Option<&crate::historical_adoption::catchup::HistoricalControlImage>,
+) -> bool {
+    use crate::historical_adoption::catchup::HistoricalControlImage::Native;
+    match (before, after) {
+        (Some(Native(before)), Some(Native(after))) => {
+            crate::surreal::stored_native_value(before.clone())
+                != crate::surreal::stored_native_value(after.clone())
+        }
+        (before, after) => before != after,
+    }
 }
 
 fn append_generated_control_guards(
@@ -259,4 +312,101 @@ fn append_generated_control_guards(
 pub(super) fn finish(sql: &mut String, inventory: &Inventory) -> StorageResult<()> {
     sql.push_str("LET $hdi_config_after=SELECT * FROM ONLY $hdi_config_id; IF $hdi_visibility=0 { IF $hdi_config_after!=$hdi_config_before { THROW 'historical_delta_unexpected_config_effect'; }; } ELSE { IF object::keys($hdi_config_after)!=object::keys($hdi_config_before) OR object::keys($hdi_config_after.processing)!=object::keys($hdi_config_before.processing) OR $hdi_config_after.processing.index_generation!=$hdi_config_before.processing.index_generation+$hdi_visibility OR !type::is::datetime($hdi_config_after.updated_at) { THROW 'historical_delta_config_effect'; }; FOR $key IN object::keys($hdi_config_before) { IF $key NOT IN ['processing','updated_at'] AND $hdi_config_after[$key]!=$hdi_config_before[$key] { THROW 'historical_delta_config_payload'; }; }; FOR $key IN object::keys($hdi_config_before.processing) { IF $key!='index_generation' AND $hdi_config_after.processing[$key]!=$hdi_config_before.processing[$key] { THROW 'historical_delta_processing_changed'; }; }; }; LET $hdi_guard_expected=object::from_entries(array::concat(array::filter(object::entries($hdi_guard_before),|$entry|$entry[0]!='revision'),[['revision',$hdi_guard_before.revision+$hdi_guard_writes]])); IF (SELECT * FROM ONLY $hdi_guard_id)!=$hdi_guard_expected { THROW 'historical_delta_guard_effect'; }; FOR $fence IN $hdi_fences { IF !fn::recall_physical_read_fence_valid((SELECT * FROM ONLY $fence)) { THROW 'historical_delta_fence_effect'; }; };\n");
     crate::historical_native_effects::finish(sql, &inventory.effects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::historical_adoption::catchup::{HistoricalControlEffect, HistoricalControlImage};
+    use crate::historical_delta_operations::OperationalEffect;
+
+    fn image(head: &str) -> HistoricalControlImage {
+        let mut fields = BTreeMap::new();
+        fields.insert("head".to_owned(), Value::from(head));
+        fields.insert("absent".to_owned(), Value::None);
+        HistoricalControlImage::Native(Value::Object(surrealdb::sql::Object::from(fields)))
+    }
+
+    fn control(table: &'static str, before: &str, after: &str) -> HistoricalControlEffect {
+        HistoricalControlEffect {
+            table,
+            key: format!("{table}-{before}-{after}"),
+            before: image(before),
+            after: Some(image(after)),
+        }
+    }
+
+    fn effects(controls: Vec<HistoricalControlEffect>) -> PreparedHistoricalEffects {
+        PreparedHistoricalEffects {
+            controls,
+            original_receipts: Vec::new(),
+            projected_rows: Vec::new(),
+            source_effects: crate::historical_source_pair_delta::PreparedSourceEffects::default(),
+            projected_embeddings: Vec::new(),
+            batch_digest: String::new(),
+            expected_epoch: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_control_already_at_its_successor_is_not_a_guarded_write() {
+        // A later batch of a source split over batches carries its head again,
+        // already advanced by the earlier batch: the UPDATE changes nothing, so
+        // neither the guard nor the visibility event fires for it.
+        let prepared = effects(vec![
+            control("source_head", "a", "b"),
+            control("source_head", "b", "b"),
+            control("source_publication_completion", "c", "c"),
+            control("source_operation", "d", "e"),
+        ]);
+        // One changed head: one guard write, one visibility event, plus the receipt.
+        assert_eq!(generated_write_counts(&prepared, &[], 0), (1, 3));
+    }
+
+    #[test]
+    fn an_operational_row_that_stays_the_same_or_absent_is_not_a_guarded_write() {
+        let operational = [
+            OperationalEffect {
+                table: "outbox_checkpoint",
+                key: "a".into(),
+                before: Some(image("1")),
+                after: Some(image("2")),
+            },
+            OperationalEffect {
+                table: "outbox_checkpoint",
+                key: "b".into(),
+                before: Some(image("1")),
+                after: Some(image("1")),
+            },
+            OperationalEffect {
+                table: "work_producer_origin",
+                key: "c".into(),
+                before: None,
+                after: None,
+            },
+            OperationalEffect {
+                table: "work_producer_origin",
+                key: "d".into(),
+                before: None,
+                after: Some(image("1")),
+            },
+        ];
+        assert_eq!(
+            generated_write_counts(&effects(Vec::new()), &operational, 0),
+            (0, 3)
+        );
+    }
+
+    #[test]
+    fn stored_form_decides_whether_a_control_changes() {
+        // NONE fields are not stored, so an image differing only by one is equal.
+        let mut fields = BTreeMap::new();
+        fields.insert("head".to_owned(), Value::from("a"));
+        let stored =
+            HistoricalControlImage::Native(Value::Object(surrealdb::sql::Object::from(fields)));
+        assert!(!writes_change(Some(&stored), Some(&image("a"))));
+        assert!(writes_change(Some(&stored), Some(&image("b"))));
+        assert!(writes_change(Some(&stored), None));
+        assert!(!writes_change(None, None));
+    }
 }

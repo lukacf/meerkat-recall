@@ -3,7 +3,6 @@ use crate::sql::value::Value;
 use md5::Digest;
 use md5::Md5;
 use sha1::Sha1;
-use sha2::Sha256;
 use sha2::Sha512;
 
 pub fn blake3((arg,): (String,)) -> Result<Value, Error> {
@@ -26,11 +25,10 @@ pub fn sha1((arg,): (String,)) -> Result<Value, Error> {
 	Ok(val.into())
 }
 
+// Recall: ring uses the CPU's SHA-256 instructions; the sha2 crate's default
+// aarch64 build is the portable implementation. The lowercase hex is identical.
 pub fn sha256((arg,): (String,)) -> Result<Value, Error> {
-	let mut hasher = Sha256::new();
-	hasher.update(arg.as_str());
-	let val = hasher.finalize();
-	let val = format!("{val:x}");
+	let val = hex::encode(ring::digest::digest(&ring::digest::SHA256, arg.as_bytes()));
 	Ok(val.into())
 }
 

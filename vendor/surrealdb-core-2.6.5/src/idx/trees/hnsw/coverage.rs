@@ -231,7 +231,7 @@ mod tests {
         let vector = Vector::try_from_value(
             VectorType::F32,
             2,
-            &Value::Array(vec![1.into(), 0.into()].into()),
+            &Value::Array(vec![Value::from(1), Value::from(0)].into()),
         )
         .unwrap();
         let element = super::super::docs::exact_member(&tx, &ikb, &Id::Number(11), &vector)

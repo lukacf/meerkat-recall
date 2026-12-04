@@ -540,11 +540,13 @@ impl Repository<Rel> for RelRepository {
             return store.get::<Rel>(space_id, id, false).await;
         }
 
+        // Record access: `FROM rel WHERE id = $id` iterated the whole
+        // table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
                 &format!(
-                    "SELECT {REL_PROJECTION} FROM rel WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {REL_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'rel'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -793,10 +795,12 @@ impl RelRepository {
             return store.get::<Rel>(space_id, id, true).await;
         }
 
+        // Record access: `FROM rel WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {REL_PROJECTION} FROM rel WHERE id = $id AND space_id = $space_id"),
+                &format!("SELECT {REL_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'rel'"),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
             .await?;
@@ -1355,6 +1359,35 @@ mod tests {
         DEFINE TABLE entity SCHEMALESS;
         DEFINE TABLE rel SCHEMALESS;
     ";
+
+    /// `get` reads the record (issue #34): the same row as the replaced
+    /// table query for live, soft-deleted, other-space, absent and
+    /// other-table ids, without iterating the table.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+    )]
+    async fn get_by_record_access_matches_the_table_query() {
+        let repo = setup_test_repo().await;
+        let mut ids = Vec::new();
+        for (space, deleted) in [("s", false), ("s", true), ("other", false)] {
+            let mut item = create_test_rel("works_at");
+            item.base.space_id = space.to_string();
+            let created = repo.create(item).await.unwrap();
+            if deleted {
+                repo.delete(space, &created.base.id).await.unwrap();
+            }
+            ids.push(created.base.id);
+        }
+        ids.push(RecordId::new_v4(TableName::Rel));
+        ids.push(RecordId::new_v4(TableName::Source));
+        let repo = &repo;
+        crate::point_lookup_check::check(&repo.client, "rel", &ids, |id, space| async move {
+            repo.get(space, &id).await.unwrap().map(|item| item.base.id)
+        })
+        .await;
+    }
 
     async fn setup_test_repo() -> RelRepository {
         let db_id = TEST_DB_COUNTER.fetch_add(1, Ordering::SeqCst);

@@ -95,10 +95,6 @@ async fn pending_replacement(storage: &StorageClient, accepted: &SourceRevision)
 }
 
 #[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
-#[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."
 )]
@@ -772,10 +768,6 @@ async fn run_nonce(storage: &StorageClient, run: &WorkRun) -> Option<String> {
     rows.into_iter().next().unwrap().canonical_read_nonce
 }
 
-#[expect(
-    clippy::large_futures,
-    reason = "Keep the conformance helper's original await and allocation shape."
-)]
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture, repository, and mutation owners alive through the original conformance phase."

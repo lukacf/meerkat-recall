@@ -21,6 +21,21 @@ fn doc(text: String) -> serde_json::Value {
     })
     .unwrap()
 }
+// The paired route owns exact originals; the strict route still refuses fields
+// that its typed serializer would omit.
+fn assert_paired_doc_preserves(raw: &str, expected: &serde_json::Value) {
+    let row = typed("doc", raw).unwrap();
+    assert!(matches!(row, TypedRow::Ordinary(_)));
+    if let TypedRow::Ordinary(paired) = row {
+        assert_eq!(paired.original(), raw);
+        assert_eq!(paired.json().unwrap(), *expected);
+        assert_eq!(
+            hex::encode(Sha256::digest(paired.original().as_bytes())),
+            hex::encode(Sha256::digest(raw.as_bytes()))
+        );
+    }
+}
+
 fn fixture(root: &Path, rows: Vec<(String, String)>, mut tables: BTreeMap<String, u64>) -> PathBuf {
     let index = root.join("inventory.sqlite");
     let mut db = Connection::open(&index).unwrap();
@@ -166,13 +181,26 @@ fn spool_refuses_tamper_missing_lexical_duplicate_key_and_unknown_field() {
             }
         }
         db.close().unwrap();
+        if mode == 3 {
+            // An altered spool without a new plan binding is still tampering.
+            assert!(SourceSpool::open(&path, &dir.path().join("unbound.sqlite")).is_err());
+        }
         if mode != 0 {
             rebind(dir.path());
         }
-        assert!(
-            SourceSpool::open(&path, &dir.path().join("checks.sqlite")).is_err(),
-            "mutation {mode}"
-        );
+        let opened = SourceSpool::open(&path, &dir.path().join("checks.sqlite"));
+        if mode == 3 {
+            let replacement = format!("{{\"unknown\":true,{}", &raw[1..]);
+            assert!(TransferRecord::from_json("doc", &replacement).is_err());
+            let spool = opened.unwrap();
+            let page = spool.page("doc", None).unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].lexical, replacement);
+            assert_paired_doc_preserves(&page[0].lexical, &strict_json(&raw).unwrap());
+            spool.verify_unchanged().unwrap();
+        } else {
+            assert!(opened.is_err(), "mutation {mode}");
+        }
     }
 }
 
@@ -363,7 +391,7 @@ for field in ['snapshot_sha256','idmap_sha256','documents_sha256']:
         );
         assert!(matches!(
             typed("doc", &row.lexical).unwrap(),
-            TypedRow::Ordinary(TransferRecord::Doc(_))
+            TypedRow::Ordinary(record) if matches!(record.record(), TransferRecord::Doc(_))
         ));
         for mode in 0..5 {
             let mut bad = case["original"].clone();
@@ -376,10 +404,23 @@ for field in ['snapshot_sha256','idmap_sha256','documents_sha256']:
                 }
                 _ => bad["unknown_field"] = serde_json::Value::Null,
             }
+            let raw = bad.to_string();
             assert!(
-                typed("doc", &bad.to_string()).is_err(),
-                "unapproved representation {mode}"
+                TransferRecord::from_json("doc", &raw).is_err(),
+                "strict unpaired representation {mode}"
             );
+            if matches!(mode, 0 | 1 | 4) {
+                let baseline = TransferRecord::from_json("doc", &case["original"].to_string())
+                    .unwrap()
+                    .json()
+                    .unwrap();
+                assert_paired_doc_preserves(&raw, &baseline);
+            } else {
+                assert!(
+                    typed("doc", &raw).is_err(),
+                    "unapproved representation {mode}"
+                );
+            }
         }
     }
     spool.verify_unchanged().unwrap();
@@ -505,9 +546,10 @@ fn vector_precision_preserves_native_f32_expansion_and_signed_zero() {
     let mut raw = serde_json::to_value(row).unwrap();
     raw["vector"] =
         serde_json::to_value(original.iter().copied().map(f64::from).collect::<Vec<_>>()).unwrap();
-    let TypedRow::Embedding(actual) = typed("chunk_embedding", &raw.to_string()).unwrap() else {
+    let TypedRow::Embedding(paired) = typed("chunk_embedding", &raw.to_string()).unwrap() else {
         panic!("embedding")
     };
+    let actual = paired.record();
     assert_eq!(
         actual
             .vector
@@ -736,6 +778,80 @@ fn operational_disposition_requires_exact_spool_metadata_including_presence() {
                 spool.archive_tables().contains_key("work_edge"),
                 plan_mode == Some("managed_archive_v1")
             );
+        }
+    }
+}
+
+#[test]
+#[expect(
+    clippy::panic,
+    reason = "Malformed synthetic fixture data must fail this test."
+)]
+fn tombstone_spool_preserves_exact_occurrences_and_refuses_invalid_targets() {
+    use elephant_types::{
+        records::{Entity, Event},
+        Link,
+    };
+    for defect in ["none", "missing", "wrong_space", "non_entity"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entity = Entity::new(
+            BaseFields::new(
+                RecordId::new_v4(TableName::Entity),
+                "synthetic".into(),
+                "original".into(),
+            ),
+            "person".into(),
+            "private tombstone".into(),
+        );
+        entity.base.deleted_at = Some(chrono::Utc::now());
+        if defect == "wrong_space" {
+            entity.base.space_id = "other".into();
+        }
+        let target = if defect == "non_entity" {
+            RecordId::new_v4(TableName::Doc)
+        } else {
+            entity.base.id.clone()
+        };
+        let mut event = Event::new(
+            BaseFields::new(
+                RecordId::new_v4(TableName::Event),
+                "synthetic".into(),
+                "original".into(),
+            ),
+            "original event",
+            vec![],
+            vec![Link::new(RecordId::new_v4(TableName::Source))],
+        )
+        .unwrap();
+        event.base.subjects = vec![Link::new(target.clone()), Link::new(target)];
+        let original = serde_json::to_string_pretty(&event).unwrap();
+        let mut rows = vec![("event".into(), original.clone())];
+        if defect != "missing" {
+            rows.push(("entity".into(), serde_json::to_string(&entity).unwrap()));
+        }
+        let path = fixture(dir.path(), rows, BTreeMap::new());
+        let db = Connection::open(dir.path().join("inventory.sqlite")).unwrap();
+        db.execute("UPDATE rows SET deleted=1 WHERE t='entity'", [])
+            .unwrap();
+        db.close().unwrap();
+        rebind(dir.path());
+        let result = SourceSpool::open(&path, &dir.path().join("checks.sqlite"));
+        if defect == "none" {
+            let spool = result.unwrap();
+            let rows = spool.page("event", None).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].lexical, original);
+            let TypedRow::Ordinary(paired) = spool.projected("event", &rows[0].lexical).unwrap()
+            else {
+                panic!("paired event")
+            };
+            assert_eq!(paired.original(), original);
+            assert_eq!(
+                paired.json().unwrap(),
+                serde_json::to_value(&event).unwrap()
+            );
+        } else {
+            assert!(result.is_err(), "{defect}");
         }
     }
 }

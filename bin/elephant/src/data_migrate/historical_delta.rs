@@ -8,7 +8,10 @@ use elephant_storage::historical_delta::{
     HistoricalChangeKind, HistoricalDeltaBatch, HistoricalDeltaRow, HistoricalEmbeddingDelta,
     HistoricalRetainedControlDelta,
 };
-use elephant_storage::transfer_batch::{strict_json, MAX_ROW_BYTES};
+use elephant_storage::historical_source_pair_delta::{HistoricalSourceDelta, SourceLineage};
+use elephant_storage::transfer_batch::{
+    strict_json, PairedEmbedding, PairedTransferRecord, MAX_ROW_BYTES,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -34,6 +37,7 @@ pub(super) struct PreparedDelta {
     source_space: String,
     target_space: String,
     original_report_sha256: String,
+    source_lineage: Option<SourceLineage>,
     pub batches: u64,
     pub changes: u64,
     accept_deletions: bool,
@@ -307,6 +311,18 @@ pub(super) fn prepare(
                 == serde_json::to_value(&before.retained_controls)?,
         "original transfer report differs"
     );
+    let source_lineage = report
+        .get("source_pair_lineage")
+        .map(|value| serde_json::from_value::<SourceLineage>(value.clone()))
+        .transpose()?;
+    if let Some(lineage) = &source_lineage {
+        digest(&serde_json::Value::String(
+            lineage.initial_snapshot_sha256.clone(),
+        ))?;
+        digest(&serde_json::Value::String(
+            lineage.initial_plan_sha256.clone(),
+        ))?;
+    }
     let original_report_sha256 = file_sha(report_path)?;
     let changes_path = delta_path
         .parent()
@@ -424,6 +440,7 @@ pub(super) fn prepare(
         source_space: before.space_id.clone(),
         target_space: before.target_space_id.clone(),
         original_report_sha256,
+        source_lineage,
         batches,
         changes: count,
         accept_deletions: false,
@@ -594,7 +611,7 @@ impl PreparedDelta {
         let mut stmt=db.prepare("SELECT t,k,before_lexical_h,after_lexical_h,before_n,after_n,kind,destructive FROM changes WHERE archived=0 AND batch=? ORDER BY g,t,k")?;
         let mut cursor = stmt.query([ordinal])?;
         let mut batch = HistoricalDeltaBatch {
-            version: 1,
+            version: if self.source_lineage.is_some() { 2 } else { 1 },
             migration_id: migration_id.into(),
             source_space_id: self.source_space.clone(),
             space_id: self.target_space.clone(),
@@ -607,6 +624,10 @@ impl PreparedDelta {
             rows: Vec::new(),
             embeddings: Vec::new(),
             retained_controls: Vec::new(),
+            source_rows: Vec::new(),
+            source_embeddings: Vec::new(),
+            source_control: None,
+            source_lineage: self.source_lineage.clone(),
         };
         while let Some(row) = cursor.next()? {
             let table: String = row.get(0)?;
@@ -626,6 +647,22 @@ impl PreparedDelta {
                 "planned deletion requirement is not authorization"
             );
             let destructive = required && self.accept_deletions;
+            let source_control = if table == "migration_history" && batch.version == 2 {
+                Some(
+                    elephant_storage::historical_source_global::HistoricalSourceControlDelta {
+                        before: before
+                            .as_deref()
+                            .map(|b| std::str::from_utf8(b).map(str::to_owned))
+                            .transpose()?,
+                        after: after
+                            .as_deref()
+                            .map(|b| std::str::from_utf8(b).map(str::to_owned))
+                            .transpose()?,
+                    },
+                )
+            } else {
+                None
+            };
             let before = before
                 .as_deref()
                 .map(|b| typed(&table, std::str::from_utf8(b)?))
@@ -642,22 +679,105 @@ impl PreparedDelta {
                 "removed" => HistoricalChangeKind::Remove,
                 _ => anyhow::bail!("unknown prepared transition"),
             };
+            if let Some(control) = source_control {
+                ensure!(
+                    batch.source_control.replace(control).is_none(),
+                    "duplicate global source declaration"
+                );
+            }
             match (before,after) {
-                (None,Some(TypedRow::Ordinary(after)))=>batch.rows.push(ordinary(&id,None,Some(after),kind,destructive)?),
-                (Some(TypedRow::Ordinary(before)),None)=>batch.rows.push(ordinary(&id,Some(before),None,kind,destructive)?),
-                (Some(TypedRow::Ordinary(before)),Some(TypedRow::Ordinary(after)))=>batch.rows.push(ordinary(&id,Some(before),Some(after),kind,destructive)?),
-                (None,Some(TypedRow::Embedding(after)))=>batch.embeddings.push(embedding(&id,None,Some(after),kind,destructive)?),
-                (Some(TypedRow::Embedding(before)),None)=>batch.embeddings.push(embedding(&id,Some(before),None,kind,destructive)?),
-                (Some(TypedRow::Embedding(before)),Some(TypedRow::Embedding(after)))=>batch.embeddings.push(embedding(&id,Some(before),Some(after),kind,destructive)?),
-                (None,Some(TypedRow::Receipt(after)))=>batch.retained_controls.push(retained(None,Some(after))?),
-                (Some(TypedRow::Receipt(before)),None)=>batch.retained_controls.push(retained(Some(before),None)?),
-                (Some(TypedRow::Receipt(before)),Some(TypedRow::Receipt(after)))=>batch.retained_controls.push(retained(Some(before),Some(after))?),
+                (None,Some(TypedRow::Ordinary(after)))=>push_ordinary(&mut batch,&id,None,Some(after.as_ref()),kind,destructive)?,
+                (Some(TypedRow::Ordinary(before)),None)=>push_ordinary(&mut batch,&id,Some(before.as_ref()),None,kind,destructive)?,
+                (Some(TypedRow::Ordinary(before)),Some(TypedRow::Ordinary(after)))=>push_ordinary(&mut batch,&id,Some(before.as_ref()),Some(after.as_ref()),kind,destructive)?,
+                (None,Some(TypedRow::Embedding(after)))=>push_embedding(&mut batch,&id,None,Some(after.as_ref()),kind,destructive)?,
+                (Some(TypedRow::Embedding(before)),None)=>push_embedding(&mut batch,&id,Some(before.as_ref()),None,kind,destructive)?,
+                (Some(TypedRow::Embedding(before)),Some(TypedRow::Embedding(after)))=>push_embedding(&mut batch,&id,Some(before.as_ref()),Some(after.as_ref()),kind,destructive)?,
+                (None,Some(TypedRow::Receipt(after)))=>push_retained(&mut batch,None,Some(after))?,
+                (Some(TypedRow::Receipt(before)),None)=>push_retained(&mut batch,Some(before),None)?,
+                (Some(TypedRow::Receipt(before)),Some(TypedRow::Receipt(after)))=>push_retained(&mut batch,Some(before),Some(after))?,
                 _=>anyhow::bail!("delta typed category mismatch or unsupported original space configuration change"),
             }
         }
         Ok(batch)
     }
 }
+fn push_ordinary(
+    batch: &mut HistoricalDeltaBatch,
+    id: &str,
+    before: Option<&PairedTransferRecord>,
+    after: Option<&PairedTransferRecord>,
+    kind: HistoricalChangeKind,
+    destructive: bool,
+) -> anyhow::Result<()> {
+    let typed = ordinary(
+        id,
+        before.map(|row| row.record().clone()),
+        after.map(|row| row.record().clone()),
+        kind,
+        destructive,
+    )?;
+    if batch.version == 2 {
+        batch.source_rows.push(HistoricalSourceDelta {
+            id: id.parse()?,
+            kind,
+            before: before.map(|row| row.original().to_owned()),
+            after: after.map(|row| row.original().to_owned()),
+            destructive_intent: destructive,
+        });
+        if typed.before_fingerprint == typed.after_fingerprint {
+            return Ok(());
+        }
+    } else {
+        for row in before.iter().chain(&after) {
+            elephant_storage::transfer_batch::TransferRecord::from_json(
+                row.record().table(),
+                row.original(),
+            )?;
+        }
+    }
+    batch.rows.push(typed);
+    Ok(())
+}
+
+fn push_embedding(
+    batch: &mut HistoricalDeltaBatch,
+    id: &str,
+    before: Option<&PairedEmbedding>,
+    after: Option<&PairedEmbedding>,
+    kind: HistoricalChangeKind,
+    destructive: bool,
+) -> anyhow::Result<()> {
+    let typed = embedding(
+        id,
+        before.map(|row| row.record().clone()),
+        after.map(|row| row.record().clone()),
+        kind,
+        destructive,
+    )?;
+    if batch.version == 2 {
+        batch.source_embeddings.push(HistoricalSourceDelta {
+            id: id.parse()?,
+            kind,
+            before: before.map(|row| row.original().to_owned()),
+            after: after.map(|row| row.original().to_owned()),
+            destructive_intent: destructive,
+        });
+        if typed.before_fingerprint == typed.after_fingerprint {
+            return Ok(());
+        }
+    } else {
+        for row in before.iter().chain(&after) {
+            elephant_storage::transfer_batch::validate_original_representation(
+                "chunk_embedding",
+                &strict_json(row.original())?,
+                &serde_json::to_value(row.record())?,
+            )?;
+        }
+    }
+    batch.embeddings.push(typed);
+    Ok(())
+}
+
 fn ordinary(
     id: &str,
     before: Option<elephant_storage::transfer_batch::TransferRecord>,
@@ -698,6 +818,18 @@ fn embedding(
         destructive_intent: destructive,
     })
 }
+fn push_retained(
+    batch: &mut HistoricalDeltaBatch,
+    before: Option<serde_json::Value>,
+    after: Option<serde_json::Value>,
+) -> anyhow::Result<()> {
+    if batch.version == 2 && before == after {
+        return Ok(());
+    }
+    batch.retained_controls.push(retained(before, after)?);
+    Ok(())
+}
+
 fn retained(
     before: Option<serde_json::Value>,
     after: Option<serde_json::Value>,
@@ -747,6 +879,7 @@ mod tests {
             inventory_sha256: file_sha(path).expect("hash"),
             source_sha256: snapshot.repeat(64),
             plan_id: "a".repeat(64),
+            plan_sha256: "b".repeat(64),
             space_id: "default".into(),
             target_space_id: "household".into(),
             tables: BTreeMap::from([("entity".into(), rows.len() as u64)]),
@@ -1087,6 +1220,8 @@ mod tests {
 /// immutable, and each invocation creates a new private planning/ledger directory.
 #[derive(clap::Args, Debug, Clone)]
 pub struct DataMigrateDeltaArgs {
+    #[command(flatten)]
+    pub native_proof: super::NativeBaselineProofArgs,
     #[arg(long)]
     pub baseline_plan: PathBuf,
     #[arg(long)]
@@ -1218,7 +1353,7 @@ enum DeltaFault {
 }
 
 pub async fn run(args: DataMigrateDeltaArgs) -> anyhow::Result<()> {
-    run_inner(args, None, DeltaFault::None).await
+    Box::pin(run_inner(args, None, DeltaFault::None)).await
 }
 async fn run_inner(
     args: DataMigrateDeltaArgs,
@@ -1229,6 +1364,10 @@ async fn run_inner(
     use elephant_storage::historical_adoption::PreparedHistoricalEffectIndex;
     use elephant_storage::historical_catchup_ledger::HistoricalCatchupLedger;
     let _ = fault;
+    let proof = args.native_proof.prepare()?;
+    let proof_output = proof
+        .as_ref()
+        .map(|request| (request.output_path().to_path_buf(), request.deadline));
     ensure!(
         !args.scratch.exists(),
         "scratch path must be new; completed report bytes may only be reproduced exactly"
@@ -1319,6 +1458,16 @@ async fn run_inner(
     };
     let summary = serde_json::json!({"format":"recall-historical-delta-report-v2","state":if verified_noop {"verified_unchanged_history"} else {"history_reconciled_current_embedding_coverage_pending"},"migration_id":migration_id,"original_report_sha256":delta.original_report_sha256,"before_snapshot_sha256":before.source_sha256,"after_snapshot_sha256":after.source_sha256,"delta_plan_sha256":delta.delta_sha256,"batches":delta.batches,"changes":delta.changes,"regeneration_plan_sha256":regeneration.plan_sha256,"regeneration_steps":regeneration.steps.len(),"semantic_index_certified":false,"accept_deletions":args.accept_deletions,"physical_erase_authorized":false});
     let mut summary = summary;
+    if let Some((path, _)) = &proof_output {
+        ensure!(
+            !verified_noop,
+            "a fresh native proof requires an actual sealed S1 completion, not no-op replay"
+        );
+        summary["native_physical_proof_request"] = serde_json::json!({"output":path,"limits":proof.as_ref().map(|request| &request.limits)});
+    }
+    if let Some(lineage) = &delta.source_lineage {
+        summary["source_pair_lineage"] = serde_json::to_value(lineage)?;
+    }
     summary["operational_disposition"] = serde_json::to_value(before.operational_disposition)?;
     summary["archived_changes"] = delta.archive_changes.into();
     summary["archive_batches"] = delta.archive_batches.into();
@@ -1466,7 +1615,7 @@ async fn run_inner(
                     ))
                     .await
                     .map_err(storage_error)?;
-                ledger.complete(closure).await
+                ledger.complete_with_physical_proof(closure, proof).await
             },
         )
         .await?;
@@ -1475,6 +1624,10 @@ async fn run_inner(
         anyhow::bail!(
             "injected process interruption after runtime completion before report publication"
         );
+    }
+    if let Some((path, deadline)) = &proof_output {
+        let receipt = completed.native_physical_proof().context("requested fresh native proof was not produced")?;
+        elephant_storage::baseline_physical_proof::verify_output(path, receipt, *deadline)?;
     }
     completed.export(
         &args.report,
@@ -1497,3 +1650,7 @@ pub mod integration_tests;
 #[cfg(all(test, feature = "rocksdb"))]
 #[path = "legacy_assertion_literal_delta_tests.rs"]
 mod legacy_assertion_literal_delta_tests;
+
+#[cfg(all(test, feature = "rocksdb"))]
+#[path = "legacy_quote_delta_tests.rs"]
+mod legacy_quote_delta_tests;

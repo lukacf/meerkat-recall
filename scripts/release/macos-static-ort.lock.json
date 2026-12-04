@@ -1,0 +1,15 @@
+{
+  "format": "meerkat-recall-macos-static-ort/v1",
+  "target": "aarch64-apple-darwin",
+  "architecture": "arm64",
+  "ort_sys": {
+    "version": "2.0.0-rc.12",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "checksum": "d7b497d21a8b6fbb4b5a544f8fadb77e801a09ae0add9e411d31c6f89e3c1e90"
+  },
+  "distribution_sha256": "612739f75438dc0a075461e1fb454226b4a1eb175e60a7271ba966bbbb972cd4",
+  "static_library": {
+    "sha256": "4d53c916ea95f09203324f9aad7b76f75c16d8a4bc98f8a949ea0ac73c07604d",
+    "bytes": 73696536
+  }
+}

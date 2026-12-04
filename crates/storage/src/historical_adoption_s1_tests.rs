@@ -48,6 +48,10 @@ fn batch(epoch: &str) -> HistoricalDeltaBatch {
         expected_epoch: epoch.into(),
         rows: vec![],
         embeddings: vec![],
+        source_rows: Vec::new(),
+        source_embeddings: Vec::new(),
+        source_control: None,
+        source_lineage: None,
         retained_controls: vec![HistoricalRetainedControlDelta {
             before_fingerprint: Some(retained_control_fingerprint(&before).unwrap()),
             after_fingerprint: Some(retained_control_fingerprint(&after).unwrap()),
@@ -263,9 +267,11 @@ pub(super) async fn exercise_s1(
             let before = CanonicalRepository::new(client.clone())
                 .observe_epoch("history-test")
                 .await?;
-            let prepared = HistoricalAdoptionRepository::new(client.clone())
-                .prepare_catchup_authority(first_input, sealed)
-                .await;
+            let prepared = Box::pin(
+                HistoricalAdoptionRepository::new(client.clone())
+                    .prepare_catchup_authority(first_input, sealed),
+            )
+            .await;
             if embedded {
                 assert!(prepared
                     .unwrap_err()
@@ -376,9 +382,11 @@ pub(super) async fn resume_s1(interrupted: InterruptedS1, root: &Path) {
             )?;
             let sealed = custody.seal_for_regeneration().await?;
             let client = sealed.client()?.clone();
-            let prepared = HistoricalAdoptionRepository::new(client.clone())
-                .prepare_catchup_authority(input, sealed)
-                .await?;
+            let prepared = Box::pin(
+                HistoricalAdoptionRepository::new(client.clone())
+                    .prepare_catchup_authority(input, sealed),
+            )
+            .await?;
             let first = prepared.recovered_regeneration_effects(0).await?;
             assert!(!first.effects().is_empty());
             expected.apply(first)?;
@@ -391,7 +399,7 @@ pub(super) async fn resume_s1(interrupted: InterruptedS1, root: &Path) {
             assert_eq!(retired.operation.state, OperationState::Retracted);
             expected.apply(prepared.recovered_regeneration_effects(1).await?)?;
             assert!(prepared.next_regeneration_step()?.is_none());
-            let closure = prepared.close_regeneration().await?;
+            let closure = Box::pin(prepared.close_regeneration()).await?;
             assert!(
                 crate::read_eligibility::ReadEligibility::new(client.clone())
                     .project(rows.documents[0].nodes[0].clone(), &|_| true)
@@ -509,6 +517,19 @@ pub(super) async fn resume_s1(interrupted: InterruptedS1, root: &Path) {
             4
         );
     }
+    // One read request decodes each retirement receipt once, however many
+    // records and repeated reads cross the two retirements.
+    let decodes = crate::read_eligibility::with_read_fence(storage.clone(), async {
+        for _ in 0..3 {
+            for graph in &graph_after {
+                assert_graph_visible(&storage, graph, &|_| true, true).await;
+            }
+        }
+        crate::read_eligibility::ReadEligibility::new(storage.clone()).retirement_decodes()
+    })
+    .await
+    .unwrap();
+    assert!((1..=2).contains(&decodes), "retirement decodes {decodes}");
     // Arbitrary new support cannot replace old attribution: corrupt only the
     // retirement mapping after the reconciled fixture closes, then read again.
     let mut forged = CanonicalRepository::new(storage.clone())
@@ -694,9 +715,10 @@ async fn regroup_again(
             expected.apply(effects.unwrap())?;
             let sealed = custody.seal_for_regeneration().await?;
             let client = sealed.client()?.clone();
-            let prepared = HistoricalAdoptionRepository::new(client)
-                .prepare_catchup_authority(input, sealed)
-                .await?;
+            let prepared = Box::pin(
+                HistoricalAdoptionRepository::new(client).prepare_catchup_authority(input, sealed),
+            )
+            .await?;
             prepared.adopt_group(external, rows).await?;
             expected.apply(prepared.recovered_regeneration_effects(0).await?)?;
             if !refresh {
@@ -704,7 +726,7 @@ async fn regroup_again(
                 expected.apply(prepared.recovered_regeneration_effects(1).await?)?;
             }
             expected
-                .complete(prepared.close_regeneration().await?)
+                .complete(Box::pin(prepared.close_regeneration()).await?)
                 .await
         })
         .await

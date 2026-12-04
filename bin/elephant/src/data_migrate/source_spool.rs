@@ -3,7 +3,8 @@
 
 use anyhow::{ensure, Context};
 use elephant_storage::transfer_batch::{
-    strict_json, validate_original_representation, TransferRecord, MAX_BATCH_ROWS, MAX_ROW_BYTES,
+    strict_json, validate_original_representation, PairedEmbedding, PairedTransferRecord,
+    TransferFailureStage, TransferInspection, TransferRecord, MAX_BATCH_ROWS, MAX_ROW_BYTES,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -12,6 +13,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_PLAN_BYTES: u64 = 1024 * 1024;
+/// Pages and original bytes decoded per parallel validation pass.
+const VALIDATION_PAGES: usize = 32;
+const VALIDATION_BYTES: usize = 64 * 1024 * 1024;
 // Observed legacy schema declarations without a current typed copy adapter.
 // Their absence is preserved as inventory evidence, never as permission to
 // discard a populated table.
@@ -25,6 +29,7 @@ const LEGACY_EMPTY_TABLES: &[&str] = &[
     "source_watch_check",
 ];
 
+#[derive(Clone)]
 pub(super) struct SourceSpool {
     pub path: PathBuf,
     pub operational_disposition: super::archive_disposition::OperationalDisposition,
@@ -32,6 +37,7 @@ pub(super) struct SourceSpool {
     pub inventory_sha256: String,
     pub source_sha256: String,
     pub plan_id: String,
+    pub plan_sha256: String,
     pub space_id: String,
     pub target_space_id: String,
     pub tables: BTreeMap<String, u64>,
@@ -46,20 +52,22 @@ pub(super) struct SourceSpool {
 pub(super) struct RawRow {
     pub id: String,
     pub lexical: String,
+    /// SHA-256 of `lexical`, recomputed and matched when the page was read.
+    pub lexical_sha256: String,
     pub original_sha256: String,
 }
 
 pub(super) enum TypedRow {
-    Ordinary(TransferRecord),
-    Space(elephant_types::records::SpaceConfig),
-    Embedding(elephant_types::records::NodeEmbedding),
+    Ordinary(Box<PairedTransferRecord>),
+    Space(Box<elephant_types::records::SpaceConfig>),
+    Embedding(Box<PairedEmbedding>),
     Receipt(serde_json::Value),
 }
 
 pub(super) fn file_sha(path: &Path) -> anyhow::Result<String> {
     let mut input = std::fs::File::open(path)?;
     let mut buffer = vec![0_u8; 1024 * 1024].into_boxed_slice();
-    let mut sha = Sha256::new();
+    let mut sha = elephant_storage::digest::Sha256Stream::default();
     loop {
         let n = input.read(&mut buffer)?;
         if n == 0 {
@@ -67,7 +75,7 @@ pub(super) fn file_sha(path: &Path) -> anyhow::Result<String> {
         }
         sha.update(&buffer[..n]);
     }
-    Ok(hex::encode(sha.finalize()))
+    Ok(sha.hex())
 }
 
 fn closed_sqlite(path: &Path) -> anyhow::Result<()> {
@@ -118,7 +126,9 @@ pub(super) fn readonly(path: &Path) -> anyhow::Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-8192;")?;
+    // Point reads of large original rows walk overflow pages; mapping the
+    // closed, immutable file serves them without a read call per page.
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-8192; PRAGMA mmap_size=68719476736;")?;
     let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     ensure!(mode == "delete", "SQLite artifact journal mode differs");
     closed_sqlite(path)?;
@@ -157,6 +167,7 @@ impl SourceSpool {
             .take(MAX_PLAN_BYTES + 1)
             .read_to_string(&mut raw)?;
         ensure!(raw.len() as u64 <= MAX_PLAN_BYTES, "plan exceeds bound");
+        let plan_sha256 = hex::encode(Sha256::digest(raw.as_bytes()));
         let plan = strict_json(&raw)?;
         ensure!(
             plan["format"] == "recall-preservation-plan-v1"
@@ -339,6 +350,7 @@ impl SourceSpool {
             inventory_sha256,
             source_sha256,
             plan_id,
+            plan_sha256,
             space_id,
             target_space_id,
             tables,
@@ -385,101 +397,132 @@ impl SourceSpool {
                     .begin_table(table)?;
             }
             let mut cursor = None;
-            loop {
-                let rows = spool.page(table, cursor.as_deref())?;
-                if rows.is_empty() {
-                    break;
+            let mut exhausted = false;
+            while !exhausted {
+                // Decode several pages per parallel pass; each page keeps its
+                // own transaction and census step, in spool order.
+                let mut lengths = Vec::new();
+                let mut stored = Vec::new();
+                let mut bytes = 0_usize;
+                while lengths.len() < VALIDATION_PAGES && bytes < VALIDATION_BYTES {
+                    let rows = spool.stored_page(table, cursor.as_deref())?;
+                    let Some(last) = rows.last() else {
+                        exhausted = true;
+                        break;
+                    };
+                    cursor = Some(last.id.clone());
+                    bytes += rows.iter().map(|row| row.lexical.len()).sum::<usize>();
+                    lengths.push(rows.len());
+                    stored.extend(rows);
                 }
-                let tx = checks.transaction()?;
-                for row in &rows {
-                    let value = strict_json(&row.lexical)?;
-                    if table == "work_item" || table == "work_item_archive" {
-                        *spool
-                            .historical_work_counts
-                            .get_mut(table)
-                            .context("known work table")? += 1;
-                        let status = if table == "work_item" {
-                            &value["status"]
-                        } else {
-                            &value["record"]["status"]
-                        };
-                        if status == "running" {
+                // Validation and typed decoding, exactly as `page` and the
+                // copy apply them, run in one pass over every row of the batch.
+                let mut decoded = in_parallel(stored, |row| {
+                    let (row, value) = validate_stored(table, row)?;
+                    let typed_row = typed(table, &row.lexical)?;
+                    Ok((row, value, typed_row))
+                })?
+                .into_iter();
+                for length in lengths {
+                    let mut rows = Vec::with_capacity(length);
+                    let tx = checks.transaction()?;
+                    for (row, value, typed_row) in decoded.by_ref().take(length) {
+                        rows.push(row);
+                        if table == "work_item" || table == "work_item_archive" {
                             *spool
                                 .historical_work_counts
-                                .get_mut("running")
-                                .context("running count")? += 1;
-                        }
-                    }
-                    match typed(table, &row.lexical)? {
-                        TypedRow::Ordinary(record) => {
-                            if let TransferRecord::MediaAsset(media) = &record {
-                                ensure!(
-                                    media.payload_base64.is_some(),
-                                    "external media availability is unverified"
-                                );
-                                digest(&serde_json::Value::String(media.sha256.clone()))?;
-                                inline_media_rows = inline_media_rows
-                                    .checked_add(1)
-                                    .context("media row count overflow")?;
-                                inline_media_bytes = inline_media_bytes
-                                    .checked_add(media.size_bytes)
-                                    .context("media byte count overflow")?;
-                            }
-                            if let TransferRecord::Entity(entity) = &record {
-                                super::entity_embedding(entity)?;
-                            }
-                            if let TransferRecord::Event(event) = &record {
-                                for link in &event.base.subjects {
-                                    let present:u64=db.query_row("SELECT count(*) FROM rows WHERE t='entity' AND k=? AND space=? AND deleted=0",params![link.id().to_string(),event.base.space_id],|r|r.get(0))?;
-                                    ensure!(
-                                        present == 1,
-                                        "missing/wrong-space/deleted event subject"
-                                    );
-                                }
-                            }
-                            let hot = match &record {
-                                TransferRecord::WorkItemArchive(a) => {
-                                    Some(a.original_id.to_string())
-                                }
-                                TransferRecord::WorkRunArchive(a) => {
-                                    Some(a.original_id.to_string())
-                                }
-                                _ => None,
+                                .get_mut(table)
+                                .context("known work table")? += 1;
+                            let status = if table == "work_item" {
+                                &value["status"]
+                            } else {
+                                &value["record"]["status"]
                             };
-                            if let Some(hot) = hot {
-                                let hot_table =
-                                    hot.split(':').next().context("archive identity")?;
-                                let count: u64 = db.query_row(
-                                    "SELECT count(*) FROM rows WHERE t=? AND k=?",
-                                    params![hot_table, hot],
-                                    |r| r.get(0),
-                                )?;
-                                ensure!(count == 0, "hot/cold source identity collision");
+                            if status == "running" {
+                                *spool
+                                    .historical_work_counts
+                                    .get_mut("running")
+                                    .context("running count")? += 1;
                             }
                         }
-                        TypedRow::Embedding(e) => {
-                            tx.execute(
-                                "INSERT INTO embedding_keys VALUES (?,?)",
-                                params![super::embedding_partition(&e)?, e.node.id().to_string()],
-                            )?;
+                        match typed_row {
+                            TypedRow::Ordinary(paired) => {
+                                let record = paired.record();
+                                if let TransferRecord::MediaAsset(media) = record {
+                                    ensure!(
+                                        media.payload_base64.is_some(),
+                                        "external media availability is unverified"
+                                    );
+                                    digest(&serde_json::Value::String(media.sha256.clone()))?;
+                                    inline_media_rows = inline_media_rows
+                                        .checked_add(1)
+                                        .context("media row count overflow")?;
+                                    inline_media_bytes = inline_media_bytes
+                                        .checked_add(media.size_bytes)
+                                        .context("media byte count overflow")?;
+                                }
+                                // Exact top-level/metadata vector compatibility was
+                                // already checked by paired source decoding.
+                                if let TransferRecord::Event(event) = record {
+                                    for link in &event.base.subjects {
+                                        ensure!(
+                                            link.id().table() == elephant_types::TableName::Entity,
+                                            "non-entity event subject"
+                                        );
+                                        let present:u64=db.query_row("SELECT count(*) FROM rows WHERE t='entity' AND k=? AND space=?",params![link.id().to_string(),event.base.space_id],|r|r.get(0))?;
+                                        ensure!(
+                                            present == 1,
+                                            "missing/wrong-space/ambiguous event subject"
+                                        );
+                                    }
+                                }
+                                let hot = match record {
+                                    TransferRecord::WorkItemArchive(a) => {
+                                        Some(a.original_id.to_string())
+                                    }
+                                    TransferRecord::WorkRunArchive(a) => {
+                                        Some(a.original_id.to_string())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(hot) = hot {
+                                    let hot_table =
+                                        hot.split(':').next().context("archive identity")?;
+                                    let count: u64 = db.query_row(
+                                        "SELECT count(*) FROM rows WHERE t=? AND k=?",
+                                        params![hot_table, hot],
+                                        |r| r.get(0),
+                                    )?;
+                                    ensure!(count == 0, "hot/cold source identity collision");
+                                }
+                            }
+                            TypedRow::Embedding(paired) => {
+                                let e = paired.record();
+                                tx.execute(
+                                    "INSERT INTO embedding_keys VALUES (?,?)",
+                                    params![
+                                        super::embedding_partition(e)?,
+                                        e.node.id().to_string()
+                                    ],
+                                )?;
+                            }
+                            TypedRow::Receipt(receipt) => spool.retained_controls.push(receipt),
+                            TypedRow::Space(_) => {}
                         }
-                        TypedRow::Receipt(receipt) => spool.retained_controls.push(receipt),
-                        TypedRow::Space(_) => {}
+                        if table != "migration_history" {
+                            spool.spaces.insert(
+                                value["space_id"].as_str().context("space missing")?.into(),
+                            );
+                        }
                     }
-                    if table != "migration_history" {
-                        spool
-                            .spaces
-                            .insert(value["space_id"].as_str().context("space missing")?.into());
+                    tx.commit()?;
+                    if archived {
+                        archive_census
+                            .as_mut()
+                            .context("archive census missing")?
+                            .accepted_page(table, &rows)?;
                     }
                 }
-                tx.commit()?;
-                if archived {
-                    archive_census
-                        .as_mut()
-                        .context("archive census missing")?
-                        .accepted_page(table, &rows)?;
-                }
-                cursor = rows.last().map(|r| r.id.clone());
             }
         }
         ensure!(
@@ -646,25 +689,9 @@ impl SourceSpool {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn projected(&self, table: &str, raw: &str) -> anyhow::Result<TypedRow> {
-        let mut record = typed(table, raw)?;
-        match &mut record {
-            TypedRow::Ordinary(record) => {
-                record.relocate_space(&self.space_id, &self.target_space_id)?;
-            }
-            TypedRow::Space(record) => {
-                if record.base.space_id == self.space_id {
-                    record.base.space_id.clone_from(&self.target_space_id);
-                }
-            }
-            TypedRow::Embedding(record) => {
-                if record.base.space_id == self.space_id {
-                    record.base.space_id.clone_from(&self.target_space_id);
-                }
-            }
-            TypedRow::Receipt(_) => {}
-        }
-        Ok(record)
+        project(table, raw, &self.space_id, &self.target_space_id)
     }
 
     /// Preserve exactly the operational declarations from this source cut.
@@ -677,6 +704,16 @@ impl SourceSpool {
     /// Keyset page bounded by both raw bytes and rows. A single oversized row
     /// fails before allocation; nothing silently falls back to whole-table scan.
     pub fn page(&self, table: &str, after: Option<&str>) -> anyhow::Result<Vec<RawRow>> {
+        // Row validation is independent per row; the page keeps spool order and
+        // reports the first failing row's first failure.
+        in_parallel(self.stored_page(table, after)?, |row| {
+            validate_stored(table, row).map(|(row, _)| row)
+        })
+    }
+
+    /// One keyset page of stored rows, bounded like [`Self::page`] but not yet
+    /// validated; see [`validate_stored`].
+    fn stored_page(&self, table: &str, after: Option<&str>) -> anyhow::Result<Vec<StoredRow>> {
         let db = readonly(&self.path)?;
         let mut stmt = db.prepare(spool_page_sql(after.is_some()))?;
         let mut rows = if let Some(after) = after {
@@ -684,7 +721,7 @@ impl SourceSpool {
         } else {
             stmt.query(params![table, MAX_BATCH_ROWS as u64])?
         };
-        let mut page = Vec::new();
+        let mut stored = Vec::new();
         let mut bytes = 0usize;
         while let Some(row) = rows.next()? {
             let size: usize = row.get(1)?;
@@ -692,106 +729,305 @@ impl SourceSpool {
                 size <= MAX_ROW_BYTES,
                 "single spool row exceeds bounded native transfer size"
             );
-            if !page.is_empty() && bytes + size > 8 * 1024 * 1024 {
+            if !stored.is_empty() && bytes + size > 8 * 1024 * 1024 {
                 break;
             }
             let lexical: Vec<u8> = row.get(2)?;
             ensure!(lexical.len() == size, "lexical length changed");
-            let sha: String = row.get(3)?;
-            ensure!(
-                hex::encode(Sha256::digest(&lexical)) == sha,
-                "lexical hash differs"
-            );
-            let lexical = String::from_utf8(lexical)?;
-            let parsed = strict_json(&lexical)?;
-            let id: String = row.get(0)?;
-            let space: Option<String> = row.get(5)?;
-            ensure!(
-                parsed["id"].as_str() == Some(id.as_str()),
-                "spool row identity differs"
-            );
-            if table != "migration_history" {
-                ensure!(
-                    parsed["space_id"].as_str() == space.as_deref()
-                        && space.as_deref().is_some_and(|s| !s.trim().is_empty()),
-                    "spool row space differs"
-                );
-            }
-            let original_sha256: String = row.get(4)?;
-            digest(&serde_json::Value::String(original_sha256.clone()))?;
-            page.push(RawRow {
-                id,
+            stored.push(StoredRow {
+                id: row.get(0)?,
                 lexical,
-                original_sha256,
+                lexical_sha256: row.get(3)?,
+                space: row.get(5)?,
+                original_sha256: row.get(4)?,
             });
             bytes += size;
         }
+        drop(rows);
+        drop(stmt);
+        drop(db);
         closed_sqlite(&self.path)?;
-        Ok(page)
+        Ok(stored)
     }
 }
 
+/// A spool row as stored, before its digest, identity and space are checked.
+struct StoredRow {
+    id: String,
+    lexical: Vec<u8>,
+    lexical_sha256: String,
+    space: Option<String>,
+    original_sha256: String,
+}
+
+/// Check one stored row's lexical digest, identity and space, returning the
+/// row and its strict parse.
+fn validate_stored(table: &str, row: StoredRow) -> anyhow::Result<(RawRow, serde_json::Value)> {
+    let StoredRow {
+        id,
+        lexical,
+        lexical_sha256,
+        space,
+        original_sha256,
+    } = row;
+    ensure!(
+        elephant_storage::digest::sha256_hex(&lexical) == lexical_sha256,
+        "lexical hash differs"
+    );
+    let lexical = String::from_utf8(lexical)?;
+    let parsed = strict_json(&lexical)?;
+    ensure!(
+        parsed["id"].as_str() == Some(id.as_str()),
+        "spool row identity differs"
+    );
+    if table != "migration_history" {
+        ensure!(
+            parsed["space_id"].as_str() == space.as_deref()
+                && space.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "spool row space differs"
+        );
+    }
+    digest(&serde_json::Value::String(original_sha256.clone()))?;
+    Ok((
+        RawRow {
+            id,
+            lexical,
+            lexical_sha256,
+            original_sha256,
+        },
+        parsed,
+    ))
+}
+
+/// Typed row relocated from the original space to the target space.
+pub(super) fn project(
+    table: &str,
+    raw: &str,
+    space_id: &str,
+    target_space_id: &str,
+) -> anyhow::Result<TypedRow> {
+    let mut record = typed(table, raw)?;
+    match &mut record {
+        TypedRow::Ordinary(record) => {
+            record.relocate_space(space_id, target_space_id)?;
+        }
+        TypedRow::Space(record) => {
+            if record.base.space_id == space_id {
+                target_space_id.clone_into(&mut record.base.space_id);
+            }
+        }
+        TypedRow::Embedding(record) => {
+            record.relocate_space(space_id, target_space_id)?;
+        }
+        TypedRow::Receipt(_) => {}
+    }
+    Ok(record)
+}
+
+/// Map `rows` to results on scoped worker threads, preserving order. The
+/// first error in row order is returned, as a sequential map would.
+pub(super) fn in_parallel<T: Send, U: Send>(
+    rows: Vec<T>,
+    map: impl Fn(T) -> anyhow::Result<U> + Sync,
+) -> anyhow::Result<Vec<U>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(12);
+    if workers < 2 || rows.len() < 2 {
+        return rows.into_iter().map(map).collect();
+    }
+    let size = rows.len().div_ceil(workers);
+    let mut chunks = Vec::with_capacity(workers);
+    let mut rows = rows.into_iter();
+    loop {
+        let chunk: Vec<T> = rows.by_ref().take(size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    let map = &map;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(map)
+                        .collect::<anyhow::Result<Vec<U>>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for worker in workers {
+            out.extend(
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("row validation worker panicked"))??,
+            );
+        }
+        Ok(out)
+    })
+}
+
 pub(super) fn typed(table: &str, raw: &str) -> anyhow::Result<TypedRow> {
-    let mut value = strict_json(raw)?;
+    let value = strict_json(raw)?;
     match table {
         "migration_history" => {
             super::validate_legacy_purge_receipt(&value)?;
             Ok(TypedRow::Receipt(value))
         }
         "space_config" => {
-            let record: elephant_types::records::SpaceConfig =
-                serde_json::from_value(value.clone())?;
+            let record = decode_space(&value)?;
             validate_original_representation(table, &value, &serde_json::to_value(&record)?)?;
-            ensure!(
-                record.base.id.table() == elephant_types::TableName::SpaceConfig
-                    && !record.base.space_id.is_empty(),
-                "space config identity invalid"
-            );
-            Ok(TypedRow::Space(record))
+            validate_space_identity(&record)?;
+            Ok(TypedRow::Space(Box::new(record)))
+        }
+        "chunk_embedding" => Ok(TypedRow::Embedding(Box::new(PairedEmbedding::from_json(
+            raw,
+        )?))),
+        _ => Ok(TypedRow::Ordinary(Box::new(
+            PairedTransferRecord::from_json(table, raw)?,
+        ))),
+    }
+}
+
+fn decode_space(value: &serde_json::Value) -> anyhow::Result<elephant_types::records::SpaceConfig> {
+    Ok(serde_json::from_value(value.clone())?)
+}
+
+fn validate_space_identity(record: &elephant_types::records::SpaceConfig) -> anyhow::Result<()> {
+    ensure!(
+        record.base.id.table() == elephant_types::TableName::SpaceConfig
+            && !record.base.space_id.is_empty(),
+        "space config identity invalid"
+    );
+    Ok(())
+}
+
+// Carry a fixed diagnostic stage beside the original error. Import still sees
+// exactly that original error, in exactly the original evaluation order.
+fn decode_embedding(
+    value: &mut serde_json::Value,
+) -> Result<elephant_types::records::NodeEmbedding, (TransferFailureStage, anyhow::Error)> {
+    let exact_vector = super::exact_f32_vector(&value["vector"])
+        .map_err(|error| (TransferFailureStage::SpecialValidation, error))?;
+    let record: elephant_types::records::NodeEmbedding = serde_json::from_value(value.clone())
+        .map_err(|error| (TransferFailureStage::TypedDecode, error.into()))?;
+    if !record
+        .vector
+        .iter()
+        .map(|v| v.to_bits())
+        .eq(exact_vector.iter().map(|v| v.to_bits()))
+    {
+        return Err((
+            TransferFailureStage::SpecialValidation,
+            anyhow::anyhow!("typed embedding changed exact vector"),
+        ));
+    }
+    value["vector"] = serde_json::to_value(&exact_vector)
+        .map_err(|error| (TransferFailureStage::TypedSerialization, error.into()))?;
+    Ok(record)
+}
+
+fn validate_embedding(record: &elephant_types::records::NodeEmbedding) -> anyhow::Result<()> {
+    ensure!(
+        record.base.id.table() == elephant_types::TableName::ChunkEmbedding
+            && !record.base.space_id.is_empty(),
+        "embedding identity invalid"
+    );
+    ensure!(
+        record.dims > 0
+            && record.vector.len() == usize::try_from(record.dims)?
+            && !record.model.trim().is_empty()
+            && record.vector.iter().all(|x| x.is_finite()),
+        "invalid embedding dimensions/model/vector"
+    );
+    ensure!(
+        record
+            .vector
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            .sqrt()
+            .is_finite(),
+        "embedding norm overflow"
+    );
+    super::embedding_partition(record)?;
+    Ok(())
+}
+
+/// The same row-local typed paths as import, with value-free exhaustive field
+/// differences. Cross-row, archive/media authority and destination checks are
+/// outside this diagnostic. No storage client or scratch database is opened.
+pub(super) fn inspect_typed(table: &str, raw: &str) -> TransferInspection {
+    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+        inspect_special(table, raw)
+    })
+}
+
+fn inspect_special(table: &str, raw: &str) -> TransferInspection {
+    if !matches!(
+        table,
+        "migration_history" | "space_config" | "chunk_embedding"
+    ) {
+        return elephant_storage::transfer_batch::inspect_transfer_row(table, raw);
+    }
+    let mut result = TransferInspection::default();
+    if raw.len() > MAX_ROW_BYTES {
+        result.reject(TransferFailureStage::RowTooLarge);
+        return result;
+    }
+    let Ok(mut value) = strict_json(raw) else {
+        result.reject(TransferFailureStage::JsonParse);
+        return result;
+    };
+    match table {
+        "migration_history" => {
+            // No typed serializer exists for this validated global receipt.
+            if super::validate_legacy_purge_receipt(&value).is_err() {
+                result.reject(TransferFailureStage::SpecialValidation);
+            }
+        }
+        "space_config" => {
+            let Ok(record) = decode_space(&value) else {
+                result.reject(TransferFailureStage::TypedDecode);
+                return result;
+            };
+            match serde_json::to_value(&record) {
+                Ok(typed) => result.compare(table, &value, &typed),
+                Err(_) => result.reject(TransferFailureStage::TypedSerialization),
+            }
+            if validate_space_identity(&record).is_err() {
+                result.reject(TransferFailureStage::Identity);
+            }
         }
         "chunk_embedding" => {
-            let exact_vector = super::exact_f32_vector(&value["vector"])?;
-            let record: elephant_types::records::NodeEmbedding =
-                serde_json::from_value(value.clone())?;
-            ensure!(
-                record
-                    .vector
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .eq(exact_vector.iter().map(|v| v.to_bits())),
-                "typed embedding changed exact vector"
-            );
-            value["vector"] = serde_json::to_value(&exact_vector)?;
-            validate_original_representation(table, &value, &serde_json::to_value(&record)?)?;
-            ensure!(
-                record.base.id.table() == elephant_types::TableName::ChunkEmbedding
-                    && !record.base.space_id.is_empty(),
-                "embedding identity invalid"
-            );
-            ensure!(
-                record.dims > 0
-                    && record.vector.len() == usize::try_from(record.dims)?
-                    && !record.model.trim().is_empty()
-                    && record.vector.iter().all(|x| x.is_finite()),
-                "invalid embedding dimensions/model/vector"
-            );
-            ensure!(
-                record
-                    .vector
-                    .iter()
-                    .map(|x| x * x)
-                    .sum::<f32>()
-                    .sqrt()
-                    .is_finite(),
-                "embedding norm overflow"
-            );
-            super::embedding_partition(&record)?;
-            Ok(TypedRow::Embedding(record))
+            let record = match decode_embedding(&mut value) {
+                Ok(record) => record,
+                Err((stage, _)) => {
+                    result.reject(stage);
+                    return result;
+                }
+            };
+            match serde_json::to_value(&record) {
+                Ok(typed) => result.compare(table, &value, &typed),
+                Err(_) => result.reject(TransferFailureStage::TypedSerialization),
+            }
+            if validate_embedding(&record).is_err() {
+                result.reject(TransferFailureStage::SpecialValidation);
+            }
         }
-        _ => Ok(TypedRow::Ordinary(TransferRecord::from_json(table, raw)?)),
+        _ => result.reject(TransferFailureStage::UnsupportedTable),
     }
+    result
 }
 
 #[cfg(test)]
 #[path = "source_spool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "source_spool_diagnostic_tests.rs"]
+mod diagnostic_tests;

@@ -19,11 +19,11 @@ fn rebuild_branch_futures_keep_large_children_out_of_dispatch_state() {
     let sizes = [
         (
             "entity",
-            phase_size(|handler, ctx, id| handler.rebuild_entity(ctx, id, 25)),
+            phase_size(|handler, ctx, id| handler.rebuild_entity(ctx, id)),
         ),
         (
             "source",
-            phase_size(|handler, ctx, id| handler.rebuild_source(ctx, id, 25)),
+            phase_size(|handler, ctx, id| handler.rebuild_source(ctx, id)),
         ),
         (
             "definition",

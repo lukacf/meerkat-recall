@@ -53,19 +53,27 @@ impl Extractor for NoExtraction {
     }
 }
 
-async fn query(storage: &StorageClient, space: &str, ranking: &str) -> anyhow::Result<Value> {
+fn query<'a>(
+    storage: &'a StorageClient,
+    space: &'a str,
+    ranking: &'a str,
+) -> index_fixture::Boxed<'a, anyhow::Result<Value>> {
+    Box::pin(query_inner(storage, space, ranking))
+}
+
+async fn query_inner(storage: &StorageClient, space: &str, ranking: &str) -> anyhow::Result<Value> {
     let mut dispatcher = ToolDispatcher::new(index_fixture::reader(storage, space));
     dispatcher.register(ScopedSearchHandler);
-    Ok(with_dispatch_credentials(
-        Arc::new(spy::SpyCredentials),
-        dispatcher.execute(
-            "search_scoped",
-            json!({
-                "query":"synthetic", "limit":10, "ranking_mode":ranking,
-                "source_revision_constraints":{"public-input-hash":REVISION}
-            }),
-        ),
-    )
+    let request = json!({
+        "query":"synthetic", "limit":10, "ranking_mode":ranking,
+        "source_revision_constraints":{"public-input-hash":REVISION}
+    });
+    Ok(index_fixture::boxed(|| {
+        with_dispatch_credentials(
+            Arc::new(spy::SpyCredentials),
+            dispatcher.execute("search_scoped", request),
+        )
+    })
     .await?)
 }
 
@@ -193,16 +201,13 @@ async fn replace_control_payload(
 }
 
 async fn contract(backend: spy::Backend) -> anyhow::Result<()> {
-    let storage = Box::pin(spy::storage(backend)).await?;
+    let storage = index_fixture::boxed(|| spy::storage(backend)).await?;
     let configurations = SpaceConfigRepository::new(storage.clone());
     for (index, space) in spy::SPACES.into_iter().enumerate() {
         let endpoint = spy::Spy::start().await?;
-        Box::pin(spy::configure(
-            &configurations,
-            space,
-            &endpoint.endpoint,
-            8 + index * 4,
-        ))
+        index_fixture::boxed(|| {
+            spy::configure(&configurations, space, &endpoint.endpoint, 8 + index * 4)
+        })
         .await?;
         let mut context = index_fixture::reader(&storage, space);
         context.principal.scopes.extend(
@@ -212,16 +217,14 @@ async fn contract(backend: spy::Backend) -> anyhow::Result<()> {
         );
         let mut dispatcher = ToolDispatcher::new(context);
         dispatcher.register(IngestSourceSimpleHandler::new(storage.clone()));
-        let intake = dispatcher
-            .execute(
-                "ingest_source_simple",
-                json!({
-                    "name":EXTERNAL, "source_type":"manual", "title":"Original public input",
-                    "text":RAW, "ingest_mode":"retrieval",
-                    "intake":{"revision_id":REVISION,"idempotency_key":"public-input-hash-1"}
-                }),
-            )
-            .await?;
+        let intake_request = json!({
+            "name":EXTERNAL, "source_type":"manual", "title":"Original public input",
+            "text":RAW, "ingest_mode":"retrieval",
+            "intake":{"revision_id":REVISION,"idempotency_key":"public-input-hash-1"}
+        });
+        let intake =
+            index_fixture::boxed(|| dispatcher.execute("ingest_source_simple", intake_request))
+                .await?;
         anyhow::ensure!(intake["ok"] == true, "public intake refused: {intake}");
         anyhow::ensure!(
             endpoint.count()? == 0,
@@ -255,15 +258,15 @@ async fn contract(backend: spy::Backend) -> anyhow::Result<()> {
                 .text
                 == RAW
         );
-        with_dispatch_credentials(
-            Arc::new(spy::SpyCredentials),
-            Box::pin(pipeline_driver::drive_pipeline(
-                &storage,
-                space,
-                &NoExtraction(DefaultExtractor::new()),
-                64,
-            )),
-        )
+        let extractor = NoExtraction(DefaultExtractor::new());
+        index_fixture::boxed(|| {
+            with_dispatch_credentials(
+                Arc::new(spy::SpyCredentials),
+                Box::pin(pipeline_driver::drive_pipeline(
+                    &storage, space, &extractor, 64,
+                )),
+            )
+        })
         .await?;
         let operation = publications
             .operation(space, &publication.operation_id)

@@ -652,11 +652,13 @@ impl IdentityCandidateRepository {
             return store.get::<IdentityCandidate>(space_id, id, true).await;
         }
 
+        // Record access: `FROM identity_candidate WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
                 &format!(
-                    "SELECT {IDENTITY_CANDIDATE_PROJECTION} FROM identity_candidate WHERE id = $id AND space_id = $space_id"
+                    "SELECT {IDENTITY_CANDIDATE_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'identity_candidate'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

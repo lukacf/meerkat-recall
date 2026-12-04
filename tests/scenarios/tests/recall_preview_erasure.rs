@@ -31,6 +31,18 @@ use serde_json::{json, Value};
 
 const SPACE: &str = "erasure-qualification";
 
+type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// A boxed future built in this frame, not the awaiting one. Debug builds give
+/// every future built in an async body its own stack slot in that body's poll
+/// frame, so large awaits are built here and only the box reaches the caller.
+fn boxed<'a, T, F>(make: impl FnOnce() -> F) -> Boxed<'a, T>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// Test-only native extension fixture; actual writes traverse each backend's
 /// shared mutation/event guards. Object IDs exercise the embedded type bridge.
 async fn write_native_fixture(
@@ -620,7 +632,11 @@ async fn restoring_backup_predating_source_keeps_erased_descendant_and_native_me
     Ok(())
 }
 
-async fn publish(fixture: &GraphFixture) -> anyhow::Result<()> {
+fn publish(fixture: &GraphFixture) -> Boxed<'_, anyhow::Result<()>> {
+    Box::pin(publish_inner(fixture))
+}
+
+async fn publish_inner(fixture: &GraphFixture) -> anyhow::Result<()> {
     fixture.index_fixture_vectors().await?;
     fixture.publication.finalize().await?;
     fixture
@@ -635,7 +651,14 @@ async fn publish(fixture: &GraphFixture) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn mutation(fixture: &GraphFixture, key: &str) -> anyhow::Result<SourceMutation> {
+fn mutation<'a>(
+    fixture: &'a GraphFixture,
+    key: &'a str,
+) -> Boxed<'a, anyhow::Result<SourceMutation>> {
+    Box::pin(mutation_inner(fixture, key))
+}
+
+async fn mutation_inner(fixture: &GraphFixture, key: &str) -> anyhow::Result<SourceMutation> {
     let repository = SourcePublicationRepository::new(fixture.publication.client.clone());
     let head = repository
         .head(&fixture.publication.space, &fixture.lineage.source.base.id)
@@ -658,7 +681,11 @@ async fn mutation(fixture: &GraphFixture, key: &str) -> anyhow::Result<SourceMut
     })
 }
 
-async fn search(fixture: &GraphFixture) -> anyhow::Result<Value> {
+fn search(fixture: &GraphFixture) -> Boxed<'_, anyhow::Result<Value>> {
+    Box::pin(search_inner(fixture))
+}
+
+async fn search_inner(fixture: &GraphFixture) -> anyhow::Result<Value> {
     let principal = elephant_policy::Principal {
         space_id: fixture.publication.space.clone(),
         scopes: ["read:doc:raw".into()].into(),
@@ -686,7 +713,8 @@ async fn search(fixture: &GraphFixture) -> anyhow::Result<Value> {
         external,
         fixture.publication.request.revision_id.as_str(),
     )]);
-    support::mcp_success_data(dispatcher.execute("search_scoped",json!({"query":"Oriole","limit":3,"use_vector":false,"source_revision_constraints":constraints})).await?)
+    let request = json!({"query":"Oriole","limit":3,"use_vector":false,"source_revision_constraints":constraints});
+    support::mcp_success_data(boxed(|| dispatcher.execute("search_scoped", request)).await?)
 }
 
 /// Raw counts include soft-deleted rows; a visibility filter cannot prove erasure.
@@ -805,10 +833,11 @@ async fn active_graph_erasure_and_old_backup_restore_preserve_other_space_and_so
 ) -> anyhow::Result<()> {
     for backend in support::BACKENDS {
         let directory = crash_support::CrashDirectory::new()?;
-        let client = storage(backend, &directory.0).await?;
-        let fixture = GraphFixture::new(client.clone(), SPACE).await?;
+        let client = boxed(|| storage(backend, &directory.0)).await?;
+        let fixture = boxed(|| GraphFixture::new(client.clone(), SPACE)).await?;
         publish(&fixture).await?;
-        let other = GraphFixture::new(client.clone(), "erasure-independent-space").await?;
+        let other =
+            boxed(|| GraphFixture::new(client.clone(), "erasure-independent-space")).await?;
         publish(&other).await?;
         let other_before = search(&other).await?;
         let baseline = EntityRepository::new(client.clone())
@@ -823,28 +852,25 @@ async fn active_graph_erasure_and_old_backup_restore_preserve_other_space_and_so
             ))
             .await?;
         let backup = directory.0.join("registered-before-erase");
-        let saved = export_named(
-            &client,
-            &backup,
-            "before-active-erase",
-            &SnapshotRetention::default(),
-        )
-        .await?;
+        let retention = SnapshotRetention::default();
+        let saved =
+            boxed(|| export_named(&client, &backup, "before-active-erase", &retention)).await?;
         anyhow::ensure!(saved.expires_at > saved.created_at);
         let repository = SourcePublicationRepository::new(client.clone());
         let request = mutation(&fixture, "erase-published-graph").await?;
-        let erased = repository.erase_live(request.clone()).await?;
+        let erased = boxed(|| repository.erase_live(request.clone())).await?;
         anyhow::ensure!(erased.state == OperationState::Erased && erased.completed_at.is_some());
         anyhow::ensure!(
-            repository.erase_live(request.clone()).await? == erased,
+            boxed(|| repository.erase_live(request.clone())).await? == erased,
             "same live erasure replay changed receipt"
         );
         for phase in ["after erase", "after restoring old backup"] {
             if phase == "after restoring old backup" {
-                restore_named(&client, &backup, client.erasure_journal()?).await?;
+                let journal = client.erasure_journal()?;
+                boxed(|| restore_named(&client, &backup, journal)).await?;
             }
             anyhow::ensure!(client.recovery_status().ready);
-            let counts = payload_counts(&client, SPACE).await?;
+            let counts = boxed(|| payload_counts(&client, SPACE)).await?;
             for (table, count) in counts
                 .as_object()
                 .ok_or_else(|| anyhow::anyhow!("counts shape"))?
@@ -941,18 +967,20 @@ async fn maintenance_commit(
 async fn erasing_published_b_reopens_a_hidden_by_cross_source_decision() -> anyhow::Result<()> {
     for backend in support::BACKENDS {
         let directory = crash_support::CrashDirectory::new()?;
-        let client = storage(backend, &directory.0).await?;
-        let a = GraphFixture::new(client.clone(), SPACE).await?;
+        let client = boxed(|| storage(backend, &directory.0)).await?;
+        let a = boxed(|| GraphFixture::new(client.clone(), SPACE)).await?;
         publish(&a).await?;
-        let lineage = support::lineage_for_registered_space(
-            &client,
-            SPACE,
-            SubjectsState::Complete,
-            "qualification/oriole/corroboration",
-            "corroboration-r1",
-        )
+        let lineage = boxed(|| {
+            support::lineage_for_registered_space(
+                &client,
+                SPACE,
+                SubjectsState::Complete,
+                "qualification/oriole/corroboration",
+                "corroboration-r1",
+            )
+        })
         .await?;
-        let b = GraphFixture::from_lineage(client.clone(), SPACE, lineage).await?;
+        let b = boxed(|| GraphFixture::from_lineage(client.clone(), SPACE, lineage)).await?;
         publish(&b).await?;
         let assertions = AssertionRepository::new(client.clone());
         let original = assertions
@@ -967,19 +995,21 @@ async fn erasing_published_b_reopens_a_hidden_by_cross_source_decision() -> anyh
             .get(SPACE, &b.lineage.source.base.id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("published B absent"))?;
-        maintenance_commit(
-            &client,
-            "B-supersedes-A",
-            vec![CanonicalRecord::Source(Box::new(source_b))],
-            CanonicalRecord::Assertion(Box::new(original.clone())),
-            CanonicalRecord::Assertion(Box::new(hidden)),
-            true,
-        )
+        boxed(|| {
+            maintenance_commit(
+                &client,
+                "B-supersedes-A",
+                vec![CanonicalRecord::Source(Box::new(source_b))],
+                CanonicalRecord::Assertion(Box::new(original.clone())),
+                CanonicalRecord::Assertion(Box::new(hidden)),
+                true,
+            )
+        })
         .await?;
         anyhow::ensure!(assertions.get(SPACE, &original.base.id).await?.is_none());
-        SourcePublicationRepository::new(client.clone())
-            .erase_live(mutation(&b, "erase-causal-B").await?)
-            .await?;
+        let erase = mutation(&b, "erase-causal-B").await?;
+        let publications = SourcePublicationRepository::new(client.clone());
+        boxed(|| publications.erase_live(erase)).await?;
         let restored = assertions
             .get(SPACE, &original.base.id)
             .await?

@@ -230,7 +230,7 @@ impl Document {
 
 	/// Check if document has changed
 	pub fn changed(&self) -> bool {
-		self.initial.doc.as_ref() != self.current.doc.as_ref()
+		exact_document_change(self.initial.doc.as_ref(), self.current.doc.as_ref())
 	}
 
 	/// Check if document is being created
@@ -684,4 +684,72 @@ impl Document {
 			None => ctx.tx().all_tb_lives(ns, db, &tb.name).await,
 		}
 	}
+}
+
+// Numeric equality is intentionally broader than stored numeric representation.
+// Walk only numeric values and their array/object containers: no formatting,
+// allocation, or change to the equality domains of other Value variants.
+fn exact_document_change(before: &Value, after: &Value) -> bool {
+    use crate::sql::Number;
+    match (before, after) {
+        (Value::Number(Number::Int(left)), Value::Number(Number::Int(right))) => left != right,
+        (Value::Number(Number::Float(left)), Value::Number(Number::Float(right))) => left.to_bits() != right.to_bits(),
+        (Value::Number(Number::Decimal(left)), Value::Number(Number::Decimal(right))) => left.serialize() != right.serialize(),
+        (Value::Number(_), Value::Number(_)) => true,
+        (Value::Array(left), Value::Array(right)) => left.len() != right.len()
+            || left.iter().zip(right.iter()).any(|(left, right)| exact_document_change(left, right)),
+        (Value::Object(left), Value::Object(right)) => left.len() != right.len()
+            || left.iter().zip(right.iter()).any(|((left_key, left), (right_key, right))|
+                left_key != right_key || exact_document_change(left, right)),
+        _ => before != after,
+    }
+}
+
+#[cfg(test)]
+mod exact_change_tests {
+    use super::*;
+    use crate::sql::{Array, Number, Object};
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+
+    fn nested(value: Value) -> Value {
+        Value::Object(Object::from(BTreeMap::<String, Value>::from([
+            ("nested".into(), Value::Array(Array::from(vec![value]))),
+        ])))
+    }
+
+    #[test]
+    fn numeric_representation_change_differs_from_legacy_equality() {
+        let pairs = [
+            (Value::from(-0.0_f64), Value::from(0.0_f64)),
+            (Value::from(1_i64), Value::from(1.0_f64)),
+            (Value::from(1_i64), Value::Number(Number::Decimal(Decimal::new(1, 0)))),
+            (Value::Number(Number::Decimal(Decimal::new(10, 1))), Value::Number(Number::Decimal(Decimal::new(100, 2)))),
+            (Value::Number(Number::Decimal(Decimal::from_parts(0, 0, 0, true, 2))), Value::Number(Number::Decimal(Decimal::from_parts(0, 0, 0, false, 2)))),
+        ];
+        for (left, right) in pairs {
+            let (left, right) = (nested(left), nested(right));
+            assert_eq!(left, right, "retained baseline suppresses this change");
+            assert!(exact_document_change(&left, &right));
+            assert!(exact_document_change(&right, &left));
+            assert!(!exact_document_change(&left, &left.clone()));
+        }
+    }
+
+    #[test]
+    fn identical_values_and_other_equality_domains_keep_their_behavior() {
+        for value in [Value::None, Value::Null, Value::from(true), Value::from("unchanged"),
+            nested(Value::from(f64::from_bits(0x7ff8_0000_0000_0001)))] {
+            assert!(!exact_document_change(&value, &value.clone()));
+        }
+        let left = nested(Value::from(f64::from_bits(0x7ff8_0000_0000_0001)));
+        let right = nested(Value::from(f64::from_bits(0x7ff8_0000_0000_0002)));
+        assert_ne!(left, right);
+        assert!(exact_document_change(&left, &right));
+        assert!(exact_document_change(&Value::None, &Value::Null));
+        assert!(exact_document_change(&nested(Value::from(1_i64)), &nested(Value::from(2_i64))));
+        assert!(exact_document_change(&nested(Value::Null), &Value::Object(Object::default())));
+        let renamed = Value::Object(Object::from(BTreeMap::<String, Value>::from([("other".into(), Value::Null)])));
+        assert!(exact_document_change(&nested(Value::Null), &renamed));
+    }
 }

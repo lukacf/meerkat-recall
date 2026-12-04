@@ -1395,12 +1395,17 @@ local day on the client.
 
 The page is applied after candidate and authorization filtering. The response carries
 `items` and `truncated`, which is true when more visible events existed than were returned.
+A truncated page also carries `next_cursor` (the last returned event's `time_start|id`);
+pass it back as `cursor` for the next page of the same window. Pages follow the listing's
+`(time_start, id)` order, so events sharing a start time are neither repeated nor skipped.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
 | `days` | integer; optional; default 7 | Look-ahead window in days (1-365) |
 | `include_candidates` | boolean; optional; default false | Include candidate-status events |
 | `limit` | integer; optional; default 50 | Maximum events to return (1-50) |
+| `exclude_statuses` | array of strings; optional; default [] | Statuses left out before paging |
+| `cursor` | string; optional | A previous page's `next_cursor` |
 
 ```json
 { "days": 14, "include_candidates": false }

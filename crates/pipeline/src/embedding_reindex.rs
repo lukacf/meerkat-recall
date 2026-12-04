@@ -1,13 +1,12 @@
 //! Resumable per-space embedding profile reindex. Activation is a separate admin action.
 
 use elephant_embeddings::PartitionManager;
-use elephant_storage::{
-    DocNodeRepository, DocRevisionRepository, NodeEmbeddingRepository, Repository,
-    SpaceConfigRepository, StorageClient,
-};
+#[cfg(test)]
+use elephant_storage::Repository;
+use elephant_storage::{NodeEmbeddingRepository, SpaceConfigRepository, StorageClient};
 use elephant_types::provider_binding::{EmbeddingReindexPhase, ModelOperation};
 use elephant_types::publication::AttemptFence;
-use elephant_types::records::{doc_node::NodeRole, NodeEmbedding};
+use elephant_types::records::NodeEmbedding;
 use elephant_types::{Link, RecordId};
 
 use crate::provider_dispatch::ProviderDispatchContext;
@@ -22,6 +21,16 @@ pub struct ReindexProgress {
     pub embedded_nodes: u64,
     /// Durable entity vectors covered after the node phase completes.
     pub embedded_entities: u64,
+    /// Nodes whose verified adopted vector a keep-adopted rebuild kept.
+    pub adopted_nodes: u64,
+    /// Embeddable-role nodes skipped because their span is not exact text.
+    pub skipped_inexact_nodes: u64,
+    /// Nodes skipped because their role is never embedded.
+    pub skipped_role_nodes: u64,
+    /// Embeddable-role nodes skipped because their revision is absent.
+    pub skipped_missing_revision_nodes: u64,
+    /// Embeddable-role nodes read eligibility excluded.
+    pub skipped_ineligible_nodes: u64,
     /// Coverage is complete; activation still requires an administrative action.
     pub ready_to_activate: bool,
     /// This page restarted coverage because indexed content changed.
@@ -39,7 +48,7 @@ pub async fn process_embedding_reindex(
     space_id: &str,
     batch_size: usize,
 ) -> PipelineResult<ReindexProgress> {
-    process_embedding_reindex_inner(storage, space_id, batch_size, None, None, None).await
+    process_embedding_reindex_inner(storage, space_id, batch_size, None, None, None, None).await
 }
 
 /// Process one page under the original queue claim and payload target identity.
@@ -60,6 +69,7 @@ pub async fn process_embedding_reindex_with_attempt(
         batch_size,
         Some(expected_reindex_id),
         Some(attempt),
+        None,
         None,
     )
     .await
@@ -85,6 +95,33 @@ pub async fn process_embedding_reindex_for_target(
         Some(expected_reindex_id),
         None,
         Some(expected_configuration_id),
+        None,
+    )
+    .await
+}
+
+/// Continue one page only at the originally selected content generation.
+/// Refuses drift before restart, provider resolution or durable progress writes.
+/// Existing transaction and dispatch guards still protect later concurrent changes.
+///
+/// # Errors
+/// Rejects a changed configuration, reindex identity or content generation.
+pub async fn process_embedding_reindex_for_generation(
+    storage: &StorageClient,
+    space_id: &str,
+    batch_size: usize,
+    expected_reindex_id: &str,
+    expected_configuration_id: &RecordId,
+    expected_content_generation: u64,
+) -> PipelineResult<ReindexProgress> {
+    process_embedding_reindex_inner(
+        storage,
+        space_id,
+        batch_size,
+        Some(expected_reindex_id),
+        None,
+        Some(expected_configuration_id),
+        Some(expected_content_generation),
     )
     .await
 }
@@ -96,6 +133,7 @@ async fn process_embedding_reindex_inner(
     expected_reindex_id: Option<&str>,
     attempt: Option<&AttemptFence>,
     expected_configuration_id: Option<&RecordId>,
+    expected_content_generation: Option<u64>,
 ) -> PipelineResult<ReindexProgress> {
     let configs = SpaceConfigRepository::new(storage.clone());
     let mut config = configs.get_by_space_id(space_id).await?.ok_or_else(|| {
@@ -125,6 +163,15 @@ async fn process_embedding_reindex_inner(
     if let Some(attempt) = attempt {
         elephant_storage::reindex_guard::validate_attempt(storage, &config, attempt).await?;
     }
+    if expected_content_generation.is_some_and(|expected| {
+        pending.content_generation != expected || processing.index_generation != expected
+    }) {
+        return Err(PipelineError::StorageError(
+            elephant_storage::StorageError::Conflict(
+                "selected reindex content generation changed; restart refused".into(),
+            ),
+        ));
+    }
     let restarted = pending.content_generation != processing.index_generation;
     if restarted {
         config = match attempt {
@@ -146,6 +193,11 @@ async fn process_embedding_reindex_inner(
             reindex_id: pending.id.clone(),
             embedded_nodes: pending.embedded_nodes,
             embedded_entities: pending.embedded_entities,
+            adopted_nodes: pending.adopted_nodes,
+            skipped_inexact_nodes: pending.skipped_inexact_nodes,
+            skipped_role_nodes: pending.skipped_role_nodes,
+            skipped_missing_revision_nodes: pending.skipped_missing_revision_nodes,
+            skipped_ineligible_nodes: pending.skipped_ineligible_nodes,
             ready_to_activate: true,
             restarted_for_content_change: restarted,
         });
@@ -186,64 +238,55 @@ async fn process_embedding_reindex_inner(
         )
         .await;
     }
-    let nodes = DocNodeRepository::new(storage.clone())
-        .list(space_id, batch_size.clamp(1, 256), cursor.as_ref())
+    let page = crate::embedding_reindex_inputs::nodes(
+        storage,
+        space_id,
+        cursor.as_ref(),
+        batch_size,
+        &|_| true,
+    )
+    .await?;
+    let last = page.last;
+    let complete = page.complete;
+    let reader = page.reader;
+    let skipped_inexact = page.skipped_inexact;
+    let skipped_role = page.skipped_role;
+    let skipped_missing_revision = page.skipped_missing_revision;
+    let skipped_ineligible = page.skipped_ineligible;
+    let mut eligible = page.records;
+    let mut texts = page.texts;
+    // A keep-adopted rebuild keeps each node's verified adoption row and
+    // embeds only the other nodes.
+    let mut kept = std::collections::BTreeMap::new();
+    if pending.keep_adopted {
+        let inputs: Vec<_> = eligible
+            .iter()
+            .cloned()
+            .zip(texts.iter().cloned())
+            .collect();
+        kept = elephant_storage::historical_vector_adoption::kept_adopted_vectors(
+            storage,
+            &policy.model,
+            &inputs,
+        )
         .await?;
-    let last = nodes.last().map(|node| node.base.id.to_string());
-    let complete = nodes.is_empty();
-    let revisions = DocRevisionRepository::new(storage.clone());
-    let reader = elephant_storage::read_eligibility::ReadEligibility::new(storage.clone());
-    let mut embeddings = Vec::new();
-    let mut eligible = Vec::new();
-    let mut texts = Vec::new();
-    for node in nodes {
-        if !matches!(
-            node.role,
-            NodeRole::Chunk | NodeRole::Paragraph | NodeRole::Summary
-        ) {
-            continue;
-        }
-        let Some(node) = reader.project(node, &|_| true).await? else {
-            continue;
-        };
-        let revision = revisions
-            .get(space_id, node.revision.id())
-            .await?
-            .ok_or_else(|| {
-                PipelineError::InvalidInput("reindex node has no live immutable revision".into())
-            })?;
-        let text = if node.role == NodeRole::Summary {
-            node.text
-                .clone()
-                .filter(|text| !text.trim().is_empty())
-                .ok_or_else(|| {
-                    PipelineError::InvalidInput("reindex summary has no generated text".into())
-                })?
-        } else {
-            let start = usize::try_from(node.span.start)
-                .map_err(|_| PipelineError::InvalidInput("invalid reindex span".into()))?;
-            let end = usize::try_from(node.span.end)
-                .map_err(|_| PipelineError::InvalidInput("invalid reindex span".into()))?;
-            if start >= end {
-                return Err(PipelineError::InvalidInput("empty reindex span".into()));
-            }
-            revision
-                .text
-                .get(start..end)
-                .ok_or_else(|| {
-                    PipelineError::InvalidInput("reindex span is not exact UTF-8 evidence".into())
-                })?
-                .to_string()
-        };
-        texts.push(text);
-        eligible.push(node);
+        let (keep_nodes, keep_texts): (Vec<_>, Vec<_>) = inputs
+            .into_iter()
+            .filter(|(node, _)| !kept.contains_key(&node.base.id))
+            .unzip();
+        eligible = keep_nodes;
+        texts = keep_texts;
     }
+    let mut embeddings = Vec::new();
     if !texts.is_empty() {
         reader.verify_current().await?;
         if let Some(attempt) = attempt {
             elephant_storage::reindex_guard::validate_attempt(storage, &config, attempt).await?;
         }
-        let vectors = provider.embed(&texts).await?;
+        let vectors = provider
+            .embed(&texts)
+            .await
+            .inspect_err(|error| crate::embed::warn_refused_embed(&eligible, &texts, error))?;
         if vectors.len() != eligible.len() {
             return Err(PipelineError::InvalidInput(
                 "reindex provider returned incomplete coverage".into(),
@@ -276,10 +319,20 @@ async fn process_embedding_reindex_inner(
             }
         }
     }
-    let count = u64::try_from(eligible.len())
-        .map_err(|_| PipelineError::InvalidInput("reindex count overflow".into()))?;
+    let overflow = |_| PipelineError::InvalidInput("reindex count overflow".into());
+    let counts = elephant_storage::ReindexPageCounts {
+        embedded: u64::try_from(eligible.len()).map_err(overflow)?,
+        adopted: u64::try_from(kept.len()).map_err(overflow)?,
+        skipped_inexact: u64::try_from(skipped_inexact).map_err(overflow)?,
+        skipped_role: u64::try_from(skipped_role).map_err(overflow)?,
+        skipped_missing_revision: u64::try_from(skipped_missing_revision).map_err(overflow)?,
+        skipped_ineligible: u64::try_from(skipped_ineligible).map_err(overflow)?,
+        adoption_ids: kept.into_values().collect(),
+    };
     reader.verify_current().await?;
-    let updated = record_page(&configs, &config, last, count, complete, attempt).await?;
+    let updated = configs
+        .record_embedding_reindex_page_counts(&config, last, &counts, complete, attempt)
+        .await?;
     let pending = updated
         .processing
         .and_then(|p| p.pending_reindex)
@@ -288,6 +341,11 @@ async fn process_embedding_reindex_inner(
         reindex_id: pending.id,
         embedded_nodes: pending.embedded_nodes,
         embedded_entities: pending.embedded_entities,
+        adopted_nodes: pending.adopted_nodes,
+        skipped_inexact_nodes: pending.skipped_inexact_nodes,
+        skipped_role_nodes: pending.skipped_role_nodes,
+        skipped_missing_revision_nodes: pending.skipped_missing_revision_nodes,
+        skipped_ineligible_nodes: pending.skipped_ineligible_nodes,
         ready_to_activate: pending.complete,
         restarted_for_content_change: restarted,
     })
@@ -306,37 +364,21 @@ async fn process_entity_page(
     attempt: Option<&AttemptFence>,
 ) -> PipelineResult<ReindexProgress> {
     use elephant_storage::entity_profile_embedding_repository::{
-        entity_input_hash, entity_input_text, EntityProfileEmbeddingRepository,
+        entity_input_hash, EntityProfileEmbeddingRepository,
     };
-    let entities = elephant_storage::EntityRepository::new(storage.clone())
-        .list(&config.base.space_id, batch_size.clamp(1, 256), cursor)
-        .await?;
-    let last = entities.last().map(|entity| entity.base.id.to_string());
-    let complete = entities.is_empty();
-    let reader = elephant_storage::read_eligibility::ReadEligibility::new(storage.clone());
-    let mut eligible = Vec::new();
-    for entity in entities {
-        if entity.status == elephant_types::records::entity::EntityStatus::Merged
-            || elephant_storage::entity_repository::is_source_inventory_entity(&entity)
-        {
-            continue;
-        }
-        let Some(current) = reader.project(entity.clone(), &|_| true).await? else {
-            continue;
-        };
-        if entity_input_hash(&current) != entity_input_hash(&entity) {
-            return Err(PipelineError::InvalidInput(
-                "reindex entity input contains obsolete support".into(),
-            ));
-        }
-        eligible.push(entity);
-    }
-    let texts: Vec<_> = eligible.iter().map(entity_input_text).collect();
-    if texts.iter().any(String::is_empty) {
-        return Err(PipelineError::InvalidInput(
-            "reindex entity has empty embedding input".into(),
-        ));
-    }
+    let page = crate::embedding_reindex_inputs::entities(
+        storage,
+        &config.base.space_id,
+        cursor,
+        batch_size,
+        &|_| true,
+    )
+    .await?;
+    let last = page.last;
+    let complete = page.complete;
+    let reader = page.reader;
+    let eligible = page.records;
+    let texts = page.texts;
     if !texts.is_empty() {
         reader.verify_current().await?;
         if let Some(attempt) = attempt {
@@ -390,6 +432,11 @@ async fn process_entity_page(
         reindex_id: pending.id,
         embedded_nodes: pending.embedded_nodes,
         embedded_entities: pending.embedded_entities,
+        adopted_nodes: pending.adopted_nodes,
+        skipped_inexact_nodes: pending.skipped_inexact_nodes,
+        skipped_role_nodes: pending.skipped_role_nodes,
+        skipped_missing_revision_nodes: pending.skipped_missing_revision_nodes,
+        skipped_ineligible_nodes: pending.skipped_ineligible_nodes,
         ready_to_activate: pending.complete,
         restarted_for_content_change: restarted,
     })

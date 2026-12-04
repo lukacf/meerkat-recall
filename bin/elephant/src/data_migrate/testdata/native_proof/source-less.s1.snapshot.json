@@ -1,0 +1,136 @@
+{
+  "backend": "elephant-db",
+  "version": 1,
+  "exported_at": "2026-01-03T00:00:00Z",
+  "tables": {
+    "entity": [
+      {
+        "id": "entity:00000000-0000-4000-8000-000000000001",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "type": "person",
+        "display_name": "SYNTHETIC_LIVE_SUCCESSOR",
+        "metadata": {}
+      },
+      {
+        "id": "entity:00000000-0000-4000-8000-000000000002",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "type": "person",
+        "display_name": "DO_NOT_EXPOSE_TOMBSTONE",
+        "deleted_at": "2026-01-02T00:00:00Z",
+        "aliases": [
+          "DO_NOT_EXPOSE_ALIAS"
+        ],
+        "metadata": {
+          "private_sentinel": "DO_NOT_EXPOSE_METADATA",
+          "name_embedding": [
+            -0.0,
+            0.5
+          ],
+          "name_embedding_model": "synthetic-preservation-2",
+          "name_embedding_text_hash": "synthetic-original"
+        }
+      }
+    ],
+    "event": [
+      {
+        "id": "event:00000000-0000-4000-8000-000000000004",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [
+          "entity:00000000-0000-4000-8000-000000000002",
+          "entity:00000000-0000-4000-8000-000000000001",
+          "entity:00000000-0000-4000-8000-000000000002"
+        ],
+        "subjects_state": "complete",
+        "title": "Synthetic sealed successor event",
+        "status": "approved",
+        "time_precision": "unknown",
+        "confidence": 1.0,
+        "time_confidence": 1.0,
+        "assertion_refs": [],
+        "source_refs": [
+          "source:00000000-0000-4000-8000-000000000003"
+        ],
+        "metadata": {
+          "fixed_original": true
+        },
+        "unknown_lexical_field": "retain  whitespace\n🦉"
+      }
+    ],
+    "source": [
+      {
+        "id": "source:00000000-0000-4000-8000-000000000003",
+        "space_id": "tombstone-smoke-a",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_by": "fixed-synthetic-smoke",
+        "provenance": {
+          "sources": [],
+          "chain": []
+        },
+        "security": {
+          "policy_id": "default",
+          "level": 0,
+          "labels": [],
+          "handling": []
+        },
+        "subjects": [],
+        "subjects_state": "complete",
+        "type": "manual",
+        "hash": "synthetic-source",
+        "external_id": "synthetic-source",
+        "metadata": {}
+      }
+    ],
+    "migration_history": [
+      {
+        "id": "migration_history:fake_embedding_purge_v1",
+        "name": "fake_embedding_purge_v1",
+        "checksum": "fake-embedding-ramp-v1",
+        "applied_at": "2026-01-01T00:00:00Z"
+      }
+    ]
+  }
+}

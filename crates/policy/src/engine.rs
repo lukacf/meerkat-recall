@@ -52,6 +52,62 @@ pub struct RecordAttributes {
     pub subjects_state: SubjectsState,
 }
 
+/// Borrowed principal attributes for access evaluation.
+///
+/// A caller can prepare the principal once per request and evaluate many records
+/// without copying it. The operation scope is passed to [`AbacEngine::evaluate_view`] as a
+/// decision the caller made from its own (normalized) scopes.
+#[derive(Debug, Clone, Copy)]
+pub struct PrincipalView<'a> {
+    /// Space ID the principal is authorized for.
+    pub space_id: &'a str,
+    /// Ordered clearances; the first one for a policy applies.
+    pub clearances: &'a [Clearance],
+    /// Allowlist of subject entities (if restricted).
+    pub subject_allowlist: Option<&'a HashSet<RecordId>>,
+    /// Purposes the token carries.
+    pub purpose: &'a HashSet<String>,
+}
+
+impl Principal {
+    /// The borrowed view of this principal.
+    #[must_use]
+    pub fn view(&self) -> PrincipalView<'_> {
+        PrincipalView {
+            space_id: &self.space_id,
+            clearances: &self.clearances,
+            subject_allowlist: self.subject_allowlist.as_ref(),
+            purpose: &self.purpose,
+        }
+    }
+}
+
+/// Borrowed record attributes the engine reads.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordView<'a> {
+    /// The record's `space_id`.
+    pub space_id: &'a str,
+    /// Security labels on the record.
+    pub security: &'a Security,
+    /// Subjects associated with the record.
+    pub subjects: &'a [Link<Entity>],
+    /// State of subject population.
+    pub subjects_state: SubjectsState,
+}
+
+impl RecordAttributes {
+    /// The borrowed view of these attributes.
+    #[must_use]
+    pub fn view(&self) -> RecordView<'_> {
+        RecordView {
+            space_id: &self.space_id,
+            security: &self.security,
+            subjects: &self.subjects,
+            subjects_state: self.subjects_state,
+        }
+    }
+}
+
 /// Access decision result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,13 +169,32 @@ impl AbacEngine {
         record: &RecordAttributes,
         required_scope: &str,
     ) -> AccessDecision {
+        self.evaluate_view(
+            principal.view(),
+            principal.scopes.contains(required_scope),
+            record.view(),
+            required_scope,
+        )
+    }
+
+    /// [`Self::evaluate`] over borrowed attributes: the same rules in the same
+    /// order with the same reasons. `scope_granted` is rule 2's membership of
+    /// `required_scope` in the principal's scopes, decided by the caller.
+    #[must_use = "access decisions must not be ignored"]
+    pub fn evaluate_view(
+        &self,
+        principal: PrincipalView<'_>,
+        scope_granted: bool,
+        record: RecordView<'_>,
+        required_scope: &str,
+    ) -> AccessDecision {
         // Rule 1: space_id must match
         if principal.space_id != record.space_id {
             return AccessDecision::Deny("space_id mismatch".to_string());
         }
 
         // Rule 2: required scope must be present
-        if !principal.scopes.contains(required_scope) {
+        if !scope_granted {
             return AccessDecision::Deny(format!("missing scope: {required_scope}"));
         }
 
@@ -157,7 +232,7 @@ impl AbacEngine {
         }
 
         // Rule 7: subject allowlist check
-        if let Some(ref allowlist) = principal.subject_allowlist {
+        if let Some(allowlist) = principal.subject_allowlist {
             // Check if subjects_state is complete
             if record.subjects_state != SubjectsState::Complete {
                 // Check if subjectless_ok handling is present
@@ -187,7 +262,7 @@ impl AbacEngine {
                 }
             } else {
                 // All subjects must be in allowlist
-                for subject in &record.subjects {
+                for subject in record.subjects {
                     if !allowlist.contains(subject.id()) {
                         return AccessDecision::Deny(format!(
                             "subject {} not in allowlist",

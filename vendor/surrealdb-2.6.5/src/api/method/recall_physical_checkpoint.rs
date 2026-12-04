@@ -52,7 +52,7 @@ fn response_scope(value: Value, complete: bool) -> Result<(String, String)> {
         || !matches!(fields.remove("protocol"), Some(Value::Strand(value)) if value.0 == PROTOCOL)
         || !matches!(
             fields.remove("max_timeout_ms"),
-            Some(Value::Number(Number::Int(300_000)))
+            Some(Value::Number(Number::Int(max))) if u64::try_from(max).ok() == Some(MAX_TIMEOUT_MS)
         )
         || (complete && fields.remove("complete") != Some(Value::Bool(true)))
     {
@@ -78,7 +78,7 @@ impl<'r, C: Connection> IntoFuture for RecallPhysicalCheckpoint<'r, C> {
         Box::pin(async move {
             if !(1..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
                 return Err(Error::InternalError(
-                    "Recall physical checkpoint timeout must be 1..=300000 milliseconds".into(),
+                    "Recall physical checkpoint timeout must be 1..=3600000 milliseconds".into(),
                 )
                 .into());
             }
@@ -135,7 +135,7 @@ mod tests {
         fields.insert("protocol".into(), PROTOCOL.into());
         fields.insert("namespace".into(), "scope-ns".into());
         fields.insert("database".into(), "scope-db".into());
-        fields.insert("max_timeout_ms".into(), 300_000_i64.into());
+        fields.insert("max_timeout_ms".into(), (MAX_TIMEOUT_MS as i64).into());
         if complete {
             fields.insert("complete".into(), true.into());
         }
@@ -159,7 +159,7 @@ mod tests {
             ("protocol", "meerkat-recall-physical-checkpoint/v2".into()),
             ("namespace", "".into()),
             ("database", Value::None),
-            ("max_timeout_ms", 300_000.0_f64.into()),
+            ("max_timeout_ms", (MAX_TIMEOUT_MS as f64).into()),
             ("complete", false.into()),
             ("complete", "true".into()),
             ("unexpected", true.into()),

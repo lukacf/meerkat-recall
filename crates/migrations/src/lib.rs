@@ -276,6 +276,14 @@ const fn schema_files() -> &'static [(&'static str, &'static str)] {
         // registered entry. Deployed stores of the consumer line hold the
         // `source_retraction_inverse` receipt directly after 048 with this
         // file's checksum; the name, the bytes and the position are fixed.
+        //
+        // Schema installed at runtime, outside this list and without receipts
+        // (earlier releases start on a store that has it and maintain it):
+        // - 049_reference_targets.surql, mode-gated by RECALL_FINALIZE_CLOSURE
+        //   (elephant_storage::reference_targets);
+        // - the doc_node index elephant_storage::doc_node_repository::
+        //   PENDING_EMBEDDING_INDEX (FIELDS embedding_model), defined
+        //   CONCURRENTLY by the embed loop at start.
         (
             "source_retraction_inverse",
             schema::SOURCE_RETRACTION_INVERSE,

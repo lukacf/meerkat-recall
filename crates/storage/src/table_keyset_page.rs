@@ -1,0 +1,209 @@
+//! One page of a table in record-id order, after an optional cursor.
+//!
+//! `FROM type::table($table) WHERE id > $after ORDER BY cursor LIMIT n` reads,
+//! filters and sorts the whole table for every page, so walking a table is
+//! quadratic in its size. A record range from the cursor iterates only the keys
+//! it returns. Scalar ids (number, string, uuid) have the same physical and
+//! semantic order; any other id keeps the original ordered query for that page,
+//! as the bulk import's fingerprint walk does.
+use crate::{StorageClient, StorageError, StorageResult};
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use surrealdb::sql::{Array, Id, IdRange, Thing, Value};
+
+const fn scalar(id: &Id) -> bool {
+    matches!(id, Id::Number(_) | Id::String(_) | Id::Uuid(_))
+}
+
+/// The record range after `cursor`, or `None` when the cursor id is complex.
+fn range_after(table: &str, cursor: Option<&Thing>) -> Option<Value> {
+    cursor.is_none_or(|thing| scalar(&thing.id)).then(|| {
+        Value::Thing(Thing::from((
+            table.to_owned(),
+            Id::Range(Box::new(IdRange {
+                beg: cursor.map_or(Bound::Unbounded, |thing| Bound::Excluded(thing.id.clone())),
+                end: Bound::Unbounded,
+            })),
+        )))
+    })
+}
+
+/// `fields` must select the record id as `cursor`.
+pub async fn page(
+    client: &StorageClient,
+    table: &str,
+    fields: &str,
+    cursor: Option<&Thing>,
+    limit: usize,
+) -> StorageResult<Array> {
+    if let Some(range) = range_after(table, cursor) {
+        let rows = rows(
+            client,
+            &format!("SELECT {fields} FROM $range LIMIT {limit}"),
+            BTreeMap::from([("range".to_owned(), range)]),
+        )
+        .await?;
+        // A page that reaches a complex id is requeried whole in semantic order.
+        if !rows.0.iter().any(|row| {
+            matches!(row, Value::Object(fields)
+                if matches!(fields.get("cursor"), Some(Value::Thing(thing)) if !scalar(&thing.id)))
+        }) {
+            return Ok(rows);
+        }
+    }
+    let predicate = if cursor.is_some() {
+        " WHERE id > $after"
+    } else {
+        ""
+    };
+    rows(
+        client,
+        &format!(
+            "SELECT {fields} FROM type::table($table){predicate} ORDER BY cursor LIMIT {limit}"
+        ),
+        BTreeMap::from([
+            ("table".to_owned(), Value::from(table.to_owned())),
+            (
+                "after".to_owned(),
+                cursor.cloned().map_or(Value::None, Value::Thing),
+            ),
+        ]),
+    )
+    .await
+}
+
+async fn rows(
+    client: &StorageClient,
+    sql: &str,
+    bindings: BTreeMap<String, Value>,
+) -> StorageResult<Array> {
+    let mut response = client.query_bind_checked(sql, bindings).await?;
+    let raw: surrealdb::Value = response
+        .take(0)
+        .map_err(|error| StorageError::DataIntegrityError(format!("table page: {error}")))?;
+    match raw.into_inner() {
+        Value::Array(rows) => Ok(rows),
+        _ => Err(StorageError::DataIntegrityError(
+            "table page is not an array".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+
+    const FIELDS: &str = "id AS cursor,crypto::sha256(type::string($this)) AS sha256";
+
+    async fn walk(client: &StorageClient, table: &str, limit: usize) -> Vec<(Thing, Value)> {
+        let mut cursor: Option<Thing> = None;
+        let mut out = Vec::new();
+        loop {
+            let rows = page(client, table, FIELDS, cursor.as_ref(), limit)
+                .await
+                .unwrap();
+            if rows.is_empty() {
+                return out;
+            }
+            for row in rows.0 {
+                let Value::Object(fields) = row else {
+                    panic!("row")
+                };
+                let Some(Value::Thing(id)) = fields.get("cursor").cloned() else {
+                    panic!("cursor")
+                };
+                assert!(
+                    cursor.as_ref().is_none_or(|last| last < &id),
+                    "cursor did not advance"
+                );
+                out.push((id.clone(), fields.get("sha256").cloned().unwrap()));
+                cursor = Some(id);
+            }
+        }
+    }
+
+    async fn ordered(client: &StorageClient, table: &str) -> Vec<(Thing, Value)> {
+        let all = rows(
+            client,
+            &format!("SELECT {FIELDS} FROM type::table($table) ORDER BY cursor"),
+            BTreeMap::from([("table".to_owned(), Value::from(table.to_owned()))]),
+        )
+        .await
+        .unwrap();
+        all.0
+            .into_iter()
+            .map(|row| {
+                let Value::Object(fields) = row else {
+                    panic!("row")
+                };
+                let Some(Value::Thing(id)) = fields.get("cursor").cloned() else {
+                    panic!("cursor")
+                };
+                (id, fields.get("sha256").cloned().unwrap())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the original client and guard lifetime through this operation and its teardown."
+    )]
+    async fn pages_equal_one_ordered_scan_for_scalar_and_complex_ids() {
+        let client = StorageClient::new_memory().await.unwrap();
+        // Scalar ids of three kinds, then array ids mixing integers and floats,
+        // whose physical order is not their semantic order.
+        client
+            .query_checked(
+                "FOR $i IN 0..300 { CREATE type::thing('scalar_probe', $i) SET n = $i; \
+                 CREATE type::thing('scalar_probe', string::concat('s', <string>$i)) SET n = $i; }; \
+                 FOR $i IN 0..40 { CREATE type::thing('scalar_probe', rand::uuid::v4()) SET n = $i; }; \
+                 FOR $i IN 0..150 { CREATE type::thing('complex_probe', [$i]) SET n = $i; \
+                 CREATE type::thing('complex_probe', [$i + 0.5]) SET n = $i; };",
+            )
+            .await
+            .unwrap();
+        for table in ["scalar_probe", "complex_probe"] {
+            let expected = ordered(&client, table).await;
+            assert_eq!(
+                expected.len(),
+                if table == "scalar_probe" { 640 } else { 300 }
+            );
+            assert_eq!(walk(&client, table, 7).await, expected, "{table}");
+            assert_eq!(walk(&client, table, 256).await, expected, "{table}");
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the original client and guard lifetime through this operation and its teardown."
+    )]
+    async fn scalar_cursors_iterate_a_record_range_not_the_table() {
+        let client = StorageClient::new_memory().await.unwrap();
+        client
+            .query_checked("CREATE scalar_probe:a SET n = 1; CREATE scalar_probe:b SET n = 2;")
+            .await
+            .unwrap();
+        let after = Thing::from(("scalar_probe", Id::String("a".into())));
+        for cursor in [None, Some(&after)] {
+            let range = range_after("scalar_probe", cursor).unwrap();
+            let explain = rows(
+                &client,
+                &format!("SELECT {FIELDS} FROM $range LIMIT 256 EXPLAIN"),
+                BTreeMap::from([("range".to_owned(), range)]),
+            )
+            .await
+            .unwrap()
+            .to_string();
+            assert!(explain.contains("Iterate Range"), "{explain}");
+            assert!(!explain.contains("Iterate Table"), "{explain}");
+        }
+        let complex = Thing::from((
+            "scalar_probe",
+            Id::Array(Array::from(vec![Value::from("k"), Value::from(1)])),
+        ));
+        assert!(range_after("scalar_probe", Some(&complex)).is_none());
+    }
+}

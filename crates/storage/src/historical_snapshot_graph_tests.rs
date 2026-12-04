@@ -7,6 +7,110 @@ use crate::read_eligibility::{CurrentRead, ReadAuthorization};
 use std::future::Future;
 use std::pin::Pin;
 
+const CITED_TEXT: &str = "A statement an assertion was derived from.";
+
+/// A cited document readable by every test caller, or stricter than the
+/// records citing it (owner level and not speakable) in its revision, its
+/// document row, or both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Citation {
+    Readable,
+    Stricter,
+    RevisionStricter,
+    DocStricter,
+}
+
+/// A document and its active revision; `key` keeps renditions apart.
+fn cited_document(
+    space: &str,
+    key: &str,
+    citation: Citation,
+) -> (
+    elephant_types::records::Doc,
+    elephant_types::records::doc_revision::DocRevision,
+) {
+    use elephant_types::records::doc_revision::{DocRevision, RendererMetadata, RevisionStatus};
+    let mut doc = elephant_types::records::Doc {
+        base: BaseFields::new(
+            RecordId::new_v4(TableName::Doc),
+            space.into(),
+            "owner".into(),
+        ),
+        title: "Cited".into(),
+        text: CITED_TEXT.into(),
+        sidecar_text: None,
+        source: None,
+        media_attachments: vec![],
+        rendition_key: key.into(),
+        metadata: serde_json::json!({}),
+    };
+    let mut revision = DocRevision {
+        base: BaseFields::new(
+            RecordId::new_v4(TableName::DocRevision),
+            space.into(),
+            "renderer".into(),
+        ),
+        doc: Link::new(doc.base.id.clone()),
+        text: CITED_TEXT.into(),
+        text_hash: sha256(CITED_TEXT.as_bytes()),
+        renderer: RendererMetadata {
+            name: "r".into(),
+            version: "1".into(),
+            config_hash: None,
+        },
+        manifest: None,
+        supersedes: None,
+        status: RevisionStatus::Active,
+        rendered_at: Utc::now(),
+    };
+    let strict = |base: &mut BaseFields| {
+        base.security.level = 2;
+        base.security.handling = vec!["no_voice".into()];
+    };
+    if matches!(citation, Citation::Stricter | Citation::DocStricter) {
+        strict(&mut doc.base);
+    }
+    if matches!(citation, Citation::Stricter | Citation::RevisionStricter) {
+        strict(&mut revision.base);
+    }
+    (doc, revision)
+}
+
+/// A caller below the owner level.
+fn adult(base: &BaseFields) -> bool {
+    base.security.level < 2
+}
+
+/// A voice-context caller: nothing that is not speakable.
+fn voice(base: &BaseFields) -> bool {
+    !base.security.handling.iter().any(|item| item == "no_voice")
+}
+
+fn everyone(_: &BaseFields) -> bool {
+    true
+}
+
+/// Remove a revision row outright, as a canonical delete can.
+async fn remove_revision(storage: &StorageClient, space: &str, id: &RecordId) {
+    if let Some(store) = storage.embedded_store() {
+        store
+            .mutate(|tx| {
+                tx.hard_delete::<elephant_types::records::doc_revision::DocRevision>(space, id)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    } else {
+        storage
+            .query_bind_checked(
+                "DELETE $id",
+                crate::bindings! {"id"=>crate::surreal::thing_from_record_id(id)},
+            )
+            .await
+            .unwrap();
+    }
+}
+
 // Construct the large generic read future in a non-inlined frame, then retain
 // only its heap handle in the composed fixture. Bounds and read guards stay in
 // the production reader; this is not a larger stack or a new execution lane.
@@ -27,7 +131,7 @@ fn project<'a, T: CurrentRead + 'a>(
     clippy::significant_drop_tightening,
     reason = "Preserve original transfer, read and action owners through snapshot adoption, authorization races and final revocation assertions, including the final client move."
 )]
-async fn exercise_snapshot(embedded: bool, owner_action: bool) {
+async fn exercise_snapshot(embedded: bool, owner_action: bool, citation: Citation) {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageClient::new_with_durability(
         StorageConfig {
@@ -64,15 +168,25 @@ async fn exercise_snapshot(embedded: bool, owner_action: bool) {
         }
         exclusive.initialize_journal_identity().await?;
         HistoricalAdoptionRepository::new(exclusive.clone()).bootstrap_configuration(&snapshot, config()).await?;
-        let entity=Entity::new(BaseFields::new(RecordId::new_v4(TableName::Entity),"history-test".into(),"original-agent".into()),EntityType::new("person"),"Original subject".into());
+        let mut entity=Entity::new(BaseFields::new(RecordId::new_v4(TableName::Entity),"history-test".into(),"original-agent".into()),EntityType::new("person"),"Original subject".into());
         let independent=Entity::new(BaseFields::new(RecordId::new_v4(TableName::Entity),"history-test".into(),"original-owner".into()),EntityType::new("person"),"Independent reference".into());
-        let mut base=BaseFields::new(RecordId::new_v4(TableName::Assertion),"history-test".into(),"original-agent".into());
+        let assertion_id=RecordId::new_v4(TableName::Assertion);
+        if citation!=Citation::Readable {
+            // A snapshot row reaching the assertion only through its closure.
+            entity.handles.push(elephant_types::records::entity::Handle {platform:"original".into(),username:"reference".into(),confidence:None,verified:false,first_seen:None,last_seen:None,evidence:vec![assertion_id.clone()]});
+        }
+        // The empty span cites an existing document; an absent revision is
+        // only a placeholder for a manual assertion.
+        let (cited_doc,cited_revision)=cited_document("history-test","cited",citation);
+        crate::DocRepository::new(exclusive.clone()).create(cited_doc).await?;
+        crate::DocRevisionRepository::new(exclusive.clone()).create(cited_revision.clone()).await?;
+        let mut base=BaseFields::new(assertion_id,"history-test".into(),"original-agent".into());
         base.provenance.work_run_id=Some(RecordId::new_v4(TableName::WorkRun));
         base.subjects=vec![Link::new(entity.base.id.clone())];
         let mut assertion_json=serde_json::to_value(&base).unwrap();
         assertion_json.as_object_mut().unwrap().extend(serde_json::json!({
             "subject_text":"Original subject","predicate_raw":if owner_action {"requires_action"} else {"remembered"},"object_text":"Original statement",
-            "evidence":{"revision":RecordId::new_v4(TableName::DocRevision),"start":0,"end":0,"quote_hash":""},
+            "evidence":{"revision":cited_revision.base.id,"start":0,"end":0,"quote_hash":""},
             "subject_entity":entity.base.id,"object_entity":independent.base.id,"asserted_at":Utc::now(),"observed_at":Utc::now(),"assertion_key":"agent-original"
         }).as_object().unwrap().clone());
         let assertion:elephant_types::records::Assertion=serde_json::from_value(assertion_json).unwrap();
@@ -101,7 +215,7 @@ async fn exercise_snapshot(embedded: bool, owner_action: bool) {
         }).collect();
         let group=HistoricalSnapshotGraphGroup::from_rows(rows.iter().map(|row|(row.record.base().id.clone(),row.original_row_sha256.clone())).collect()).unwrap();
         let input=HistoricalAdoptionInput {source_space_id:"default".into(),space_id:"history-test".into(),snapshot_sha256:snapshot,
-            idmap_sha256:"c".repeat(64),documents_sha256:sha256(b""),groups_sha256:sha256(b""),plan_id:"d".repeat(64),groups:vec![],snapshot_groups:vec![group]};
+            idmap_sha256:"c".repeat(64),documents_sha256:sha256(b""),groups_sha256:sha256(b""),plan_id:"d".repeat(64),groups:vec![],snapshot_groups:vec![group], quote_conversion: None };
         let authority=HistoricalAdoptionRepository::new(exclusive.clone()).prepare_authority(input.clone())?;
         let before=CanonicalRepository::new(exclusive.clone()).observe_epoch("history-test").await?;
         let mut omitted=rows.clone();omitted.pop();assert!(Box::pin(authority.adopt_snapshot_graph(omitted)).await.is_err());
@@ -167,6 +281,12 @@ async fn exercise_snapshot(embedded: bool, owner_action: bool) {
         .is_none());
     assert_eq!(assertion.base.provenance.sources.len(), 0);
     assert!(assertion.base.provenance.work_run_id.is_some());
+    if citation != Citation::Readable {
+        Box::pin(assert_cited_document_bounds_readers(
+            &storage, &assertion, &event, &truth, &attribute, &rel, &entity,
+        ))
+        .await;
+    }
     for denied in [&entity.base.id, &independent.base.id, &receipt.source_id] {
         let reader = ReadEligibility::new(storage.clone());
         assert!(
@@ -373,11 +493,287 @@ async fn exercise_snapshot(embedded: bool, owner_action: bool) {
 }
 #[tokio::test]
 async fn historical_snapshot_anchor_embedded_exact_rows_and_reference_authorization() {
-    Box::pin(exercise_snapshot(true, false)).await;
+    Box::pin(exercise_snapshot(true, false, Citation::Readable)).await;
 }
 #[tokio::test]
 async fn historical_snapshot_anchor_native_exact_rows_and_reference_authorization() {
-    Box::pin(exercise_snapshot(false, false)).await;
+    Box::pin(exercise_snapshot(false, false, Citation::Readable)).await;
+}
+
+#[tokio::test]
+async fn a_stricter_cited_document_bounds_every_snapshot_route_both_backends() {
+    // Both rows stricter, a permitted revision of a denied document, and a
+    // denied revision of a permitted document.
+    for citation in [
+        Citation::Stricter,
+        Citation::DocStricter,
+        Citation::RevisionStricter,
+    ] {
+        for embedded in [true, false] {
+            Box::pin(exercise_snapshot(embedded, false, citation)).await;
+        }
+    }
+}
+
+/// A caller denied the stricter cited document reads nothing derived from
+/// it: not the empty-span root, not a record reaching it through the snapshot
+/// closure or an evidence reference, not through a memoized verdict. Missing,
+/// removed or deleted evidence refuses everyone. The nonempty span path
+/// refuses the same callers, and a caller who can read the document sees
+/// every record unchanged.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep every denied caller, route and evidence change together."
+)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Each reader stays alive across the projections it fences."
+)]
+async fn assert_cited_document_bounds_readers(
+    storage: &StorageClient,
+    assertion: &elephant_types::records::Assertion,
+    event: &elephant_types::records::Event,
+    truth: &elephant_types::records::TruthSlot,
+    attribute: &elephant_types::records::Attribute,
+    rel: &elephant_types::records::Rel,
+    handle_owner: &Entity,
+) {
+    let revision = crate::DocRevisionRepository::new(storage.clone())
+        .get("history-test", assertion.evidence.revision.id())
+        .await
+        .unwrap()
+        .unwrap();
+    let doc_id = revision.doc.id().clone();
+    let revision_id = revision.base.id.clone();
+    let grounded = elephant_types::records::assertion::EvidenceSpan {
+        revision: assertion.evidence.revision.clone(),
+        node: None,
+        start: 0,
+        end: u32::try_from(CITED_TEXT.len()).unwrap(),
+        quote_hash: sha256(CITED_TEXT.as_bytes()),
+    };
+    let not_revision = |base: &BaseFields| base.id != revision_id;
+    let not_doc = |base: &BaseFields| base.id != doc_id;
+    let reader = ReadEligibility::new(storage.clone());
+    assert!(reader
+        .evidence("history-test", &grounded, &everyone)
+        .await
+        .unwrap()
+        .is_some());
+    for (name, denied) in [
+        ("adult", &adult as &ReadAuthorization<'_>),
+        ("voice", &voice),
+        ("revision", &not_revision),
+        ("doc", &not_doc),
+    ] {
+        let reader = ReadEligibility::new(storage.clone());
+        assert!(
+            reader
+                .evidence("history-test", &grounded, denied)
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        assert!(
+            project(&reader, assertion.clone(), denied)
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        assert!(
+            project(&reader, event.clone(), denied)
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        assert!(
+            project(&reader, truth.clone(), denied)
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        assert!(
+            project(&reader, attribute.clone(), denied)
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        assert!(
+            project(&reader, rel.clone(), denied)
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        assert!(
+            project(&reader, handle_owner.clone(), denied)
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+    }
+    let records = (assertion, event, truth, attribute, rel, handle_owner);
+    Box::pin(assert_visible(storage, records)).await;
+
+    // One request and caller scope: a node verdict reached under the allowed
+    // authorization is not reused for a caller denied its cited document.
+    let stats = crate::read_eligibility::with_read_fence(
+        storage.clone(),
+        Box::pin(async {
+            let reader = ReadEligibility::new(storage.clone()).with_closure_scope("scope-a");
+            assert!(reader
+                .project_in_batch(handle_owner.clone(), &everyone)
+                .await
+                .unwrap()
+                .is_some());
+            for denied in [&adult as &ReadAuthorization<'_>, &voice] {
+                assert!(reader
+                    .project_in_batch(handle_owner.clone(), denied)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+            reader.verify_current().await.unwrap();
+            reader.closure_memo_stats()
+        }),
+    )
+    .await
+    .unwrap();
+    // The allowed verdict misses for the first denied caller; the second
+    // makes that caller's decisions again and reuses its refusal.
+    assert!(stats.replay_misses >= 1, "{stats:?}");
+
+    // One empty-span evidence check per projected root in a scoped request:
+    // the snapshot closure's root verification, shared by the read gate and
+    // retain_current through the request memo.
+    crate::read_eligibility::EMPTY_SPAN_CHECKS.with(|checks| checks.set(0));
+    crate::read_eligibility::with_read_fence(
+        storage.clone(),
+        Box::pin(async {
+            let reader = ReadEligibility::new(storage.clone()).with_closure_scope("scope-count");
+            assert!(reader
+                .project_in_batch(assertion.clone(), &everyone)
+                .await
+                .unwrap()
+                .is_some());
+            reader.verify_current().await.unwrap();
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::read_eligibility::EMPTY_SPAN_CHECKS.with(std::cell::Cell::get),
+        1
+    );
+
+    // Changed currentness refuses everyone; restoring it restores the read.
+    let docs = crate::DocRepository::new(storage.clone());
+    docs.delete("history-test", &doc_id).await.unwrap();
+    let reader = ReadEligibility::new(storage.clone());
+    assert!(project(&reader, assertion.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(project(&reader, handle_owner.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    docs.restore("history-test", &doc_id).await.unwrap();
+    let doc = docs.get("history-test", &doc_id).await.unwrap().unwrap();
+    docs.hard_delete("history-test", &doc_id).await.unwrap();
+    let reader = ReadEligibility::new(storage.clone());
+    assert!(project(&reader, assertion.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    docs.create(doc).await.unwrap();
+    // A removed revision refuses everyone, directly and on every nested
+    // route, each read fresh.
+    remove_revision(storage, "history-test", &revision_id).await;
+    let fresh = || ReadEligibility::new(storage.clone());
+    assert!(project(&fresh(), assertion.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(project(&fresh(), event.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(project(&fresh(), truth.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(project(&fresh(), attribute.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(project(&fresh(), rel.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(project(&fresh(), handle_owner.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_none());
+    crate::DocRevisionRepository::new(storage.clone())
+        .create(revision)
+        .await
+        .unwrap();
+    Box::pin(assert_visible(storage, records)).await;
+}
+
+type Routes<'a> = (
+    &'a elephant_types::records::Assertion,
+    &'a elephant_types::records::Event,
+    &'a elephant_types::records::TruthSlot,
+    &'a elephant_types::records::Attribute,
+    &'a elephant_types::records::Rel,
+    &'a Entity,
+);
+
+/// A caller who can read everything sees every route, the rows unchanged.
+async fn assert_visible(storage: &StorageClient, records: Routes<'_>) {
+    let (assertion, event, truth, attribute, rel, handle_owner) = records;
+    let reader = ReadEligibility::new(storage.clone());
+    assert_eq!(
+        project(&reader, assertion.clone(), &everyone)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(assertion)
+    );
+    assert!(project(&reader, event.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(project(&reader, truth.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        project(&reader, attribute.clone(), &everyone)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(attribute)
+    );
+    assert_eq!(
+        project(&reader, rel.clone(), &everyone)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(rel)
+    );
+    assert!(project(&reader, handle_owner.clone(), &everyone)
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[expect(
@@ -521,6 +917,10 @@ async fn refresh_snapshot(
         expected_epoch: epoch.clone(),
         rows: vec![],
         embeddings: vec![],
+        source_rows: Vec::new(),
+        source_embeddings: Vec::new(),
+        source_control: None,
+        source_lineage: None,
         retained_controls: vec![HistoricalRetainedControlDelta {
             before: None,
             before_fingerprint: None,
@@ -558,13 +958,17 @@ async fn refresh_snapshot(
             ledger.apply(effects.unwrap())?;
             let sealed = custody.seal_for_regeneration().await?;
             let client = sealed.client()?.clone();
-            let authority = HistoricalAdoptionRepository::new(client.clone())
-                .prepare_catchup_authority(input, sealed)
-                .await?;
+            let authority = Box::pin(
+                HistoricalAdoptionRepository::new(client.clone())
+                    .prepare_catchup_authority(input, sealed),
+            )
+            .await?;
             let committed = Box::pin(authority.adopt_snapshot_graph(rows)).await?;
             Box::pin(assert_snapshot_input_domain(&client, &committed.receipt)).await?;
             ledger.apply(authority.recovered_regeneration_effects(0).await?)?;
-            ledger.complete(authority.close_regeneration().await?).await
+            ledger
+                .complete(Box::pin(authority.close_regeneration()).await?)
+                .await
         })
         .await
         .unwrap();
@@ -609,6 +1013,9 @@ async fn refresh_snapshot(
 #[tokio::test]
 async fn historical_snapshot_owner_action_after_real_import_both_backends() {
     for embedded in [true, false] {
-        Box::pin(exercise_snapshot(embedded, true)).await;
+        Box::pin(exercise_snapshot(embedded, true, Citation::Readable)).await;
     }
 }
+
+#[path = "historical_zero_span_evidence_tests.rs"]
+mod zero_span_evidence_tests;

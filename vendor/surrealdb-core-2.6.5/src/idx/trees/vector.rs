@@ -318,13 +318,20 @@ impl Vector {
 /// However, because we are running in an async context, and because we are using cache structures that use the Arc as a key,
 /// the cached objects has to be Sent, which then requires the use of Arc (rather than just Rc).
 /// As computing the hash for a large vector is costly, this structures also caches the hashcode to avoid recomputing it.
+/// Recall: an F32 vector also caches its L2 norm, computed exactly as
+/// `cosine_distance_f32` computes it, so cosine distances between shared
+/// vectors are bit-identical while each norm is computed once.
 #[derive(Debug, Clone)]
-pub struct SharedVector(Arc<Vector>, u64);
+pub struct SharedVector(Arc<Vector>, u64, Option<f32>);
 impl From<Vector> for SharedVector {
 	fn from(v: Vector) -> Self {
 		let mut h = AHasher::default();
 		v.hash(&mut h);
-		Self(Arc::new(v), h.finish())
+		let norm = match &v {
+			Vector::F32(a) => Some(a.norm_l2()),
+			_ => None,
+		};
+		Self(Arc::new(v), h.finish(), norm)
 	}
 }
 
@@ -538,6 +545,21 @@ impl Vector {
 }
 
 impl Distance {
+	/// [`Self::calculate`] for shared vectors. Cosine distance between F32
+	/// vectors uses their cached norms: the same operations in the same order
+	/// as `cosine_distance_f32`, so the result is bit-identical.
+	pub(super) fn calculate_shared(&self, a: &SharedVector, b: &SharedVector) -> f64 {
+		if let (Distance::Cosine, Vector::F32(x), Vector::F32(y), Some(norm_a), Some(norm_b)) =
+			(self, a.0.as_ref(), b.0.as_ref(), a.2, b.2)
+		{
+			let dot_product = x.dot(y) as f64;
+			let distance = 1.0 - dot_product / (norm_a as f64 * norm_b as f64);
+			debug_assert_eq!(distance.to_bits(), self.calculate(a, b).to_bits());
+			return distance;
+		}
+		self.calculate(a, b)
+	}
+
 	pub(super) fn calculate(&self, a: &Vector, b: &Vector) -> f64 {
 		match self {
 			Distance::Chebyshev => a.chebyshev_distance(b),
@@ -549,6 +571,42 @@ impl Distance {
 			Distance::Minkowski(order) => a.minkowski_distance(b, order.to_float()),
 			Distance::Pearson => a.pearson_similarity(b),
 		}
+	}
+}
+
+#[cfg(test)]
+mod recall_cached_norm_tests {
+	use super::{SharedVector, Vector};
+	use crate::sql::index::Distance;
+	use ndarray::Array1;
+
+	#[test]
+	fn cached_norm_cosine_is_bit_identical() {
+		let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+		let mut next = || {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			f32::from_bits((state as u32 & 0x007f_ffff) | 0x3f00_0000) - 0.75
+		};
+		for dims in [1, 3, 7, 64, 3072] {
+			for _ in 0..50 {
+				let a: SharedVector = Vector::F32(Array1::from_iter((0..dims).map(|_| next()))).into();
+				let b: SharedVector = Vector::F32(Array1::from_iter((0..dims).map(|_| next()))).into();
+				for (x, y) in [(&a, &b), (&b, &a), (&a, &a)] {
+					assert_eq!(
+						Distance::Cosine.calculate_shared(x, y).to_bits(),
+						Distance::Cosine.calculate(x, y).to_bits()
+					);
+				}
+			}
+		}
+		let special: SharedVector = Vector::F32(Array1::from(vec![0.1, -0.0, f32::from_bits(1)])).into();
+		let other: SharedVector = Vector::F32(Array1::from(vec![-0.0, 0.5, 1e-30])).into();
+		assert_eq!(
+			Distance::Cosine.calculate_shared(&special, &other).to_bits(),
+			Distance::Cosine.calculate(&special, &other).to_bits()
+		);
 	}
 }
 

@@ -294,16 +294,39 @@ async fn actual_hybrid_reprepare_rebuilds_lexical_candidates_after_unrelated_pub
         });
         let request: SearchRequest =
             serde_json::from_value(json!({"query":query,"ranking_mode":"hybrid","limit":3}))?;
-        let response = with_dispatch_credentials(
-            Arc::new(spy::SpyCredentials),
-            with_dispatch_observer(
-                observer.clone(),
-                search(&fixture::reader(&storage, space), &request),
-            ),
-        )
+        let fences = Arc::new(Mutex::new(Vec::new()));
+        let reader = fixture::reader(&storage, space);
+        let response = fixture::boxed(|| {
+            elephant_storage::read_eligibility::with_fence_control_log(
+                fences.clone(),
+                with_dispatch_credentials(
+                    Arc::new(spy::SpyCredentials),
+                    with_dispatch_observer(observer.clone(), search(&reader, &request)),
+                ),
+            )
+        })
         .await
         .map_err(|error| anyhow::anyhow!("reprepare failed: {error:?}"))?;
         observer.assert_accounted(2)?;
+        // The rebuilt preparation read its control rows from the store under
+        // its own fence: a row both preparations read carries its
+        // post-publication value in the last fence, not the first read.
+        let fences = fences
+            .lock()
+            .map_err(|_| anyhow::anyhow!("fence log"))?
+            .clone();
+        anyhow::ensure!(
+            fences.len() >= 2,
+            "one fence covered both preparations ({} fences)",
+            fences.len()
+        );
+        let first: BTreeMap<_, _> = fences[0].iter().cloned().collect();
+        anyhow::ensure!(
+            fences.last().is_some_and(|last| last
+                .iter()
+                .any(|(key, payload)| first.get(key).is_some_and(|old| old != payload))),
+            "the rebuilt preparation was served the first preparation's control rows"
+        );
         anyhow::ensure!(response.results.len() == 2 && !response.partial);
         let new = response
             .results

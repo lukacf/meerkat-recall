@@ -18,6 +18,9 @@ use crate::error::{StorageError, StorageResult};
 use crate::repository::{PaginatedResult, Repository, SearchCriteria, SearchRepository};
 use crate::require::required_field;
 
+/// Sources per batched fresh read.
+const SOURCE_READ_BATCH: usize = 512;
+
 pub(crate) const SOURCE_PROJECTION: &str = r"
     id,
     space_id,
@@ -54,7 +57,7 @@ pub(crate) const SOURCE_PROJECTION: &str = r"
 ";
 
 /// Database-only proxy for Source to avoid flatten/native enum issues.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct SourceDb {
     id: surrealdb::sql::Thing,
     space_id: Option<String>,
@@ -159,6 +162,56 @@ pub struct SourceRepository {
 }
 
 impl SourceRepository {
+    /// Many sources of one space, always read from the store, in `ids` order:
+    /// each element is what [`Repository::get`] returns for that id (a row that
+    /// fails to convert is that element's error), from one query per chunk of
+    /// ids instead of one per id.
+    pub(crate) async fn get_many_fresh(
+        &self,
+        space_id: &str,
+        ids: &[RecordId],
+    ) -> StorageResult<Vec<StorageResult<Option<Source>>>> {
+        if let Some(store) = self.client.embedded_store() {
+            let mut sources = Vec::with_capacity(ids.len());
+            for id in ids {
+                sources.push(store.get::<Source>(space_id, id, false).await);
+            }
+            return Ok(sources);
+        }
+        let mut found = std::collections::HashMap::new();
+        for chunk in ids.chunks(SOURCE_READ_BATCH) {
+            let things: Vec<surrealdb::sql::Value> = chunk
+                .iter()
+                .map(|id| crate::surreal::thing_from_record_id(id).into())
+                .collect();
+            let mut response = self
+                .client
+                .query_bind(
+                    &format!(
+                        "SELECT {SOURCE_PROJECTION} FROM $ids WHERE space_id = $space_id AND deleted_at IS NONE"
+                    ),
+                    crate::bindings! { "ids" => things, "space_id" => space_id },
+                )
+                .await?;
+            let rows: Vec<SourceDb> = response
+                .take(0)
+                .map_err(|e| StorageError::QueryError(format!("Failed to parse source: {e}")))?;
+            for row in rows {
+                found.insert(row.id.to_string(), row);
+            }
+        }
+        Ok(ids
+            .iter()
+            .map(|id| {
+                found
+                    .get(&crate::surreal::thing_from_record_id(id).to_string())
+                    .cloned()
+                    .map(Source::try_from)
+                    .transpose()
+            })
+            .collect())
+    }
+
     /// Restores a source only if it is unchanged since `authorized`, the row
     /// the caller's authorization was decided on.
     ///
@@ -697,10 +750,12 @@ impl SourceRepository {
             return store.get::<Source>(space_id, id, true).await;
         }
 
+        // Record access: `FROM source WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {SOURCE_PROJECTION} FROM source WHERE id = $id AND space_id = $space_id"),
+                &format!("SELECT {SOURCE_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'source'"),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
             .await?;

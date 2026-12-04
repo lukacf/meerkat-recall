@@ -114,7 +114,7 @@ impl StorageClient {
             .into_owned())
     }
 
-    pub(super) async fn refresh_native_reference_guards(&self) -> StorageResult<()> {
+    pub(crate) async fn refresh_native_reference_guards(&self) -> StorageResult<()> {
         #[derive(serde::Deserialize)]
         struct DatabaseInfo {
             tables: BTreeMap<String, String>,
@@ -133,8 +133,7 @@ impl StorageClient {
             .into_keys()
             .collect::<Vec<_>>();
         crate::reference_fence::install_native_reference_guards(self, &tables).await?;
-        // Restored rows were written without index events: an existing reverse
-        // reference index is stale until rebuilt, whatever the mode.
+        // Restored rows were written without index events; rebuild before use.
         crate::reference_targets::invalidate(self).await
     }
 

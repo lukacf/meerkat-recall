@@ -13,6 +13,7 @@ pub mod partition;
 pub mod pinned_fastembed;
 pub mod policy;
 pub mod provider;
+pub mod provider_transport;
 pub mod remote_admission;
 
 pub use error::{EmbeddingError, EmbeddingResult};

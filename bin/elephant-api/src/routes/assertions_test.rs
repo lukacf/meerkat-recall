@@ -1299,4 +1299,302 @@ mod tests {
         assert_eq!(page.total, 1);
         assert!(!page.has_more);
     }
+
+    /// The resolution fingerprint is for writers, a stale one is refused with
+    /// nothing written, and the rationale reaches the audit row. Both backends.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage alive through every request and read-back."
+    )]
+    async fn test_resolution_fingerprint_fences_stale_writes_on_both_backends() {
+        use elephant_storage::{AuditLogRepository, SpaceConfigRepository};
+        for embedded in [true, false] {
+            let storage = if embedded {
+                StorageClient::new_embedded().await.unwrap()
+            } else {
+                let storage = StorageClient::new_memory().await.unwrap();
+                storage
+                    .query_checked(concat!(
+                        include_str!(
+                            "../../../../crates/migrations/sql/031_source_publication.surql"
+                        ),
+                        "\n",
+                        include_str!(
+                            "../../../../crates/migrations/sql/046_source_support_index_fence.surql"
+                        )
+                    ))
+                    .await
+                    .unwrap();
+                storage
+            };
+            let config: elephant_types::records::SpaceConfig =
+                serde_json::from_value(serde_json::json!({
+                    "id":RecordId::new_v4(TableName::SpaceConfig),"space_id":"test_space",
+                    "created_at":Utc::now(),"updated_at":Utc::now(),"created_by":"test",
+                    "security":{"policy_id":"default","level":0,"labels":[],"handling":[]},
+                    "provenance":{},"subjects":[],"subjects_state":"complete",
+                    "embedding_provider":"fake","embedding_model":"test","embedding_dims":8
+                }))
+                .unwrap();
+            SpaceConfigRepository::new(storage.clone())
+                .create(config)
+                .await
+                .unwrap();
+            let (source_id, evidence) = create_source_evidence(&storage, "Alice", &[]).await;
+            let mut assertion = create_test_assertion("Alice", "knows");
+            assertion.base.provenance.sources.push(source_id);
+            assertion.evidence = evidence;
+            let assertion = AssertionRepository::new(storage.clone())
+                .create(assertion)
+                .await
+                .unwrap();
+            let id = assertion.base.id.to_string();
+            let app = assertion_routes()
+                .layer(middleware::from_fn(mock_auth))
+                .with_state(Arc::new(AssertionsState::new(
+                    storage.clone(),
+                    Arc::new(AuthzService::new()),
+                )));
+            let call = |method: &str, body: Option<serde_json::Value>| {
+                let app = app.clone();
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("/v1/assertions/{id}/resolution"))
+                    .header("content-type", "application/json")
+                    .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+                    .unwrap();
+                async move {
+                    let response = app.oneshot(request).await.unwrap();
+                    let status = response.status();
+                    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    (
+                        status,
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    )
+                }
+            };
+            let (status, read) = call("GET", None).await;
+            assert_eq!(status, StatusCode::OK, "{embedded}: {read}");
+            assert_eq!(read["status"], "pending", "{embedded}");
+            let fingerprint = read["fingerprint"].as_str().unwrap().to_owned();
+
+            let (status, refused) = call(
+                "PATCH",
+                Some(serde_json::json!({
+                    "status": "superseded",
+                    "expected_fingerprint": "not-the-fingerprint"
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{embedded}: {refused}");
+            let audits = AuditLogRepository::new(storage.clone());
+            assert!(audits
+                .list("test_space", 10, None)
+                .await
+                .unwrap()
+                .is_empty());
+
+            for rationale in [String::from("   "), "x".repeat(1025)] {
+                let (status, refused) = call(
+                    "PATCH",
+                    Some(serde_json::json!({
+                        "status": "superseded",
+                        "rationale": rationale,
+                        "expected_fingerprint": fingerprint
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{embedded}: {refused}");
+            }
+
+            let (status, written) = call(
+                "PATCH",
+                Some(serde_json::json!({
+                    "status": "superseded",
+                    "rationale": "Replaced by a later confirmation",
+                    "expected_fingerprint": fingerprint
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{embedded}: {written}");
+            assert_eq!(written["resolution_status"], "superseded", "{embedded}");
+            assert_eq!(
+                written["security"],
+                serde_json::json!(assertion.base.security)
+            );
+            let rows = audits.list("test_space", 10, None).await.unwrap();
+            assert_eq!(rows.len(), 1, "{embedded}");
+            assert!(rows[0].reason.as_deref().is_some_and(
+                |reason| reason.ends_with(": resolution: Replaced by a later confirmation")
+            ));
+
+            // The fingerprint the writer read is now stale.
+            let (status, _) = call(
+                "PATCH",
+                Some(serde_json::json!({
+                    "status": "resolved",
+                    "expected_fingerprint": fingerprint
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{embedded}");
+            assert_eq!(
+                AssertionRepository::new(storage.clone())
+                    .get("test_space", &assertion.base.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .resolution_status,
+                ResolutionStatus::Superseded,
+                "{embedded}"
+            );
+        }
+    }
+
+    /// An assertion the current read refuses (its source is stricter than the
+    /// caller's clearance) is not found for resolution reads or writes, even
+    /// though its own row envelope allows the caller.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture storage alive through every request and read-back."
+    )]
+    async fn test_resolution_routes_answer_not_found_when_the_current_read_refuses() {
+        use elephant_storage::SpaceConfigRepository;
+        for embedded in [true, false] {
+            let storage = if embedded {
+                StorageClient::new_embedded().await.unwrap()
+            } else {
+                let storage = StorageClient::new_memory().await.unwrap();
+                storage
+                    .query_checked(concat!(
+                        include_str!(
+                            "../../../../crates/migrations/sql/031_source_publication.surql"
+                        ),
+                        "\n",
+                        include_str!(
+                            "../../../../crates/migrations/sql/046_source_support_index_fence.surql"
+                        )
+                    ))
+                    .await
+                    .unwrap();
+                storage
+            };
+            let config: elephant_types::records::SpaceConfig =
+                serde_json::from_value(serde_json::json!({
+                    "id":RecordId::new_v4(TableName::SpaceConfig),"space_id":"test_space",
+                    "created_at":Utc::now(),"updated_at":Utc::now(),"created_by":"test",
+                    "security":{"policy_id":"default","level":0,"labels":[],"handling":[]},
+                    "provenance":{},"subjects":[],"subjects_state":"complete",
+                    "embedding_provider":"fake","embedding_model":"test","embedding_dims":8
+                }))
+                .unwrap();
+            SpaceConfigRepository::new(storage.clone())
+                .create(config)
+                .await
+                .unwrap();
+            let (source_id, evidence) = create_source_evidence(&storage, "Dana", &[]).await;
+            let sources = SourceRepository::new(storage.clone());
+            let mut source = sources
+                .get("test_space", &source_id)
+                .await
+                .unwrap()
+                .unwrap();
+            source.base.security.level = 11;
+            sources
+                .update("test_space", &source_id, source)
+                .await
+                .unwrap();
+            let mut assertion = create_test_assertion("Dana", "knows");
+            assertion.base.provenance.sources.push(source_id);
+            assertion.evidence = evidence;
+            let assertion = AssertionRepository::new(storage.clone())
+                .create(assertion)
+                .await
+                .unwrap();
+            let app = assertion_routes()
+                .layer(middleware::from_fn(mock_auth))
+                .with_state(Arc::new(AssertionsState::new(
+                    storage.clone(),
+                    Arc::new(AuthzService::new()),
+                )));
+            for (method, body) in [
+                ("GET", Body::empty()),
+                (
+                    "PATCH",
+                    Body::from(serde_json::json!({ "status": "superseded" }).to_string()),
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(format!("/v1/assertions/{}/resolution", assertion.base.id))
+                            .header("content-type", "application/json")
+                            .body(body)
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "{embedded} {method}"
+                );
+            }
+            assert_eq!(
+                AssertionRepository::new(storage)
+                    .get("test_space", &assertion.base.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .resolution_status,
+                ResolutionStatus::Pending,
+                "{embedded}"
+            );
+        }
+    }
+
+    /// A reader without write scope gets no resolution fingerprint.
+    #[tokio::test]
+    async fn test_resolution_fingerprint_requires_write_authorization() {
+        let assertion_repo = Arc::new(MockAssertionRepository::empty());
+        let assertion = create_test_assertion("Carol", "knows");
+        let id = assertion.base.id.to_string();
+        assertion_repo.create(assertion).await.unwrap();
+        let app = assertion_routes()
+            .layer(middleware::from_fn(mock_read_only_auth))
+            .with_state(Arc::new(AssertionsState::new_with_repo(
+                assertion_repo,
+                Arc::new(AuthzService::new()),
+            )));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/assertions/{id}/resolution"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn mock_read_only_auth(req: Request<Body>, next: Next) -> impl IntoResponse {
+        let mut req = req;
+        req.extensions_mut().insert(AuthPrincipal {
+            subject: "reader".to_string(),
+            space_id: Some("test_space".to_string()),
+            scopes: vec!["read:assertion".to_string()],
+            security_level: 10,
+            security_labels: vec![],
+            ..AuthPrincipal::default()
+        });
+        next.run(req).await
+    }
 }

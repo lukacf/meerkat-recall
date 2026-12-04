@@ -7,7 +7,7 @@ use super::{
 use super::{Arc, BatchRequest, Path, RecordId, State, StorageClient, TableName};
 use elephant_storage::canonical_commit::CanonicalRecord;
 use elephant_storage::public_mutation::inherit_public_envelope;
-use elephant_storage::{AssertionRepository, EntityRepository, SourceRepository};
+use elephant_storage::{AssertionRepository, SourceRepository};
 
 pub(super) async fn begin(
     state: &TimelineState,
@@ -60,6 +60,7 @@ pub(super) async fn authorize_inputs(
     mutation: &mut PublicMutation,
     event: &mut Event,
     inherit: bool,
+    observed: Option<&Event>,
 ) -> Result<(), (StatusCode, Json<ApiError>)> {
     let Some(storage) = &state.storage else {
         return Ok(());
@@ -112,12 +113,14 @@ pub(super) async fn authorize_inputs(
             .map_err(|error| denied(error.to_string()))?;
         records.push(CanonicalRecord::Assertion(Box::new(assertion)));
     }
-    for subject in &original.subjects {
-        let entity = EntityRepository::new(storage.clone())
-            .get(&event.base.space_id, subject.id())
-            .await
-            .map_err(|error| ApiError::storage(&error))?
-            .ok_or_else(missing)?;
+    // Original-event authorization happens in save/restore before this read.
+    // Only live participants contribute an inherited envelope. Tombstone
+    // identities are re-read and fenced inside PublicMutation's commit.
+    for entity in mutation
+        .live_event_participants(observed, event)
+        .await
+        .map_err(|error| ApiError::storage(&error))?
+    {
         state
             .authz
             .authorize_record_read(principal, &entity, "read:entity")
@@ -159,7 +162,15 @@ pub(super) async fn save(
         elephant_policy::authorize_ordinary_update(&observed.base, &event.base).map_err(denied)?;
     }
     if let Some(mutation) = &mut mutation {
-        authorize_inputs(state, principal, mutation, &mut event, observed.is_none()).await?;
+        authorize_inputs(
+            state,
+            principal,
+            mutation,
+            &mut event,
+            observed.is_none(),
+            observed,
+        )
+        .await?;
     }
     if restore && observed.is_some() {
         event.base.deleted_at = None;
@@ -442,7 +453,7 @@ mod tests {
                 .await
                 .expect("begin")
                 .expect("production mutation");
-            authorize_inputs(&state, &principal, &mut mutation, &mut event, true)
+            authorize_inputs(&state, &principal, &mut mutation, &mut event, true, None)
                 .await
                 .expect("authorized inputs");
             source.hash = "changed-input".into();
@@ -467,6 +478,87 @@ mod tests {
                     .expect("outbox")
                     .is_empty()
             );
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the original storage and mutation guards through the complete envelope and visibility assertions."
+    )]
+    async fn tombstone_http_edit_and_detail_preserve_envelope_and_hide_entity_fields() {
+        use elephant_storage::EntityRepository;
+        use elephant_types::records::Entity;
+        for embedded in [true, false] {
+            let (state, mut principal, _source, mut event) = fixture(embedded).await;
+            principal.scopes.push("read:entity".into());
+            let storage = state.storage.clone().unwrap();
+            let entities = EntityRepository::new(storage.clone());
+            let mut target = Entity::new(
+                BaseFields::new(
+                    RecordId::new_v4(TableName::Entity),
+                    "canonical-timeline".into(),
+                    "test".into(),
+                ),
+                "person".into(),
+                "DO_NOT_EXPOSE".into(),
+            );
+            target.metadata = serde_json::json!({"private":"DO_NOT_EXPOSE"});
+            let target = entities.create(target).await.unwrap();
+            event.base.subjects = vec![
+                Link::new(target.base.id.clone()),
+                Link::new(target.base.id.clone()),
+            ];
+            let mutation = begin(&state, &principal, "canonical-timeline")
+                .await
+                .unwrap();
+            let Json(event) = save(&state, &principal, mutation, None, event, false)
+                .await
+                .unwrap();
+            entities
+                .delete("canonical-timeline", &target.base.id)
+                .await
+                .unwrap();
+            let mut proposed = event.clone();
+            proposed.title = "unrelated edit".into();
+            let mutation = begin(&state, &principal, "canonical-timeline")
+                .await
+                .unwrap();
+            let Json(edited) = save(&state, &principal, mutation, Some(&event), proposed, false)
+                .await
+                .unwrap();
+            assert_eq!(edited.base.subjects, event.base.subjects);
+            assert_eq!(edited.base.security, event.base.security);
+            assert_eq!(edited.base.subjects_state, event.base.subjects_state);
+            let Json(detail) = super::super::get_event(
+                State(state.clone()),
+                axum::Extension(principal.clone()),
+                Path(edited.base.id.to_string()),
+            )
+            .await
+            .unwrap();
+            let value = serde_json::to_value(detail).unwrap();
+            assert_eq!(
+                value["historical_participants"],
+                serde_json::json!([
+                    {"subject_index":0,"id":target.base.id,"status":"deleted"},
+                    {"subject_index":1,"id":target.base.id,"status":"deleted"}
+                ])
+            );
+            assert!(!value.to_string().contains("DO_NOT_EXPOSE"));
+            principal.subject_allowlist = Some(vec![]);
+            let denied = super::super::get_event(
+                State(state.clone()),
+                axum::Extension(principal),
+                Path(edited.base.id.to_string()),
+            )
+            .await;
+            assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+            assert!(entities
+                .get("canonical-timeline", &target.base.id)
+                .await
+                .unwrap()
+                .is_none());
         }
     }
 }

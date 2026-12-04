@@ -525,7 +525,7 @@ mod tests {
             storage.clone(),
             Arc::new(crate::authz::AuthzService::new()),
         ));
-        let error = merge_entities(
+        let error = Box::pin(merge_entities(
             State(state),
             axum::Extension(principal),
             Json(MergeRequest {
@@ -533,7 +533,7 @@ mod tests {
                 entity_b: b.base.id.to_string(),
                 strategy: MergeStrategy::KeepA,
             }),
-        )
+        ))
         .await
         .unwrap_err();
         assert_eq!(error.0, StatusCode::FORBIDDEN);

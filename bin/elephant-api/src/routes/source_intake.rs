@@ -17,8 +17,19 @@ type IntakeError = (StatusCode, Json<ApiError>);
     reason = "Keep owned storage errors compatible with the existing map_err call sites"
 )]
 pub(super) fn storage_error(error: StorageError) -> IntakeError {
-    if matches!(error, StorageError::ErasureInProgress) {
+    if matches!(
+        error,
+        StorageError::ErasureInProgress
+            | StorageError::SourceHasDependents(_)
+            | StorageError::RetractionNotReversible
+            | StorageError::RestoreWindowExpired
+    ) || error.lifecycle_refusal().is_some()
+        || error.is_idempotency_conflict()
+    {
         return crate::public_error::legacy_storage_failure_ref(&error);
+    }
+    if let StorageError::Conflict(code) = &error {
+        crate::public_error::log_conflict(code);
     }
     let status = match error {
         StorageError::Conflict(_) => StatusCode::CONFLICT,
@@ -102,6 +113,65 @@ pub(super) async fn restore_intake(
     control: IntakeControl,
     authorized_document: Option<&Doc>,
 ) -> Result<(AcceptedSourceIntake, Option<RecordId>), IntakeError> {
+    // A retraction that recorded its inverse is restored from it: the same
+    // publication, documents and graph support, nothing re-accepted.
+    if let Some(prepared) = elephant_storage::source_intake::PreparedSourceRestore::prepare(
+        storage,
+        &source,
+        &control,
+        &principal.subject,
+    )
+    .await
+    .map_err(storage_error)?
+    {
+        let denied = |error: crate::authz::AuthzError| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    code: error.code,
+                    message: error.message,
+                    details: None,
+                }),
+            )
+        };
+        if principal.space_id.as_deref() != Some(source.base.space_id.as_str()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiError::validation("source must belong to selected space")),
+            ));
+        }
+        authz
+            .authorize_record_read(principal, &source, "read:source")
+            .map_err(denied)?;
+        authz
+            .authorize_record_write(principal, &source, "write:source")
+            .map_err(denied)?;
+        for document in prepared.documents.iter().chain(authorized_document) {
+            authz
+                .authorize_record_read(principal, document, "read:doc:metadata")
+                .map_err(denied)?;
+            authz
+                .authorize_record_write(principal, document, "write:doc")
+                .map_err(denied)?;
+        }
+        let accepted = prepared.accept(storage).await.map_err(storage_error)?;
+        let work = match elephant_pipeline::source_queue::requeue_restored_source(
+            storage,
+            &accepted.publication,
+            &accepted.source.base.space_id,
+            &principal.subject,
+        )
+        .await
+        {
+            Ok(work) => work,
+            Err(error) => {
+                tracing::warn!(operation_id = %accepted.operation.operation_id, %error,
+                    "restored source awaits queue recovery");
+                None
+            }
+        };
+        return Ok((accepted, work));
+    }
     source.base.deleted_at = None;
     accept_intake_mode(
         storage,
@@ -372,5 +442,72 @@ mod error_tests {
         ));
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(serde_json::to_value(error).unwrap()["retryable"], false);
+    }
+
+    #[test]
+    fn historical_retraction_refusal_is_typed() {
+        let (status, Json(error)) = storage_error(StorageError::RetractionNotReversible);
+        assert_eq!(status, StatusCode::CONFLICT);
+        let body = serde_json::to_value(error).unwrap();
+        assert_eq!(body["error_code"], "retraction_not_reversible");
+        assert_eq!(body["code"], "RETRACTION_NOT_REVERSIBLE");
+        assert_eq!(body["retryable"], false);
+    }
+
+    #[test]
+    fn lifecycle_refusals_are_typed_and_terminal_while_cas_conflicts_stay_generic() {
+        for reason in [
+            "source_erasure_cross_source_dependency",
+            "source_erasure_shared_semantic_reference",
+            "source_erasure_historical_lineage_unresolved",
+            "retraction_predecessor_unknown",
+            "restore requires an accepted source",
+            "restore_row_changed",
+            "historical_restore_names_new_revision",
+        ] {
+            let (status, Json(error)) = storage_error(StorageError::Conflict(reason.into()));
+            assert_eq!(status, StatusCode::CONFLICT, "{reason}");
+            let body = serde_json::to_value(error).unwrap();
+            assert_eq!(body["error_code"], "lifecycle_refused", "{reason}");
+            assert_eq!(body["code"], "LIFECYCLE_REFUSED", "{reason}");
+            assert_eq!(body["retryable"], false);
+            assert_eq!(body["details"]["reason"], reason);
+            assert!(!body["message"].as_str().unwrap().contains("fetch its head"));
+        }
+        for cas in [
+            "conflict_generation",
+            "canonical_epoch_changed",
+            "retraction_predecessor_changed",
+            "authorized_source_changed",
+            "source_erasure_task_failed",
+        ] {
+            let failure = crate::public_error::ApiFailure::from(StorageError::Conflict(cas.into()));
+            let body = serde_json::to_value(failure.0).unwrap();
+            assert_eq!(body["error_code"], "conflict_generation", "{cas}");
+        }
+        let failure = crate::public_error::ApiFailure::from(StorageError::Conflict(
+            "idempotency_conflict".into(),
+        ));
+        let body = serde_json::to_value(failure.0).unwrap();
+        assert_eq!(body["error_code"], "idempotency_conflict");
+        assert_eq!(body["retryable"], false);
+    }
+
+    #[test]
+    fn dependents_refusal_is_typed_and_names_them() {
+        let (status, Json(error)) = storage_error(StorageError::SourceHasDependents(vec![
+            "source:b".into(),
+            "source:c".into(),
+        ]));
+        assert_eq!(status, StatusCode::CONFLICT);
+        let body = serde_json::to_value(error).unwrap();
+        assert_eq!(body["error_code"], "source_has_dependents");
+        assert_eq!(body["code"], "SOURCE_HAS_DEPENDENTS");
+        assert_eq!(body["retryable"], false);
+        assert_eq!(
+            body["details"]["dependent_source_ids"],
+            serde_json::json!(["source:b", "source:c"])
+        );
+        assert!(!body["message"].as_str().unwrap().contains("fetch its head"));
     }
 }

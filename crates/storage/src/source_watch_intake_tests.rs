@@ -715,9 +715,18 @@ async fn standing_registration_guards_all_original_records(embedded: bool) {
                     .identity(),
                 &identity
             );
-            assert!(SourceWatchRepository::new(f.storage.clone()).record_check_with_watch_producer(
-                f.watch.clone(), check(&f.watch), &f.producer,
-            ).await.is_err(), "original work cannot adopt the explicit replacement delegation");
+            assert!(
+                Box::pin(
+                    SourceWatchRepository::new(f.storage.clone()).record_check_with_watch_producer(
+                        f.watch.clone(),
+                        check(&f.watch),
+                        &f.producer,
+                    )
+                )
+                .await
+                .is_err(),
+                "original work cannot adopt the explicit replacement delegation"
+            );
         } else {
             assert!(result.is_err(), "stale {change} must prevent registration");
             let actual = SourceWatchRepository::new(f.storage.clone())

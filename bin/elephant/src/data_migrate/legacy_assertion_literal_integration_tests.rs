@@ -46,7 +46,7 @@ for i,(tag,value) in enumerate(values):
   if deleted: assertion['deleted_at']=base['updated_at'];attribute['deleted_at']=base['updated_at']
   t['assertion'].append(assertion);t['attribute'].append(attribute)
 # An independent original fact has no document evidence; it must use the snapshot anchor.
-standalone=copy.deepcopy(t['assertion'][0]);standalone['id']=key('assertion','snapshot-only');standalone['assertion_key']='snapshot-only';standalone['evidence']={'revision':key('doc_revision','absent'),'start':0,'end':0,'quote_hash':''};standalone['object_literal']={'type':'string','value':'source-less original'}
+standalone=copy.deepcopy(t['assertion'][0]);standalone['id']=key('assertion','snapshot-only');standalone['assertion_key']='snapshot-only';standalone['evidence']={'revision':rev['id'],'start':0,'end':0,'quote_hash':''};standalone['object_literal']={'type':'string','value':'source-less original'}
 t['assertion'].append(standalone)
 snapshot=r/'literal-snapshot.json';snapshot.write_bytes(p.canonical(snap))
 p.inventory(snapshot,r/'idmap.jsonl',r/'literal-plan',space='default',target_space='household',snapshot_sha256=p.file_sha(snapshot),idmap_sha256=p.file_sha(r/'idmap.jsonl'),operational_disposition='managed_archive_v1')
@@ -106,11 +106,13 @@ pub async fn initial(root: &Path, client: &StorageClient) {
     let saved_report = report.clone();
     client
         .with_transfer_barrier(&digest, move |exclusive| async move {
-            copy(&spool, &exclusive, &ledger, &report, adoption, &receipts)
-                .await
-                .map_err(|error| {
-                    elephant_storage::StorageError::DataIntegrityError(format!("{error:#}"))
-                })
+            Box::pin(copy(
+                &spool, &exclusive, &ledger, &report, adoption, &receipts,
+            ))
+            .await
+            .map_err(|error| {
+                elephant_storage::StorageError::DataIntegrityError(format!("{error:#}"))
+            })
         })
         .await
         .unwrap();

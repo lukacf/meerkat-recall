@@ -620,11 +620,13 @@ where
             return store.get::<Entity>(space_id, id, false).await;
         }
 
+        // Record access: `FROM entity WHERE id = $id` iterated the whole
+        // table on every lookup (issue #34).
         let mut response = self
             .backend
             .query_bind(
                 &format!(
-                    "SELECT {ENTITY_PROJECTION} FROM entity WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {ENTITY_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'entity'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -958,6 +960,38 @@ where
     B: StorageBackend,
 {
     async fn search(&self, criteria: &SearchCriteria) -> StorageResult<PaginatedResult<Entity>> {
+        self.search_counted(criteria, true).await
+    }
+}
+
+impl<B> EntityRepository<B>
+where
+    B: StorageBackend,
+{
+    /// [`SearchRepository::search`] without the total count, for callers that
+    /// never report a total: the same filters and id order, `total` 0 on the
+    /// native backend (no count query), and on the native backend `has_more`
+    /// and the cursor follow the rows read before the source inventory
+    /// filter, so a page may hold fewer than `limit` entities while more
+    /// follow (`search` reports `has_more` false when that filter shortened
+    /// the probe row, ending pagination early).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or deserialization fails.
+    pub async fn search_page(
+        &self,
+        criteria: &SearchCriteria,
+    ) -> StorageResult<PaginatedResult<Entity>> {
+        self.search_counted(criteria, false).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn search_counted(
+        &self,
+        criteria: &SearchCriteria,
+        count_total: bool,
+    ) -> StorageResult<PaginatedResult<Entity>> {
         if let Some(store) = self.backend.embedded_store() {
             let mut rows = store.scan::<Entity>().await?;
             if let Some(space_id) = &criteria.space_id {
@@ -1107,6 +1141,28 @@ where
         let entities_db: Vec<EntityDb> = response
             .take(0)
             .map_err(|e| StorageError::QueryError(format!("Failed to parse entities: {e}")))?;
+
+        if !count_total {
+            // Page over the rows read, before the source inventory filter: the
+            // page may hold fewer than `limit` entities while more follow, and
+            // `has_more` and the cursor never stop at a filtered row.
+            let mut rows = entities_db
+                .into_iter()
+                .map(Entity::try_from)
+                .collect::<Result<Vec<_>, _>>()?;
+            let has_more = criteria.limit > 0 && rows.len() > criteria.limit;
+            rows.truncate(criteria.limit);
+            let next_cursor = if has_more {
+                rows.last().map(|e| {
+                    let id_str = e.base.id.to_string();
+                    id_str.split(':').nth(1).unwrap_or(&id_str).to_string()
+                })
+            } else {
+                None
+            };
+            rows.retain(|entity| criteria.include_deleted || !is_source_inventory_entity(entity));
+            return Ok(PaginatedResult::new(rows, next_cursor, has_more, 0));
+        }
 
         let mut entities: Vec<Entity> = entities_db
             .into_iter()
@@ -1595,6 +1651,58 @@ impl EntityRepository {
         Ok(())
     }
 
+    /// [`Self::set_name_embedding`] for several entities of one governed
+    /// (`recall:`) profile, written in one guarded transaction. Returns one
+    /// result per item, in order: an entity whose text changed since it was
+    /// embedded is refused alone; if the batch transaction is refused (a
+    /// concurrent change), each remaining item is stored on its own.
+    ///
+    /// # Errors
+    /// Fails as a whole only when the current space configuration cannot be read.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "One profile repository serves the batch and its per-row fallback."
+    )]
+    pub async fn set_profile_embeddings(
+        &self,
+        space_id: &str,
+        model: &str,
+        items: &[(RecordId, Vec<f32>, String)],
+    ) -> StorageResult<Vec<StorageResult<()>>> {
+        let profiles = crate::entity_profile_embedding_repository::EntityProfileEmbeddingRepository::new_with_backend(self.backend.clone());
+        let mut results = Vec::with_capacity(items.len());
+        let mut batch = Vec::new();
+        for (id, vector, text_hash) in items {
+            let checked = match self.get(space_id, id).await {
+                Ok(Some(entity))
+                    if crate::entity_profile_embedding_repository::entity_input_hash(&entity)
+                        == *text_hash =>
+                {
+                    batch.push((entity, text_hash.clone(), vector.clone()));
+                    Ok(())
+                }
+                Ok(Some(_)) => Err(StorageError::Conflict(
+                    "entity embedding text changed before publication".into(),
+                )),
+                Ok(None) => Err(StorageError::NotFound(id.to_string())),
+                Err(error) => Err(error),
+            };
+            results.push(checked);
+        }
+        let config = profiles.current_config(space_id).await?;
+        if profiles.store_batch(&config, model, &batch).await.is_err() {
+            let mut rows = batch.iter();
+            for result in results.iter_mut().filter(|result| result.is_ok()) {
+                if let Some((entity, text_hash, vector)) = rows.next() {
+                    *result = profiles
+                        .store(&config, entity, model, text_hash, vector.clone())
+                        .await;
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// Walks all pages until `limit` stale entries are found. A covered prefix
     /// cannot starve entities beyond the first maintenance candidate window.
     pub async fn list_embedding_candidates_for_policy(
@@ -1771,10 +1879,12 @@ impl EntityRepository {
             return store.get::<Entity>(space_id, id, true).await;
         }
 
+        // Record access: `FROM entity WHERE id = $id` has no id-equality fast
+        // path and scans the table on every lookup (issue #34).
         let mut response = self
             .backend
             .query_bind(
-                &format!("SELECT {ENTITY_PROJECTION} FROM entity WHERE id = $id AND space_id = $space_id"),
+                &format!("SELECT {ENTITY_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'entity'"),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
             .await?;
@@ -2158,6 +2268,38 @@ mod tests {
         DEFINE TABLE entity SCHEMALESS;
         DEFINE TABLE rel SCHEMALESS;
     ";
+
+    /// `get` reads the record (issue #34): the same row as the replaced
+    /// table query for live, soft-deleted, other-space, absent and
+    /// other-table ids, without iterating the table.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+    )]
+    async fn get_by_record_access_matches_the_table_query() {
+        let repo = setup_test_repo().await;
+        let mut ids = Vec::new();
+        for (space, deleted) in [("s", false), ("s", true), ("other", false)] {
+            let mut item = create_test_entity("Point lookup");
+            item.base.space_id = space.to_string();
+            let created = repo.create(item).await.unwrap();
+            if deleted {
+                repo.delete(space, &created.base.id).await.unwrap();
+            }
+            ids.push(created.base.id);
+        }
+        ids.push(RecordId::new_v4(TableName::Entity));
+        ids.push(RecordId::new_v4(TableName::Source));
+        let repo = &repo;
+        crate::point_lookup_check::check(
+            repo.storage_client(),
+            "entity",
+            &ids,
+            |id, space| async move { repo.get(space, &id).await.unwrap().map(|item| item.base.id) },
+        )
+        .await;
+    }
 
     async fn setup_test_repo() -> EntityRepository {
         let db_id = TEST_DB_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -3123,6 +3265,65 @@ mod tests {
 
         let result = repo.get_with_deleted("test_space", &id).await.unwrap();
         assert!(result.is_none());
+    }
+
+    /// Record access keeps the table scan's answers: the space filter, the
+    /// table check, missing rows and soft-deleted rows behave as before.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep fixture clients and guards alive through assertions and scope teardown."
+    )]
+    async fn get_with_deleted_by_record_access_keeps_space_table_and_missing_checks() {
+        let repo = setup_test_repo().await;
+        let entity = create_test_entity("Record Access");
+        let id = entity.base.id.clone();
+        repo.create(entity).await.unwrap();
+
+        assert!(repo
+            .get_with_deleted("test_space", &id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(repo
+            .get_with_deleted("other_space", &id)
+            .await
+            .unwrap()
+            .is_none());
+        let missing = RecordId::new_v4(TableName::Entity);
+        assert!(repo
+            .get_with_deleted("test_space", &missing)
+            .await
+            .unwrap()
+            .is_none());
+
+        // The same key in another table is not an entity.
+        let foreign = RecordId::new(TableName::Rel, id.id());
+        repo.backend
+            .query_bind(
+                "CREATE $id SET space_id = 'test_space'",
+                crate::bindings! { "id" => crate::surreal::thing_from_record_id(&foreign) },
+            )
+            .await
+            .unwrap();
+        assert!(repo
+            .get_with_deleted("test_space", &foreign)
+            .await
+            .unwrap()
+            .is_none());
+
+        repo.delete("test_space", &id).await.unwrap();
+        let tombstone = repo
+            .get_with_deleted("test_space", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tombstone.base.deleted_at.is_some());
+        assert!(repo
+            .get_with_deleted("other_space", &id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     async fn assert_name_embedding_roundtrip(repo: &EntityRepository) {

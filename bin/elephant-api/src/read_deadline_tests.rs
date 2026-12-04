@@ -237,3 +237,97 @@ async fn a_read_deadline_expiry_is_logged_under_its_own_reason() {
         assert!(line.contains(field), "{field}: {line}");
     }
 }
+
+/// A covered read its final fence refused (a source changed while it was
+/// assembled) is re-read fresh with the same request, body included, within
+/// the same deadline; after the last attempt the refusal stays the typed
+/// retryable `NotReady` without content.
+#[tokio::test]
+async fn a_fence_refused_read_is_reread_with_its_request() {
+    use elephant_storage::Repository;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let storage = StorageClient::new_embedded().await.unwrap();
+    let source = elephant_storage::SourceRepository::new(storage.clone())
+        .create(elephant_types::records::Source::new(
+            elephant_types::records::base::BaseFields::new(
+                elephant_types::RecordId::new_v4(elephant_types::TableName::Source),
+                "default".into(),
+                "test".into(),
+            ),
+            elephant_types::records::SourceType::Manual,
+            "observed".into(),
+        ))
+        .await
+        .unwrap();
+    let attempts = elephant_storage::read_eligibility::READ_FENCE_ATTEMPTS;
+    for refuse in [1, attempts] {
+        let runtime = Arc::new(RuntimeManager::new_preconfigured(storage.clone()));
+        runtime.set_read_deadline_for_tests(30).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (handler_storage, handler_source, handler_calls) =
+            (storage.clone(), source.clone(), calls.clone());
+        let app = Router::new()
+            .route(
+                "/v1/assertions/search",
+                post(move |body: String| {
+                    let (storage, source, calls) = (
+                        handler_storage.clone(),
+                        handler_source.clone(),
+                        handler_calls.clone(),
+                    );
+                    async move {
+                        let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                        let sources = elephant_storage::SourceRepository::new(storage.clone());
+                        let current = sources
+                            .get("default", &source.base.id)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let reader =
+                            elephant_storage::read_eligibility::ReadEligibility::new(storage);
+                        assert!(reader.source(&current, &|_| true).await.unwrap());
+                        if attempt < refuse {
+                            let mut changed = current;
+                            changed.uri = Some(format!("changed during read {attempt}"));
+                            changed.base.updated_at += chrono::Duration::seconds(5);
+                            sources
+                                .update("default", &source.base.id, changed)
+                                .await
+                                .unwrap();
+                        }
+                        Json(json!({"attempt": attempt, "body": body}))
+                    }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                runtime,
+                crate::runtime_access::enforce_runtime_access,
+            ));
+        let body = r#"{"query":"school","limit":10}"#;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/assertions/search")
+                    .header("content-type", "application/json")
+                    .header("content-length", body.len())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if refuse == 1 {
+            assert_eq!(response.status(), StatusCode::OK);
+            let json = json_body(response).await;
+            assert_eq!(json["attempt"], 1);
+            assert_eq!(json["body"], body, "the re-read gets the original body");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let json = json_body(response).await;
+            assert_eq!(json["error_code"], "not_ready");
+            assert!(json.get("attempt").is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), attempts);
+        }
+    }
+}

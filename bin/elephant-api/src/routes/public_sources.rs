@@ -58,13 +58,26 @@ impl PublicSourcesState {
         authz: Arc<AuthzService>,
         runtime: Arc<RuntimeManager>,
     ) -> Self {
-        // Cursors are process-local capabilities, not bearer credentials.
-        let cursor_secret = [*Uuid::new_v4().as_bytes(), *Uuid::new_v4().as_bytes()].concat();
+        Self::with_cursor_secret(storage, authz, runtime, Self::new_cursor_secret())
+    }
+
+    pub(crate) fn new_cursor_secret() -> Arc<[u8]> {
+        [*Uuid::new_v4().as_bytes(), *Uuid::new_v4().as_bytes()]
+            .concat()
+            .into()
+    }
+
+    pub(crate) const fn with_cursor_secret(
+        storage: StorageClient,
+        authz: Arc<AuthzService>,
+        runtime: Arc<RuntimeManager>,
+        cursor_secret: Arc<[u8]>,
+    ) -> Self {
         Self {
             storage,
             authz,
             runtime,
-            cursor_secret: cursor_secret.into(),
+            cursor_secret,
         }
     }
     fn publication(&self) -> SourcePublicationRepository {
@@ -1101,6 +1114,81 @@ mod tests {
                     after,
                     elephant_storage::source_inventory::source_head_cursor_key(&head)
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_listener_keeps_inventory_cursor_across_requests(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        use tower::ServiceExt as _;
+
+        let (writer, storage) = route_fixture(true).await?;
+        for id in ["one", "two"] {
+            let (status, _) = request_json(
+                writer.clone(),
+                "PUT",
+                &format!("/v1/spaces/alpha/sources/{id}"),
+                json!({"revision":"r1","text":"readable source","media_type":"text/plain",
+                    "observed_at":"2026-10-06T20:11:00Z","expected_generation":null}),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let secret = "synthetic-managed-cursor-test-secret";
+        let app = crate::managed_api_router(
+            crate::AuthConfig {
+                secret: secret.into(),
+                ..Default::default()
+            },
+            Arc::new(RuntimeManager::new_with_storage_for_tests(storage)),
+        )
+        .await?;
+        let now = Utc::now().timestamp();
+        let claims: crate::auth::Claims = serde_json::from_value(json!({
+            "sub":"reader", "iat":now, "exp":now+300, "space_id":"alpha", "scopes":["read:source"],
+            "clearances":[{"policy_id":"default","max_level":0,"labels":[],"handling_allow":[]}]
+        }))?;
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )?;
+        let mut path = String::from("/v1/spaces/alpha/sources?limit=1");
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&path)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .header("X-Space-Id", "alpha")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 32768).await?)?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let rows = body["sources"].as_array().ok_or("missing sources")?;
+            assert_eq!(rows.len(), 1);
+            assert!(seen.insert(
+                rows[0]["external_source_id"]
+                    .as_str()
+                    .ok_or("missing source ID")?
+                    .to_owned()
+            ));
+            if index == 0 {
+                let cursor = body["next_cursor"].as_str().ok_or("missing continuation")?;
+                path.push_str("&cursor=");
+                path.push_str(cursor);
+            } else {
+                assert!(body["next_cursor"].is_null());
             }
         }
         Ok(())

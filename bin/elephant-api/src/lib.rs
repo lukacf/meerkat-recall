@@ -115,6 +115,7 @@ fn managed_storage_routes(
     authz_service: Arc<AuthzService>,
     auth_state: AuthState,
     runtime: Arc<runtime::RuntimeManager>,
+    inventory_cursor_secret: Arc<[u8]>,
 ) -> anyhow::Result<Router> {
     let entity_state = Arc::new(EntitiesState::new(
         storage_client.clone(),
@@ -197,10 +198,11 @@ fn managed_storage_routes(
         .merge(routes::source_routes().with_state(sources_state))
         .merge(
             routes::public_sources::public_source_routes().with_state(Arc::new(
-                routes::public_sources::PublicSourcesState::new(
+                routes::public_sources::PublicSourcesState::with_cursor_secret(
                     storage_client.clone(),
                     authz_service.clone(),
                     runtime.clone(),
+                    inventory_cursor_secret,
                 ),
             )),
         )
@@ -258,6 +260,7 @@ async fn validate_managed_storage(storage_client: &StorageClient) -> anyhow::Res
 }
 
 struct ManagedDataRoutes {
+    inventory_cursor_secret: Arc<[u8]>,
     runtime: Arc<runtime::RuntimeManager>,
     auth_state: AuthState,
     authz_service: Arc<AuthzService>,
@@ -292,6 +295,7 @@ impl ManagedDataRoutes {
             self.authz_service.clone(),
             self.auth_state.clone(),
             self.runtime.clone(),
+            self.inventory_cursor_secret.clone(),
         ) {
             Ok(routes) => routes,
             Err(error) => {
@@ -375,6 +379,7 @@ async fn managed_api_router(
         );
 
     let data = Arc::new(ManagedDataRoutes {
+        inventory_cursor_secret: routes::public_sources::PublicSourcesState::new_cursor_secret(),
         runtime: runtime.clone(),
         auth_state,
         authz_service,

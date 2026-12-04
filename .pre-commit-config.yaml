@@ -32,7 +32,12 @@ repos:
         args: [--markdown-linebreak-ext=md]
         stages: [pre-push]
       - id: end-of-file-fixer
-        exclude: ^vendor/(?:pdf-inspector/\.cargo_vcs_info\.json$|(?:surrealkv-0\.9\.3|reblessive-0\.4\.3|rmcp-1\.8\.0|rusqlite-0\.37\.0)(?:/|-backport\.patch$))
+        # The retained V1 fixture is checked against the exact serialized bytes.
+        exclude: |
+          (?x)^(
+            crates/storage/src/historical_delta_v1_retained_fixture\.json$
+            |vendor/(?:pdf-inspector/\.cargo_vcs_info\.json$|(?:surrealkv-0\.9\.3|reblessive-0\.4\.3|rmcp-1\.8\.0|rusqlite-0\.37\.0)(?:/|-backport\.patch$))
+          )
         stages: [pre-push]
       - id: check-yaml
         stages: [pre-push]

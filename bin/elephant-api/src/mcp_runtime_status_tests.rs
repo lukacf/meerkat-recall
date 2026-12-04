@@ -1,6 +1,6 @@
 //! Runtime status and the warm-up report: a status reader bound to one space
 //! receives the process-wide readiness fields; the per-space entries go only
-//! to a caller whose authority is process-wide.
+//! to a caller whose authority is process-wide: no space, no subject allowlist.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -92,7 +92,26 @@ async fn a_status_reader_bound_to_one_space_gets_process_wide_warmup_fields_only
     let plain = status(&state, Some(&caller("", &["read:status"]))).await;
     assert!(plain["warmup"].get("spaces").is_none());
 
-    // Process-wide system authority receives the per-space entries.
+    // System scopes with no space but with a subject allowlist, empty or
+    // not: the process-wide fields only.
+    let listed = RecordId::new_v4(TableName::Entity);
+    for scopes in [&["read:system"][..], &["*"][..]] {
+        for allowlist in [HashSet::new(), HashSet::from([listed.clone()])] {
+            let mut restricted = caller("", scopes);
+            restricted.subject_allowlist = Some(allowlist.clone());
+            let seen = status(&state, Some(&restricted)).await;
+            let warmup = seen["warmup"].as_object().expect("warm-up fields");
+            assert!(
+                warmup.get("spaces").is_none(),
+                "{scopes:?} with {} listed subjects",
+                allowlist.len()
+            );
+            assert_eq!(warmup["state"], "warm", "{scopes:?}");
+        }
+    }
+
+    // Process-wide system authority (no space, no allowlist) receives the
+    // per-space entries.
     for scopes in [&["read:system"][..], &["*"][..]] {
         let operator = status(&state, Some(&caller("", scopes))).await;
         assert_eq!(

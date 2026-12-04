@@ -462,12 +462,14 @@ fn runtime_tools_for(
 
 /// Whether runtime status carries the warm-up's per-space entries. They
 /// describe every space of the process, so only a caller whose authority is
-/// process-wide receives them: a system reader that is not bound to a space.
-/// Every other status reader receives the process-wide readiness fields.
+/// process-wide receives them: a system reader that is bound to no space and
+/// carries no subject allowlist (an empty list is still a list). Every other
+/// status reader receives the process-wide readiness fields.
 fn warmup_spaces_visible(state: &McpState, principal: Option<&AbacPrincipal>) -> bool {
     state.auth.skip_auth
         || principal.is_some_and(|principal| {
             principal.space_id.is_empty()
+                && principal.subject_allowlist.is_none()
                 && (principal.scopes.contains("*") || principal.scopes.contains("read:system"))
         })
 }

@@ -226,6 +226,8 @@ enum StorageClientInner {
 pub struct StorageClient {
     local_models: Arc<elephant_embeddings::local_model_cache::VerifiedLocalModelCache>,
     pub(crate) support_validation: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Per-process helper state of the reverse reference index of this store.
+    pub(crate) reference_targets: Arc<crate::reference_targets::State>,
     inner: StorageClientInner,
     config: StorageConfig,
     _store_writer: Option<Arc<crate::exclusive_store_lock::StoreWriterLock>>,
@@ -548,6 +550,7 @@ impl StorageClient {
                 Self {
                     local_models: Arc::default(),
                     support_validation: Arc::default(),
+                    reference_targets: Arc::default(),
                     inner: StorageClientInner::Surreal { db: Arc::new(db) },
                     config,
                     _store_writer: store_writer,
@@ -580,6 +583,7 @@ impl StorageClient {
                 Self {
                     local_models: Arc::default(),
                     support_validation: Arc::default(),
+                    reference_targets: Arc::default(),
                     inner: StorageClientInner::Embedded { store },
                     config,
                     _store_writer: store_writer,

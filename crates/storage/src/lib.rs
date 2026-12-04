@@ -40,6 +40,7 @@ pub mod outbox_checkpoint_repository;
 pub mod pool;
 pub mod recovery_barrier;
 pub(crate) mod reference_fence;
+pub mod reference_targets;
 pub mod repository;
 /// Required-field decoding helpers for storage repositories.
 pub mod require;

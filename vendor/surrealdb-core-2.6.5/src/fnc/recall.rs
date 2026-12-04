@@ -7,6 +7,12 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::BTreeSet;
 
+mod targets;
+pub use targets::{
+	recall_reference_key_target, recall_reference_targets, recall_reference_uuid_target,
+	reference_targets, ReferenceTargets,
+};
+
 /// Version of the exact typed reference encoding and HMAC domain.
 pub const RECALL_REFERENCE_TOKEN_VERSION: u32 = 1;
 const DOMAIN: &[u8] = b"meerkat-recall/reference/v1\0";

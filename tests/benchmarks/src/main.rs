@@ -1523,14 +1523,14 @@ async fn run_scenario_suite(
                 "iterations_rebuild_fixture": true,
             }),
             move || async move {
-                let run = run_alice_pipeline_once(backend).await?;
+                let run = Box::pin(run_alice_pipeline_once(backend)).await?;
                 Ok(run.total)
             },
         ))
         .await?;
         cases.push(alice_total);
 
-        let single_run = run_alice_pipeline_once(backend).await?;
+        let single_run = Box::pin(run_alice_pipeline_once(backend)).await?;
         cases.push(one_shot_case(
             "scenario",
             format!("{label}_alice_ingest_two_docs"),

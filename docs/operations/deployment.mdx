@@ -681,6 +681,98 @@ For long documents, use an approved new `text-full-v2` embedding profile and
 complete any required reindex activation. See the
 [profile migration sequence](/operations/service-setup#long-documents-and-embedding-profiles).
 
+### Source lifecycle planning
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RECALL_FINALIZE_CLOSURE` | `scan` | Lifecycle closure mode: `scan`, `shadow` or `indexed`. Unknown values are logged and treated as `scan` |
+
+A replacement or retraction plan (a non-physical plan) and a physical erasure
+plan read the space differently:
+
+- Both backends: a non-physical plan does not read the embedding tables at
+  all (`chunk_embedding` and the embedding partition tables). Those plans
+  never change an embedding row and no graph row cites one.
+- SurrealDB backend only: for the tables a non-physical plan does read, the
+  query omits the embedding fields (`entity.name_embedding`,
+  `doc_chunk.embedding`). The embedded backend reads its raw rows unchanged.
+- A physical erasure plan reads every table and every field on both backends.
+
+`RECALL_FINALIZE_CLOSURE` is read once per process. `scan` is the default and
+the planning source: every plan reads the space inventory. `shadow` and
+`indexed` (SurrealDB backend only; the embedded backend always scans)
+additionally install a reverse reference index: the function of
+`049_reference_targets.surql`, the tables `erasure_reference_targets` and
+`erasure_reference_targets_state`, and one event per payload table. The index
+stores keyed HMAC-SHA256 targets under the erasure journal's private reference
+key and each indexed row's own record link, never a referenced identifier or
+payload text. With this release the index is only maintained: plans still
+scan in every mode, and a mode name alone does not qualify an indexed read.
+
+- 049 has no schema receipt. The mode installs it and `scan` removes it.
+- Physical erasure deletes the index rows of the rows it purges, and index
+  rows that name an erased identity, inside the purge transaction in every
+  mode.
+- A restore invalidates an existing index in every mode.
+- Returning to `scan` removes the index tables, the function and every
+  per-table event in one transaction, on the first lifecycle plan of the
+  process. If that removal fails it is logged, the plan is unaffected, and
+  the next plan tries again until it succeeds.
+
+### Owner closures across a declared legacy policy
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RECALL_LEGACY_POLICY_JOIN` | _(unset)_ | One JSON declaration that lets an owner closure read the exact baseline of one policy inside another policy's domain |
+
+Policy identifiers are opaque. An owner closure whose inputs carry different
+policy identifiers is refused, and that stays the behaviour while this
+variable is unset or empty. A store that holds unlabelled history under one
+policy identifier and writes new records under another can declare:
+
+```json
+{"from": "default", "into": {"policy_id": "domain-b", "level": 2, "labels": ["audience:owner"], "handling": []}}
+```
+
+- `from` is the policy whose exact baseline (level 0, no labels, no handling)
+  is lifted. Any other row of that policy is not.
+- `into` is the complete envelope the baseline is read as when it meets a row
+  of `into.policy_id`. All four fields are required. Write an explicit empty
+  list (`[]`) for an intentionally empty `labels` or `handling`; an omitted
+  field is refused.
+- The declaration is parsed strictly at startup: an unknown or misspelt
+  field, at either level, a missing field, an empty or identical policy, or a
+  negative level fails the configuration instead of dropping a restriction.
+- Only security is lifted. Subjects and sources still join, existing closures
+  are verified against their stored audit and never against the declaration,
+  and each lift is logged.
+
+### Read deadline
+
+The managed runtime configuration bounds one covered read:
+
+```toml
+[runtime]
+read_deadline_secs = 30
+```
+
+- Whole seconds from `1` to `300`; the default is `30`. Zero, larger, negative
+  and non-integer values are refused when the configuration is parsed. There
+  is no environment variable for it.
+- Covered: REST queries (`GET`, `HEAD`, `OPTIONS` and the `POST` search and
+  batch-get routes) and the MCP read tools (`search_*`, `get_*`, `list_*`,
+  `query_timeline`). One budget covers the handler and the final read fence
+  and is never renewed per page or dependency.
+- Not covered: mutations, the snapshot and restore routes that own the
+  recovery barrier, and the time a request spends in admission, queueing and
+  transport before the handler starts. Give clients a request budget with
+  margin above the deadline.
+- On expiry the read returns the retryable `unavailable` error (HTTP 503)
+  with no partial content, totals or cursors. The server logs the reason
+  `read_deadline_exceeded` with the route or tool and counts expiries.
+- The bound is cooperative: database or provider work already in flight is
+  not cancelled when the read is dropped.
+
 ### API Keys
 
 | Variable | Default | Description |

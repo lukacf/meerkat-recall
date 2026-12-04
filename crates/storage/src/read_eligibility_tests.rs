@@ -1054,3 +1054,133 @@ async fn wiki_typed_dependency_timestamp_refuses_before_domain_authorization() {
         );
     }
 }
+
+/// One read deadline bounds the read AND its final fence, is never renewed
+/// per step, and on expiry returns nothing the read assembled.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the storage fixture alive through every outcome checked."
+)]
+async fn one_read_deadline_bounds_the_read_and_its_final_fence() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let client = client(true).await;
+    let budget = Duration::from_millis(300);
+    // In time: the result is returned unchanged.
+    let outcome = with_bounded_read_fence(client.clone(), budget, async { "complete" }).await;
+    assert_eq!(outcome.expect("in time").expect("fence"), "complete");
+    // A slow read expires (and is counted); the dropped read never completes.
+    let expiries = read_deadline_expiries();
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = finished.clone();
+    let started = Instant::now();
+    let outcome = with_bounded_read_fence(client.clone(), budget, async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        flag.store(true, Ordering::SeqCst);
+        "partial content"
+    })
+    .await;
+    assert!(matches!(outcome, Err(ReadDeadlineExceeded)));
+    assert!(read_deadline_expiries() > expiries);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!finished.load(Ordering::SeqCst));
+    // The read finishes in time but its final fence is slow: still expired.
+    let started = Instant::now();
+    let outcome = with_bounded_read_fence(client.clone(), budget, async {
+        delay_final_fence_for_test(Duration::from_secs(10));
+        "content assembled in time"
+    })
+    .await;
+    assert!(matches!(outcome, Err(ReadDeadlineExceeded)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // Control: the same fence delay inside a larger budget completes, so the
+    // delay really sits in the fence and the fence is inside the budget.
+    let started = Instant::now();
+    let outcome = with_bounded_read_fence(client.clone(), Duration::from_secs(30), async {
+        delay_final_fence_for_test(Duration::from_millis(400));
+        "complete"
+    })
+    .await;
+    assert_eq!(outcome.expect("in time").expect("fence"), "complete");
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    // Not renewed: four steps, each well under the budget, exceed it together.
+    let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = steps.clone();
+    let outcome = with_bounded_read_fence(client, budget, async move {
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    })
+    .await;
+    assert!(matches!(outcome, Err(ReadDeadlineExceeded)));
+    assert!(steps.load(Ordering::SeqCst) < 4);
+}
+
+struct BatchFixture {
+    client: StorageClient,
+    sources: SourceRepository,
+    source: Source,
+}
+
+async fn batch_fixture(embedded: bool) -> BatchFixture {
+    let client = client(embedded).await;
+    let sources = SourceRepository::new(client.clone());
+    let source = sources
+        .create(Source::new(
+            base(TableName::Source),
+            SourceType::Manual,
+            "observed".into(),
+        ))
+        .await
+        .unwrap();
+    BatchFixture {
+        client,
+        sources,
+        source,
+    }
+}
+
+async fn change_envelope(fixture: &BatchFixture) -> Source {
+    let mut changed = fixture.source.clone();
+    changed.uri = Some("changed during the read".into());
+    changed.base.updated_at += chrono::Duration::seconds(5);
+    let stored = fixture
+        .sources
+        .update(SPACE, &fixture.source.base.id, changed)
+        .await
+        .unwrap();
+    assert_ne!(stored.base, fixture.source.base, "the envelope must change");
+    stored
+}
+
+/// A fence conflict observed in time keeps its own outcome on both backends;
+/// it is never reported as a deadline expiry.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the storage fixture alive through every outcome checked."
+)]
+async fn an_in_time_fence_conflict_is_not_a_deadline_expiry() {
+    for embedded in [true, false] {
+        let f = batch_fixture(embedded).await;
+        let outcome = with_bounded_read_fence(
+            f.client.clone(),
+            std::time::Duration::from_secs(30),
+            async {
+                let reader = ReadEligibility::new(f.client.clone());
+                assert!(reader.source(&f.source, &|_| true).await.unwrap());
+                change_envelope(&f).await;
+                "content"
+            },
+        )
+        .await;
+        let error = outcome.expect("in time").unwrap_err().to_string();
+        assert!(
+            error.contains("Source envelope changed during read"),
+            "{error}"
+        );
+    }
+}

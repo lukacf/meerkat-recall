@@ -375,7 +375,7 @@ pub async fn install_native_reference_guards(
     if !sql.is_empty() {
         client.query_checked(&sql).await?;
     }
-    Ok(())
+    crate::reference_targets::sync_tables(client, tables).await
 }
 
 fn reference_guard_exempt(table: &str) -> bool {
@@ -395,6 +395,8 @@ fn reference_guard_exempt(table: &str) -> bool {
             | "publication_schema"
             | "migration_history"
             | "restore_barrier"
+            | "erasure_reference_targets"
+            | "erasure_reference_targets_state"
     )
 }
 

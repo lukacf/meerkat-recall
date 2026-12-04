@@ -66,10 +66,7 @@ impl ClassificationBackfillStats {
 }
 
 fn is_baseline(security: &Security) -> bool {
-    security.policy_id == "default"
-        && security.level == 0
-        && security.labels.is_empty()
-        && security.handling.is_empty()
+    security.is_baseline_of("default")
 }
 
 /// Every actual revision and document joins the original read set, including

@@ -221,6 +221,11 @@ struct LifecyclePlan {
 }
 
 /// Control authority survives payload erasure and contains no source document.
+/// Whether `table` is control authority that survives payload erasure.
+pub(crate) fn retained_control_table(table: &str) -> bool {
+    RETAINED_CONTROL_TABLES.contains(&table)
+}
+
 const RETAINED_CONTROL_TABLES: &[&str] = &[
     "source_head",
     "source_authorization",
@@ -958,19 +963,33 @@ impl SourcePublicationRepository {
         space: &str,
     ) -> StorageResult<Vec<serde_json::Value>> {
         Ok(self
-            .inventory(space)
+            .inventory(space, true)
             .await?
             .into_iter()
             .map(|row| row.value)
             .collect())
     }
 
-    async fn inventory(&self, space: &str) -> StorageResult<Vec<InventoryRow>> {
+    /// Every row of `space`. Without `physical_tables`, the tables only
+    /// physical erasure changes are left out (see [`physical_only_table`]) and
+    /// embedding vectors are not loaded (see [`inventory_vector_fields`]).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Both backends' inventory reads and their table filter stay in one place so the projections cannot drift."
+    )]
+    async fn inventory(
+        &self,
+        space: &str,
+        physical_tables: bool,
+    ) -> StorageResult<Vec<InventoryRow>> {
         if let Some(store) = self.client.embedded_store() {
             return store
                 .mutate(|tx| {
                     let mut rows = Vec::new();
                     for table in RECORD_TABLES {
+                        if !physical_tables && physical_only_table(table.as_str()) {
+                            continue;
+                        }
                         for (id, value) in tx.scan_raw_rows(*table)? {
                             if row_space(&value) != Some(space) {
                                 continue;
@@ -986,6 +1005,9 @@ impl SourcePublicationRepository {
                         }
                     }
                     for table in tx.extension_table_names() {
+                        if !physical_tables && physical_only_table(&table) {
+                            continue;
+                        }
                         for (key, value) in tx.scan_extension_rows(&table)? {
                             if row_space(&value) != Some(space) {
                                 continue;
@@ -1019,6 +1041,13 @@ impl SourcePublicationRepository {
         }
         let mut rows = Vec::new();
         for table in self.client.list_tables().await? {
+            if !physical_tables && physical_only_table(&table) {
+                continue;
+            }
+            // The reverse index is derived from these rows, not part of them.
+            if crate::reference_targets::index_table(&table) {
+                continue;
+            }
             // Table identifiers are discovered from the database and still validated
             // before interpolation; tenant values are always bound parameters.
             if !table
@@ -1027,10 +1056,22 @@ impl SourcePublicationRepository {
             {
                 return Err(integrity("unsupported erasure inventory table identifier"));
             }
+            // A physical plan deletes by key and compares native rows, so it
+            // keeps every field; other plans only search for references.
+            let omit = if physical_tables {
+                &[][..]
+            } else {
+                inventory_vector_fields(&table)
+            };
+            let omit = if omit.is_empty() {
+                String::new()
+            } else {
+                format!(" OMIT {}", omit.join(", "))
+            };
             let mut response = self
                 .client
                 .query_bind_checked(
-                    &format!("SELECT * FROM {table} WHERE space_id = $space"),
+                    &format!("SELECT *{omit} FROM {table} WHERE space_id = $space"),
                     crate::bindings! { "space" => space },
                 )
                 .await?;
@@ -1072,6 +1113,11 @@ impl SourcePublicationRepository {
         source: &RecordId,
         physical: bool,
     ) -> StorageResult<LifecyclePlan> {
+        // Scan mode leaves no reverse index behind an earlier shadow or indexed
+        // run (once per process, best-effort).
+        if crate::reference_targets::closure_mode() == crate::reference_targets::ClosureMode::Scan {
+            crate::reference_targets::disable_once(&self.client).await;
+        }
         let historical_membership = if physical {
             let journal = self.client.erasure_journal()?;
             let intent = journal
@@ -1093,7 +1139,7 @@ impl SourcePublicationRepository {
         if invalidation.observed_epoch != observed_epoch {
             return Err(conflict("canonical_epoch_changed"));
         }
-        let mut rows = self.inventory(space).await?;
+        let mut rows = self.inventory(space, physical).await?;
         let original_rows = rows.clone();
         let retained_completions = retained_erasure_completions(space, &rows)?;
         // Build the physical dependency closure over the surviving causal state,
@@ -1786,6 +1832,85 @@ impl SourcePublicationRepository {
     }
 }
 
+/// Reverse-index targets of everything a plan removes.
+fn erased_reference_targets(
+    journal: &crate::erasure_journal::ErasureJournal,
+    space: &str,
+    plan: &LifecyclePlan,
+) -> StorageResult<Vec<String>> {
+    let key = journal.reference_key_bytes();
+    let target_error = |_| integrity("private reference target normalization failed");
+    let mut targets = plan.removed_identity_tokens.clone();
+    for id in &plan.removed {
+        targets.insert(
+            surrealdb::recall_reference_uuid_target(journal.identity(), space, key, id)
+                .map_err(target_error)?,
+        );
+    }
+    for removed_key in &plan.removed_keys {
+        targets.insert(
+            surrealdb::recall_reference_key_target(journal.identity(), space, key, removed_key)
+                .map_err(target_error)?,
+        );
+    }
+    Ok(targets.into_iter().collect())
+}
+
+/// Native ids of every row a physical purge deletes: plan, support and
+/// invalidation deletes, inverses and extension effects without a postimage.
+/// Their own reverse-index rows go with them, even when a walk bound left a row
+/// incomplete without its own target (the candidate clause cannot see it).
+/// Surviving rows are excluded: a re-related edge's fresh target row stays.
+fn purged_native_ids(plan: &LifecyclePlan) -> Vec<Thing> {
+    let mut ids = plan
+        .deletes
+        .iter()
+        .chain(&plan.support_deletes)
+        .chain(&plan.invalidation_deletes)
+        .filter_map(|row| row.native_id.clone())
+        .collect::<Vec<_>>();
+    ids.extend(
+        plan.inverse_effects
+            .iter()
+            .filter(|effect| effect.after.is_none())
+            .filter_map(|effect| effect.before.as_ref())
+            .map(|row| crate::surreal::thing_from_record_id(&row.base().id)),
+    );
+    ids.extend(
+        plan.extension_effects
+            .iter()
+            .filter(|effect| effect.after.is_none())
+            .map(|effect| effect.id.clone()),
+    );
+    ids.sort_by_key(ToString::to_string);
+    ids.dedup();
+    ids
+}
+
+/// Tables a replacement or retraction plan never changes: node embeddings
+/// (legacy and serving partitions).
+///
+/// Those plans retire shared graph rows only and delete nothing, and no graph
+/// row cites one of these rows, so their selection cannot reach a graph row.
+/// Physical erasure deletes them and still reads them. On a large space they
+/// are most of the rows (one wide float vector each, decoded in full even when
+/// the query omits the vector), so loading them dominates one inventory.
+pub(crate) fn physical_only_table(table: &str) -> bool {
+    table == "chunk_embedding" || elephant_embeddings::PartitionKey::from_table_name(table).is_ok()
+}
+
+/// Embedding fields a non-physical inventory never loads. Each is an array of
+/// floats, never a reference, so it only costs memory inside the query result.
+fn inventory_vector_fields(table: &str) -> &'static [&'static str] {
+    match table {
+        "chunk_embedding" => &["vector"],
+        "entity" => &["name_embedding"],
+        "doc_chunk" => &["embedding"],
+        table if elephant_embeddings::PartitionKey::from_table_name(table).is_ok() => &["vector"],
+        _ => &[],
+    }
+}
+
 /// A conservative search projection only.
 ///
 /// Never deserialize it as an
@@ -2472,7 +2597,7 @@ impl SourcePublicationRepository {
         let observed_reference_generation =
             crate::reference_fence::reference_guard_revision(&self.client, space).await?;
         let head = self.head(space, source).await?;
-        let inventory = self.inventory(space).await?;
+        let inventory = self.inventory(space, true).await?;
         let source_token = BTreeSet::from([source.id()]);
         let historical_membership = journal.reference_membership(intent)?;
         let mut has_payload = false;
@@ -2838,7 +2963,18 @@ impl SourcePublicationRepository {
             space,
             "purge_retired_events",
         )?;
+        // The reverse index holds the purged rows' own links and erased-identity
+        // targets of earlier deletes; both go in this same transaction. The
+        // statements delete nothing when no index exists.
+        let erased_targets = erased_reference_targets(journal, space, plan)?;
+        crate::reference_targets::append_purge_prelude_sql(
+            &mut sql,
+            &mut bindings,
+            &erased_targets,
+        );
         append_plan_sql(&mut sql, &mut bindings, space, plan, true, fault)?;
+        let purged = purged_native_ids(plan);
+        crate::reference_targets::append_purge_sql(&mut sql, &mut bindings, &purged);
         for (index, asset) in plan.media_assets.iter().enumerate() {
             bindings.insert(
                 format!("asset_id_{index}"),
@@ -3336,7 +3472,7 @@ impl SourcePublicationRepository {
         space: &str,
         source: &RecordId,
     ) -> StorageResult<()> {
-        let rows = self.inventory(space).await?;
+        let rows = self.inventory(space, false).await?;
         for row in rows.iter().filter(|row| {
             row.table == "source_erasure_files"
                 && row

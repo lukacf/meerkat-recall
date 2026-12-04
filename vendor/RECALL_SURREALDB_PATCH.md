@@ -30,6 +30,15 @@ The SQL builtins are:
 - `recall::reference_token_version()` returns integer `1`.
 - `recall::reference_tokens(journal, space, key, typed_uuid_tables, value)` returns
   sorted unique lowercase 64-character hexadecimal HMAC-SHA256 tokens.
+- `recall::reference_targets(journal, space, key, typed_uuid_tables, value)` returns
+  `{ targets, complete }`: the row's identity tokens plus keyed HMAC-SHA256 targets
+  of every UUID and record key Recall's lifecycle closure can match in the value
+  (a superset by construction), under the same key and journal/space prefix in the
+  separate domain `meerkat-recall/reference-target/v1\0`. `complete` is false when
+  a node, depth or decoded-byte bound stopped the walk. Rust entry points:
+  `recall_reference_targets`, `recall_reference_uuid_target` and
+  `recall_reference_key_target` (`src/fnc/recall/targets.rs`). Storage keeps them
+  in the mode-gated reverse index of `049_reference_targets.surql`.
 
 The SDK reexports `RECALL_REFERENCE_TOKEN_VERSION` and
 `recall_reference_tokens(&str, &str, &[u8; 32], &[String], &sql::Value)`, returning

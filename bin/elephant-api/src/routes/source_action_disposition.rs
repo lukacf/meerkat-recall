@@ -70,7 +70,8 @@ pub(super) async fn close(
 ) -> ApiResult<ActionDisposition> {
     let space = require_space_id(&principal)?;
     let storage = state.mutation_storage.as_ref().ok_or_else(unavailable)?;
-    let repository = ActionDispositionRepository::new(storage.clone());
+    let repository = ActionDispositionRepository::new(storage.clone())
+        .with_legacy_policy_join(state.legacy_policy_join.clone());
     state
         .authz
         .authorize_space_scope(&principal, &space, "manage:action")

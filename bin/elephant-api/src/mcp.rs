@@ -726,7 +726,8 @@ async fn dispatcher_for(
     let authz = Arc::new(McpAuthzService::new_with_skip_auth(state.auth.skip_auth));
     let context = ToolContext::with_authz(storage, authz, caller.principal)
         .with_verified_caller(caller.verified)
-        .with_snapshot_coordinator(Arc::new(RuntimeSnapshotCoordinator(state.runtime.clone())));
+        .with_snapshot_coordinator(Arc::new(RuntimeSnapshotCoordinator(state.runtime.clone())))
+        .with_read_deadline(state.runtime.read_deadline().await);
     Some(match profile {
         DispatcherProfile::Full => create_dispatcher_with_context(context),
         DispatcherProfile::Default => create_default_dispatcher_with_context(context),
@@ -2927,6 +2928,10 @@ mod tests {
     include!("mcp_auth_context_tests.rs");
     include!("mcp_asymmetric_auth_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "mcp_read_deadline_tests.rs"]
+mod read_deadline_tests;
 
 #[cfg(test)]
 mod public_error_classification_tests {

@@ -409,6 +409,19 @@ mod model {
         }
     }
 
+    // These are the roots returned by the GitHub Copilot account API. Select the
+    // SDK wire dialect only for an explicitly approved OpenAI connection to one
+    // of them. The per-request guard still owns authorization and revocation.
+    fn copilot_responses_endpoint(endpoint: &str) -> bool {
+        matches!(
+            endpoint.trim_end_matches('/'),
+            "https://api.githubcopilot.com"
+                | "https://api.enterprise.githubcopilot.com"
+                | "https://api.business.githubcopilot.com"
+                | "https://api.individual.githubcopilot.com"
+        )
+    }
+
     fn transport(
         binding: &ResolvedModelBinding,
         guard: Arc<ModelHttpGuard>,
@@ -428,11 +441,23 @@ mod model {
                     .authorizer(guard)
                     .build()?,
             )),
-            "openai" => Ok(Arc::new(
-                meerkat::OpenAiClient::new_with_base_url(String::new(), endpoint)
+            "openai" => {
+                let copilot = copilot_responses_endpoint(&endpoint);
+                let mut client = meerkat::OpenAiClient::new_with_base_url(String::new(), endpoint)
                     .with_responses_path("responses")
-                    .with_authorizer(guard),
-            )),
+                    .with_authorizer(guard);
+                if copilot {
+                    let config = meerkat_copilot::CopilotBackendConfig::from_token_options(
+                        &serde_json::Value::Null,
+                    )
+                    .map_err(refusal)?;
+                    client = client.with_copilot_backend_wire().with_extra_headers(vec![
+                        ("Copilot-Integration-Id".into(), config.integration_id),
+                        ("X-GitHub-Api-Version".into(), config.inference_api_version),
+                    ]);
+                }
+                Ok(Arc::new(client))
+            }
             "gemini" => Ok(Arc::new(
                 meerkat::GeminiClient::new_with_base_url(String::new(), endpoint)
                     .with_authorizer(guard),
@@ -653,6 +678,22 @@ mod model {
         use elephant_types::records::{base::BaseFields, SpaceConfig};
         use elephant_types::{RecordId, TableName};
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[test]
+        fn copilot_responses_requires_an_approved_github_origin() {
+            assert!(copilot_responses_endpoint(
+                "https://api.enterprise.githubcopilot.com/"
+            ));
+            for other in [
+                "https://api.openai.com/v1",
+                "https://api.githubcopilot.com.example.org",
+                "https://api.githubcopilot.com/unrelated",
+                "http://api.githubcopilot.com",
+                "https://api.githubcopilot.com@other.example",
+            ] {
+                assert!(!copilot_responses_endpoint(other));
+            }
+        }
 
         include!("provider_dispatch_gateway_tests.rs");
         include!("provider_dispatch_admission_tests.rs");

@@ -70,6 +70,7 @@ rust-version = "1.97.0"
 # Meerkat - keep the facade and direct family dependencies on one release.
 meerkat = { version = "=0.9.18", default-features = false, features = ["anthropic", "openai", "gemini", "memory-store", "mcp", "session-compaction", "comms"] }
 meerkat-core = { version = "=0.9.18" }
+meerkat-copilot = { version = "=0.9.18", default-features = false }
 meerkat-mcp = { version = "=0.9.18" }
 meerkat-runtime = { version = "=0.9.18" }
 meerkat-skills = { version = "=0.9.18", default-features = false }

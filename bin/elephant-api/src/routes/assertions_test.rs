@@ -893,6 +893,7 @@ mod tests {
         });
 
         let response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -914,6 +915,32 @@ mod tests {
         assert_eq!(decoded.total, 2);
         assert!(decoded.has_more);
         assert!(decoded.cursor.is_some());
+        let mut query = serde_json::json!({"limit":1, "include_total":false});
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/assertions/search")
+                        .header("content-type", "application/json")
+                        .body(Body::from(query.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(page.get("total").is_none());
+            assert_eq!(page["results"].as_array().unwrap().len(), 1);
+            assert!(seen.insert(page["results"][0]["id"].as_str().unwrap().to_owned()));
+            assert_eq!(page["has_more"], index == 0);
+            query["cursor"] = page["cursor"].clone();
+        }
     }
 
     #[tokio::test]
@@ -1122,44 +1149,53 @@ mod tests {
 
         // Walk every page: each visible row exactly once, no hidden row,
         // first-page total counts only authorized matches.
-        let mut seen = Vec::new();
-        let mut cursor: Option<String> = None;
-        for page_number in 0..10 {
-            let mut body = serde_json::json!({ "entity_id": entity.to_string(), "limit": 50 });
-            if let Some(cursor) = &cursor {
-                body["cursor"] = serde_json::json!(cursor);
+        for include_total in [true, false] {
+            let mut seen = Vec::new();
+            let mut cursor: Option<String> = None;
+            for page_number in 0..10 {
+                let mut body = serde_json::json!({ "entity_id": entity.to_string(), "limit": 50 });
+                if !include_total {
+                    body["include_total"] = serde_json::json!(false);
+                }
+                if let Some(cursor) = &cursor {
+                    body["cursor"] = serde_json::json!(cursor);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/assertions/search")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if include_total {
+                    assert_eq!(page["total"], 120 - page_number * 50);
+                } else {
+                    assert!(page.get("total").is_none());
+                }
+                let rows = page["results"].as_array().unwrap();
+                assert_eq!(rows.len(), if page_number == 2 { 20 } else { 50 });
+                seen.extend(rows.iter().map(|a| a["id"].as_str().unwrap().to_owned()));
+                if page["has_more"] == false {
+                    assert!(page["cursor"].is_null());
+                    break;
+                }
+                cursor = page["cursor"].as_str().map(str::to_owned);
+                assert!(cursor.is_some(), "has_more without a cursor");
             }
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/v1/assertions/search")
-                        .header("content-type", "application/json")
-                        .body(Body::from(body.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let page: AssertionSearchResponse = serde_json::from_slice(&bytes).unwrap();
-            if page_number == 0 {
-                assert_eq!(page.total, 120);
-                assert_eq!(page.results.len(), 50);
-            }
-            seen.extend(page.results.iter().map(|a| a.base.id.to_string()));
-            if !page.has_more {
-                break;
-            }
-            cursor = page.cursor;
-            assert!(cursor.is_some(), "has_more without a cursor");
+            assert_eq!(seen.len(), 120);
+            let unique: std::collections::BTreeSet<String> = seen.into_iter().collect();
+            assert_eq!(unique, visible);
         }
-        assert_eq!(seen.len(), 120);
-        let unique: std::collections::BTreeSet<String> = seen.into_iter().collect();
-        assert_eq!(unique, visible);
     }
 
     #[tokio::test]

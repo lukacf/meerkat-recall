@@ -912,6 +912,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn entity_inventory_without_totals_pages_only_readable_matches() {
+        let (app, repo) = setup_test_app().await;
+        for name in ["Matched Alpha", "Matched Beta", "Matched Private", "Other"] {
+            let mut entity = create_test_entity(name);
+            if name == "Matched Private" {
+                entity.base.security.labels = vec!["comp:secret".to_owned()];
+            }
+            repo.create(entity).await.unwrap();
+        }
+        let mut query = serde_json::json!({"query":"Matched", "include_total":false, "limit":1});
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/entities/search")
+                        .header("content-type", "application/json")
+                        .body(Body::from(query.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(page.get("total").is_none());
+            assert_eq!(page["results"].as_array().unwrap().len(), 1);
+            let label = page["results"][0]["display_name"].as_str().unwrap();
+            assert!(seen.insert(label.to_owned()));
+            assert_eq!(page["has_more"], index == 0);
+            query["cursor"] = page["cursor"].clone();
+        }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            ["Matched Alpha", "Matched Beta"]
+        );
+    }
+
+    #[tokio::test]
     async fn test_create_entity_conflict_returns_409() {
         let (app, _) = setup_test_app().await;
         let entity = create_test_entity("Dupe");

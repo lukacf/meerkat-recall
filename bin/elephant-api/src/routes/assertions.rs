@@ -517,8 +517,9 @@ fn authorize_assertion_search(
 async fn search_assertions(
     State(state): State<Arc<AssertionsState>>,
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
-    Json(req): Json<AssertionSearchRequest>,
-) -> ApiResult<AssertionSearchResponse> {
+    Json(page): Json<super::SearchPageRequest<AssertionSearchRequest>>,
+) -> ApiResult<super::SearchPage<Assertion>> {
+    let req = page.filters;
     let space_id = require_space_id(&principal)?;
     // Deny before any lookup: without read:assertion the caller must not learn
     // even whether matching rows exist.
@@ -591,10 +592,21 @@ async fn search_assertions(
         };
     }
 
+    // Sparse filters may need the entire table for a single authorized result. The
+    // embedded repository scans and sorts it for each candidate batch. Keep the
+    // ordinary large storage batches, then stop authorization at the actual lookahead.
+    let filtered = source_filter.is_some()
+        || entity_filter.is_some()
+        || subject_entity_filter.is_some()
+        || object_entity_filter.is_some()
+        || req.predicate.is_some()
+        || req.status.is_some();
     let batch_size = if query.is_some() {
         2_000
-    } else {
+    } else if page.include_total || filtered {
         req.limit.saturating_add(1).max(2_000)
+    } else {
+        req.limit.saturating_add(1).clamp(1, 100)
     };
     let mut visible = Vec::new();
     let mut scored = Vec::new();
@@ -676,12 +688,18 @@ async fn search_assertions(
             })
             .collect();
 
-        let filtered_batch = super::current_read::filter(
+        let lookahead = if query.is_none() && !page.include_total {
+            req.limit.saturating_add(1).saturating_sub(visible.len())
+        } else {
+            usize::MAX
+        };
+        let filtered_batch = super::current_read::filter_up_to(
             state.storage.as_ref(),
             &state.authz,
             &principal,
             filtered_batch,
             "read:assertion",
+            lookahead,
         )
         .await?;
 
@@ -702,7 +720,7 @@ async fn search_assertions(
             }
         }
 
-        if batch_len < batch_size {
+        if batch_len < batch_size || (!page.include_total && visible.len() > req.limit) {
             break;
         }
     }
@@ -736,11 +754,11 @@ async fn search_assertions(
         None
     };
 
-    Ok(Json(AssertionSearchResponse {
+    Ok(Json(super::SearchPage {
         results: visible,
         cursor: next_cursor,
         has_more,
-        total,
+        total: page.include_total.then_some(total),
     }))
 }
 

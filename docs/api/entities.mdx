@@ -114,8 +114,11 @@ curl -f -X POST http://localhost:3000/v1/entities/search \
 
 Search accepts `query`, `entity_type`, `include_deleted` (default `false`), `limit`
 (default `50`), and `cursor`. Results are scoped and filtered by authorization.
-The response contains `results` (full entities), `cursor`, `has_more`, and `total`.
-Pass the returned cursor unchanged for the next page.
+The response contains `results` (full entities), `cursor`, and `has_more`.
+By default, `total` counts the authorized matches remaining after the supplied
+cursor. Set `"include_total": false` to omit the count and stop once another
+readable match establishes `has_more`. When `has_more` is true, pass the
+returned cursor unchanged with the same filters for the next page.
 
 `POST /v1/entities/batch-get` accepts an `ids` string array and optional
 `include_deleted`. It returns the same `succeeded` / `failed` envelope as batch

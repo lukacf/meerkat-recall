@@ -570,8 +570,9 @@ fn entity_cursor(entity: &Entity) -> String {
 async fn search_entities(
     State(state): State<Arc<AppState>>,
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
-    Json(req): Json<EntitySearchRequest>,
-) -> ApiResult<EntitySearchResponse> {
+    Json(page): Json<super::SearchPageRequest<EntitySearchRequest>>,
+) -> ApiResult<super::SearchPage<Entity>> {
+    let req = page.filters;
     let space_id = require_space_id(&principal)?;
 
     // Cross-space search validation.
@@ -606,6 +607,8 @@ async fn search_entities(
     let mut scan_cursor = req.cursor.clone();
     let mut next_cursor: Option<String> = None;
     let mut safety_limit = 0usize;
+    // Keep storage pagination identical for both modes, including when many
+    // consecutive candidates are hidden. Bound the authorization work below.
     let scan_limit = req.limit.max(500);
 
     loop {
@@ -635,12 +638,18 @@ async fn search_entities(
                 )
             })?;
 
-        let filtered = super::current_read::filter(
+        let lookahead = if page.include_total {
+            usize::MAX
+        } else {
+            req.limit.saturating_add(1).saturating_sub(total_authorized)
+        };
+        let filtered = super::current_read::filter_up_to(
             state.storage.as_ref(),
             &state.authz,
             &principal,
             result.results,
             "read:entity",
+            lookahead,
         )
         .await?;
         total_authorized += filtered.len();
@@ -657,7 +666,10 @@ async fn search_entities(
             }
         }
 
-        if !result.has_more || result.cursor.is_none() {
+        if (!page.include_total && total_authorized > req.limit)
+            || !result.has_more
+            || result.cursor.is_none()
+        {
             break;
         }
 
@@ -666,11 +678,11 @@ async fn search_entities(
 
     let has_more = total_authorized > collected.len();
 
-    Ok(Json(EntitySearchResponse {
+    Ok(Json(super::SearchPage {
         results: collected,
         cursor: next_cursor,
         has_more,
-        total: total_authorized,
+        total: page.include_total.then_some(total_authorized),
     }))
 }
 

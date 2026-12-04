@@ -2270,6 +2270,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "meerkat",
+ "meerkat-copilot",
  "meerkat-core",
  "meerkat-mcp",
  "meerkat-models",
@@ -4453,6 +4454,29 @@ dependencies = [
  "strum 0.28.0",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "meerkat-copilot"
+version = "0.9.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82ea937efe1bc441b4b2d1716603809515ce5e17ae10b243c2c5a856758b2ee5"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "chrono",
+ "futures",
+ "meerkat-auth-core",
+ "meerkat-core",
+ "meerkat-llm-core",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

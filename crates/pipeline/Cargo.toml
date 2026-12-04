@@ -37,6 +37,7 @@ mp4parse = "0.17"
 # Meerkat integration (optional, for LLM-powered extraction)
 meerkat = { workspace = true, optional = true }
 meerkat-core = { workspace = true, optional = true }
+meerkat-copilot = { workspace = true, optional = true }
 meerkat-mcp = { workspace = true, optional = true }
 meerkat-runtime = { workspace = true, optional = true }
 
@@ -53,7 +54,7 @@ uuid = { workspace = true }
 
 [features]
 default = []
-meerkat-extraction = ["meerkat", "meerkat-core", "meerkat-mcp", "meerkat-runtime"]
+meerkat-extraction = ["meerkat", "meerkat-core", "meerkat-copilot", "meerkat-mcp", "meerkat-runtime"]
 
 [lints]
 workspace = true

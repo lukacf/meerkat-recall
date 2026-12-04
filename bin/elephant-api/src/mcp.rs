@@ -460,6 +460,18 @@ fn runtime_tools_for(
     tools
 }
 
+/// Whether runtime status carries the warm-up's per-space entries. They
+/// describe every space of the process, so only a caller whose authority is
+/// process-wide receives them: a system reader that is not bound to a space.
+/// Every other status reader receives the process-wide readiness fields.
+fn warmup_spaces_visible(state: &McpState, principal: Option<&AbacPrincipal>) -> bool {
+    state.auth.skip_auth
+        || principal.is_some_and(|principal| {
+            principal.space_id.is_empty()
+                && (principal.scopes.contains("*") || principal.scopes.contains("read:system"))
+        })
+}
+
 async fn handle_runtime_tool(
     state: &McpState,
     name: &str,
@@ -484,8 +496,13 @@ async fn handle_runtime_tool(
             }
             let status = state.runtime.get_readiness().await;
             let warmup = state.runtime.warmup_report();
+            let per_space = warmup_spaces_visible(state, principal);
             runtime_json_result(serde_json::to_value(status).and_then(|mut status| {
-                status["warmup"] = serde_json::to_value(warmup)?;
+                status["warmup"] = if per_space {
+                    serde_json::to_value(warmup)?
+                } else {
+                    serde_json::to_value(warmup.summary())?
+                };
                 Ok(status)
             }))
         }
@@ -822,9 +839,21 @@ async fn call_tool_for_profile(
             &response_bytes,
         )),
     );
-    // A client that gave up (its connection closed, or in stateful mode a
-    // notifications/cancelled): drop the call so its read work stops, rather
-    // than running on to the read deadline for nobody.
+    // A read whose client gave up (its connection closed, or in stateful mode
+    // a notifications/cancelled) is dropped so its work stops, rather than
+    // running on to the read deadline for nobody. Every other tool runs to its
+    // own end whatever the client does: an admitted change settles under the
+    // call that admitted it.
+    if !elephant_mcp::is_read_tool(&tool) {
+        let result = call.await;
+        let response_bytes = response_bytes.into_inner();
+        log_tool_error(
+            &tool,
+            &result,
+            (response_bytes > 0).then_some(response_bytes),
+        );
+        return result;
+    }
     let result = tokio::select! {
         biased;
         result = call => result,
@@ -3139,6 +3168,10 @@ mod tests {
 #[cfg(test)]
 #[path = "mcp_read_deadline_tests.rs"]
 mod read_deadline_tests;
+
+#[cfg(test)]
+#[path = "mcp_runtime_status_tests.rs"]
+mod runtime_status_tests;
 
 #[cfg(test)]
 #[path = "mcp_read_cancel_tests.rs"]

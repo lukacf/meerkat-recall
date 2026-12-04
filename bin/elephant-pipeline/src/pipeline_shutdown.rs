@@ -34,7 +34,7 @@ pub fn drain_deadline_for(shutdown_timeout: Duration) -> Duration {
 
 /// Derive the worker drain bound of every later managed pipeline stop in this
 /// process from its total shutdown deadline. Without this call the drain is
-/// [`DRAIN_DEADLINE`].
+/// `DRAIN_DEADLINE`.
 pub fn configure_shutdown_timeout(shutdown_timeout: Duration) {
     CONFIGURED_DRAIN_SECS.store(
         drain_deadline_for(shutdown_timeout).as_secs(),

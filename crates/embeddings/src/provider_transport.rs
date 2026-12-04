@@ -141,7 +141,3 @@ impl ProviderTransports {
         self.constructions.load(Ordering::Relaxed)
     }
 }
-
-#[cfg(test)]
-#[path = "provider_transport_probe_tests.rs"]
-mod probe;

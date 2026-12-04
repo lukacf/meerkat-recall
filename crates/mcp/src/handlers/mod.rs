@@ -1077,6 +1077,10 @@ mod tests {
 
     /// Observes one source like a read; changes it (so the final fence
     /// refuses) on its first `refuse` calls.
+    /// Name of the test-only read below; a read tool's name, so its call
+    /// runs under the read fence.
+    const FENCE_PROBE: &str = "get_fence_probe";
+
     struct FenceProbe {
         source: elephant_types::records::Source,
         refuse: usize,
@@ -1086,7 +1090,7 @@ mod tests {
     #[async_trait]
     impl ToolHandler for FenceProbe {
         fn name(&self) -> &'static str {
-            "get_fence_probe"
+            FENCE_PROBE
         }
         fn description(&self) -> &'static str {
             "test read"

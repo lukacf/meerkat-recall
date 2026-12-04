@@ -536,67 +536,6 @@ mod tests {
         assert!(compared > 100_000, "{compared}");
     }
 
-    /// Cost of one record evaluation with a 685-label clearance, per-record
-    /// projection versus a prepared principal (run with `--ignored`, release).
-    #[test]
-    #[ignore = "timing measurement; run explicitly"]
-    fn bench_evaluation_with_a_685_label_clearance() {
-        let service = AuthzService::new();
-        let labels: Vec<String> = (0..685).map(|i| format!("label-{i:04}")).collect();
-        let record = RecordAttributes {
-            space_id: "test_space".into(),
-            security: Security {
-                policy_id: "default".into(),
-                level: 1,
-                labels: vec![
-                    "label-0007".into(),
-                    "label-0300".into(),
-                    "label-0684".into(),
-                ],
-                handling: vec![],
-            },
-            subjects: vec![],
-            subjects_state: SubjectsState::Complete,
-        };
-        let explicit = AuthPrincipal {
-            space_id: Some("test_space".into()),
-            scopes: vec!["read:assertion".into(), "read:entity".into()],
-            clearances: vec![Clearance {
-                policy_id: "default".into(),
-                max_level: 3,
-                labels: labels.iter().cloned().collect(),
-                handling_allow: HashSet::new(),
-            }],
-            ..AuthPrincipal::default()
-        };
-        let legacy = AuthPrincipal {
-            space_id: Some("test_space".into()),
-            scopes: vec!["read:assertion".into(), "read:entity".into()],
-            security_level: 3,
-            security_labels: labels,
-            ..AuthPrincipal::default()
-        };
-        let n = 20_000u32;
-        for (name, principal) in [("explicit", &explicit), ("legacy", &legacy)] {
-            let started = std::time::Instant::now();
-            for _ in 0..n {
-                assert!(reference_evaluate(&service, principal, &record, "read:assertion").is_ok());
-            }
-            let per_record = started.elapsed() / n;
-            let started = std::time::Instant::now();
-            let prepared = service.prepare(principal);
-            for _ in 0..n {
-                assert!(service
-                    .evaluate_prepared(&prepared, record.view(), "read:assertion")
-                    .is_ok());
-            }
-            let prepared_cost = started.elapsed() / n;
-            println!(
-                "BENCH rest {name} 685 labels: per-record projection {per_record:?}/eval, prepared {prepared_cost:?}/eval (prepare included, n={n})"
-            );
-        }
-    }
-
     #[test]
     fn test_authz_service_creation() {
         let service = AuthzService::new();

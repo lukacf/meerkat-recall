@@ -596,56 +596,6 @@ mod tests {
         );
     }
 
-    /// Validation time against corpus size (run with `--ignored`, release):
-    /// range pages make it linear in the rows.
-    #[tokio::test]
-    #[ignore = "timing measurement; run explicitly"]
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "Keep fixture clients and guards alive through assertions and scope teardown."
-    )]
-    async fn bench_support_validation_pass_against_rows() {
-        for n in [2_000_usize, 8_000, 32_000] {
-            let client = native_support_client().await;
-            let repository = SourcePublicationRepository::new(client.clone());
-            put_many(&client, n).await;
-            let started = std::time::Instant::now();
-            repository.validated_support_nonce().await.unwrap();
-            let elapsed = started.elapsed();
-            // The former pages: a filtered, sorted read of the whole table each.
-            let started = std::time::Instant::now();
-            let mut after = Value::None;
-            let mut rows = 0usize;
-            loop {
-                let query = if matches!(after, Value::None) {
-                    "SELECT *,type::string(id) AS physical_id FROM source_effect_support ORDER BY id LIMIT 256;"
-                } else {
-                    "SELECT *,type::string(id) AS physical_id FROM source_effect_support WHERE id>$after ORDER BY id LIMIT 256;"
-                };
-                let mut result = client
-                    .query_bind_checked(query, crate::bindings! {"after"=>after.clone()})
-                    .await
-                    .unwrap();
-                let page: Vec<SupportRow> = result.take(0).unwrap();
-                let count = page.len();
-                for row in page {
-                    let physical: Thing = row.physical_id.parse().unwrap();
-                    after = physical.into();
-                    rows += 1;
-                }
-                if count < 256 {
-                    break;
-                }
-            }
-            assert_eq!(rows, n);
-            let former = started.elapsed();
-            println!(
-                "BENCH support validation rows={n} range_pages={elapsed:?} former_pages={former:?} per_row={:?}",
-                elapsed / u32::try_from(n).unwrap()
-            );
-        }
-    }
-
     #[tokio::test]
     #[expect(
         clippy::significant_drop_tightening,

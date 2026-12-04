@@ -254,63 +254,6 @@ async fn a_predicate_trigger_observes_only_the_slots_it_marks_stale() {
     }
 }
 
-/// Household scale: 100 predicate triggers over ~6.4k slots in one plan.
-#[tokio::test]
-#[ignore = "timing probe; run explicitly"]
-async fn timing_probe_predicate_triggers_at_household_scale() {
-    use crate::truth_maintenance::TruthMaintenanceStorage;
-    let client = setup(false).await;
-    let row = claim(&client).await;
-    let slots = TruthSlotRepository::new(client.clone());
-    for n in 0..6400 {
-        let mut base = row.base.clone();
-        base.id = RecordId::new_v4(TableName::TruthSlot);
-        let partition = compute_record_partition(&row.base);
-        let predicate = format!("p{}", n % 200);
-        slots
-            .create(TruthSlot {
-                base,
-                slot_key: compute_slot_key(
-                    &row.subject.id().to_string(),
-                    Some(&uuid::Uuid::new_v4().to_string()),
-                    &predicate,
-                    None,
-                    &partition,
-                ),
-                slot_type: "rel".into(),
-                subject_entity: row.subject.id().to_string(),
-                predicate_id: predicate,
-                current_values: vec![],
-                conflict_group: None,
-                confidence: 1.0,
-                rationale: None,
-                semantics_version: 0,
-                alias_version: 0,
-                stale: false,
-                stale_reason: None,
-                computed_at: Utc::now(),
-                security_hash: partition,
-            })
-            .await
-            .unwrap();
-    }
-    let planning = PlanningTruthMaintenanceStorage::new(client.clone(), SPACE, None)
-        .await
-        .unwrap();
-    let started = std::time::Instant::now();
-    for n in 0..100 {
-        planning
-            .mark_slots_stale_by_predicate(SPACE, &format!("p{n}"), "predicate_changed")
-            .await
-            .unwrap();
-    }
-    eprintln!(
-        "TIMING 100 triggers over 6400 slots: {:?}, effects {}",
-        started.elapsed(),
-        planning.prepared_plan().unwrap().effects.len()
-    );
-}
-
 /// The stale-marking selection before the one-pass rewrite: the prepared
 /// overlay picks the matching stored slots, `current_rows` observes them and
 /// yields every matching prepared row, and each is staged stale.
@@ -512,53 +455,6 @@ async fn one_pass_stale_marking_prepares_the_previous_plan() {
             without_write_times(&current_plan),
             without_write_times(&previous.prepared_plan().unwrap()),
             "{embedded}"
-        );
-    }
-}
-
-/// Household scale with evidence-carrying slots: 100 predicate triggers over
-/// 6400 slots in one plan, the one-pass marking against the previous selection.
-#[tokio::test]
-#[ignore = "timing probe; run explicitly"]
-async fn timing_probe_predicate_triggers_with_evidence() {
-    use crate::truth_maintenance::TruthMaintenanceStorage;
-    let client = setup(false).await;
-    let row = claim(&client).await;
-    let slots = TruthSlotRepository::new(client.clone());
-    for n in 0..6400 {
-        slots
-            .create(evidence_slot(
-                &row,
-                &row.subject.id().to_string(),
-                &format!("p{}", n % 200),
-                20,
-            ))
-            .await
-            .unwrap();
-    }
-    for one_pass in [true, false] {
-        let planning = PlanningTruthMaintenanceStorage::new(client.clone(), SPACE, None)
-            .await
-            .unwrap();
-        let started = std::time::Instant::now();
-        for n in 0..100 {
-            let predicate = format!("p{n}");
-            if one_pass {
-                planning
-                    .mark_slots_stale_by_predicate(SPACE, &predicate, "predicate_updated")
-                    .await
-                    .unwrap();
-            } else {
-                previous_stale_slots(&planning, "predicate_updated", |slot| {
-                    slot.predicate_id == predicate
-                })
-                .await;
-            }
-        }
-        eprintln!(
-            "TIMING one_pass={one_pass} 100 triggers over 6400 evidence slots: {:?}, effects {}",
-            started.elapsed(),
-            planning.prepared_plan().unwrap().effects.len()
         );
     }
 }

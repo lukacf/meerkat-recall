@@ -135,7 +135,7 @@ impl BackgroundEmbedWalks {
     }
 
     /// One background pass over `space_id`. After the same page failed
-    /// [`FAILED_PAGE_ATTEMPTS`] times in a row, the pass isolates it, so one
+    /// `FAILED_PAGE_ATTEMPTS` times in a row, the pass isolates it, so one
     /// input the provider always refuses cannot hold up the rest of its
     /// space.
     ///

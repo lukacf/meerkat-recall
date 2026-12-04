@@ -373,57 +373,6 @@ mod tests {
         assert!(compared > 10_000, "{compared}");
     }
 
-    /// Cost of one record evaluation with a 685-label clearance, copying
-    /// versus borrowed (run with `--ignored`, release).
-    #[test]
-    #[ignore = "timing measurement; run explicitly"]
-    fn bench_evaluation_with_a_685_label_clearance() {
-        let principal = AbacPrincipal {
-            space_id: "home".into(),
-            scopes: HashSet::from(["read:assertion".to_string(), "read:entity".to_string()]),
-            clearances: vec![Clearance {
-                policy_id: "default".into(),
-                max_level: 3,
-                labels: (0..685).map(|i| format!("label-{i:04}")).collect(),
-                handling_allow: HashSet::new(),
-            }],
-            subject_allowlist: None,
-            purpose: HashSet::new(),
-        };
-        let record = RecordAttributes {
-            space_id: "home".into(),
-            security: Security {
-                policy_id: "default".into(),
-                level: 1,
-                labels: vec![
-                    "label-0007".into(),
-                    "label-0300".into(),
-                    "label-0684".into(),
-                ],
-                handling: vec![],
-            },
-            subjects: vec![],
-            subjects_state: SubjectsState::Complete,
-        };
-        let authz = AuthzService::new();
-        let n = 20_000u32;
-        let started = std::time::Instant::now();
-        for _ in 0..n {
-            assert!(reference_evaluate(&principal, &record, "read:assertion").is_ok());
-        }
-        let copying = started.elapsed() / n;
-        let started = std::time::Instant::now();
-        for _ in 0..n {
-            assert!(authz
-                .evaluate(&principal, &record, "read:assertion")
-                .is_ok());
-        }
-        let borrowed = started.elapsed() / n;
-        println!(
-            "BENCH mcp 685 labels: copying {copying:?}/eval, borrowed {borrowed:?}/eval (n={n})"
-        );
-    }
-
     #[test]
     fn scope_membership_equals_the_aliased_set_for_every_combination() {
         let universe = [

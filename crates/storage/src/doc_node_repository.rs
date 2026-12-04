@@ -164,7 +164,7 @@ pub enum PendingIndexAction {
 /// one snapshot, so concurrent writes cannot make them differ), and a
 /// difference rebuilds it. The scan is one pass over doc_node per start, off
 /// the readiness path. Until this returns, the pending page scans (see
-/// [`pending_index_verified`]).
+/// `pending_index_verified`).
 ///
 /// # Errors
 ///

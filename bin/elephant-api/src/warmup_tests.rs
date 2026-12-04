@@ -328,3 +328,53 @@ async fn a_bound_space_warms_the_partitions_its_queries_read() {
         "{report:?}"
     );
 }
+
+/// Discovery of the spaces and tables is inside the overall cap: a lookup
+/// that never answers ends the warm-up as Capped at the cap, with no space
+/// entry, and readiness may go ready.
+#[tokio::test]
+async fn a_stalled_discovery_ends_the_warmup_capped_at_the_cap() {
+    let storage = StorageClient::new_embedded().await.unwrap();
+    space(&storage, "alpha").await;
+    let report = pending();
+    let started = Instant::now();
+    warm_discovered(
+        &storage,
+        Duration::from_millis(200),
+        Duration::from_secs(30),
+        &report,
+        &|_| Box::pin(async { Ok(()) }),
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the cap bounds discovery: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(outcomes(&report), (WarmupState::Capped, true, Vec::new()));
+    assert!(report.lock().unwrap().allows_ready());
+}
+
+/// The summary carries the process-wide fields and no per-space entry.
+#[tokio::test]
+async fn the_summary_has_no_per_space_entry() {
+    let storage = StorageClient::new_embedded().await.unwrap();
+    space(&storage, "alpha").await;
+    space(&storage, "beta").await;
+    let report = pending();
+    warm(&storage, Duration::from_secs(30), &report).await;
+    let report = report.lock().unwrap().clone();
+    assert_eq!(report.spaces.len(), 2);
+    let summary = serde_json::to_value(report.summary()).unwrap();
+    assert_eq!(
+        summary
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["elapsed_ms", "state", "warmup_capped"])
+    );
+    assert_eq!(summary["state"], "warm");
+}

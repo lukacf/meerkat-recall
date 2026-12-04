@@ -94,7 +94,28 @@ pub struct WarmupReport {
     pub spaces: Vec<SpaceWarmup>,
 }
 
+/// The process-wide part of a [`WarmupReport`]: no per-space entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WarmupSummary {
+    /// Where the warm-up stands.
+    pub state: WarmupState,
+    /// Whether the overall cap ended it.
+    pub warmup_capped: bool,
+    /// Time spent so far.
+    pub elapsed_ms: u64,
+}
+
 impl WarmupReport {
+    /// The readiness fields that describe the process as a whole.
+    #[must_use]
+    pub const fn summary(&self) -> WarmupSummary {
+        WarmupSummary {
+            state: self.state,
+            warmup_capped: self.warmup_capped,
+            elapsed_ms: self.elapsed_ms,
+        }
+    }
+
     /// A report for a runtime that does not warm up.
     #[must_use]
     pub const fn not_required() -> Self {
@@ -138,6 +159,36 @@ pub async fn warm_with(
     report: &Arc<Mutex<WarmupReport>>,
     before_space: &BeforeSpace,
 ) {
+    let discovery = async {
+        let configs = match SpaceConfigRepository::new(storage.clone())
+            .list_all(MAX_SPACES, None)
+            .await
+        {
+            Ok(configs) => configs,
+            Err(error) => {
+                tracing::warn!(kind = %error_kind(&error), "Read warm-up could not list spaces");
+                Vec::new()
+            }
+        };
+        let tables = storage.list_tables().await.unwrap_or_default();
+        (configs, tables)
+    };
+    warm_discovered(storage, cap, space_cap, report, before_space, discovery).await;
+}
+
+/// [`warm_with`] over the spaces and tables `discovery` yields. Discovery and
+/// the walk over the spaces share the one overall `cap`: when it expires in
+/// either, the warm-up ends as [`WarmupState::Capped`].
+async fn warm_discovered<D>(
+    storage: &StorageClient,
+    cap: Duration,
+    space_cap: Duration,
+    report: &Arc<Mutex<WarmupReport>>,
+    before_space: &BeforeSpace,
+    discovery: D,
+) where
+    D: Future<Output = (Vec<SpaceConfig>, Vec<String>)>,
+{
     let started = Instant::now();
     let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let update = |change: &dyn Fn(&mut WarmupReport)| {
@@ -150,18 +201,11 @@ pub async fn warm_with(
         report.warmup_capped = false;
         report.spaces.clear();
     });
-    let configs = match SpaceConfigRepository::new(storage.clone())
-        .list_all(MAX_SPACES, None)
-        .await
-    {
-        Ok(configs) => configs,
-        Err(error) => {
-            tracing::warn!(kind = %error_kind(&error), "Read warm-up could not list spaces");
-            Vec::new()
-        }
-    };
-    let tables = storage.list_tables().await.unwrap_or_default();
+    // Spaces discovered so far; stays 0 when the cap expires during discovery.
+    let discovered = std::sync::atomic::AtomicUsize::new(0);
     let walk = async {
+        let (configs, tables) = discovery.await;
+        discovered.store(configs.len(), std::sync::atomic::Ordering::SeqCst);
         for (position, config) in configs.iter().enumerate() {
             let space_started = Instant::now();
             let mut space = SpaceWarmup {
@@ -189,11 +233,12 @@ pub async fn warm_with(
         }
     };
     let capped = tokio::time::timeout(cap, walk).await.is_err();
+    let spaces = discovered.load(std::sync::atomic::Ordering::SeqCst);
     update(&|report| {
         if capped {
             // A space cut off mid-way by the overall cap timed out; the rest
             // were never reached.
-            if report.spaces.len() < configs.len() {
+            if report.spaces.len() < spaces {
                 report.spaces.push(SpaceWarmup {
                     query_bound: false,
                     partitions: 0,
@@ -203,7 +248,7 @@ pub async fn warm_with(
                     outcome: SpaceOutcome::TimedOut,
                 });
             }
-            while report.spaces.len() < configs.len() {
+            while report.spaces.len() < spaces {
                 report.spaces.push(SpaceWarmup {
                     query_bound: false,
                     partitions: 0,

@@ -233,58 +233,6 @@ async fn rocksdb_unclassified_historical_file_leaves_erase_pending_and_same_proc
         .exists());
 }
 
-/// One transaction writes `rows` large rows, each followed by a control-row
-/// write of an existing row: as UPSERT (savepoint rollback per row) or as an
-/// explicit UPDATE/CREATE branch.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "timing probe; run explicitly"]
-async fn timing_probe_upsert_of_existing_rows_in_one_transaction() {
-    let root = std::env::temp_dir().join(format!("upsert-probe-{}", uuid::Uuid::new_v4()));
-    let storage = open(&root).await;
-    storage
-        .query_checked("DEFINE TABLE probe_row SCHEMALESS; DEFINE TABLE probe_support SCHEMALESS;")
-        .await
-        .unwrap();
-    let padding = "x".repeat(4000);
-    for rows in [500usize, 1000, 2000] {
-        let mut seed = String::from("BEGIN TRANSACTION;\n");
-        for index in 0..rows {
-            let _ = std::fmt::Write::write_fmt(
-                &mut seed,
-                format_args!("CREATE probe_support:s{rows}_{index} SET value = 0;\n"),
-            );
-        }
-        seed.push_str("COMMIT TRANSACTION;");
-        storage.query_checked(&seed).await.unwrap();
-        for form in ["upsert", "branch"] {
-            let mut sql = String::from("BEGIN TRANSACTION;\n");
-            for index in 0..rows {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut sql,
-                    format_args!(
-                        "CREATE probe_row:{form}{rows}_{index} SET padding = '{padding}';\n"
-                    ),
-                );
-                let id = format!("probe_support:s{rows}_{index}");
-                if form == "upsert" {
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut sql,
-                        format_args!("UPSERT {id} SET value = 1;\n"),
-                    );
-                } else {
-                    let _ = std::fmt::Write::write_fmt(&mut sql, format_args!("IF (SELECT VALUE id FROM ONLY {id}) != NONE {{ UPDATE {id} SET value = 2; }} ELSE {{ CREATE {id} SET value = 2; }};\n"));
-                }
-            }
-            sql.push_str("COMMIT TRANSACTION;");
-            let started = std::time::Instant::now();
-            storage.query_checked(&sql).await.unwrap();
-            eprintln!("TIMING rows={rows} form={form}: {:?}", started.elapsed());
-        }
-    }
-    drop(storage);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// RocksDB savepoints: an UPSERT of an existing record rolls back to its
 /// savepoint without having written anything, and a later rollback that must
 /// undo writes still undoes exactly them, in the same transaction and after

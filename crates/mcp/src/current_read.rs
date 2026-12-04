@@ -209,7 +209,7 @@ pub async fn filter_bounded<T: CurrentRead + HasSecurity>(
 /// # Errors
 /// Storage, action-state and final response-fence failures from [`filter`]
 /// propagate unchanged and take precedence. A read that completes with no
-/// eligible record is [`no_visible_record`]: a generic, non-retryable
+/// eligible record is `no_visible_record`: a generic, non-retryable
 /// not-found, as on the HTTP route.
 pub async fn require<T: CurrentRead + HasSecurity>(
     ctx: &ToolContext,

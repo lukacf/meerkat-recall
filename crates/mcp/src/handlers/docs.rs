@@ -4485,10 +4485,6 @@ impl ToolHandler for BatchIngestDocsHandler {
 }
 
 #[cfg(test)]
-#[path = "semantic_scale_probe_tests.rs"]
-mod semantic_scale_probe_tests;
-
-#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,

@@ -1348,8 +1348,10 @@ fn investigation_template(template: &str) -> String {
                 && template.matches(START).count() == 1
                 && template.matches(END).count() == 1 =>
         {
+            // The file ends with one newline; the blank line before the next
+            // section is added here.
             format!(
-                "{}{}{}",
+                "{}{}\n{}",
                 &template[..start],
                 include_str!("../../prompts/agentic_workflow_investigate.txt"),
                 &template[end..]

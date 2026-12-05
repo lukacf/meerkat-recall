@@ -17,4 +17,3 @@ All tools are read-only. Use the ones offered to you as often as you need.
 - Documents and sources: `search_docs`, `get_doc`, `list_doc_chunks`, `get_doc_chunk`, `get_source`; across kinds: `search_all`, `search_scoped`
 - Predicates: `list_predicates`, `get_predicate`
 - `read_text_range`: exact source text at UTF-8 byte offsets (for verifying evidence quotes)
-

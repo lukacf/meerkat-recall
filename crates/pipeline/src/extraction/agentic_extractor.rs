@@ -1359,6 +1359,15 @@ fn investigation_template(template: &str) -> String {
     }
 }
 
+/// Tell the extractor the time the source declares for its content, in the
+/// same words on every prompt path (agentic, direct and fallback).
+fn append_source_timestamp(prompt: &mut String, source_timestamp: Option<&DateTime<Utc>>) {
+    if let Some(source_timestamp) = source_timestamp {
+        prompt.push_str("\n\nSource timestamp:\n");
+        prompt.push_str(&source_timestamp.to_rfc3339());
+    }
+}
+
 /// Builds the agentic extraction prompt.
 ///
 /// For texts that fit in context, includes the text inline.
@@ -1416,10 +1425,7 @@ fn build_agentic_extraction_prompt(input: AgenticPromptInput<'_>) -> String {
         template.push_str(sidecar.trim());
     }
 
-    if let Some(source_timestamp) = source_timestamp {
-        template.push_str("\n\nSource timestamp:\n");
-        template.push_str(&source_timestamp.to_rfc3339());
-    }
+    append_source_timestamp(&mut template, source_timestamp);
 
     if !media_attachments.is_empty() {
         template.push_str(
@@ -2796,6 +2802,7 @@ impl AgenticExtractor {
                 ctx.skill_body.as_deref(),
                 &ctx.known_entities,
             );
+            append_source_timestamp(&mut direct_prompt, ctx.source_timestamp.as_ref());
             append_repair_context(&mut direct_prompt, &ctx)?;
             apply_document_context(
                 &mut direct_prompt,
@@ -3048,6 +3055,7 @@ impl AgenticExtractor {
                     ctx.skill_body.as_deref(),
                     &ctx.known_entities,
                 );
+                append_source_timestamp(&mut fallback_prompt, ctx.source_timestamp.as_ref());
                 append_repair_context(&mut fallback_prompt, &ctx)?;
                 apply_document_context(
                     &mut fallback_prompt,
@@ -6088,6 +6096,39 @@ mod tests {
             !prompt.contains("{{#if KNOWN_ENTITIES}}"),
             "Template markers should be removed"
         );
+    }
+
+    #[test]
+    fn every_prompt_path_states_the_source_timestamp_the_same_way() {
+        let declared = chrono::DateTime::parse_from_rfc3339("2026-11-13T15:49:20Z")
+            .expect("fixture time")
+            .with_timezone(&Utc);
+        let expected = "\n\nSource timestamp:\n2026-11-13T15:49:20+00:00";
+        // The direct and fallback prompts are built from the structured
+        // prompt and get the same statement appended.
+        let mut direct = build_extraction_prompt("some text", None, None, &[]);
+        assert!(!direct.contains("Source timestamp"));
+        append_source_timestamp(&mut direct, Some(&declared));
+        assert!(direct.ends_with(expected));
+        // No declared time: nothing is said.
+        let mut silent = build_extraction_prompt("some text", None, None, &[]);
+        let before = silent.clone();
+        append_source_timestamp(&mut silent, None);
+        assert_eq!(silent, before);
+        // The agentic prompt uses the same helper.
+        let agentic = build_agentic_extraction_prompt(AgenticPromptInput {
+            text: "some text",
+            doc_id: None,
+            doc_title: None,
+            purpose: None,
+            skill_body: None,
+            known_entities: &[],
+            sidecar_text: None,
+            source_timestamp: Some(&declared),
+            media_attachments: &[],
+            investigate: false,
+        });
+        assert!(agentic.contains(expected));
     }
 
     #[test]

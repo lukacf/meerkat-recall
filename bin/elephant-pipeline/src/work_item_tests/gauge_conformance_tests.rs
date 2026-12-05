@@ -1910,6 +1910,81 @@ fn a_repair_is_handed_only_the_tokens_the_first_attempt_left_with_every_setting_
     scenario(|| Box::pin(repair_gets_the_remainder(&GATES_OFF)));
 }
 
+/// Main's behaviour, pinned: an allowance exactly equal to what the first
+/// attempt uses (its extraction call and its verification call) does not
+/// end in a rejected proposal and a withheld node. The verification agent
+/// reports its budget exhausted on the call that spends the last token, the
+/// first attempt fails terminally, nothing is staged and the operation
+/// fails. Same with the opt-in settings.
+async fn allowance_equal_to_first_use(values: &'static [(&'static str, &'static str)]) {
+    let rule = occurrence_rule(values);
+    let gauge = Gauge::synthetic();
+    let Run {
+        fixture,
+        provider,
+        item,
+        ..
+    } = Box::pin(start(
+        memory(true).await,
+        true,
+        &gauge,
+        vec![Reply::Output(gauge.proposal_of(&gauge.supported()))],
+        vec![verdicts(&[(0, false), (1, false)], rule)],
+    ))
+    .await;
+    let extractor = GovernedExtractor::new(
+        names(true).1,
+        ExtractionBudget {
+            max_tokens: u32::try_from(2 * provider_script::TOKENS_PER_CALL).expect("small"),
+            max_wall_time_secs: 120,
+        },
+    );
+    let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+    let error = result.as_ref().expect_err("first attempt fails");
+    assert_eq!(classify_failure(error), FailureClass::Terminal);
+    assert!(
+        format!("{error:#}").contains("BudgetExhausted"),
+        "{error:#}"
+    );
+    assert_eq!(provider.counts(), (1, 1), "both calls were made and paid");
+    assert_eq!(
+        spent(&fixture, &attempt.run_id).await,
+        2 * provider_script::TOKENS_PER_CALL
+    );
+    assert!(
+        WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&attempt.run_id)
+            .await
+            .expect("run artifacts")
+            .iter()
+            .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE),
+        "no rejected proposal and no withheld marker is recorded"
+    );
+    assert_eq!(
+        Box::pin(attempt.settle(&fixture, result)).await,
+        Err(FailureClass::Terminal)
+    );
+    assert_eq!(
+        operation(&fixture).await.state,
+        OperationState::FailedTerminal
+    );
+    assert!(published(&fixture).await.is_empty());
+    assert_eq!(provider.counts(), (1, 1));
+}
+
+#[test]
+fn an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally_as_on_main() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| Box::pin(allowance_equal_to_first_use(&GATES_OFF)));
+}
+
+#[test]
+fn an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| Box::pin(allowance_equal_to_first_use(&OPT_IN)));
+}
+
 // Two different ends of a replacement. A legitimate terminal grounding
 // outcome withholds the node and COMPLETES the replacement (the all-negative
 // cases above). An integrity rejection completes nothing: the staged

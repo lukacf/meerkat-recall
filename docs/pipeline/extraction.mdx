@@ -447,7 +447,7 @@ did not support:
 |-------|-----------|
 | `reject` (default; unset or blank) | One unsupported claim rejects the whole proposal of its text window. The extractor is asked once for a complete new proposal; a second rejection withholds the window. Unchanged. |
 | `drop_after_repair` | The first proposal is rejected and repaired as above. Claims still unsupported in the repair proposal are removed from it and the rest is published. |
-| `drop` | Unsupported claims are removed from every proposal. No repair is requested for them. |
+| `drop` | A claim the verifier explicitly refused is removed from the proposal and the rest is published, without a repair. A proposal the verifier did not decide in full takes the one repair as below; claims still unsupported in the repair proposal are removed from it. |
 
 A dropping policy never publishes an unsupported claim: a claim stays only
 when its own receipt validates against it. It does publish the supported
@@ -457,6 +457,20 @@ Choose it when losing every claim of a window is worse than that. Each
 removal is logged at warn as `unsupported_claims_dropped` with counts only.
 An unknown value is a configuration error and never selects a dropping
 policy.
+
+Only an explicit, well-formed refusal is dropped from a first proposal. A
+first proposal is kept whole, rejected and offered the one repair of the
+window (the same single, charged repair as under `reject`; no additional
+attempt exists) when: the verifier refused every claim; a claim's original
+evidence failed the exact checks, so the verifier was never asked about it
+(`invalid_evidence`); or the verifier supported a claim that then holds no
+valid receipt. The repair is requested from the trusted verdict records of
+the sealed proposal: a claim recorded as `invalid_evidence` has no span and
+no quote hash, which is its recorded outcome and does not disqualify the
+proposal. An artifact that disagrees with its seal, or whose source or
+authorization lineage changed, is never repair input. A verifier response
+that is malformed, incomplete, duplicated or about other claims fails the
+verification as a whole; nothing is dropped or published on it.
 
 ## Artifact Commit Boundary
 

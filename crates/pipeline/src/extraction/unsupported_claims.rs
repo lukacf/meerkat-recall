@@ -28,8 +28,12 @@ pub enum UnsupportedClaims {
     /// The first proposal is rejected and repaired as with `Reject`. Claims
     /// still unsupported in the repair proposal are removed from it.
     DropAfterRepair,
-    /// Unsupported claims are removed from every proposal; no repair is
-    /// requested for them.
+    /// A claim the verifier explicitly refused is removed from a first
+    /// proposal that it otherwise decided in full; no repair is requested
+    /// for it. A first proposal it did not decide in full (every claim
+    /// refused, a claim with invalid evidence, a supported claim without a
+    /// receipt) is kept whole and takes the one repair, from whose proposal
+    /// unsupported claims are removed.
     Drop,
 }
 

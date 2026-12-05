@@ -3999,4 +3999,341 @@ mod routing_tests {
             "the extractor is given the source's declared time"
         );
     }
+
+    /// An extractor that proposes one claim with a valid quote, which the
+    /// verifier accepts, and one whose quote is not in the text. As the
+    /// agentic extractor does, it clears the malformed evidence, records it
+    /// as never shown to the verifier and keeps the proposal whole.
+    struct MalformedEvidenceExtractor {
+        manifest: PluginManifest,
+    }
+
+    const SUPPORTED_QUOTE: &str = "Alex works in Terminal.";
+
+    #[async_trait]
+    impl Extractor for MalformedEvidenceExtractor {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+
+        async fn extract(
+            &self,
+            ctx: ExtractionContext,
+        ) -> Result<crate::extraction::ExtractionResult, PipelineError> {
+            use crate::extraction::support_context::{claim_verdict_records, ProposedClaim};
+            use crate::extraction::{RawAssertion, SupportVerification};
+            let start = ctx.node_text.find(SUPPORTED_QUOTE).expect("quote in node");
+            let claim = |subject: &str, quote: Option<&str>, span: (u32, u32)| RawAssertion {
+                support_verification: None,
+                subject_text: subject.into(),
+                predicate_text: "works_in".into(),
+                object_text: Some("Terminal".into()),
+                object_literal: None,
+                evidence_span: EvidenceSpan {
+                    revision: Link::new(ctx.revision_id.clone()),
+                    node: Some(Link::new(ctx.node_id.clone())),
+                    start: span.0,
+                    end: span.1,
+                    quote_hash: quote
+                        .map(crate::extraction::AssertionValidator::hash_quote)
+                        .unwrap_or_default(),
+                },
+                confidence: 0.9,
+                quote: quote.map(str::to_string),
+                source_event_time: None,
+                source_event_time_precision: None,
+                event_title: None,
+                event_lineage_key: None,
+                subject_entity_id: None,
+                subject_entity_type: None,
+                object_entity_id: None,
+                object_entity_type: None,
+                significance: None,
+            };
+            let end = start + SUPPORTED_QUOTE.len();
+            let span = (start as u32, end as u32);
+            // As proposed: the second quote does not occur in the text.
+            let proposal = vec![
+                claim("Alex", Some(SUPPORTED_QUOTE), span),
+                claim("Claude", Some("Claude works in Terminal."), (0, 25)),
+            ];
+            let proposed = ProposedClaim::snapshot(&proposal);
+            // As normalized: the malformed evidence is cleared.
+            let mut after = vec![proposal[0].clone(), claim("Claude", None, (0, 0))];
+            let receipt = SupportVerification::verified(&after[0], "fixture-verifier");
+            let verifier = receipt.verifier_identity().to_string();
+            after[0].support_verification = Some(receipt);
+            let records = claim_verdict_records(
+                &proposed,
+                &after,
+                &[0],
+                &[(0, true, None)],
+                None,
+                Some(&verifier),
+            );
+            let settings = ctx.verification.clone().expect("frozen settings");
+            let kept = crate::extraction::unsupported_claims::staged_after_policy(
+                &mut after,
+                &records,
+                settings.policy(),
+                ctx.is_repair(),
+            );
+            Ok(
+                crate::extraction::ExtractionResult::new(after, 10, "test-model".into())
+                    .with_claim_verdicts(records, Some(settings), kept),
+            )
+        }
+    }
+
+    /// Early-review finding 2: a claim whose original quote is malformed,
+    /// beside a valid accepted claim, under the dropping policy. The
+    /// proposal is staged whole and sealed as rejected, validation rejects
+    /// it, and the repair gate qualifies it for the one repair from the
+    /// trusted verdict that recorded the invalid evidence. Integrity and
+    /// authority failures stay what they were.
+    #[tokio::test]
+    async fn malformed_original_evidence_beside_an_accepted_claim_reaches_the_one_repair() {
+        use crate::extraction::{ClaimDisposition, SupportEvidenceContext, UnsupportedClaims};
+        use crate::renderer::multimodal::{FakeMediaRender, MultimodalRenderer};
+        use crate::renderer::RendererRegistry;
+        use crate::scheduler::staged_commit::{validate_artifacts, StagedCommit};
+        use crate::scheduler::verdict_seal;
+        let storage = StorageClient::new_memory().await.expect("storage");
+        let source = elephant_storage::SourceRepository::new(storage.clone())
+            .create(Source::new(
+                base(TableName::Source, "space-1"),
+                SourceType::Manual,
+                crate::extraction::AssertionValidator::hash_quote("original media fixture"),
+            ))
+            .await
+            .expect("source");
+        let mut input = make_media_doc("space-1");
+        input.source = Some(Link::new(source.base.id));
+        input.media_attachments[1].duration_ms = Some(24_000);
+        let doc = DocRepository::new(storage.clone())
+            .create(input)
+            .await
+            .expect("create doc");
+        let mut renderers = RendererRegistry::new();
+        renderers.register(Box::new(MultimodalRenderer::for_tests(vec![
+            FakeMediaRender {
+                attachment_id: "att-image".into(),
+                derived_text: "Frame details".into(),
+            },
+            FakeMediaRender {
+                attachment_id: "att-video".into(),
+                derived_text: "Alex works in Terminal. Claude reviews code.".into(),
+            },
+        ])));
+        let rendered = super::super::evidence_work_kinds::execute_render_doc(
+            &storage,
+            &renderers,
+            &doc,
+            Some("video/mp4"),
+        )
+        .await
+        .expect("render immutable media revision");
+        let revision = DocRevisionRepository::new(storage.clone())
+            .get_by_id(&rendered.revision_id)
+            .await
+            .expect("load rendered revision")
+            .expect("revision");
+        let binding = revision
+            .manifest
+            .as_ref()
+            .expect("media manifest")
+            .span_bindings
+            .iter()
+            .find(|binding| binding.attachment_id == "att-video")
+            .expect("actual video span");
+        let mut node_base = revision.base.clone();
+        node_base.id = RecordId::new_v4(TableName::DocNode);
+        let node = DocNodeRepository::new(storage.clone())
+            .create(DocNode {
+                base: node_base,
+                revision: Link::new(revision.base.id.clone()),
+                role: NodeRole::Chunk,
+                span: elephant_types::records::doc_node::TextSpan::new(
+                    binding.text_start,
+                    binding.text_end,
+                ),
+                node_key: "chunk-1".to_string(),
+                text: None,
+                parent: None,
+                position: 0,
+                depth: 1,
+                embedding_model: None,
+                collection: None,
+            })
+            .await
+            .expect("create node");
+        let work_item = WorkItemRepository::new(storage.clone())
+            .create(make_work_item("space-1"))
+            .await
+            .expect("create work item");
+        let run_repo = WorkRunRepository::new(storage.clone());
+        let extractor = MalformedEvidenceExtractor {
+            manifest: CapturingExtractor::new().manifest,
+        };
+        let staged_commit = StagedCommit::new(storage.clone());
+
+        // One attempt per case, each with its settings frozen before
+        // dispatch as the worker does.
+        let attempt = |policy: Option<UnsupportedClaims>| {
+            let storage = storage.clone();
+            let run_repo = WorkRunRepository::new(storage.clone());
+            let item = work_item.base.id.clone();
+            let extractor = &extractor;
+            let node_id = node.base.id.clone();
+            let revision_id = revision.base.id.clone();
+            let staged_commit = &staged_commit;
+            async move {
+                let run = run_repo
+                    .create(make_work_run("space-1", item))
+                    .await
+                    .expect("create work run");
+                if let Some(policy) = policy {
+                    verdict_seal::freeze_format(
+                        &storage,
+                        "space-1",
+                        &run.base.id,
+                        crate::extraction::VerificationSnapshot::new(
+                            SupportEvidenceContext::Document,
+                            policy,
+                            false,
+                            None,
+                        ),
+                    )
+                    .await
+                    .expect("frozen");
+                }
+                let result = execute_extract_assertions(
+                    &storage,
+                    extractor,
+                    &node_id,
+                    &revision_id,
+                    &run.base.id,
+                    "space-1",
+                    "tester",
+                    None,
+                )
+                .await;
+                let validated = match &result {
+                    Ok(_) => validate_artifacts::execute(staged_commit, "space-1", &run.base.id)
+                        .await
+                        .expect("validation ran"),
+                    Err(_) => Vec::new(),
+                };
+                (run, result, validated)
+            }
+        };
+
+        for policy in [UnsupportedClaims::Drop, UnsupportedClaims::Reject] {
+            let (run, result, validated) = attempt(Some(policy)).await;
+            // The proposal is staged whole: the accepted claim is not
+            // published on its own while its sibling was never judged.
+            assert_eq!(result.expect("staged").assertions_extracted, 2);
+            assert_eq!(validated.len(), 1);
+            let rejected = &validated[0];
+            assert_eq!(rejected.status, ArtifactStatus::Rejected, "{policy:?}");
+            let records: Vec<crate::extraction::ClaimVerdictRecord> =
+                serde_json::from_value(rejected.data[CLAIM_VERDICTS_ARTIFACT_KEY].clone())
+                    .expect("records");
+            assert_eq!(records[0].disposition, ClaimDisposition::Accepted);
+            assert_eq!(records[1].disposition, ClaimDisposition::InvalidEvidence);
+            assert_eq!(records[1].supported, None, "never shown to the verifier");
+            assert!(records[1].evidence_shown.is_none());
+            let sealed = run_repo
+                .get("space-1", &run.base.id)
+                .await
+                .expect("run")
+                .expect("run");
+            assert_eq!(
+                sealed.metrics.custom[verdict_seal::VERDICT_SEALS_KEY]
+                    [rejected.base.id.to_string()]["outcome"],
+                "rejected_proposal"
+            );
+
+            // The repair gate: exactly the claim without valid evidence.
+            assert_eq!(
+                validate_artifacts::unsupported_proposal_indices(
+                    &staged_commit,
+                    "space-1",
+                    rejected
+                )
+                .await
+                .expect("gate"),
+                Some(vec![1]),
+                "{policy:?}"
+            );
+
+            // Integrity stays terminal: records edited so that the claim
+            // reads as refused by the verifier are an error, not input.
+            let mut edited = rejected.clone();
+            edited.data[CLAIM_VERDICTS_ARTIFACT_KEY][1]["disposition"] =
+                serde_json::json!("refused_by_verifier");
+            let error = validate_artifacts::unsupported_proposal_indices(
+                &staged_commit,
+                "space-1",
+                &edited,
+            )
+            .await
+            .expect_err("an edited proposal is not repair input");
+            assert!(verdict_seal::is_integrity_failure(&error), "{error}");
+
+            // Authority stays terminal: the artifact under another
+            // authorization than its source is not repair input.
+            let mut escalated = rejected.clone();
+            escalated.base.security.level += 1;
+            assert_eq!(
+                validate_artifacts::unsupported_proposal_indices(
+                    &staged_commit,
+                    "space-1",
+                    &escalated
+                )
+                .await
+                .expect("gate"),
+                None
+            );
+
+            // The tolerance is for the recorded claim only: evidence
+            // removed from the ACCEPTED claim is caught by the seal.
+            let mut stripped = rejected.clone();
+            stripped.data["assertions"][0]["quote_hash"] = serde_json::Value::Null;
+            assert!(validate_artifacts::unsupported_proposal_indices(
+                &staged_commit,
+                "space-1",
+                &stripped
+            )
+            .await
+            .is_err());
+        }
+
+        // With every setting at its default nothing is frozen, the
+        // extractor's records are not staged and the behaviour is what it
+        // was: a proposal with a malformed quote is not repair input.
+        let (run, result, validated) = attempt(None).await;
+        assert_eq!(result.expect("staged").assertions_extracted, 2);
+        assert_eq!(validated[0].status, ArtifactStatus::Rejected);
+        assert!(validated[0].data.get(CLAIM_VERDICTS_ARTIFACT_KEY).is_none());
+        let unsealed = run_repo
+            .get("space-1", &run.base.id)
+            .await
+            .expect("run")
+            .expect("run");
+        assert!(!unsealed
+            .metrics
+            .custom
+            .contains_key(verdict_seal::VERDICT_SEALS_KEY));
+        assert_eq!(
+            validate_artifacts::unsupported_proposal_indices(
+                &staged_commit,
+                "space-1",
+                &validated[0]
+            )
+            .await
+            .expect("gate"),
+            None
+        );
+    }
 }

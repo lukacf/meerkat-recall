@@ -15,7 +15,7 @@ mod extractor;
 mod plan;
 pub(crate) mod support;
 pub(crate) mod support_context;
-mod unsupported_claims;
+pub(crate) mod unsupported_claims;
 mod validator;
 mod verification_snapshot;
 

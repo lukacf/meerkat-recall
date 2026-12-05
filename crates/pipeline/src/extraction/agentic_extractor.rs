@@ -423,6 +423,7 @@ fn declared_source_timezone() -> Option<chrono_tz::Tz> {
 /// present but not valid Unicode, is not blank and not an IANA time zone
 /// name, or differs from the zone already fixed for this process.
 pub fn validate_agentic_extraction_settings() -> Result<(), PipelineError> {
+    super::support_context::configured_support_evidence_context()?;
     validate_agentic_extraction_settings_in(
         &SOURCE_LOCAL_TIMEZONE,
         std::env::var(SOURCE_LOCAL_TIMEZONE_ENV),
@@ -2333,6 +2334,18 @@ impl AgenticExtractor {
             decisions: Vec<OccurrenceSupportVerdict>,
         }
         let candidates = support_candidates(assertions, &ctx.node_text);
+        // What the verifier may read besides each quote. An invalid setting
+        // is an error here: verification fails, it never widens or approves.
+        let document = super::support_context::SupportDocument {
+            text: &ctx.node_text,
+            source_time: ctx.source_timestamp,
+            local_timezone: declared_source_timezone(),
+        };
+        let evidence_context = super::support_context::effective_context(
+            super::support_context::configured_support_evidence_context()?,
+            &document,
+        );
+        let system_prompt = super::support_context::support_system_prompt(evidence_context);
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
         let schema = OutputSchema::new(json!({
             "type": "object", "additionalProperties": false,
@@ -2389,9 +2402,18 @@ impl AgenticExtractor {
                     )
                 })
                 .await?;
-                serde_json::to_string(&json!({ "model": build.model, "binding": binding,
+                let mut identity = json!({ "model": build.model, "binding": binding,
                     "request_policy": "space-governed-defaults-v1",
-                    "prompt": super::AssertionValidator::hash_quote(include_str!("../../prompts/assertion_support.txt")) }))
+                    "prompt": super::AssertionValidator::hash_quote(&system_prompt) });
+                // Quote-only keeps the identity it always had. A wider
+                // context names its contract beside the composed prompt hash.
+                if let (Some(contract), Some(fields)) = (
+                    super::support_context::context_contract(evidence_context),
+                    identity.as_object_mut(),
+                ) {
+                    fields.insert("evidence_context".into(), json!(contract));
+                }
+                serde_json::to_string(&identity)
                     .map_err(|error| PipelineError::ConfigError(error.to_string()))?
             } else {
                 #[cfg(test)]
@@ -2415,9 +2437,7 @@ impl AgenticExtractor {
                 ));
             }
             verification_identity = Some(binding_identity);
-            build.system_prompt = meerkat_core::SystemPromptOverride::Set(
-                include_str!("../../prompts/assertion_support.txt").to_string(),
-            );
+            build.system_prompt = meerkat_core::SystemPromptOverride::Set(system_prompt.clone());
             build.output_schema = Some(schema.clone());
             build.override_builtins = ToolCategoryOverride::Disable;
             build.override_memory = ToolCategoryOverride::Disable;
@@ -2447,8 +2467,11 @@ impl AgenticExtractor {
                         )
                     })?
             };
-            let prompt = serde_json::to_string(batch)
-                .map_err(|error| PipelineError::ConfigError(error.to_string()))?;
+            let prompt = super::support_context::support_batch_input(
+                evidence_context,
+                batch,
+                &document,
+            )?;
             let result = boxed_extraction_phase(|| agent.run(ContentInput::Text(prompt)))
                 .await
                 .map_err(|error| {

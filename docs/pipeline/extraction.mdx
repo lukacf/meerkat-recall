@@ -258,6 +258,33 @@ Every dropped value is counted and logged at `warn` as
 `local_time_not_resolvable_in_declared_zone` or `unparseable`. The value
 itself is not logged.
 
+### Evidence context of the support verifier
+
+Every claim is verified independently against its one exact quote before it
+can be published. By default the verifier reads that quote and nothing else,
+so a claim fails when the quote states the fact but the document names the
+subject in a heading or record header, or gives the date in a week heading,
+a date line or a weekday.
+
+`PIPELINE_SUPPORT_EVIDENCE_CONTEXT` selects what the verifier may read:
+
+| Value | Verifier input |
+|-------|----------------|
+| `quote` (default; unset or blank) | Each claim and its quote. Unchanged. |
+| `document` | Also the selected text of the same immutable revision that the quotes were sliced from, the time the source declares for the document, and the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`. |
+
+In `document` mode the quote must still establish what the claim asserts
+(predicate, object or literal). The document is admitted only to resolve who
+or what the quote is about and when: a referent named in a heading or a
+record header, a date resolved from a week heading, a date line or the
+declared source time. A name, role or date that appears nowhere in the
+revision stays unsupported, and so does an ambiguous or contradicted
+resolution. A selection that is empty or larger than 64 KiB is verified
+quote-only. The value is validated with the other extraction settings; an
+unknown value is a configuration error and never selects the wider context.
+Receipts minted in `document` mode name the contract `document-context-v1`
+in their verifier identity.
+
 ## Artifact Commit Boundary
 
 After extraction, Meerkat Recall does not write graph rows directly from raw assertions. Instead:

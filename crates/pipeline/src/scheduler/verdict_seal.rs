@@ -545,7 +545,7 @@ pub(crate) async fn freeze_format(
     );
     repo.update(space_id, work_run_id, run)
         .await
-        .map_err(PipelineError::StorageError)?;
+        .map_err(PipelineError::from)?;
     Ok(settings)
 }
 
@@ -778,6 +778,14 @@ impl Provenance {
 /// An integrity failure as the error every caller returns for it.
 pub(crate) fn integrity_error(reason: String) -> PipelineError {
     PipelineError::ValidationError(format!("{INTEGRITY_FAILURE_PREFIX} {reason}"))
+}
+
+/// Whether the store refused a work run update because it would add or
+/// change a verdict seal or change the frozen verification format.
+#[must_use]
+pub fn is_write_once_refusal(error: &elephant_storage::StorageError) -> bool {
+    matches!(error, elephant_storage::StorageError::Conflict(code)
+        if code == elephant_storage::work_run_repository::WRITE_ONCE_CONFLICT)
 }
 
 /// Whether `error` is an integrity failure.

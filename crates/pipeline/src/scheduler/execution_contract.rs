@@ -228,6 +228,12 @@ fn classify_storage(error: &StorageError) -> FailureClass {
         StorageError::Conflict(message) if message.contains("stale_attempt") => {
             FailureClass::LostLease
         }
+        // An update that would add or change a verdict seal or the frozen
+        // verification format: an integrity failure, whichever way the
+        // storage error reached this point. Retrying cannot make it right.
+        error if crate::scheduler::verdict_seal::is_write_once_refusal(error) => {
+            FailureClass::Terminal
+        }
         StorageError::ErasureInProgress
         | StorageError::ConnectionError(_)
         | StorageError::TransactionError(_) => FailureClass::Transient,
@@ -429,6 +435,39 @@ impl AttemptUsage {
 mod tests {
     #![allow(clippy::expect_used, clippy::float_cmp)]
     use super::*;
+
+    #[test]
+    fn a_refused_seal_or_format_update_is_terminal_and_other_conflicts_stay_transient() {
+        use crate::scheduler::verdict_seal::is_integrity_failure;
+        use elephant_storage::work_run_repository::WRITE_ONCE_CONFLICT;
+        let refused = || StorageError::Conflict(WRITE_ONCE_CONFLICT.into());
+        // As a pipeline error it is an integrity failure by its reason.
+        let converted = PipelineError::from(refused());
+        assert!(is_integrity_failure(&converted), "{converted}");
+        // Terminal however the storage error travelled: converted, wrapped
+        // without conversion, or bare.
+        for error in [
+            anyhow::Error::new(converted),
+            anyhow::Error::new(PipelineError::StorageError(refused())),
+            anyhow::Error::new(refused()),
+            anyhow::Error::new(refused()).context("settling the attempt"),
+        ] {
+            let class = classify_failure(&error);
+            assert_eq!(class, FailureClass::Terminal, "{error:#}");
+            assert_eq!(retry_action(class, 1, 3, 5, 60), RetryAction::Fail);
+        }
+        // Every other storage conflict keeps its class, including the update
+        // that lost a race with a concurrent change of the run.
+        for other in [
+            "work_run_changed_during_write_once_update",
+            "work_run_seal_refused",
+            "any other conflict",
+        ] {
+            let error =
+                anyhow::Error::new(PipelineError::from(StorageError::Conflict(other.into())));
+            assert_eq!(classify_failure(&error), FailureClass::Transient, "{other}");
+        }
+    }
 
     #[test]
     fn typed_space_authorization_blocks_but_outage_remains_transient() {

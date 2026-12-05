@@ -32,7 +32,7 @@ pub enum PipelineError {
 
     /// Storage error.
     #[error("Storage error: {0}")]
-    StorageError(#[from] elephant_storage::StorageError),
+    StorageError(#[source] elephant_storage::StorageError),
 
     /// Outbox error.
     #[error("Outbox error: {0}")]
@@ -127,6 +127,24 @@ pub enum PipelineError {
     /// the checkpoint ran; the worker acknowledges it as a stop, not a failure.
     #[error("Cancelled by shutdown at {0}")]
     Cancelled(&'static str),
+}
+
+/// A storage error becomes a pipeline error unchanged, with one exception:
+/// a work run update that the store refused because it would add or change
+/// a verdict seal, or change the frozen verification format, is an
+/// extraction integrity failure. No honest writer produces such an update
+/// (a writer that merely lacks the stored values has them carried, not
+/// refused), so it is terminal and never retried as a storage conflict.
+impl From<elephant_storage::StorageError> for PipelineError {
+    fn from(error: elephant_storage::StorageError) -> Self {
+        if crate::scheduler::verdict_seal::is_write_once_refusal(&error) {
+            return crate::scheduler::verdict_seal::integrity_error(format!(
+                "a work run update would add or change a sealed extraction reference ({})",
+                elephant_storage::work_run_repository::WRITE_ONCE_CONFLICT
+            ));
+        }
+        Self::StorageError(error)
+    }
 }
 
 /// Result type for pipeline operations.

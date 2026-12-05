@@ -304,3 +304,98 @@ async fn an_unsealed_artifact_leaves_its_run_untouched() {
         assert!(!after.metrics.custom.contains_key(VERIFICATION_FORMAT_KEY));
     }
 }
+
+/// Each update is refused as an integrity failure of the terminal class and
+/// leaves the stored run as it was.
+async fn assert_refused(storage: &StorageClient, id: &RecordId, updates: Vec<WorkRun>) {
+    use crate::scheduler::execution_contract::{classify_failure, FailureClass};
+    for (position, update) in updates.into_iter().enumerate() {
+        let before = run_of(storage, id).await;
+        let error = PipelineError::from(
+            WorkRunRepository::new(storage.clone())
+                .update(SPACE, id, update)
+                .await
+                .expect_err("the update is refused"),
+        );
+        assert!(is_integrity_failure(&error), "update {position}: {error}");
+        assert_eq!(
+            classify_failure(&anyhow::Error::new(error)),
+            FailureClass::Terminal,
+            "update {position}"
+        );
+        assert_eq!(run_of(storage, id).await, before, "update {position}");
+    }
+}
+
+/// A run update that would add a seal, replace one, be the first to seal, or
+/// change the frozen format is refused as a terminal integrity failure, not
+/// as a storage conflict to retry. A writer that merely lacks the stored
+/// values (it read the run earlier) is not refused: they are carried.
+#[tokio::test]
+async fn a_refused_run_update_is_a_terminal_integrity_failure_and_a_stale_one_is_carried() {
+    for storage in backends().await {
+        let repo = WorkRunRepository::new(storage.clone());
+        let unfrozen = unfinished_run(&storage).await;
+        let id = unfrozen.base.id.clone();
+        let run = {
+            freeze_format(&storage, SPACE, &id, frozen())
+                .await
+                .expect("frozen");
+            run_of(&storage, &id).await
+        };
+        let artifact = candidate(SPACE, &id);
+        let key = artifact.base.id.to_string();
+        let seal = seal_of_an_empty_proposal();
+
+        // The first seals map cannot come from an update.
+        let mut first = run.clone();
+        first.metrics.custom.insert(
+            VERDICT_SEALS_KEY.into(),
+            json!({ key.clone(): stored(&seal) }),
+        );
+        assert_refused(&storage, &id, vec![first]).await;
+
+        write_sealed_artifact(&storage, SPACE, &id, artifact, &seal)
+            .await
+            .expect("sealed");
+        let sealed = run_of(&storage, &id).await;
+        let mut added = sealed.clone();
+        added.metrics.custom.insert(
+            VERDICT_SEALS_KEY.into(),
+            json!({ key.clone(): stored(&seal), "work_artifact:other": stored(&seal) }),
+        );
+        let mut changed = sealed.clone();
+        changed.metrics.custom.insert(
+            VERDICT_SEALS_KEY.into(),
+            json!({ key.clone(): stored(&seal_of_an_empty_proposal()) }),
+        );
+        let mut reformatted = sealed.clone();
+        reformatted.metrics.custom.insert(
+            VERIFICATION_FORMAT_KEY.into(),
+            serde_json::to_value(VerificationSnapshot::new(
+                crate::extraction::SupportEvidenceContext::Document,
+                crate::extraction::UnsupportedClaims::Drop,
+                true,
+                None,
+            ))
+            .expect("format"),
+        );
+        assert_refused(&storage, &id, vec![added, changed, reformatted]).await;
+
+        // The writer that read the run before the format was frozen and the
+        // artifact sealed writes its record back: carried, not refused.
+        let mut stale = unfrozen.clone();
+        stale.metrics.steps_taken = 5;
+        repo.update(SPACE, &id, stale).await.expect("stale update");
+        let carried = run_of(&storage, &id).await;
+        assert_eq!(carried.metrics.steps_taken, 5);
+        assert_eq!(
+            carried.metrics.custom.get(VERDICT_SEALS_KEY),
+            sealed.metrics.custom.get(VERDICT_SEALS_KEY)
+        );
+        assert_eq!(
+            carried.metrics.custom.get(VERIFICATION_FORMAT_KEY),
+            sealed.metrics.custom.get(VERIFICATION_FORMAT_KEY)
+        );
+    }
+}

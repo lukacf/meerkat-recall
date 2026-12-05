@@ -1597,3 +1597,289 @@ fn replacement_during_verification_publishes_only_the_replacement_with_every_set
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| Box::pin(replaced_during_verification(&GATES_OFF)));
 }
+
+// Cap parity. One logical extraction is the first attempt, the transport
+// retries inside an attempt, the one repair, and a resume after a crash and
+// restart. All of them draw on ONE allowance:
+//
+// - tokens and wall time: the extractor's `ExtractionBudget`
+//   (`crates/pipeline/src/extraction/extractor.rs`, defaults 500 000 tokens
+//   and 600 s, `PIPELINE_EXTRACT_MAX_TOKENS` / `PIPELINE_EXTRACT_MAX_WALL_SECS`),
+//   frozen on the first run as `grounded_extraction_budget_v1` and reduced by
+//   the measured use of every earlier run
+//   (`crates/pipeline/src/scheduler/extraction_repair.rs`, `prepare` and
+//   `remaining_budget`);
+// - proposals: two, the original and one repair (`prepare`: a repair needs
+//   attempt 2 and `attempts <= min(configured, 2)`).
+//
+// Nothing is refunded by a rejection, a crash, a restart or a retry.
+
+/// What one logical extraction did against its allowance.
+#[derive(Debug, PartialEq, Eq)]
+struct Allowance {
+    /// `(token budget handed to the extractor, is repair)` per proposal.
+    contexts: Vec<(u32, bool)>,
+    /// Tokens of the provider call receipts, per run.
+    spent: Vec<u64>,
+    /// Physical `(extraction, support)` calls.
+    calls: (usize, usize),
+    /// Withheld reason of the node.
+    withheld: String,
+}
+
+async fn spent(fixture: &Fixture, run: &RecordId) -> u64 {
+    let receipts = ProviderUsageRepository::new(fixture.storage.clone())
+        .for_scope(fixture.space(), &run.to_string())
+        .await
+        .expect("provider call receipts");
+    assert!(receipts.iter().all(|receipt| receipt.usage_complete));
+    receipts
+        .iter()
+        .map(|receipt| {
+            receipt.input_tokens.expect("measured input")
+                + receipt.output_tokens.expect("measured output")
+        })
+        .sum()
+}
+
+/// An extraction whose every proposal is refused, under a token allowance of
+/// `max_tokens`. With `crash`, the first attempt is interrupted after its
+/// rejection is durable: the store is closed and reopened and the expired
+/// lease recovered before the repair, and the first verification call meets
+/// one provider error that the client retries inside the attempt.
+async fn refused_within(
+    values: &'static [(&'static str, &'static str)],
+    max_tokens: u32,
+    crash: bool,
+) -> Allowance {
+    let rule = occurrence_rule(values);
+    let gauge = Gauge::synthetic();
+    let proposal = gauge.proposal_of(&gauge.supported());
+    let negative = verdicts(&[(0, false), (1, false)], rule);
+    let mut support = vec![negative.clone(), negative];
+    if crash {
+        support.insert(
+            0,
+            Reply::Status(
+                500,
+                json!({"error":{"type":"api_error","message":"controlled provider failure"}}),
+            ),
+        );
+    }
+    let root = tempfile::tempdir().expect("store directory");
+    let path = root.path().to_owned();
+    let Run {
+        fixture,
+        provider,
+        item,
+        ..
+    } = Box::pin(start(
+        durable(&path).await,
+        true,
+        &gauge,
+        vec![Reply::Output(proposal.clone()), Reply::Output(proposal)],
+        support,
+    ))
+    .await;
+    let extractor = GovernedExtractor::new(
+        names(true).1,
+        ExtractionBudget {
+            max_tokens,
+            max_wall_time_secs: 120,
+        },
+    );
+
+    // First attempt: both claims refused, the proposal rejected whole.
+    let first = Box::pin(StageAttempt::claim(
+        &fixture,
+        &item,
+        if crash { 15 } else { 90 },
+    ))
+    .await;
+    let result = Box::pin(first.execute(&fixture, &extractor)).await;
+    assert_eq!(
+        classify_failure(result.as_ref().expect_err("refused proposal rejected")),
+        FailureClass::Transient,
+        "{result:?}"
+    );
+    let first_run = first.run_id.clone();
+    let fixture = if crash {
+        // Interrupted before settlement; the process restarts.
+        let lease = first.item.lease_expires_at.expect("bounded lease");
+        drop(first);
+        let fixture = Box::pin(fixture.restart(|| durable(&path))).await;
+        assert!(fixture.storage.recovery_status().ready);
+        let wait = lease.signed_duration_since(Utc::now()).num_milliseconds();
+        if wait > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                u64::try_from(wait).expect("positive wait") + 5,
+            ))
+            .await;
+        }
+        WorkItemRepository::new(fixture.storage.clone())
+            .release_expired_lease(fixture.space(), &item)
+            .await
+            .expect("expired lease recovery")
+            .expect("expired claim recovered");
+        elephant_pipeline::provider_usage::recover_usage(&fixture.storage, fixture.space())
+            .await
+            .expect("usage recovered from the physical receipts");
+        fixture
+    } else {
+        assert_eq!(
+            Box::pin(first.settle(&fixture, result)).await,
+            Err(FailureClass::Transient)
+        );
+        fixture
+    };
+
+    // The repair, and the end of the node's grounding.
+    let second = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    assert_eq!(second.item.attempts, 2);
+    let result = Box::pin(second.execute(&fixture, &extractor)).await;
+    assert!(result.is_ok(), "the node is withheld: {result:?}");
+    let withheld = second.withheld(&fixture).await.data["withheld"]["reason"]
+        .as_str()
+        .expect("withheld reason")
+        .to_owned();
+    assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+
+    // Both runs carry the same frozen original allowance.
+    let runs = WorkRunRepository::new(fixture.storage.clone());
+    let mut frozen = Vec::new();
+    for run in [&first_run, &second.run_id] {
+        let run = runs
+            .get(fixture.space(), run)
+            .await
+            .expect("run")
+            .expect("retained run");
+        frozen.push(run.metrics.custom["grounded_extraction_budget_v1"]["original"].clone());
+    }
+    assert_eq!(frozen[0], frozen[1]);
+    assert_eq!(frozen[0]["original_run"], json!(first_run));
+    assert_eq!(frozen[0]["budget"]["max_tokens"], max_tokens);
+
+    // No third proposal, ever.
+    let queued = WorkItemRepository::new(fixture.storage.clone())
+        .get(fixture.space(), &item)
+        .await
+        .expect("queue lookup")
+        .expect("extraction work retained");
+    assert_eq!(queued.status, WorkItemStatus::Done);
+    assert_eq!(queued.attempts, 2);
+    Box::pin(fixture.finish_publication()).await;
+    assert!(published(&fixture).await.is_empty());
+    assert!(provider.failures().is_empty(), "{:?}", provider.failures());
+    let wall: Vec<_> = extractor
+        .contexts()
+        .iter()
+        .map(|(budget, _)| budget.max_wall_time_secs)
+        .collect();
+    if crash && wall.len() == 2 {
+        assert!(
+            wall[1] <= 120 - 15,
+            "the interrupted attempt's lease is charged: {wall:?}"
+        );
+    }
+    Allowance {
+        contexts: extractor
+            .contexts()
+            .iter()
+            .map(|(budget, repair)| (budget.max_tokens.min(max_tokens), *repair))
+            .collect(),
+        spent: vec![
+            spent(&fixture, &first_run).await,
+            spent(&fixture, &second.run_id).await,
+        ],
+        calls: provider.counts(),
+        withheld,
+    }
+}
+
+fn allowance(
+    contexts: [(u32, bool); 2],
+    spent: [u64; 2],
+    calls: (usize, usize),
+    withheld: &str,
+) -> Allowance {
+    Allowance {
+        contexts: contexts.to_vec(),
+        spent: spent.to_vec(),
+        calls,
+        withheld: withheld.to_owned(),
+    }
+}
+
+#[test]
+fn every_physical_retry_of_one_extraction_draws_on_one_allowance_across_a_crash_and_restart() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        // 1000 tokens. The first attempt spends 300 (its extraction call and
+        // the verification call; the provider error before it costs nothing
+        // and is retried inside the attempt). After the crash and restart
+        // the repair is handed exactly the 700 left and spends 300 of them.
+        assert_eq!(
+            Box::pin(refused_within(&OPT_IN, 1_000, true)).await,
+            allowance(
+                [(1_000, false), (700, true)],
+                [300, 300],
+                (2, 3),
+                "grounding_repair_empty"
+            )
+        );
+    });
+}
+
+#[test]
+fn every_physical_retry_draws_on_one_allowance_across_a_crash_and_restart_with_every_setting_off() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| async {
+        assert_eq!(
+            Box::pin(refused_within(&GATES_OFF, 1_000, true)).await,
+            allowance(
+                [(1_000, false), (700, true)],
+                [300, 300],
+                (2, 3),
+                "grounding_repair_exhausted"
+            )
+        );
+    });
+}
+
+/// A repair gets only what the first attempt left, and what it lacks is not
+/// made up: with 150 tokens left the repair's extraction call is its last
+/// call, with 20 left as well; the verification call is never made and the
+/// node is withheld. The allowance is checked before and after each call,
+/// so the last admitted call can exceed it by that one call.
+async fn repair_gets_the_remainder(values: &'static [(&'static str, &'static str)]) {
+    assert_eq!(
+        Box::pin(refused_within(values, 450, false)).await,
+        allowance(
+            [(450, false), (150, true)],
+            [300, 150],
+            (2, 1),
+            "grounding_repair_exhausted"
+        )
+    );
+    assert_eq!(
+        Box::pin(refused_within(values, 320, false)).await,
+        allowance(
+            [(320, false), (20, true)],
+            [300, 150],
+            (2, 1),
+            "grounding_repair_exhausted"
+        )
+    );
+}
+
+#[test]
+fn a_repair_is_handed_only_the_tokens_the_first_attempt_left() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| Box::pin(repair_gets_the_remainder(&OPT_IN)));
+}
+
+#[test]
+fn a_repair_is_handed_only_the_tokens_the_first_attempt_left_with_every_setting_off() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| Box::pin(repair_gets_the_remainder(&GATES_OFF)));
+}

@@ -136,8 +136,7 @@ mod tests {
     /// receipt was minted for a different claim.
     fn proposal() -> Vec<RawAssertion> {
         let mut supported = claim("The pump", 0, 14);
-        supported.support_verification =
-            Some(SupportVerification::verified(&supported, "fixture"));
+        supported.support_verification = Some(SupportVerification::verified(&supported, "fixture"));
         let unsupported = claim("The valve", 15, 33);
         let mut moved = claim("The tank", 15, 33);
         moved.support_verification = Some(SupportVerification::verified(&supported, "fixture"));

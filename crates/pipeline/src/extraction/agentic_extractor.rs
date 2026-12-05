@@ -1770,9 +1770,7 @@ async fn load_support_entities(
     ctx: &ExtractionContext,
     candidates: &[super::support::SupportCandidate],
 ) -> Vec<super::support_context::SupportEntity> {
-    use super::support_context::{
-        pointed_entity_ids, SupportEntity, SUPPORT_ENTITY_FACT_LIMIT,
-    };
+    use super::support_context::{pointed_entity_ids, SupportEntity, SUPPORT_ENTITY_FACT_LIMIT};
     use std::str::FromStr;
     let Some(storage) = &ctx.storage else {
         return Vec::new();
@@ -1798,10 +1796,7 @@ async fn load_support_entities(
             .unwrap_or_default()
             .into_iter()
             .filter(|fact| {
-                crate::scheduler::grounding::same_authorization_partition(
-                    &fact.base,
-                    &entity.base,
-                )
+                crate::scheduler::grounding::same_authorization_partition(&fact.base, &entity.base)
             })
             .map(|fact| {
                 let object = fact.object_text.clone().unwrap_or_else(|| {
@@ -2498,13 +2493,12 @@ impl AgenticExtractor {
         let configured_context = super::support_context::configured_support_evidence_context()?;
         // The stored records of the entities the claims point to, read once
         // per call so every batch is judged against the same versions.
-        let entities = if configured_context
-            == super::support_context::SupportEvidenceContext::Document
-        {
-            boxed_extraction_phase(|| load_support_entities(ctx, &candidates)).await
-        } else {
-            Vec::new()
-        };
+        let entities =
+            if configured_context == super::support_context::SupportEvidenceContext::Document {
+                boxed_extraction_phase(|| load_support_entities(ctx, &candidates)).await
+            } else {
+                Vec::new()
+            };
         // The whole revision when the node is a part of it and it fits; every
         // quote is a slice of the node, which is a slice of the revision.
         let document_text = ctx
@@ -2523,8 +2517,7 @@ impl AgenticExtractor {
         };
         let evidence_context =
             super::support_context::effective_context(configured_context, &document);
-        let evidence_digest =
-            super::support_context::evidence_digest(evidence_context, &document);
+        let evidence_digest = super::support_context::evidence_digest(evidence_context, &document);
         let system_prompt = super::support_context::support_system_prompt(evidence_context);
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
         let document_context =
@@ -2666,11 +2659,8 @@ impl AgenticExtractor {
                         )
                     })?
             };
-            let prompt = super::support_context::support_batch_input(
-                evidence_context,
-                batch,
-                &document,
-            )?;
+            let prompt =
+                super::support_context::support_batch_input(evidence_context, batch, &document)?;
             let result = boxed_extraction_phase(|| agent.run(ContentInput::Text(prompt)))
                 .await
                 .map_err(|error| {
@@ -2741,10 +2731,8 @@ impl AgenticExtractor {
         // any other verdict the claim continues without the pointer, as a
         // claim about the document's own occurrence, and its receipt is
         // minted for that pointer-less claim.
-        let identity_tally = super::support_context::apply_identity_verdicts(
-            assertions,
-            &identity_verdicts,
-        );
+        let identity_tally =
+            super::support_context::apply_identity_verdicts(assertions, &identity_verdicts);
         if identity_tally.pointers > 0 {
             eprintln!(
                 "[agentic] identity verdicts: pointers={} accepted={} refused={} unresolved={} none={}",

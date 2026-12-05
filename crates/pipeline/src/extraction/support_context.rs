@@ -415,7 +415,10 @@ mod tests {
         assert_eq!(input["entities"][0]["id"], "entity:one");
         assert_eq!(input["entities"][0]["display_name"], "Riverside Library");
         assert_eq!(input["entities"][0]["aliases"][0], "the library");
-        assert_eq!(input["candidates"][0]["claim"]["subject_entity"], "entity:one");
+        assert_eq!(
+            input["candidates"][0]["claim"]["subject_entity"],
+            "entity:one"
+        );
 
         // The digest covers the document and the exact record version shown.
         let document_only = evidence_digest(SupportEvidenceContext::Document, &document(None));
@@ -527,9 +530,7 @@ mod tests {
         );
         let prompt = support_system_prompt(SupportEvidenceContext::Document);
         assert!(prompt.starts_with(include_str!("../../prompts/assertion_support.txt")));
-        assert!(prompt.ends_with(include_str!(
-            "../../prompts/assertion_support_document.txt"
-        )));
+        assert!(prompt.ends_with(include_str!("../../prompts/assertion_support_document.txt")));
         assert_eq!(
             context_contract(SupportEvidenceContext::Document),
             Some("document-context-v1")
@@ -539,9 +540,8 @@ mod tests {
     #[test]
     fn event_time_reading_is_a_calendar_value_or_a_declared_local_time_never_a_guess() {
         let zone = Some(chrono_tz::Europe::Stockholm);
-        let reading = |time, precision, zone| {
-            event_time_reading(&candidate(time, precision).claim, zone)
-        };
+        let reading =
+            |time, precision, zone| event_time_reading(&candidate(time, precision).claim, zone);
         assert_eq!(
             reading(Some("2026-11-12T00:00:00Z"), Some("day"), zone).unwrap(),
             "calendar date 2026-11-12"
@@ -565,7 +565,10 @@ mod tests {
             "local time 2026-06-10T15:00:00+02:00 in Europe/Stockholm"
         );
         // A clock time without a declared zone is not restated.
-        assert_eq!(reading(Some("2026-11-19T14:30:00Z"), Some("minute"), None), None);
+        assert_eq!(
+            reading(Some("2026-11-19T14:30:00Z"), Some("minute"), None),
+            None
+        );
         assert_eq!(reading(Some("2026-11-19T14:30:00Z"), None, None), None);
         assert_eq!(reading(None, Some("day"), zone), None);
     }
@@ -670,7 +673,10 @@ mod tests {
         assert_eq!(assertions[0].subject_entity_id.as_deref(), Some("entity:a"));
         assert_eq!(assertions[0].object_entity_id, None, "refused");
         assert_eq!(assertions[1].subject_entity_id, None, "unresolved");
-        assert_eq!(assertions[1].object_entity_id, None, "no pointer stays none");
+        assert_eq!(
+            assertions[1].object_entity_id, None,
+            "no pointer stays none"
+        );
         assert_eq!(assertions[2].subject_entity_id, None, "no record shown");
         assert_eq!(assertions[2].object_entity_id.as_deref(), Some("entity:d"));
         assert_eq!(assertions[3].subject_entity_id.as_deref(), Some("entity:e"));

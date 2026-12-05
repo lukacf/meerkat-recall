@@ -14,6 +14,12 @@
 //! the end of its queue is refused and recorded as a failure, so an unplanned
 //! retry can never pass unnoticed.
 //!
+//! A support request that carries a `request_id` is a correlated request:
+//! the answer of [`Reply::Output`] then echoes that id, as a real verifier
+//! does, unless the scripted answer names a `request_id` itself.
+//! [`Reply::Verbatim`] is never completed, so a test can answer without an
+//! id or with the id of another request.
+//!
 //! Both wire formats of the governed clients are served: Anthropic
 //! (`POST .../messages`) and `OpenAI` (`POST .../responses`), as server-sent
 //! events.
@@ -53,6 +59,9 @@ pub enum Reply {
     Output(Value),
     /// An HTTP error with this status and JSON body.
     Status(u16, Value),
+    /// A final structured output sent exactly as written: the request id of
+    /// a correlated support request is not added to it.
+    Verbatim(Value),
 }
 
 impl Reply {
@@ -97,8 +106,11 @@ pub struct Call {
     /// The verifier candidates found in a support request: the bare array of
     /// the quote-only contract or the `candidates` of the document contract.
     pub candidates: Option<Vec<Value>>,
-    /// The enclosing document-contract object of a support request, if any.
+    /// The object enclosing the candidates of a support request, if any:
+    /// the document contract, or the correlated quote-only request.
     pub support_input: Option<Value>,
+    /// The `request_id` of a correlated support request.
+    pub request_id: Option<String>,
 }
 
 /// A support call held open until the test releases it.
@@ -339,6 +351,12 @@ async fn dispatch(
     let found = (role == Some(Role::Support))
         .then(|| find_support_candidates(&body))
         .flatten();
+    let request_id = found
+        .as_ref()
+        .and_then(|(_, input)| input.as_ref())
+        .and_then(|input| input.get("request_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     // Record every request before answering it: a refused or malformed
     // request still counts as outbound traffic.
     let (reply, hold) = {
@@ -351,6 +369,7 @@ async fn dispatch(
             body: body.clone(),
             candidates: found.as_ref().map(|(rows, _)| rows.clone()),
             support_input: found.as_ref().and_then(|(_, input)| input.clone()),
+            request_id: request_id.clone(),
         });
         let Some(role) = role else {
             state
@@ -382,7 +401,17 @@ async fn dispatch(
         }
     }
     match reply {
-        Reply::Output(output) => text_response(
+        Reply::Output(mut output) => {
+            if let (Some(id), Some(answer)) = (request_id, output.as_object_mut()) {
+                answer.entry("request_id").or_insert_with(|| json!(id));
+            }
+            text_response(
+                &uri,
+                model.as_deref().unwrap_or_default(),
+                &output.to_string(),
+            )
+        }
+        Reply::Verbatim(output) => text_response(
             &uri,
             model.as_deref().unwrap_or_default(),
             &output.to_string(),

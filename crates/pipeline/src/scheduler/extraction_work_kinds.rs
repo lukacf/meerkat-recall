@@ -1735,14 +1735,14 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_doc_id(doc.as_ref().map(|item| item.base.id.to_string()))
     .with_doc_title(doc.as_ref().map(|item| item.title.clone()))
     .with_sidecar_text(doc.as_ref().and_then(|item| item.sidecar_text.clone()))
-    // The document row links its source only on some ingestion paths. The
-    // grounded lineage always names the source that supports this revision,
-    // so its declared time is used when the document row gives none.
+    // The source row's timestamp is filled in by ingest normalization,
+    // which need not have run when the revision is extracted. The grounded
+    // lineage's source then still declares its time in its metadata.
     .with_source_timestamp(
         source
             .as_ref()
             .and_then(|item| item.timestamp)
-            .or(lineage.source.timestamp),
+            .or_else(|| declared_source_time(&lineage.source)),
     )
     // The node is only a part of its revision: the rest (headings, date
     // lines, the sender) is context for the extractor and the verifier.
@@ -2256,6 +2256,22 @@ async fn withhold_node(
     })
 }
 
+/// The time a source declares for its content: its timestamp, or, before
+/// ingest normalization has filled that in, the same metadata keys that
+/// normalization reads, in the same order, as RFC 3339.
+fn declared_source_time(
+    source: &elephant_types::records::source::Source,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    source.timestamp.or_else(|| {
+        ["timestamp", "time", "published_at", "created_at"]
+            .iter()
+            .find_map(|key| source.metadata.get(*key))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&chrono::Utc))
+    })
+}
+
 fn apply_revision_offsets(
     assertions: &mut [RawAssertion],
     node_span_start: u32,
@@ -2566,6 +2582,55 @@ mod routing_tests {
             media_attachments: Vec::new(),
             rendition_key: "rendition".to_string(),
             metadata,
+        }
+    }
+
+    #[test]
+    fn declared_source_time_reads_the_row_then_the_metadata_like_ingest_normalization() {
+        let at = |text: &str| {
+            chrono::DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        // Before normalization the row has no timestamp; the metadata does.
+        let source = make_source(
+            "space-1",
+            SourceType::Web,
+            serde_json::json!({"timestamp": "2026-11-13T16:49:20+01:00"}),
+        );
+        assert_eq!(source.timestamp, None);
+        assert_eq!(
+            declared_source_time(&source),
+            Some(at("2026-11-13T15:49:20Z"))
+        );
+        // The row's own timestamp wins once it is set.
+        let mut normalized = source.clone();
+        normalized.timestamp = Some(at("2026-01-01T00:00:00Z"));
+        assert_eq!(
+            declared_source_time(&normalized),
+            Some(at("2026-01-01T00:00:00Z"))
+        );
+        // Keys in normalization order; a later key is used when the earlier
+        // ones are absent.
+        let published = make_source(
+            "space-1",
+            SourceType::Web,
+            serde_json::json!({"published_at": "2026-05-02T08:00:00Z"}),
+        );
+        assert_eq!(
+            declared_source_time(&published),
+            Some(at("2026-05-02T08:00:00Z"))
+        );
+        // No declared time, or one that is not RFC 3339: none, never a guess.
+        for metadata in [
+            serde_json::json!({}),
+            serde_json::json!({"timestamp": "13 November"}),
+            serde_json::json!({"observed_at": "2026-11-13T16:49:20+01:00"}),
+        ] {
+            assert_eq!(
+                declared_source_time(&make_source("space-1", SourceType::Web, metadata)),
+                None
+            );
         }
     }
 

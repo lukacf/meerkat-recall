@@ -7460,6 +7460,16 @@ async fn run_work_queue_loop(
                                             error!("Returned metrics changed frozen extraction input; refusing completion");
                                             return;
                                         }
+                                        // The frozen verification format and the verdict seals are
+                                        // write-once: returned metrics may neither replace nor drop
+                                        // them. The run update repeats this inside its transaction.
+                                        if let Err(error) = elephant_storage::work_run_repository::preserve_write_once_metrics(
+                                            &updated_run.metrics.custom,
+                                            &mut run_metrics.custom,
+                                        ) {
+                                            error!(%error, "Returned metrics changed a sealed extraction reference; refusing completion");
+                                            return;
+                                        }
                                         for (key, value) in &updated_run.metrics.custom {
                                             run_metrics.custom.entry(key.clone()).or_insert_with(|| value.clone());
                                         }

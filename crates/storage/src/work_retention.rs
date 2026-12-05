@@ -296,6 +296,13 @@ pub(crate) async fn update_item_guarded(
     Ok(changed.unwrap_or(false).then_some(record))
 }
 
+/// How often an update that involves write-once metrics re-reads a run
+/// that changed under it before it gives up.
+const WRITE_ONCE_UPDATE_ATTEMPTS: usize = 8;
+
+/// Thrown by an unguarded replacement that finds a write-once metric.
+const WRITE_ONCE_RACE: &str = "work_run_write_once_race";
+
 pub(crate) async fn update_run(
     client: &StorageClient,
     space: &str,
@@ -317,6 +324,13 @@ pub(crate) async fn update_run(
                 if old.base.deleted_at.is_some() {
                     return Err(StorageError::NotFound(id.to_string()));
                 }
+                // Write-once metrics are compared and carried inside the
+                // transaction that replaces the run.
+                let mut record = record.clone();
+                crate::work_run_repository::preserve_write_once_metrics(
+                    &old.metrics.custom,
+                    &mut record.metrics.custom,
+                )?;
                 if hot.is_some() {
                     let _ = tx.replace(record.clone())?;
                 } else {
@@ -329,8 +343,58 @@ pub(crate) async fn update_run(
             })
             .await;
     }
+    // Write-once metrics: carry the stored values into the replacement and
+    // replace only the exact stored version they were compared with. A run
+    // that changed in between is read again.
+    for _ in 0..WRITE_ONCE_UPDATE_ATTEMPTS {
+        let Some(old) = get_run(client, space, id).await? else {
+            return Err(StorageError::NotFound(id.to_string()));
+        };
+        if !crate::work_run_repository::involves_write_once_metric(&old, &record) {
+            match replace_run(client, space, id, record.clone()).await {
+                // A write-once metric was stored since the read above.
+                Err(error) if error.to_string().contains(WRITE_ONCE_RACE) => continue,
+                other => return other,
+            }
+        }
+        let mut guarded = record.clone();
+        crate::work_run_repository::preserve_write_once_metrics(
+            &old.metrics.custom,
+            &mut guarded.metrics.custom,
+        )?;
+        let mut response = client.query_bind_checked(
+            &format!("BEGIN TRANSACTION; LET $hot = (SELECT * FROM ONLY $id WHERE space_id = $space); LET $cold = (SELECT * FROM ONLY $archive WHERE space_id = $space); LET $old = IF $hot != NONE {{ $hot }} ELSE {{ $cold.record }}; IF $old = NONE OR $old.deleted_at IS NOT NONE {{ THROW 'work_run_not_found'; }}; LET $same = <datetime>$old.updated_at = $seen; IF $same {{ UPSERT $id CONTENT $record; {RETIRE_ARCHIVE_SQL} }}; RETURN $same; COMMIT TRANSACTION;"),
+            crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "archive" => crate::surreal::thing_from_record_id(&archive_id(id)), "space" => space, "seen" => crate::surreal::datetime_from_chrono(old.base.updated_at), "record" => WorkRunRepository::work_run_to_value(&guarded)? }
+        ).await?;
+        let replaced: Option<bool> = response
+            .take(response.num_statements() - 1)
+            .map_err(|e| StorageError::QueryError(format!("Guarded run update: {e}")))?;
+        if replaced.unwrap_or(false) {
+            return Ok(guarded);
+        }
+    }
+    Err(StorageError::Conflict(
+        "work_run_changed_during_write_once_update".into(),
+    ))
+}
+
+/// Replace a run that holds no write-once metric and is given none.
+async fn replace_run(
+    client: &StorageClient,
+    space: &str,
+    id: &RecordId,
+    record: WorkRun,
+) -> StorageResult<WorkRun> {
+    // Refused when the stored run holds a write-once metric after all: the
+    // caller then takes the guarded path.
+    let held = crate::work_run_repository::WRITE_ONCE_RUN_METRICS
+        .iter()
+        .chain(crate::work_run_repository::WRITE_ONCE_RUN_METRIC_MAPS.iter())
+        .map(|key| format!("$old.metrics.custom.{key} != NONE"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
     client.query_bind_checked(
-        &format!("BEGIN TRANSACTION; LET $hot = (SELECT * FROM ONLY $id WHERE space_id = $space); LET $cold = (SELECT * FROM ONLY $archive WHERE space_id = $space); LET $old = IF $hot != NONE {{ $hot }} ELSE {{ $cold.record }}; IF $old = NONE OR $old.deleted_at IS NOT NONE {{ THROW 'work_run_not_found'; }}; UPSERT $id CONTENT $record; {RETIRE_ARCHIVE_SQL} COMMIT TRANSACTION;"),
+        &format!("BEGIN TRANSACTION; LET $hot = (SELECT * FROM ONLY $id WHERE space_id = $space); LET $cold = (SELECT * FROM ONLY $archive WHERE space_id = $space); LET $old = IF $hot != NONE {{ $hot }} ELSE {{ $cold.record }}; IF $old = NONE OR $old.deleted_at IS NOT NONE {{ THROW 'work_run_not_found'; }}; IF {held} {{ THROW '{WRITE_ONCE_RACE}'; }}; UPSERT $id CONTENT $record; {RETIRE_ARCHIVE_SQL} COMMIT TRANSACTION;"),
         crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "archive" => crate::surreal::thing_from_record_id(&archive_id(id)), "space" => space, "record" => WorkRunRepository::work_run_to_value(&record)? }
     ).await?;
     Ok(record)

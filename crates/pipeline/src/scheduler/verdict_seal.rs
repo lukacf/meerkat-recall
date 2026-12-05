@@ -45,12 +45,16 @@ use crate::extraction::{
 };
 
 /// Key of the work run's custom metrics under which seals are kept, one per
-/// artifact id.
-pub const VERDICT_SEALS_KEY: &str = "extraction_verdict_seals";
+/// artifact id (`extraction_verdict_seals`). The store treats every entry
+/// as write-once: no run update can replace or lose it.
+pub const VERDICT_SEALS_KEY: &str =
+    elephant_storage::work_run_repository::WRITE_ONCE_RUN_METRIC_MAPS[0];
 
 /// Key of the work run's custom metrics under which the frozen verification
-/// settings of an attempt in the sealed format are kept.
-pub const VERIFICATION_FORMAT_KEY: &str = "extraction_verification_format";
+/// settings of an attempt in the sealed format are kept
+/// (`extraction_verification_format`). Write-once in the store.
+pub const VERIFICATION_FORMAT_KEY: &str =
+    elephant_storage::work_run_repository::WRITE_ONCE_RUN_METRICS[0];
 
 /// Version of the seal.
 pub const VERDICT_SEAL_CONTRACT: &str = "extraction-verdict-seal-v1";
@@ -468,6 +472,44 @@ pub(crate) async fn write_seal(
     repo.update(space_id, work_run_id, run)
         .await
         .map_err(PipelineError::StorageError)?;
+    Ok(())
+}
+
+/// Refuse to extract again in a run that already sealed a verified
+/// proposal for `artifact_id` and never staged it (the process stopped
+/// between the two writes).
+///
+/// The seal stays where it is and authorizes nothing: it is looked up only
+/// under this run and this artifact id, and it matches only the exact rows
+/// and records it was made from, which were never stored. The attempt is
+/// over. Verifying a second time inside it would be a verification the
+/// attempt was not charged for, so the work item's next attempt, a new run
+/// with its own artifact id and its own charge, does the work.
+///
+/// # Errors
+///
+/// `PipelineError::InvalidState` naming `extraction_seal_without_artifact`.
+pub(crate) async fn refuse_orphan_seal(
+    storage: &StorageClient,
+    space_id: &str,
+    work_run_id: &RecordId,
+    artifact_id: &RecordId,
+) -> Result<(), PipelineError> {
+    let run = WorkRunRepository::new(storage.clone())
+        .get(space_id, work_run_id)
+        .await
+        .map_err(PipelineError::StorageError)?;
+    let sealed = run
+        .as_ref()
+        .and_then(|run| run.metrics.custom.get(VERDICT_SEALS_KEY))
+        .and_then(|seals| seals.get(artifact_id.to_string()))
+        .is_some();
+    if sealed {
+        return Err(PipelineError::InvalidState(
+            "extraction_seal_without_artifact: this attempt sealed a verified proposal and did not stage it; the attempt is over and is not verified a second time"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1319,6 +1361,93 @@ mod tests {
             .await
             .expect("settings")
             .sealed_format());
+    }
+
+    /// The process stops after the seal is written and before the artifact
+    /// is created.
+    #[tokio::test]
+    async fn a_seal_whose_artifact_was_never_staged_authorizes_nothing_and_ends_its_attempt() {
+        let sealed = sealed_extraction(true).await;
+        let run = new_run(&sealed.storage, None).await;
+        freeze_format(&sealed.storage, SPACE, &run.base.id, settings())
+            .await
+            .expect("frozen");
+        let (staged, seal) = restaged(&sealed, &[0, 2]).await;
+        let artifact_id = RecordId::new_v4(TableName::WorkArtifact);
+        // Nothing sealed yet: the attempt may extract.
+        refuse_orphan_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id)
+            .await
+            .expect("no seal, no refusal");
+        write_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id, &seal)
+            .await
+            .expect("sealed");
+        // Interrupted here. The same run is entered again: it does not
+        // extract and verify a second time.
+        let error = refuse_orphan_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id)
+            .await
+            .expect_err("the attempt is over");
+        assert!(
+            matches!(&error, PipelineError::InvalidState(reason)
+                if reason.starts_with("extraction_seal_without_artifact")),
+            "{error}"
+        );
+        // A second verification with another outcome cannot replace the
+        // seal, through the seal writer or through a plain run update.
+        let (_, other) = restaged(&sealed, &[0, 1, 2]).await;
+        assert!(
+            write_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id, &other)
+                .await
+                .is_err()
+        );
+        let repo = WorkRunRepository::new(sealed.storage.clone());
+        let mut replaced = repo.get(SPACE, &run.base.id).await.unwrap().unwrap();
+        replaced.metrics.custom.insert(
+            VERDICT_SEALS_KEY.into(),
+            json!({artifact_id.to_string(): serde_json::to_value(&other).unwrap()}),
+        );
+        assert!(repo.update(SPACE, &run.base.id, replaced).await.is_err());
+        // An update from a copy read before the seal keeps the seal.
+        let mut stale = repo.get(SPACE, &run.base.id).await.unwrap().unwrap();
+        stale.metrics.custom.remove(VERDICT_SEALS_KEY);
+        stale.metrics.custom.remove(VERIFICATION_FORMAT_KEY);
+        stale.success = true;
+        repo.update(SPACE, &run.base.id, stale)
+            .await
+            .expect("update");
+        let kept = repo.get(SPACE, &run.base.id).await.unwrap().unwrap();
+        assert!(kept.success);
+        assert_eq!(frozen_format(&kept).unwrap(), Some(settings()));
+        assert_eq!(
+            kept.metrics.custom[VERDICT_SEALS_KEY][artifact_id.to_string()],
+            serde_json::to_value(&seal).unwrap()
+        );
+        // The orphan seal authorizes no other candidate: the same rows
+        // under another artifact id of this run, or under the sealed id in
+        // another run, find no seal of their own.
+        let mut same_run = staged.clone();
+        same_run.work_run = Link::new(run.base.id.clone());
+        let reason = integrity_failure(&sealed.storage, SPACE, &same_run)
+            .await
+            .unwrap()
+            .expect("no seal for this artifact id");
+        assert!(reason.contains("sealed none"), "{reason}");
+        let other_run = new_run(&sealed.storage, None).await;
+        let mut elsewhere = staged.clone();
+        elsewhere.base.id = artifact_id.clone();
+        elsewhere.work_run = Link::new(other_run.base.id.clone());
+        assert!(integrity_failure(&sealed.storage, SPACE, &elsewhere)
+            .await
+            .unwrap()
+            .is_some());
+        // And under its own run and id it matches only the rows it sealed.
+        let mut edited = staged.clone();
+        edited.base.id = artifact_id.clone();
+        edited.work_run = Link::new(run.base.id.clone());
+        set_assertions(&mut edited, &[serialized(&sealed.proposal[0])]);
+        assert!(integrity_failure(&sealed.storage, SPACE, &edited)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

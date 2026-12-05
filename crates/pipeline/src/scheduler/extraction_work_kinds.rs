@@ -1719,6 +1719,13 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         }
     }
 
+    // An attempt that sealed a verified proposal and stopped before staging
+    // it does not extract and verify a second time.
+    boxed_extraction_work(|| {
+        super::verdict_seal::refuse_orphan_seal(storage, space_id, work_run_id, &artifact_id)
+    })
+    .await?;
+
     // Load space config, then resolve extraction purpose/skill from
     // space config + doc/source metadata + source type defaults.
     let space_config_repo = SpaceConfigRepository::new(storage.clone());

@@ -398,6 +398,16 @@ ids, event time and title, evidence span and quote hash, support receipt,
 occurrence decision), the fingerprint of its receipt and a digest of its
 occurrence decision.
 
+The frozen format and every seal are write-once in the store. Each update
+of a work run compares them inside its own transaction: a value the update
+lacks is carried over (an update built from an earlier read cannot lose
+it), a new seal entry can be added, and an update that would change a stored
+value is refused. A seal whose artifact was never staged (the process
+stopped between the two writes) authorizes nothing: it is found only under
+its own run and artifact id and matches only the rows it was made from. The
+attempt that wrote it does not verify a second time; the next attempt of
+the work item, with its own charge, does the work.
+
 A staged artifact must agree with its run exactly: at first validation,
 when a previously validated artifact is resumed after a restart, and once
 more at the final bundle comparison before a new commit is written. Any of

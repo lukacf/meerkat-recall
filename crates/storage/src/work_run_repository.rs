@@ -19,6 +19,90 @@ use crate::repository::Repository;
 mod trusted_proposal_context;
 pub use trusted_proposal_context::create_trusted_proposal_context;
 
+/// Custom metrics of a work run that are written once: a stored value is
+/// never replaced or lost by a later update of the run.
+pub const WRITE_ONCE_RUN_METRICS: [&str; 1] = ["extraction_verification_format"];
+
+/// Custom metrics of a work run that are maps of write-once entries: an
+/// entry can be added; a stored entry is never replaced or lost.
+pub const WRITE_ONCE_RUN_METRIC_MAPS: [&str; 1] = ["extraction_verdict_seals"];
+
+/// Error text of an update that would change a write-once run metric.
+pub const WRITE_ONCE_CONFLICT: &str = "work_run_write_once_metric_conflict";
+
+/// Carry the write-once metrics stored in `old` into `new`.
+///
+/// `new` is about to replace `old`. A value or entry that `new` lacks is
+/// restored from `old` (an update built from an earlier read of the run
+/// cannot lose it); one that `new` holds with a different value is a
+/// conflict.
+///
+/// # Errors
+///
+/// `StorageError::Conflict` with [`WRITE_ONCE_CONFLICT`].
+#[allow(
+    clippy::implicit_hasher,
+    reason = "The metrics map of a work run uses the default hasher."
+)]
+pub fn preserve_write_once_metrics(
+    old: &std::collections::HashMap<String, serde_json::Value>,
+    new: &mut std::collections::HashMap<String, serde_json::Value>,
+) -> StorageResult<()> {
+    let conflict = || StorageError::Conflict(WRITE_ONCE_CONFLICT.into());
+    for key in WRITE_ONCE_RUN_METRICS {
+        let Some(stored) = old.get(key) else { continue };
+        match new.get(key) {
+            None => {
+                new.insert(key.to_string(), stored.clone());
+            }
+            Some(value) if value == stored => {}
+            Some(_) => return Err(conflict()),
+        }
+    }
+    for key in WRITE_ONCE_RUN_METRIC_MAPS {
+        let Some(stored) = old.get(key) else { continue };
+        let Some(stored_entries) = stored.as_object() else {
+            // Not a map: the whole value is write-once.
+            match new.get(key) {
+                None => {
+                    new.insert(key.to_string(), stored.clone());
+                }
+                Some(value) if value == stored => {}
+                Some(_) => return Err(conflict()),
+            }
+            continue;
+        };
+        let entries = new
+            .entry(key.to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(entries) = entries.as_object_mut() else {
+            return Err(conflict());
+        };
+        for (name, value) in stored_entries {
+            match entries.get(name) {
+                None => {
+                    entries.insert(name.clone(), value.clone());
+                }
+                Some(current) if current == value => {}
+                Some(_) => return Err(conflict()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether either side holds a write-once run metric.
+fn holds_write_once_metric(metrics: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+    WRITE_ONCE_RUN_METRICS
+        .iter()
+        .chain(WRITE_ONCE_RUN_METRIC_MAPS.iter())
+        .any(|key| metrics.contains_key(*key))
+}
+
+pub(crate) fn involves_write_once_metric(old: &WorkRun, new: &WorkRun) -> bool {
+    holds_write_once_metric(&old.metrics.custom) || holds_write_once_metric(&new.metrics.custom)
+}
+
 pub(crate) const WORK_RUN_PROJECTION: &str = r"
     id,
     space_id,
@@ -624,6 +708,107 @@ mod tests {
         let result = repo.update("test_space", &id, updated).await.unwrap();
         assert!(result.success);
         assert!(result.completed_at.is_some());
+    }
+
+    /// A run update is a whole-record replacement. Write-once metrics
+    /// stored by one writer survive a replacement built from an earlier
+    /// read by another, can gain entries, and are never replaced.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        clippy::significant_drop_in_scrutinee,
+        reason = "Keep each client and repo in scope through the assertions on its backend."
+    )]
+    async fn write_once_run_metrics_survive_stale_updates_and_refuse_replacement() {
+        use serde_json::json;
+        for client in [
+            StorageClient::new_memory().await.unwrap(),
+            StorageClient::new_embedded().await.unwrap(),
+        ] {
+            let repo = WorkRunRepository::new(client);
+            let created = repo.create(create_test_work_run()).await.unwrap();
+            let id = created.base.id.clone();
+            let format_key = WRITE_ONCE_RUN_METRICS[0];
+            let seals_key = WRITE_ONCE_RUN_METRIC_MAPS[0];
+
+            // The settlement path read the run before anything was sealed.
+            let stale = repo.get("test_space", &id).await.unwrap().unwrap();
+
+            // The extraction freezes its format and seals one artifact.
+            let mut sealing = stale.clone();
+            sealing
+                .metrics
+                .custom
+                .insert(format_key.into(), json!({"version": "v1", "rule": true}));
+            sealing
+                .metrics
+                .custom
+                .insert(seals_key.into(), json!({"artifact:a": {"rows": 2}}));
+            repo.update("test_space", &id, sealing).await.unwrap();
+
+            // The stale copy is written back with other changes: the
+            // interrupted writer cannot lose what was sealed in between.
+            let mut settled = stale.clone();
+            settled.success = true;
+            settled.metrics.tokens_used = 77;
+            settled
+                .metrics
+                .custom
+                .insert("other".into(), json!("kept as written"));
+            let written = repo.update("test_space", &id, settled).await.unwrap();
+            for run in [written, repo.get("test_space", &id).await.unwrap().unwrap()] {
+                assert!(run.success);
+                assert_eq!(run.metrics.tokens_used, 77);
+                assert_eq!(run.metrics.custom["other"], json!("kept as written"));
+                assert_eq!(
+                    run.metrics.custom[format_key],
+                    json!({"version": "v1", "rule": true})
+                );
+                assert_eq!(
+                    run.metrics.custom[seals_key],
+                    json!({"artifact:a": {"rows": 2}})
+                );
+            }
+
+            // A second artifact can be sealed; the first entry stays.
+            let mut second = repo.get("test_space", &id).await.unwrap().unwrap();
+            second.metrics.custom.insert(
+                seals_key.into(),
+                json!({"artifact:a": {"rows": 2}, "artifact:b": {"rows": 0}}),
+            );
+            repo.update("test_space", &id, second).await.unwrap();
+
+            // Conflicting writes: another seal for a sealed artifact, another
+            // format, a seal map replaced by something that is not a map.
+            for (key, value) in [
+                (seals_key, json!({"artifact:a": {"rows": 3}})),
+                (format_key, json!({"version": "v1", "rule": false})),
+                (seals_key, json!("lost")),
+            ] {
+                let mut conflicting = repo.get("test_space", &id).await.unwrap().unwrap();
+                conflicting.metrics.custom.insert(key.into(), value);
+                conflicting.metrics.tokens_used = 1;
+                let error = repo
+                    .update("test_space", &id, conflicting)
+                    .await
+                    .expect_err("a write-once metric cannot be replaced");
+                assert!(
+                    matches!(&error, StorageError::Conflict(reason) if reason == WRITE_ONCE_CONFLICT),
+                    "{error}"
+                );
+            }
+            // Nothing of the refused writes was stored.
+            let stored = repo.get("test_space", &id).await.unwrap().unwrap();
+            assert_eq!(stored.metrics.tokens_used, 77);
+            assert_eq!(
+                stored.metrics.custom[seals_key],
+                json!({"artifact:a": {"rows": 2}, "artifact:b": {"rows": 0}})
+            );
+            assert_eq!(
+                stored.metrics.custom[format_key],
+                json!({"version": "v1", "rule": true})
+            );
+        }
     }
 
     #[tokio::test]

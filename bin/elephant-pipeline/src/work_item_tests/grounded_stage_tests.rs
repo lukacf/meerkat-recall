@@ -292,6 +292,25 @@ impl Fixture {
         text: &str,
         generation_endpoint: Option<&str>,
     ) -> Self {
+        Box::pin(Self::new_on_storage_at(
+            storage,
+            space,
+            text,
+            generation_endpoint,
+            None,
+        ))
+        .await
+    }
+
+    /// As [`Fixture::new_on_storage`], for a source that declares the time
+    /// of its content.
+    pub(super) async fn new_on_storage_at(
+        storage: StorageClient,
+        space: &str,
+        text: &str,
+        generation_endpoint: Option<&str>,
+        source_timestamp: Option<chrono::DateTime<Utc>>,
+    ) -> Self {
         elephant_migrations::apply_schema(&storage)
             .await
             .expect("complete runtime schema");
@@ -436,6 +455,7 @@ impl Fixture {
             AssertionValidator::hash_quote(text),
         );
         source.external_id = Some(format!("stage-oracle:{}", uuid::Uuid::new_v4()));
+        source.timestamp = source_timestamp;
         source
             .set_manual_doc_template(&ManualDocTemplate {
                 doc_id: RecordId::new_v4(TableName::Doc).to_string(),

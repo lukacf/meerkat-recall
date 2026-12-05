@@ -59,6 +59,9 @@ pub enum Reply {
     Output(Value),
     /// An HTTP error with this status and JSON body.
     Status(u16, Value),
+    /// The model's final text, sent as written; an empty text is a call
+    /// that produced no output.
+    Text(String),
     /// A final structured output sent exactly as written: the request id of
     /// a correlated support request is not added to it.
     Verbatim(Value),
@@ -411,6 +414,7 @@ async fn dispatch(
                 &output.to_string(),
             )
         }
+        Reply::Text(text) => text_response(&uri, model.as_deref().unwrap_or_default(), &text),
         Reply::Verbatim(output) => text_response(
             &uri,
             model.as_deref().unwrap_or_default(),

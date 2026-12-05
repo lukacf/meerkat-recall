@@ -30,13 +30,17 @@ use serde_json::{json, Value};
 mod provider_script;
 use provider_script::{Reply, Role, ScriptedProvider};
 
-/// The four opt-in settings of the extraction change, all off by default.
-const GATES: [&str; 4] = [
+/// The process settings these tests manage: the four opt-in settings of the
+/// extraction change, all off by default, and the size from which a text is
+/// extracted with the direct prompt.
+const GATES: [&str; 5] = [
     "PIPELINE_SUPPORT_EVIDENCE_CONTEXT",
     "PIPELINE_UNSUPPORTED_CLAIMS",
     "EVENT_PROJECTION_REQUIRE_EVIDENCE",
     "PIPELINE_SOURCE_LOCAL_TIMEZONE",
+    DIRECT_THRESHOLD,
 ];
+const DIRECT_THRESHOLD: &str = "PIPELINE_AGENTIC_DIRECT_EXTRACTION_THRESHOLD_TOKENS";
 /// The opt-in set: document evidence context, dropping, the occurrence rule
 /// and a declared zone.
 const OPT_IN: [(&str, &str); 4] = [
@@ -274,13 +278,29 @@ async fn start(
     extraction: Vec<Reply>,
     support: Vec<Reply>,
 ) -> Run {
+    Box::pin(start_at(
+        storage, embedded, gauge, extraction, support, None,
+    ))
+    .await
+}
+
+/// As [`start`], for a source that declares the time of its content.
+async fn start_at(
+    storage: StorageClient,
+    embedded: bool,
+    gauge: &Gauge,
+    extraction: Vec<Reply>,
+    support: Vec<Reply>,
+    source_timestamp: Option<chrono::DateTime<Utc>>,
+) -> Run {
     let (space, model) = names(embedded);
     let provider = ScriptedProvider::start(extraction, support).await;
-    let mut fixture = Box::pin(Fixture::new_on_storage(
+    let mut fixture = Box::pin(Fixture::new_on_storage_at(
         storage,
         space,
         &gauge.text,
         Some(&provider.endpoint),
+        source_timestamp,
     ))
     .await;
     fixture.config.transient_retry_base_delay_secs = 1;
@@ -2880,5 +2900,192 @@ fn a_malformed_original_quote_with_every_setting_off_fails_terminally_without_re
         assert!(published(&fixture).await.is_empty());
         assert_eq!(provider.counts(), (1, 1));
         assert_eq!(extractor.contexts().len(), 1);
+    });
+}
+
+// Prompt paths. A source that declares the time of its content states it to
+// the extractor in the same words on every prompt path: the agentic prompt
+// and the direct prompt, which is used for a large text and as the fallback
+// after an agentic run without output.
+
+const SOURCE_TIME: &str = "2026-11-13T15:49:20+00:00";
+const SOURCE_TIME_STATED: &str = "\n\nSource timestamp:\n2026-11-13T15:49:20+00:00";
+
+fn source_time() -> chrono::DateTime<Utc> {
+    chrono::DateTime::parse_from_rfc3339(SOURCE_TIME)
+        .expect("source time")
+        .with_timezone(&Utc)
+}
+
+/// The size of the synthetic text as the extractor estimates it.
+fn kiln_tokens() -> usize {
+    KILN_TEXT.len().div_ceil(4)
+}
+
+/// The user prompt of an extraction request: every text of its user
+/// messages, in order.
+fn user_prompt(body: &Value) -> String {
+    fn texts(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::String(text) => found.push(text.clone()),
+            Value::Array(values) => values.iter().for_each(|value| texts(value, found)),
+            Value::Object(values) => values
+                .iter()
+                .filter(|(key, _)| *key != "role" && *key != "type")
+                .for_each(|(_, value)| texts(value, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for message in body["input"].as_array().expect("request messages") {
+        if message["role"] == "user" {
+            texts(message, &mut found);
+        }
+    }
+    found.join("\n")
+}
+
+/// Whether the request is the direct structured extraction: the agentic
+/// request offers tools, the direct one offers none.
+fn is_direct(body: &Value) -> bool {
+    body.get("tools").is_none()
+}
+
+/// Run one extraction of the synthetic fixture to publication, with the
+/// direct-extraction threshold at `threshold` tokens and a source dated
+/// [`SOURCE_TIME`] or undated. Returns the one extraction request.
+async fn extraction_request(threshold: usize, dated: bool) -> Value {
+    std::env::set_var(DIRECT_THRESHOLD, threshold.to_string());
+    let gauge = Gauge::synthetic();
+    let kept = gauge.supported();
+    let Run {
+        fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start_at(
+        memory(true).await,
+        true,
+        &gauge,
+        vec![Reply::Output(gauge.proposal_of(&kept))],
+        vec![verdicts(&BOTH_SUPPORTED, true)],
+        dated.then(source_time),
+    ))
+    .await;
+    let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+    assert!(result.is_ok(), "the proposal stages: {result:?}");
+    assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
+    Box::pin(fixture.finish_publication()).await;
+    assert_eq!(operation(&fixture).await.state, OperationState::Completed);
+    assert_published(&gauge, &kept, &published(&fixture).await);
+    assert_eq!(provider.counts(), (1, 1));
+    assert_eq!(provider.remaining(), (0, 0));
+    provider.calls_of(Role::Extraction).remove(0).body
+}
+
+/// A text at the direct-extraction threshold is extracted with the direct
+/// prompt, one token below it with the agentic prompt. Both state the
+/// source's declared time once, in the same words, and neither states a
+/// time for a source that declares none. The claims are published on both
+/// paths.
+#[test]
+fn the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the_agentic_prompt() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let large = Box::pin(extraction_request(kiln_tokens(), true)).await;
+        assert!(is_direct(&large), "at the threshold: the direct prompt");
+        let agentic = Box::pin(extraction_request(kiln_tokens() + 1, true)).await;
+        assert!(
+            !is_direct(&agentic),
+            "below the threshold: the agentic prompt"
+        );
+        for (path, body) in [("direct", &large), ("agentic", &agentic)] {
+            let prompt = user_prompt(body);
+            assert!(
+                prompt.contains(KILN_TEXT),
+                "{path}: the text is in the prompt"
+            );
+            assert_eq!(
+                prompt.matches(SOURCE_TIME_STATED).count(),
+                1,
+                "{path}: the declared time is stated once"
+            );
+            assert_eq!(prompt.matches("Source timestamp:").count(), 1, "{path}");
+        }
+        assert_ne!(user_prompt(&large), user_prompt(&agentic));
+
+        for (path, threshold) in [("direct", kiln_tokens()), ("agentic", kiln_tokens() + 1)] {
+            let undated = Box::pin(extraction_request(threshold, false)).await;
+            assert_eq!(is_direct(&undated), path == "direct", "{path}");
+            assert!(
+                !user_prompt(&undated).contains("Source timestamp:"),
+                "{path}: no time is stated for a source that declares none"
+            );
+        }
+    });
+}
+
+/// EXPECTED FAILURE, kept as a marker; independent of the opt-in settings
+/// (run here with every setting off). The extractor has a fallback for an
+/// agentic run that ends without output: it asks once more with the direct
+/// prompt (`agentic_extractor.rs`, `is_empty_agent_output_error`, code
+/// `output_empty`), and that prompt states the source timestamp. Through
+/// the real provider client the fallback is never reached: an answer
+/// without text is an LLM error for the agent ("LLM completed without
+/// user-visible text, images, or tool calls"), the client repeats the same
+/// agentic request until its retries are exhausted (four paid calls), the
+/// run fails before `parse_agent_run_output` can report `output_empty`,
+/// and the extraction fails terminally. So the source timestamp on the
+/// empty-output fallback prompt cannot be observed end to end; the prompt
+/// builder is covered by the unit test
+/// `every_prompt_path_states_the_source_timestamp_the_same_way`. When an
+/// empty answer reaches the fallback, this test stops panicking as
+/// expected, fails, and is to be completed: one direct request after the
+/// empty answer, stating the time once, and the two claims published.
+#[test]
+#[should_panic(expected = "the empty-output fallback prompt is sent")]
+fn expected_failure_an_agentic_answer_without_output_never_reaches_the_fallback_prompt_that_states_the_source_timestamp(
+) {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| async {
+        let gauge = Gauge::synthetic();
+        let kept = gauge.supported();
+        let mut extraction = vec![Reply::Text(String::new()); 4];
+        extraction.push(Reply::Output(gauge.proposal_of(&kept)));
+        let Run {
+            fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start_at(
+            memory(true).await,
+            true,
+            &gauge,
+            extraction,
+            vec![verdicts(&BOTH_SUPPORTED, false)],
+            Some(source_time()),
+        ))
+        .await;
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        let asked = provider.calls_of(Role::Extraction);
+        // Every request that was sent states the declared time.
+        for call in &asked {
+            assert_eq!(
+                user_prompt(&call.body).matches(SOURCE_TIME_STATED).count(),
+                1
+            );
+        }
+        assert!(
+            asked.iter().any(|call| is_direct(&call.body)),
+            "the empty-output fallback prompt is sent: {} agentic requests, then {:?}",
+            asked.len(),
+            result.as_ref().err().map(|error| format!("{error:#}"))
+        );
+        assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
+        Box::pin(fixture.finish_publication()).await;
+        assert_eq!(operation(&fixture).await.state, OperationState::Completed);
+        assert_published(&gauge, &kept, &published(&fixture).await);
     });
 }

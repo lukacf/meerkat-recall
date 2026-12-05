@@ -377,12 +377,17 @@ is not at its default; this is decided from the settings the run starts
 with, before any request is sent, and does not change when a `document`
 verification narrows to quote-only. The pipeline generates an opaque id for each request (one batch of candidates)
 before it is sent, sends it as `request_id` with the candidates and requires
-the response to echo exactly that id. The echo is checked before any decision
-of the response is read. A response without the id, or with the id of
-another request, is a protocol failure (`support_protocol_failure:`): none
-of its decisions is applied, no receipt is minted, nothing is staged and no
-grounding repair is requested; the work item fails like any other verifier
-failure. An original request and a repair request never share an id, also
+the response to echo exactly that id. The echo is checked on the first
+response, before any decision of the response is read. A response without
+the id, with an id that is not a string, or with the id of another request
+is a protocol failure (`support_protocol_failure:`): the verification stops
+there. The request is not sent again, none of its decisions is applied, no
+receipt is minted, nothing is staged, and neither a grounding repair nor a
+fresh extraction is requested; the attempt fails terminally. The output
+schema therefore lists `request_id` without requiring or typing it, so a
+missing id is not treated as invalid structured output, and the correlated
+schema is not sent in the provider's strict mode. Output that is malformed
+for another reason keeps the usual structured-output handling. An original request and a repair request never share an id, also
 when their batches are equal. Each record of a claim the verifier was asked
 about carries `verification_request`: the `id`, the `batch` position, the
 effective `evidence_context`, the `selected_window`, and `request_sha256`,

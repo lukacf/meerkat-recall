@@ -4012,6 +4012,34 @@ mod routing_tests {
         text: String,
         span: (u32, u32),
     ) -> ExtractionContext {
+        let extractor = CapturingExtractor::new();
+        let seen = extractor.seen.clone();
+        // The capturing extractor verifies nothing, so the worker refuses
+        // its output for this attempt after it has run. The context it was
+        // given is what these tests are about.
+        let (outcome, _, _) = run_worker_in_document_attempt(text, span, &extractor).await;
+        assert!(
+            matches!(&outcome, Err(PipelineError::ConfigError(message))
+                if message.contains("did not produce the verification format")),
+            "{outcome:?}"
+        );
+        let captured = seen.lock().expect("seen lock").clone();
+        captured.expect("the extractor was given a context")
+    }
+
+    /// Run the extraction worker with `extractor` over the node `span` of a
+    /// revision with `text`, in an attempt whose frozen settings are the
+    /// document evidence context. Returns the worker's outcome, the store
+    /// and the run.
+    async fn run_worker_in_document_attempt<E: Extractor>(
+        text: String,
+        span: (u32, u32),
+        extractor: &E,
+    ) -> (
+        Result<ExtractAssertionsResult, PipelineError>,
+        StorageClient,
+        RecordId,
+    ) {
         let storage = StorageClient::new_embedded().await.unwrap();
         let mut doc = make_doc("space-1", serde_json::json!({}));
         doc.text = text;
@@ -4094,14 +4122,9 @@ mod routing_tests {
             .create(run)
             .await
             .unwrap();
-        let extractor = CapturingExtractor::new();
-        let seen = extractor.seen.clone();
-        // The capturing extractor verifies nothing, so the worker refuses
-        // its output for this attempt after it has run. The context it was
-        // given is what these tests are about.
         let outcome = execute_extract_assertions(
             &storage,
-            &extractor,
+            extractor,
             &node.base.id,
             &revision.base.id,
             &run.base.id,
@@ -4110,13 +4133,86 @@ mod routing_tests {
             None,
         )
         .await;
+        (outcome, storage, run.base.id)
+    }
+
+    /// An extractor whose verifier answered with the id of another request.
+    struct ProtocolFailureExtractor {
+        manifest: PluginManifest,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl Extractor for ProtocolFailureExtractor {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+
+        async fn extract(
+            &self,
+            _ctx: ExtractionContext,
+        ) -> Result<crate::extraction::ExtractionResult, PipelineError> {
+            *self.calls.lock().expect("calls lock") += 1;
+            Err(PipelineError::ValidationError(format!(
+                "{} the verifier response carries the id of another request",
+                crate::extraction::support_context::SUPPORT_PROTOCOL_FAILURE_PREFIX
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_passes_a_verifier_protocol_failure_through_as_a_terminal_error() {
+        use crate::scheduler::execution_contract::{classify_failure, FailureClass};
+        let extractor = ProtocolFailureExtractor {
+            manifest: CapturingExtractor::new().manifest,
+            calls: Arc::new(Mutex::new(0)),
+        };
+        let text = "Ada moves on Friday.".to_string();
+        let len = text.len() as u32;
+        let (outcome, storage, run_id) =
+            run_worker_in_document_attempt(text, (0, len), &extractor).await;
+        // The worker dispatched the extractor once and returns its failure
+        // unchanged: it is not turned into a grounding outcome, so no repair
+        // and no fresh first proposal are requested, and the scheduler
+        // settles the attempt terminally.
+        assert_eq!(*extractor.calls.lock().expect("calls lock"), 1);
+        let error = outcome.expect_err("a protocol failure");
         assert!(
-            matches!(&outcome, Err(PipelineError::ConfigError(message))
-                if message.contains("did not produce the verification format")),
-            "{outcome:?}"
+            matches!(&error, PipelineError::ValidationError(message)
+                if message.starts_with(crate::extraction::support_context::SUPPORT_PROTOCOL_FAILURE_PREFIX)),
+            "{error:?}"
         );
-        let captured = seen.lock().expect("seen lock").clone();
-        captured.expect("the extractor was given a context")
+        assert_eq!(
+            classify_failure(&anyhow::Error::new(error)),
+            FailureClass::Terminal
+        );
+        // Nothing was staged and the run records neither a rejected
+        // proposal nor a node failure that a later attempt could build on.
+        let run = WorkRunRepository::new(storage.clone())
+            .get("space-1", &run_id)
+            .await
+            .unwrap()
+            .expect("the run");
+        assert!(!run
+            .metrics
+            .custom
+            .contains_key(super::super::extraction_repair::REJECTION_KEY));
+        assert!(!run
+            .metrics
+            .custom
+            .keys()
+            .any(|key| key.contains("node_failure")));
+        assert!(!run
+            .metrics
+            .custom
+            .contains_key(super::super::verdict_seal::VERDICT_SEALS_KEY));
+        let artifacts = elephant_storage::WorkArtifactRepository::new(storage.clone())
+            .find_by_work_run(&run_id)
+            .await
+            .unwrap();
+        assert!(artifacts
+            .iter()
+            .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE));
     }
 
     #[tokio::test]

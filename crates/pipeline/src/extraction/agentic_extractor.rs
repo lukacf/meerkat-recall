@@ -980,10 +980,12 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
 /// an `occurrence` field nobody asked for. On: the occurrence contract.
 ///
 /// `request_id` is the id sent with a correlated request, `None` for an
-/// uncorrelated one. Correlated: the response must echo exactly that id,
-/// and this is checked here, before any decision is returned to the caller.
-/// Uncorrelated: the response is the one from before correlation, and a
-/// `request_id` field nobody asked for is refused like any unknown field.
+/// uncorrelated one. Correlated: the response must echo exactly that id.
+/// The echo is checked here on the raw envelope, before any decision is
+/// decoded: a missing, unusable or foreign id is a protocol failure whatever
+/// else the envelope holds. Uncorrelated: the response is the one from
+/// before correlation, and a `request_id` field nobody asked for is refused
+/// like any unknown field.
 fn decode_support_decisions(
     output: Value,
     occurrence_rule: bool,
@@ -998,8 +1000,9 @@ fn decode_support_decisions(
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Correlated<V> {
-        #[serde(default)]
-        request_id: Option<String>,
+        // Checked on the raw envelope before decoding; any JSON value.
+        #[serde(default, rename = "request_id")]
+        _request_id: Option<Value>,
         decisions: Vec<V>,
     }
     fn decode<V: serde::de::DeserializeOwned>(
@@ -1014,9 +1017,10 @@ fn decode_support_decisions(
                 .map_err(invalid)?
                 .decisions);
         };
-        let response = serde_json::from_value::<Correlated<V>>(output).map_err(invalid)?;
-        super::support_context::require_request_echo(sent, response.request_id.as_deref())?;
-        Ok(response.decisions)
+        super::support_context::require_request_echo(sent, output.get("request_id"))?;
+        Ok(serde_json::from_value::<Correlated<V>>(output)
+            .map_err(invalid)?
+            .decisions)
     }
     if occurrence_rule {
         return decode::<OccurrenceSupportVerdict>(output, request_id);
@@ -2675,18 +2679,25 @@ impl AgenticExtractor {
             "type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": decision_required, "properties": decision_properties}
         }});
-        let mut response_required = vec!["decisions"];
         if correlate {
-            response_properties["request_id"] = json!({"type": "string"});
-            response_required.insert(0, "request_id");
+            // The envelope may carry the id, and the schema says nothing
+            // more about it: whether the id is there, usable and the one
+            // that was sent is decided by the echo check on the FIRST
+            // response. A schema that required it would turn a missing id
+            // into invalid structured output, which the agent answers by
+            // asking the verifier again.
+            response_properties["request_id"] = json!({});
         }
         let schema = OutputSchema::new(json!({
             "type": "object", "additionalProperties": false,
-            "required": response_required, "properties": response_properties
+            "required": ["decisions"], "properties": response_properties
         }))
         .map_err(|error| PipelineError::ConfigError(error.to_string()))?
-        .with_name("assertion_support")
-        .strict();
+        .with_name("assertion_support");
+        // Strict provider decoding needs every property required and typed,
+        // which the correlated envelope deliberately is not. Uncorrelated:
+        // the strict schema from before correlation.
+        let schema = if correlate { schema } else { schema.strict() };
         let budget = resolve_budget(&self.config.budget, &ctx.budget);
         let max_duration = Duration::from_secs(u64::from(budget.max_wall_time_secs));
         let mut usage = 0_u64;
@@ -5805,6 +5816,11 @@ mod tests {
         Other(String),
         /// The response from before correlation, without an id.
         Omitted,
+        /// An id of this JSON value (not a string: unusable).
+        Value(serde_json::Value),
+        /// The exact id on an envelope whose decisions are malformed: output
+        /// that is invalid for a reason unrelated to correlation.
+        ExactButMalformed,
     }
 
     /// A verifier that supports every candidate and answers the request id
@@ -5858,6 +5874,11 @@ mod tests {
                 Echo::Exact => response["request_id"] = input["request_id"].clone(),
                 Echo::Other(id) => response["request_id"] = json!(id),
                 Echo::Omitted => {}
+                Echo::Value(value) => response["request_id"] = value.clone(),
+                Echo::ExactButMalformed => {
+                    response["request_id"] = input["request_id"].clone();
+                    response["decisions"] = json!([{"index": 0}]);
+                }
             }
             self.requests
                 .lock()
@@ -6101,15 +6122,126 @@ mod tests {
                     .map(|request| request.evidence_context.as_str()),
                 Some("document")
             );
+        });
+    }
 
-            // A response without any id is refused as well.
+    #[test]
+    fn a_missing_unusable_or_foreign_request_id_stops_on_the_first_response() {
+        use crate::extraction::support_context::{
+            VerifierSettings, SUPPORT_PROTOCOL_FAILURE_PREFIX,
+        };
+        let correlated = VerifierSettings {
+            new_contract: true,
+            ..VerifierSettings::default()
+        };
+        run_factory_test(move || async move {
+            let ctx = make_context();
+            let calls = |verifier: &CorrelationVerifier| {
+                verifier.requests.lock().expect("requests lock").len()
+            };
+            // Each of these envelopes is otherwise well formed: the same
+            // valid indices, every claim supported.
+            for (name, echo, what) in [
+                ("missing", Echo::Omitted, "no request id"),
+                (
+                    "null",
+                    Echo::Value(serde_json::Value::Null),
+                    "no request id",
+                ),
+                ("number", Echo::Value(json!(7)), "an unusable request id"),
+                (
+                    "object",
+                    Echo::Value(json!({"id": "x"})),
+                    "an unusable request id",
+                ),
+                (
+                    "empty",
+                    Echo::Other(String::new()),
+                    "the id of another request",
+                ),
+                (
+                    "foreign",
+                    Echo::Other("0123456789abcdef0123456789abcdef".into()),
+                    "the id of another request",
+                ),
+            ] {
+                let verifier = CorrelationVerifier::new(echo);
+                let (result, assertions, records) =
+                    verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                // One verifier dispatch: the first response ends it. The
+                // agent's structured-output retry is not spent on it.
+                assert_eq!(calls(&verifier), 1, "{name}: verifier dispatches");
+                // A protocol failure: a validation error, which the
+                // scheduler settles terminally; never invalid structured
+                // output and never a grounding outcome.
+                assert!(
+                    matches!(&result, Err(PipelineError::ValidationError(message))
+                        if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)
+                            && message.ends_with(what)),
+                    "{name}: {result:?}"
+                );
+                assert_eq!(
+                    crate::scheduler::execution_contract::classify_failure(&anyhow::Error::new(
+                        result.expect_err("a protocol failure")
+                    )),
+                    crate::scheduler::execution_contract::FailureClass::Terminal,
+                    "{name}"
+                );
+                // Nothing of the response is applied.
+                assert!(
+                    assertions
+                        .iter()
+                        .all(|assertion| assertion.support_verification.is_none()),
+                    "{name}: no receipt"
+                );
+                assert!(records.is_empty(), "{name}: no records");
+            }
+
+            // Control: the matching echo passes, in one dispatch.
+            let verifier = CorrelationVerifier::new(Echo::Exact);
             let (result, assertions, records) =
-                verify_two_claims(&ctx, correlated, CorrelationVerifier::new(Echo::Omitted)).await;
-            assert!(result.is_err());
+                verify_two_claims(&ctx, correlated, verifier.clone()).await;
+            result.expect("the matching echo");
+            assert_eq!(calls(&verifier), 1);
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+            assert_eq!(records.len(), 2);
+
+            // Control: output that is malformed for a reason unrelated to
+            // correlation keeps its handling. The agent asks again (three
+            // dispatches in all) and the failure is invalid structured
+            // output, not a protocol failure.
+            let verifier = CorrelationVerifier::new(Echo::ExactButMalformed);
+            let (result, assertions, _) =
+                verify_two_claims(&ctx, correlated, verifier.clone()).await;
+            assert_eq!(calls(&verifier), 3);
+            assert!(
+                matches!(
+                    &result,
+                    Err(PipelineError::ExtractionFailure {
+                        code: "structured_output_invalid",
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
             assert!(assertions
                 .iter()
                 .all(|assertion| assertion.support_verification.is_none()));
-            assert!(records.is_empty());
+
+            // Control: the all-default request and response are unchanged,
+            // in one dispatch.
+            let verifier = CorrelationVerifier::new(Echo::Omitted);
+            let (result, assertions, _) =
+                verify_two_claims(&ctx, VerifierSettings::default(), verifier.clone()).await;
+            result.expect("the response from before correlation");
+            assert_eq!(calls(&verifier), 1);
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert!(sent.is_array());
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
         });
     }
 

@@ -620,25 +620,29 @@ pub(crate) fn bind_request(
     }
 }
 
-/// Require the exact echo of the request id.
+/// Require the exact echo of the request id. `returned` is the raw
+/// `request_id` of the response envelope, whatever its type.
 ///
 /// # Errors
 ///
 /// `PipelineError::ValidationError` with
-/// [`SUPPORT_PROTOCOL_FAILURE_PREFIX`] when the response carries no id or
-/// another id. Neither id is echoed in the error.
+/// [`SUPPORT_PROTOCOL_FAILURE_PREFIX`] when the response carries no id, an
+/// id that is not a string, or another id. Neither id is echoed in the
+/// error.
 pub(crate) fn require_request_echo(
     sent: &str,
-    returned: Option<&str>,
+    returned: Option<&Value>,
 ) -> Result<(), PipelineError> {
+    let failure = |what: &str| {
+        Err(PipelineError::ValidationError(format!(
+            "{SUPPORT_PROTOCOL_FAILURE_PREFIX} the verifier response carries {what}"
+        )))
+    };
     match returned {
-        Some(returned) if returned == sent => Ok(()),
-        Some(_) => Err(PipelineError::ValidationError(format!(
-            "{SUPPORT_PROTOCOL_FAILURE_PREFIX} the verifier response carries the id of another request"
-        ))),
-        None => Err(PipelineError::ValidationError(format!(
-            "{SUPPORT_PROTOCOL_FAILURE_PREFIX} the verifier response carries no request id"
-        ))),
+        Some(Value::String(returned)) if returned == sent => Ok(()),
+        Some(Value::String(_)) => failure("the id of another request"),
+        None | Some(Value::Null) => failure("no request id"),
+        Some(_) => failure("an unusable request id"),
     }
 }
 
@@ -1809,12 +1813,25 @@ mod tests {
         assert_ne!(one, two);
         assert_eq!(one.len(), 32);
         // Exact echo only.
-        assert!(require_request_echo(&one, Some(&one)).is_ok());
-        for returned in [None, Some(two.as_str()), Some(""), Some(&one[1..])] {
-            let error = require_request_echo(&one, returned)
+        assert!(require_request_echo(&one, Some(&json!(one))).is_ok());
+        for (returned, what) in [
+            (None, "no request id"),
+            (Some(Value::Null), "no request id"),
+            (Some(json!(two)), "the id of another request"),
+            (Some(json!("")), "the id of another request"),
+            (Some(json!(&one[1..])), "the id of another request"),
+            // An id that is not a string is unusable, also when its text
+            // would match.
+            (Some(json!(7)), "an unusable request id"),
+            (Some(json!([one])), "an unusable request id"),
+            (Some(json!({"id": one})), "an unusable request id"),
+            (Some(json!(true)), "an unusable request id"),
+        ] {
+            let error = require_request_echo(&one, returned.as_ref())
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(SUPPORT_PROTOCOL_FAILURE_PREFIX), "{error}");
+            assert!(error.ends_with(what), "{error}");
             // Neither id is echoed.
             assert!(!error.contains(&one) && !error.contains(&two));
         }

@@ -1730,6 +1730,9 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_doc_title(doc.as_ref().map(|item| item.title.clone()))
     .with_sidecar_text(doc.as_ref().and_then(|item| item.sidecar_text.clone()))
     .with_source_timestamp(source.as_ref().and_then(|item| item.timestamp))
+    // The node is only a part of its revision: the rest (headings, date
+    // lines, the sender) is context for the extractor and the verifier.
+    .with_document_text((start > 0 || end < revision.text.len()).then(|| revision.text.clone()))
     .with_media_attachments(media_attachments);
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {

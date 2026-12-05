@@ -976,6 +976,45 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
 
 const EXTRACTION_PROMPT_TEMPLATE: &str = include_str!("../../prompts/extraction.txt");
 const EVIDENCE_CONTEXT_GUIDANCE: &str = include_str!("../../prompts/evidence_context.txt");
+/// The same guidance when the verifier reads the document and the declared
+/// entity records (`PIPELINE_SUPPORT_EVIDENCE_CONTEXT=document`).
+const EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE: &str =
+    include_str!("../../prompts/evidence_context_document.txt");
+
+/// Adapt a built extraction prompt to the `document` evidence context: the
+/// extractor is told what the verifier will read, is given its own document
+/// id for the document tools, and, when its text is only a part of the
+/// revision, the whole revision as context. Quote-only: unchanged.
+fn apply_document_context(
+    prompt: &mut String,
+    context: super::support_context::SupportEvidenceContext,
+    ctx: &ExtractionContext,
+) {
+    if context != super::support_context::SupportEvidenceContext::Document {
+        return;
+    }
+    *prompt = prompt.replacen(
+        EVIDENCE_CONTEXT_GUIDANCE,
+        EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE,
+        1,
+    );
+    if let Some(doc_id) = ctx.doc_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        prompt.push_str("\n\nThis document's id (for the document tools):\n");
+        prompt.push_str(doc_id.trim());
+    }
+    if let Some(document) = ctx.document_text.as_deref().filter(|document| {
+        !document.is_empty()
+            && document.len() <= super::support_context::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
+    }) {
+        prompt.push_str(
+            "\n\nWhole document (context only). The Source Text above is one part of this \
+             document. Use the rest to understand who and when; evidence quotes and their \
+             byte offsets must come from the Source Text.\n---\n",
+        );
+        prompt.push_str(document);
+        prompt.push_str("\n---\n");
+    }
+}
 const AGENTIC_EXTRACTION_PROMPT_TEMPLATE: &str =
     include_str!("../../prompts/agentic_extraction.txt");
 
@@ -1291,6 +1330,33 @@ struct AgenticPromptInput<'a> {
     sidecar_text: Option<&'a str>,
     source_timestamp: Option<&'a DateTime<Utc>>,
     media_attachments: &'a [crate::extraction::ExtractionMediaAttachment],
+    /// Replace the fixed four-step workflow and three-tool list of the base
+    /// prompt with the investigation workflow and the full read-only tool
+    /// list.
+    investigate: bool,
+}
+
+/// The base prompt with its workflow and tool sections replaced by the
+/// investigation text. The base text is returned unchanged if its section
+/// markers are not found exactly once.
+fn investigation_template(template: &str) -> String {
+    const START: &str = "## Workflow\n";
+    const END: &str = "## What to Extract\n";
+    match (template.find(START), template.find(END)) {
+        (Some(start), Some(end))
+            if start < end
+                && template.matches(START).count() == 1
+                && template.matches(END).count() == 1 =>
+        {
+            format!(
+                "{}{}{}",
+                &template[..start],
+                include_str!("../../prompts/agentic_workflow_investigate.txt"),
+                &template[end..]
+            )
+        }
+        _ => template.to_string(),
+    }
 }
 
 /// Builds the agentic extraction prompt.
@@ -1308,9 +1374,15 @@ fn build_agentic_extraction_prompt(input: AgenticPromptInput<'_>) -> String {
         sidecar_text,
         source_timestamp,
         media_attachments,
+        investigate,
     } = input;
-    let mut template = AGENTIC_EXTRACTION_PROMPT_TEMPLATE
-        .replace("{{EVIDENCE_CONTEXT}}", EVIDENCE_CONTEXT_GUIDANCE);
+    // Trusted template text only; caller and source content come later.
+    let base = if investigate {
+        investigation_template(AGENTIC_EXTRACTION_PROMPT_TEMPLATE)
+    } else {
+        AGENTIC_EXTRACTION_PROMPT_TEMPLATE.to_string()
+    };
+    let mut template = base.replace("{{EVIDENCE_CONTEXT}}", EVIDENCE_CONTEXT_GUIDANCE);
 
     resolve_conditional(&mut template, "EXTRACTION_SKILL", skill_body);
     resolve_conditional(&mut template, "SPACE_PURPOSE", purpose);
@@ -1685,6 +1757,78 @@ fn parse_structured_output(output: &Value) -> Result<Vec<RawAssertion>, Pipeline
     }
 
     Ok(raw_assertions)
+}
+
+/// Read the stored records of the entities that claims point to by id, for
+/// the verifier. Only what the extractor itself could read through its entity
+/// tools: the record's names and type, and facts held in the same
+/// authorization partition as the record. A record that cannot be read is
+/// left out; the verifier then has no record for that pointer and judges the
+/// claim on the document alone.
+#[cfg(feature = "meerkat-extraction")]
+async fn load_support_entities(
+    ctx: &ExtractionContext,
+    candidates: &[super::support::SupportCandidate],
+) -> Vec<super::support_context::SupportEntity> {
+    use super::support_context::{
+        pointed_entity_ids, SupportEntity, SUPPORT_ENTITY_FACT_LIMIT,
+    };
+    use std::str::FromStr;
+    let Some(storage) = &ctx.storage else {
+        return Vec::new();
+    };
+    let entity_repo = elephant_storage::EntityRepository::new(storage.clone());
+    let assertion_repo = elephant_storage::AssertionRepository::new(storage.clone());
+    let mut entities = Vec::new();
+    for id in pointed_entity_ids(candidates) {
+        let Ok(record_id) = elephant_types::RecordId::from_str(&id) else {
+            continue;
+        };
+        let Ok(Some(entity)) =
+            elephant_storage::Repository::get(&entity_repo, &ctx.space_id, &record_id).await
+        else {
+            continue;
+        };
+        if entity.base.is_deleted() {
+            continue;
+        }
+        let facts = assertion_repo
+            .find_by_resolved_entity(&ctx.space_id, &record_id, SUPPORT_ENTITY_FACT_LIMIT * 4)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|fact| {
+                crate::scheduler::grounding::same_authorization_partition(
+                    &fact.base,
+                    &entity.base,
+                )
+            })
+            .map(|fact| {
+                let object = fact.object_text.clone().unwrap_or_else(|| {
+                    fact.object_literal
+                        .as_ref()
+                        .map(|literal| match literal.get("value") {
+                            Some(serde_json::Value::String(text)) => text.clone(),
+                            Some(other) => other.to_string(),
+                            None => literal.to_string(),
+                        })
+                        .unwrap_or_default()
+                });
+                let text = format!("{} {} {}", fact.subject_text, fact.predicate_raw, object);
+                text.chars().take(240).collect::<String>()
+            })
+            .take(SUPPORT_ENTITY_FACT_LIMIT)
+            .collect();
+        entities.push(SupportEntity {
+            id,
+            display_name: entity.display_name.clone(),
+            entity_type: entity.entity_type.as_str().to_string(),
+            aliases: entity.aliases.clone(),
+            facts,
+            updated_at: entity.base.updated_at.to_rfc3339(),
+        });
+    }
+    entities
 }
 
 fn append_repair_context(
@@ -2329,34 +2473,84 @@ impl AgenticExtractor {
             apply_occurrence_support_verdicts, support_candidates, OccurrenceSupportVerdict,
         };
         use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};
+        /// One candidate's verdicts. The identity verdicts exist only in the
+        /// document evidence context.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Decision {
+            index: usize,
+            supported: bool,
+            #[serde(default)]
+            occurrence: Option<bool>,
+            #[serde(default)]
+            subject_identity: Option<String>,
+            #[serde(default)]
+            object_identity: Option<String>,
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Response {
-            decisions: Vec<OccurrenceSupportVerdict>,
+            decisions: Vec<Decision>,
         }
         let candidates = support_candidates(assertions, &ctx.node_text);
         // What the verifier may read besides each quote. An invalid setting
         // is an error here: verification fails, it never widens or approves.
+        let configured_context = super::support_context::configured_support_evidence_context()?;
+        // The stored records of the entities the claims point to, read once
+        // per call so every batch is judged against the same versions.
+        let entities = if configured_context
+            == super::support_context::SupportEvidenceContext::Document
+        {
+            boxed_extraction_phase(|| load_support_entities(ctx, &candidates)).await
+        } else {
+            Vec::new()
+        };
+        // The whole revision when the node is a part of it and it fits; every
+        // quote is a slice of the node, which is a slice of the revision.
+        let document_text = ctx
+            .document_text
+            .as_deref()
+            .filter(|document| {
+                document.len() <= super::support_context::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
+                    && document.contains(ctx.node_text.as_str())
+            })
+            .unwrap_or(&ctx.node_text);
         let document = super::support_context::SupportDocument {
-            text: &ctx.node_text,
+            text: document_text,
             source_time: ctx.source_timestamp,
             local_timezone: declared_source_timezone(),
+            entities: &entities,
         };
-        let evidence_context = super::support_context::effective_context(
-            super::support_context::configured_support_evidence_context()?,
-            &document,
-        );
+        let evidence_context =
+            super::support_context::effective_context(configured_context, &document);
+        let evidence_digest =
+            super::support_context::evidence_digest(evidence_context, &document);
         let system_prompt = super::support_context::support_system_prompt(evidence_context);
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
+        let document_context =
+            evidence_context == super::support_context::SupportEvidenceContext::Document;
+        let mut decision_properties = json!({
+            "index": {"type": "integer", "minimum": 0},
+            "supported": {"type": "boolean"},
+            "occurrence": {"type": "boolean"}
+        });
+        let mut decision_required = vec!["index", "supported", "occurrence"];
+        if document_context {
+            // Two separately recorded verdicts from one call: the factual
+            // verdict above, and an identity verdict per entity position.
+            for field in ["subject_identity", "object_identity"] {
+                decision_properties[field] = json!({
+                    "type": "string",
+                    "enum": super::support_context::IDENTITY_VERDICTS
+                });
+                decision_required.push(field);
+            }
+        }
         let schema = OutputSchema::new(json!({
             "type": "object", "additionalProperties": false,
             "required": ["decisions"], "properties": {"decisions": {
                 "type": "array", "items": {"type": "object", "additionalProperties": false,
-                    "required": ["index", "supported", "occurrence"], "properties": {
-                        "index": {"type": "integer", "minimum": 0},
-                        "supported": {"type": "boolean"},
-                        "occurrence": {"type": "boolean"}
-                    }}
+                    "required": decision_required, "properties": decision_properties}
             }}
         }))
         .map_err(|error| PipelineError::ConfigError(error.to_string()))?
@@ -2366,6 +2560,7 @@ impl AgenticExtractor {
         let max_duration = Duration::from_secs(u64::from(budget.max_wall_time_secs));
         let mut usage = 0_u64;
         let mut verdicts = Vec::with_capacity(candidates.len());
+        let mut identity_verdicts = Vec::with_capacity(candidates.len());
         let mut verification_identity: Option<String> = None;
         for batch in candidates.chunks(32) {
             let observed_tokens = boxed_extraction_phase(|| {
@@ -2413,6 +2608,9 @@ impl AgenticExtractor {
                     identity.as_object_mut(),
                 ) {
                     fields.insert("evidence_context".into(), json!(contract));
+                    // Binds the verdict to the revision text, the declared
+                    // time and zone and the entity record versions shown.
+                    fields.insert("evidence".into(), json!(evidence_digest));
                 }
                 serde_json::to_string(&identity)
                     .map_err(|error| PipelineError::ConfigError(error.to_string()))?
@@ -2519,7 +2717,43 @@ impl AgenticExtractor {
                     "Incomplete support verification batch".into(),
                 ));
             }
-            verdicts.extend(response.decisions);
+            for decision in response.decisions {
+                if document_context {
+                    // An identity verdict is required for every position. A
+                    // missing or unknown one is a verifier failure, never an
+                    // acceptance and never a silent refusal.
+                    let subject = super::support_context::IdentityVerdict::parse(
+                        decision.subject_identity.as_deref(),
+                    )?;
+                    let object = super::support_context::IdentityVerdict::parse(
+                        decision.object_identity.as_deref(),
+                    )?;
+                    identity_verdicts.push((decision.index, subject, object));
+                }
+                verdicts.push(OccurrenceSupportVerdict {
+                    index: decision.index,
+                    supported: decision.supported,
+                    occurrence: decision.occurrence,
+                });
+            }
+        }
+        // An entity pointer survives only an accepted identity verdict. With
+        // any other verdict the claim continues without the pointer, as a
+        // claim about the document's own occurrence, and its receipt is
+        // minted for that pointer-less claim.
+        let identity_tally = super::support_context::apply_identity_verdicts(
+            assertions,
+            &identity_verdicts,
+        );
+        if identity_tally.pointers > 0 {
+            eprintln!(
+                "[agentic] identity verdicts: pointers={} accepted={} refused={} unresolved={} none={}",
+                identity_tally.pointers,
+                identity_tally.accepted,
+                identity_tally.refused,
+                identity_tally.unresolved,
+                identity_tally.none
+            );
         }
         if let Some(identity) = verification_identity {
             // One call decides support and occurrence, so one identity
@@ -2581,8 +2815,15 @@ impl AgenticExtractor {
             sidecar_text: ctx.sidecar_text.as_deref(),
             source_timestamp: ctx.source_timestamp.as_ref(),
             media_attachments: &ctx.media_attachments,
+            investigate: super::support_context::configured_support_evidence_context()?
+                == super::support_context::SupportEvidenceContext::Document,
         });
         append_repair_context(&mut prompt, &ctx)?;
+        apply_document_context(
+            &mut prompt,
+            super::support_context::configured_support_evidence_context()?,
+            &ctx,
+        );
         append_action_disposition_guidance(&mut prompt);
         let prompt_ms = prompt_started.elapsed().as_millis();
 
@@ -2622,6 +2863,11 @@ impl AgenticExtractor {
                 &ctx.known_entities,
             );
             append_repair_context(&mut direct_prompt, &ctx)?;
+            apply_document_context(
+                &mut direct_prompt,
+                super::support_context::configured_support_evidence_context()?,
+                &ctx,
+            );
             append_action_disposition_guidance(&mut direct_prompt);
             let mut direct_build = AgentBuildConfig::new(self.config.model.clone());
             #[cfg(test)]
@@ -2863,6 +3109,11 @@ impl AgenticExtractor {
                     &ctx.known_entities,
                 );
                 append_repair_context(&mut fallback_prompt, &ctx)?;
+                apply_document_context(
+                    &mut fallback_prompt,
+                    super::support_context::configured_support_evidence_context()?,
+                    &ctx,
+                );
                 append_action_disposition_guidance(&mut fallback_prompt);
                 let mut fallback_build = AgentBuildConfig::new(self.config.model.clone());
                 #[cfg(test)]
@@ -5418,6 +5669,7 @@ mod tests {
                 sidecar_text: None,
                 source_timestamp: None,
                 media_attachments: &[],
+                investigate: false,
             });
             assert!(prompt.contains(EVIDENCE_CONTEXT_GUIDANCE));
             assert!(prompt.contains(purpose));
@@ -5723,6 +5975,7 @@ mod tests {
                     .with_timezone(&Utc),
             ),
             media_attachments: &[crate::extraction::ExtractionMediaAttachment {
+            investigate: false,
                 attachment_id: "att-1".to_string(),
                 kind: elephant_types::records::doc::DocMediaKind::Video,
                 media_type: "video/mp4".to_string(),

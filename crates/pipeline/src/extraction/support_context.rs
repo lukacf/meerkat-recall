@@ -4,17 +4,25 @@
 //! meaning follows from its one exact quote. A correct claim then fails when
 //! the quote states the fact but the document names the subject in a heading
 //! or gives the date in a week heading or a date line. The `document` context
-//! lets the verifier read the selected text of the SAME immutable revision,
-//! and the time and zone the source declares, to resolve who and when. The
-//! asserted content must still follow from the quote, and anything that is
-//! not in that revision stays unsupported.
+//! gives the verifier what the extractor had: the text of the SAME immutable
+//! revision, the time and zone the source declares, and the stored records of
+//! the entities the claims point to by id. It then judges whether the claim
+//! is true of that document, with the quote as the pointer to where. The
+//! document must establish what is asserted and when; entity records may
+//! only settle who a mention is. Anything the document does not establish
+//! stays unsupported, and the exact check that every quote is a slice of the
+//! revision is unchanged.
 //!
 //! Nothing is added to a claim, its evidence span or its receipt format. The
 //! verifier identity bound into every receipt carries the composed prompt's
-//! hash and the context mode, so a receipt names the contract that minted it.
+//! hash, the context contract and a digest of the evidence that was shown
+//! (revision text, declared time and zone, entity records with their update
+//! times), so a receipt names the contract and the evidence that minted it.
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::support::SupportCandidate;
 use crate::error::PipelineError;
@@ -26,10 +34,51 @@ pub const SUPPORT_EVIDENCE_CONTEXT_ENV: &str = "PIPELINE_SUPPORT_EVIDENCE_CONTEX
 /// Largest selected text, in bytes, that is given to the verifier as document
 /// context. A larger window is verified quote-only, which is the stricter
 /// contract.
-pub const SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES: usize = 65_536;
+pub const SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES: usize = 262_144;
 
 /// Label of the document-context contract inside the verifier identity.
 const DOCUMENT_CONTEXT_CONTRACT: &str = "document-context-v1";
+
+/// Most entity records shown to the verifier in one call.
+pub(crate) const SUPPORT_ENTITY_LIMIT: usize = 24;
+
+/// Most stored facts shown per entity record.
+pub(crate) const SUPPORT_ENTITY_FACT_LIMIT: usize = 8;
+
+/// A stored entity that a claim points to by id, as shown to the verifier:
+/// the same record the extractor could read before it declared the id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SupportEntity {
+    /// Record id, as the claim's `subject_entity` or `object_entity` has it.
+    pub id: String,
+    /// Stored display name.
+    pub display_name: String,
+    /// Stored entity type.
+    pub entity_type: String,
+    /// Other stored names.
+    pub aliases: Vec<String>,
+    /// A few stored facts about the entity, as short texts.
+    pub facts: Vec<String>,
+    /// Update time of the record: the version that was shown.
+    pub updated_at: String,
+}
+
+/// The distinct entity ids the candidates point to, in first-seen order.
+pub(crate) fn pointed_entity_ids(candidates: &[SupportCandidate]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for candidate in candidates {
+        for field in ["subject_entity", "object_entity"] {
+            if let Some(id) = candidate.claim.get(field).and_then(Value::as_str) {
+                let id = id.trim();
+                if !id.is_empty() && !ids.iter().any(|seen| seen == id) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    ids.truncate(SUPPORT_ENTITY_LIMIT);
+    ids
+}
 
 /// What the verifier may read besides each claim's own quote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,6 +137,36 @@ pub(crate) struct SupportDocument<'a> {
     pub source_time: Option<DateTime<Utc>>,
     /// Zone declared for the source's offset-less clock times, if any.
     pub local_timezone: Option<chrono_tz::Tz>,
+    /// Stored records of the entities the claims point to.
+    pub entities: &'a [SupportEntity],
+}
+
+/// Digest of everything besides the claims that the verifier is shown in
+/// `context`: `None` for quote-only. It goes into the verifier identity, so
+/// a receipt is bound to the revision text, the declared time and zone and
+/// the exact entity records (with their update times) used for the verdict.
+pub(crate) fn evidence_digest(
+    context: SupportEvidenceContext,
+    document: &SupportDocument<'_>,
+) -> Option<String> {
+    if context == SupportEvidenceContext::Quote {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    digest.update(DOCUMENT_CONTEXT_CONTRACT.as_bytes());
+    digest.update(document_value(document).to_string().as_bytes());
+    Some(hex::encode(digest.finalize()))
+}
+
+fn document_value(document: &SupportDocument<'_>) -> Value {
+    json!({
+        "document": {
+            "text": document.text,
+            "source_time": document.source_time.map(|time| time.to_rfc3339()),
+            "local_timezone": document.local_timezone.map(|zone| zone.name()),
+        },
+        "entities": document.entities,
+    })
 }
 
 /// The context that applies to one verification call: the configured one,
@@ -178,15 +257,92 @@ pub(crate) fn support_batch_input(
         }
         candidates.push(value);
     }
-    serde_json::to_string(&json!({
-        "document": {
-            "text": document.text,
-            "source_time": document.source_time.map(|time| time.to_rfc3339()),
-            "local_timezone": document.local_timezone.map(|zone| zone.name()),
-        },
-        "candidates": candidates,
-    }))
-    .map_err(config)
+    let mut input = document_value(document);
+    if let Some(object) = input.as_object_mut() {
+        object.insert("candidates".into(), Value::Array(candidates));
+    }
+    serde_json::to_string(&input).map_err(config)
+}
+
+/// The identity verdict values, as the verifier returns them.
+pub(crate) const IDENTITY_VERDICTS: [&str; 4] = ["accepted", "refused", "unresolved", "none"];
+
+/// The verifier's verdict on one entity pointer of a claim, separate from
+/// the factual verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityVerdict {
+    /// The document's mention is the pointed-to entity.
+    Accepted,
+    /// It is a different one, or the record conflicts with the document.
+    Refused,
+    /// The verifier could not tell.
+    Unresolved,
+    /// No pointer at that position, or no record was shown for it.
+    None,
+}
+
+impl IdentityVerdict {
+    /// Read a returned verdict. A missing or unknown value is a verifier
+    /// failure: it is neither an acceptance nor a refusal.
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, PipelineError> {
+        match raw {
+            Some("accepted") => Ok(Self::Accepted),
+            Some("refused") => Ok(Self::Refused),
+            Some("unresolved") => Ok(Self::Unresolved),
+            Some("none") => Ok(Self::None),
+            _ => Err(PipelineError::ValidationError(
+                "Support verifier returned no valid identity verdict".into(),
+            )),
+        }
+    }
+}
+
+/// Counts of identity verdicts over the entity pointers of one call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IdentityTally {
+    /// Entity pointers the claims carried.
+    pub pointers: usize,
+    /// Pointers kept.
+    pub accepted: usize,
+    /// Pointers removed on an explicit refusal.
+    pub refused: usize,
+    /// Pointers removed because the verifier could not tell.
+    pub unresolved: usize,
+    /// Pointers removed because the verifier had no record to judge.
+    pub none: usize,
+}
+
+/// Remove every entity pointer whose identity verdict is not `accepted`.
+/// Call before receipts are minted: a receipt then covers the claim exactly
+/// as it will be promoted. A claim without a verdict keeps no pointer.
+pub(crate) fn apply_identity_verdicts(
+    assertions: &mut [super::RawAssertion],
+    verdicts: &[(usize, IdentityVerdict, IdentityVerdict)],
+) -> IdentityTally {
+    let mut tally = IdentityTally::default();
+    let mut count = |pointer: &mut Option<String>, verdict: IdentityVerdict| {
+        if pointer.as_deref().is_none_or(|id| id.trim().is_empty()) {
+            return;
+        }
+        tally.pointers += 1;
+        match verdict {
+            IdentityVerdict::Accepted => {
+                tally.accepted += 1;
+                return;
+            }
+            IdentityVerdict::Refused => tally.refused += 1,
+            IdentityVerdict::Unresolved => tally.unresolved += 1,
+            IdentityVerdict::None => tally.none += 1,
+        }
+        *pointer = None;
+    };
+    for (index, subject, object) in verdicts {
+        if let Some(assertion) = assertions.get_mut(*index) {
+            count(&mut assertion.subject_entity_id, *subject);
+            count(&mut assertion.object_entity_id, *object);
+        }
+    }
+    tally
 }
 
 #[cfg(test)]
@@ -216,7 +372,83 @@ mod tests {
             text: TEXT,
             source_time: Some("2026-11-13T09:00:00Z".parse().unwrap()),
             local_timezone: zone,
+            entities: &[],
         }
+    }
+
+    fn entity(id: &str, updated_at: &str) -> SupportEntity {
+        SupportEntity {
+            id: id.into(),
+            display_name: "Riverside Library".into(),
+            entity_type: "org".into(),
+            aliases: vec!["the library".into()],
+            facts: vec!["Riverside Library located_in Riverside".into()],
+            updated_at: updated_at.into(),
+        }
+    }
+
+    #[test]
+    fn entity_records_reach_the_verifier_and_bind_the_verdict_to_their_version() {
+        let mut pointed = candidate(None, None);
+        pointed.claim["subject_entity"] = json!("entity:one");
+        pointed.claim["object_entity"] = json!("entity:two");
+        let mut again = candidate(None, None);
+        again.claim["subject_entity"] = json!(" entity:one ");
+        again.claim["object_entity"] = Value::Null;
+        // Distinct ids in first-seen order; null and repeats add nothing.
+        assert_eq!(
+            pointed_entity_ids(&[pointed.clone(), again]),
+            ["entity:one", "entity:two"]
+        );
+        assert!(pointed_entity_ids(&[candidate(None, None)]).is_empty());
+
+        let shown = [entity("entity:one", "2026-11-01T00:00:00Z")];
+        let with_entity = SupportDocument {
+            entities: &shown,
+            ..document(None)
+        };
+        let input: Value = serde_json::from_str(
+            &support_batch_input(SupportEvidenceContext::Document, &[pointed], &with_entity)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(input["entities"][0]["id"], "entity:one");
+        assert_eq!(input["entities"][0]["display_name"], "Riverside Library");
+        assert_eq!(input["entities"][0]["aliases"][0], "the library");
+        assert_eq!(input["candidates"][0]["claim"]["subject_entity"], "entity:one");
+
+        // The digest covers the document and the exact record version shown.
+        let document_only = evidence_digest(SupportEvidenceContext::Document, &document(None));
+        let digest = evidence_digest(SupportEvidenceContext::Document, &with_entity);
+        assert!(digest.is_some());
+        assert_ne!(digest, document_only);
+        let newer = [entity("entity:one", "2026-11-02T00:00:00Z")];
+        let changed_record = SupportDocument {
+            entities: &newer,
+            ..document(None)
+        };
+        assert_ne!(
+            digest,
+            evidence_digest(SupportEvidenceContext::Document, &changed_record)
+        );
+        let changed_text = SupportDocument {
+            text: "Another revision.",
+            entities: &shown,
+            ..document(None)
+        };
+        assert_ne!(
+            digest,
+            evidence_digest(SupportEvidenceContext::Document, &changed_text)
+        );
+        assert_eq!(
+            digest,
+            evidence_digest(SupportEvidenceContext::Document, &with_entity)
+        );
+        // Quote-only shows no such evidence and binds none.
+        assert_eq!(
+            evidence_digest(SupportEvidenceContext::Quote, &with_entity),
+            None
+        );
     }
 
     #[test]
@@ -375,5 +607,84 @@ mod tests {
             effective_context(SupportEvidenceContext::Quote, &document(None)),
             SupportEvidenceContext::Quote
         );
+    }
+    #[test]
+    fn identity_verdict_is_explicit_and_only_acceptance_keeps_a_pointer() {
+        use crate::extraction::AssertionValidator;
+        use elephant_types::records::assertion::EvidenceSpan;
+        use elephant_types::{Link, RecordId, TableName};
+        // A missing or unknown verdict is a failure, not a refusal.
+        assert!(IdentityVerdict::parse(None).is_err());
+        assert!(IdentityVerdict::parse(Some("yes")).is_err());
+        assert!(IdentityVerdict::parse(Some("Accepted")).is_err());
+        for (text, verdict) in IDENTITY_VERDICTS.iter().zip([
+            IdentityVerdict::Accepted,
+            IdentityVerdict::Refused,
+            IdentityVerdict::Unresolved,
+            IdentityVerdict::None,
+        ]) {
+            assert_eq!(IdentityVerdict::parse(Some(text)).unwrap(), verdict);
+        }
+
+        let claim = |subject: Option<&str>, object: Option<&str>| super::super::RawAssertion {
+            support_verification: None,
+            subject_text: "Ada".into(),
+            predicate_text: "member_of".into(),
+            object_text: Some("the board".into()),
+            object_literal: None,
+            evidence_span: EvidenceSpan {
+                revision: Link::new(RecordId::new_v4(TableName::DocRevision)),
+                node: Some(Link::new(RecordId::new_v4(TableName::DocNode))),
+                start: 0,
+                end: 4,
+                quote_hash: AssertionValidator::hash_quote("text"),
+            },
+            confidence: 0.9,
+            quote: Some("text".into()),
+            source_event_time: None,
+            source_event_time_precision: None,
+            event_title: None,
+            event_lineage_key: None,
+            subject_entity_id: subject.map(str::to_string),
+            subject_entity_type: None,
+            object_entity_id: object.map(str::to_string),
+            object_entity_type: None,
+            significance: None,
+        };
+        let mut assertions = vec![
+            claim(Some("entity:a"), Some("entity:b")),
+            claim(Some("entity:a"), None),
+            claim(Some("entity:c"), Some("entity:d")),
+            claim(Some("entity:e"), None),
+        ];
+        let tally = apply_identity_verdicts(
+            &mut assertions,
+            &[
+                (0, IdentityVerdict::Accepted, IdentityVerdict::Refused),
+                (1, IdentityVerdict::Unresolved, IdentityVerdict::Accepted),
+                (2, IdentityVerdict::None, IdentityVerdict::Accepted),
+                // No verdict for claim 3 is supplied here; the caller treats
+                // an incomplete batch as a verifier failure before this.
+            ],
+        );
+        assert_eq!(assertions[0].subject_entity_id.as_deref(), Some("entity:a"));
+        assert_eq!(assertions[0].object_entity_id, None, "refused");
+        assert_eq!(assertions[1].subject_entity_id, None, "unresolved");
+        assert_eq!(assertions[1].object_entity_id, None, "no pointer stays none");
+        assert_eq!(assertions[2].subject_entity_id, None, "no record shown");
+        assert_eq!(assertions[2].object_entity_id.as_deref(), Some("entity:d"));
+        assert_eq!(assertions[3].subject_entity_id.as_deref(), Some("entity:e"));
+        assert_eq!(
+            tally,
+            IdentityTally {
+                pointers: 5,
+                accepted: 2,
+                refused: 1,
+                unresolved: 1,
+                none: 1,
+            }
+        );
+        // The claim's wording and evidence are untouched.
+        assert_eq!(assertions[0].subject_text, "Ada");
     }
 }

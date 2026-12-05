@@ -260,30 +260,74 @@ itself is not logged.
 
 ### Evidence context of the support verifier
 
-Every claim is verified independently against its one exact quote before it
-can be published. By default the verifier reads that quote and nothing else,
-so a claim fails when the quote states the fact but the document names the
-subject in a heading or record header, or gives the date in a week heading,
-a date line or a weekday.
+Every claim is verified independently before it can be published. By default
+the verifier reads the claim and its one exact quote and nothing else, so a
+claim fails when the quote states the fact but the document names the subject
+in a heading or record header, or gives the date in a week heading, a date
+line or a weekday; and an entity id on the claim is only a hint.
 
 `PIPELINE_SUPPORT_EVIDENCE_CONTEXT` selects what the verifier may read:
 
 | Value | Verifier input |
 |-------|----------------|
 | `quote` (default; unset or blank) | Each claim and its quote. Unchanged. |
-| `document` | Also the selected text of the same immutable revision that the quotes were sliced from, the time the source declares for the document, and the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`. |
+| `document` | Also the text of the same immutable revision (the whole revision when the extracted node is a part of it), the time the source declares for the document, the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`, and the stored record (names, type, a few facts) of every entity a claim points to by id. |
 
-In `document` mode the quote must still establish what the claim asserts
-(predicate, object or literal). The document is admitted only to resolve who
-or what the quote is about and when: a referent named in a heading or a
-record header, a date resolved from a week heading, a date line or the
-declared source time. A name, role or date that appears nowhere in the
-revision stays unsupported, and so does an ambiguous or contradicted
-resolution. A selection that is empty or larger than 64 KiB is verified
-quote-only. The value is validated with the other extraction settings; an
-unknown value is a configuration error and never selects the wider context.
-Receipts minted in `document` mode name the contract `document-context-v1`
-in their verifier identity.
+In `document` mode the verifier judges whether the claim is true of the
+document, with the quote as the pointer to where. The document must establish
+what is asserted and when: predicate, value, attribution, modality and time.
+Entity records may only settle who a mention is; a fact that is in the
+knowledge base but not in the document is unsupported. The exact check that
+every quote is a slice of the revision is unchanged. A selection that is
+empty or larger than 256 KiB is verified quote-only. An unknown value is a
+configuration error and never selects the wider context.
+
+Receipts minted in `document` mode carry, in their verifier identity, the
+contract `document-context-v1`, the hash of the composed prompt and a digest
+of the evidence shown: the revision text, the declared time and zone, and
+the entity records with their update times.
+
+The same setting changes what the extraction agent is told: that the
+verifier reads the document and the declared entity records, its own
+document id for the document tools, the whole revision as context when its
+text is a part of it, and, in place of the fixed four-step workflow and
+three-tool list, an investigation workflow that names the full read-only
+tool set.
+
+### Entity ids declared by the extractor
+
+The agentic extractor can search the knowledge base and put the id of an
+existing entity on a claim. `PIPELINE_EXTRACTOR_ENTITY_IDS` selects what
+promotion does with it:
+
+| Value | Behaviour |
+|-------|-----------|
+| `hint` (default; unset or any other value) | The id is used only when the written name already is a stored name of that entity and the entity is supported by the same source revision. Unchanged. |
+| `declared` | The id is the extractor's declaration of who the mention is, for any written form. |
+
+With `declared`, a target supported by the same source revision is reused
+and the written form becomes one of its names. A target supported by
+another source is not shared: the claim stays on its own source's
+occurrence row, named as its own document writes it, and that row carries a
+link under `metadata.declared_identity` (`contract`, the target `entity`
+id, the target's `entity_updated_at`, the declaring `revision`). Nothing of
+the target (names, keys, type, facts) is copied into the occurrence.
+Mentions of one promotion that declare the same target share one occurrence
+row; a row linked to a different target is never reused. A missing, deleted,
+merged or type-incompatible target is not honoured and resolution continues
+by name.
+
+The link is written by promotion only. Read tools and the identity sweep do
+not resolve it yet.
+
+### Extraction budget
+
+One extraction (agent turns, tool results and verification) is bounded by
+`PIPELINE_EXTRACT_MAX_TOKENS` (default 500000),
+`PIPELINE_EXTRACT_MAX_WALL_SECS` (default 600) and
+`PIPELINE_MAX_EXTRACT_TOOL_CALLS` (default 24). The work item deadline
+`PIPELINE_WORK_ITEM_TIMEOUT_SECS` (default 420) applies as well and should
+not be shorter than the wall-clock budget.
 
 ### Unsupported claims
 

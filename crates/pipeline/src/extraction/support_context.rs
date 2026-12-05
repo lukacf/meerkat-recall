@@ -333,8 +333,31 @@ impl IdentityVerdict {
     }
 }
 
+/// The verifier's identity verdict for one entity position of a claim,
+/// with the document's own wording for that position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PositionVerdict {
+    /// Verdict on the claim's entity pointer at this position.
+    pub identity: IdentityVerdict,
+    /// How the document itself writes this subject or object at the quote,
+    /// as returned by the verifier. Used only after the exact check that it
+    /// occurs in the document.
+    pub as_written: Option<String>,
+}
+
+/// Both positions of one candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaimIdentityVerdicts {
+    /// Candidate index.
+    pub index: usize,
+    /// Subject position.
+    pub subject: PositionVerdict,
+    /// Object position.
+    pub object: PositionVerdict,
+}
+
 /// Counts of identity verdicts over the entity pointers of one call.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IdentityTally {
     /// Entity pointers the claims carried.
     pub pointers: usize,
@@ -346,36 +369,88 @@ pub(crate) struct IdentityTally {
     pub unresolved: usize,
     /// Pointers removed because the verifier had no record to judge.
     pub none: usize,
+    /// Claims whose name was put back to the document's own wording when
+    /// their pointer was removed.
+    pub reworded: usize,
+    /// Claims that cannot stand without their pointer: the claimed name is
+    /// not the document's wording and no wording from the document is
+    /// available. Their factual verdict must not mint a receipt.
+    pub unsupportable: Vec<usize>,
 }
 
-/// Remove every entity pointer whose identity verdict is not `accepted`.
-/// Call before receipts are minted: a receipt then covers the claim exactly
-/// as it will be promoted. A claim without a verdict keeps no pointer.
+/// Apply the identity verdicts to the claims, before receipts are minted.
+///
+/// A pointer survives only an accepted verdict. Any other verdict costs the
+/// link and never the fact: the pointer is removed and the claim continues
+/// as a claim about the document's own occurrence, under the document's own
+/// wording. That wording is the claim's name if the document contains it,
+/// else the wording the verifier returned, accepted only when it occurs in
+/// `document` exactly. When neither is in the document the claim cannot be
+/// published and its index is returned in `unsupportable`.
 pub(crate) fn apply_identity_verdicts(
     assertions: &mut [super::RawAssertion],
-    verdicts: &[(usize, IdentityVerdict, IdentityVerdict)],
+    verdicts: &[ClaimIdentityVerdicts],
+    document: &str,
 ) -> IdentityTally {
+    /// The name the claim keeps without its pointer, if the document has one.
+    fn own_wording(claimed: &str, verdict: &PositionVerdict, document: &str) -> Option<String> {
+        let claimed = claimed.trim();
+        if !claimed.is_empty() && document.contains(claimed) {
+            return Some(claimed.to_string());
+        }
+        verdict
+            .as_written
+            .as_deref()
+            .map(str::trim)
+            .filter(|written| !written.is_empty() && document.contains(written))
+            .map(str::to_string)
+    }
     let mut tally = IdentityTally::default();
-    let mut count = |pointer: &mut Option<String>, verdict: IdentityVerdict| {
-        if pointer.as_deref().is_none_or(|id| id.trim().is_empty()) {
-            return;
-        }
-        tally.pointers += 1;
-        match verdict {
-            IdentityVerdict::Accepted => {
-                tally.accepted += 1;
-                return;
+    for verdict in verdicts {
+        let Some(assertion) = assertions.get_mut(verdict.index) else {
+            continue;
+        };
+        let mut unsupportable = false;
+        for subject in [true, false] {
+            let (pointer, position) = if subject {
+                (&mut assertion.subject_entity_id, &verdict.subject)
+            } else {
+                (&mut assertion.object_entity_id, &verdict.object)
+            };
+            if pointer.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                continue;
             }
-            IdentityVerdict::Refused => tally.refused += 1,
-            IdentityVerdict::Unresolved => tally.unresolved += 1,
-            IdentityVerdict::None => tally.none += 1,
+            tally.pointers += 1;
+            match position.identity {
+                IdentityVerdict::Accepted => {
+                    tally.accepted += 1;
+                    continue;
+                }
+                IdentityVerdict::Refused => tally.refused += 1,
+                IdentityVerdict::Unresolved => tally.unresolved += 1,
+                IdentityVerdict::None => tally.none += 1,
+            }
+            *pointer = None;
+            let claimed = if subject {
+                assertion.subject_text.clone()
+            } else {
+                assertion.object_text.clone().unwrap_or_default()
+            };
+            match own_wording(&claimed, position, document) {
+                Some(wording) if wording == claimed.trim() => {}
+                Some(wording) => {
+                    if subject {
+                        assertion.subject_text = wording;
+                    } else {
+                        assertion.object_text = Some(wording);
+                    }
+                    tally.reworded += 1;
+                }
+                None => unsupportable = true,
+            }
         }
-        *pointer = None;
-    };
-    for (index, subject, object) in verdicts {
-        if let Some(assertion) = assertions.get_mut(*index) {
-            count(&mut assertion.subject_entity_id, *subject);
-            count(&mut assertion.object_entity_id, *object);
+        if unsupportable {
+            tally.unsupportable.push(verdict.index);
         }
     }
     tally
@@ -747,6 +822,18 @@ mod tests {
             object_entity_type: None,
             significance: None,
         };
+        let verdict = |index, subject, object| ClaimIdentityVerdicts {
+            index,
+            subject: PositionVerdict {
+                identity: subject,
+                as_written: None,
+            },
+            object: PositionVerdict {
+                identity: object,
+                as_written: None,
+            },
+        };
+        const DOCUMENT: &str = "Ada joined the board. A. chaired it.";
         let mut assertions = vec![
             claim(Some("entity:a"), Some("entity:b")),
             claim(Some("entity:a"), None),
@@ -756,12 +843,13 @@ mod tests {
         let tally = apply_identity_verdicts(
             &mut assertions,
             &[
-                (0, IdentityVerdict::Accepted, IdentityVerdict::Refused),
-                (1, IdentityVerdict::Unresolved, IdentityVerdict::Accepted),
-                (2, IdentityVerdict::None, IdentityVerdict::Accepted),
+                verdict(0, IdentityVerdict::Accepted, IdentityVerdict::Refused),
+                verdict(1, IdentityVerdict::Unresolved, IdentityVerdict::Accepted),
+                verdict(2, IdentityVerdict::None, IdentityVerdict::Accepted),
                 // No verdict for claim 3 is supplied here; the caller treats
                 // an incomplete batch as a verifier failure before this.
             ],
+            DOCUMENT,
         );
         assert_eq!(assertions[0].subject_entity_id.as_deref(), Some("entity:a"));
         assert_eq!(assertions[0].object_entity_id, None, "refused");
@@ -774,16 +862,83 @@ mod tests {
         assert_eq!(assertions[2].object_entity_id.as_deref(), Some("entity:d"));
         assert_eq!(assertions[3].subject_entity_id.as_deref(), Some("entity:e"));
         assert_eq!(
-            tally,
-            IdentityTally {
-                pointers: 5,
-                accepted: 2,
-                refused: 1,
-                unresolved: 1,
-                none: 1,
-            }
+            (
+                tally.pointers,
+                tally.accepted,
+                tally.refused,
+                tally.unresolved,
+                tally.none
+            ),
+            (5, 2, 1, 1, 1)
         );
-        // The claim's wording and evidence are untouched.
-        assert_eq!(assertions[0].subject_text, "Ada");
+        // The names "Ada" and "the board" are the document's own wording:
+        // losing the link costs nothing else.
+        assert_eq!(tally.reworded, 0);
+        assert!(tally.unsupportable.is_empty());
+        assert_eq!(assertions[0].object_text.as_deref(), Some("the board"));
+
+        // A claim written with a fuller name than the document has: without
+        // an accepted identity it continues under the document's wording,
+        // taken from the verifier only if the document contains it exactly.
+        let fuller = |pointer: Option<&str>| {
+            let mut raw = claim(pointer, None);
+            raw.subject_text = "Ada Lovelace".into();
+            raw
+        };
+        let written = |identity, as_written: Option<&str>| ClaimIdentityVerdicts {
+            index: 0,
+            subject: PositionVerdict {
+                identity,
+                as_written: as_written.map(str::to_string),
+            },
+            object: PositionVerdict {
+                identity: IdentityVerdict::None,
+                as_written: None,
+            },
+        };
+        for identity in [IdentityVerdict::Unresolved, IdentityVerdict::Refused] {
+            let mut assertions = vec![fuller(Some("entity:a"))];
+            let tally = apply_identity_verdicts(
+                &mut assertions,
+                &[written(identity, Some(" Ada "))],
+                DOCUMENT,
+            );
+            assert_eq!(assertions[0].subject_entity_id, None, "the link is lost");
+            assert_eq!(assertions[0].subject_text, "Ada", "the fact is kept");
+            assert_eq!(tally.reworded, 1);
+            assert!(tally.unsupportable.is_empty());
+        }
+        // A wording the document does not contain is not taken on trust, and
+        // a missing wording leaves nothing to publish under.
+        for as_written in [Some("Countess Ada"), Some(""), None] {
+            let mut assertions = vec![fuller(Some("entity:a"))];
+            let tally = apply_identity_verdicts(
+                &mut assertions,
+                &[written(IdentityVerdict::Unresolved, as_written)],
+                DOCUMENT,
+            );
+            assert_eq!(assertions[0].subject_entity_id, None);
+            assert_eq!(assertions[0].subject_text, "Ada Lovelace", "not rewritten");
+            assert_eq!(tally.unsupportable, [0]);
+        }
+        // An accepted identity keeps the fuller name and the pointer.
+        let mut assertions = vec![fuller(Some("entity:a"))];
+        let tally = apply_identity_verdicts(
+            &mut assertions,
+            &[written(IdentityVerdict::Accepted, Some("Ada"))],
+            DOCUMENT,
+        );
+        assert_eq!(assertions[0].subject_text, "Ada Lovelace");
+        assert_eq!(assertions[0].subject_entity_id.as_deref(), Some("entity:a"));
+        assert!(tally.unsupportable.is_empty() && tally.reworded == 0);
+        // A claim without a pointer is never touched.
+        let mut assertions = vec![fuller(None)];
+        let tally = apply_identity_verdicts(
+            &mut assertions,
+            &[written(IdentityVerdict::None, Some("Ada"))],
+            DOCUMENT,
+        );
+        assert_eq!(assertions[0].subject_text, "Ada Lovelace");
+        assert_eq!(tally.pointers, 0);
     }
 }

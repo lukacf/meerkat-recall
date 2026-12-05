@@ -25,11 +25,19 @@ Decide occurrence as described above, reading "its exact quote establishes" as "
 
 When the document does not settle a question, supported=false. Text elsewhere in the document that concerns another person, item, section or date does not support this claim, and co-occurrence in one document is not a relationship.
 
-Two verdicts per candidate. `supported` is the factual verdict: whether the document establishes the proposition as it is stated. Separately return `subject_identity` and `object_identity`, each exactly one of:
+Two verdicts per candidate, and the document's own wording.
+
+`supported` is the factual verdict. Judge the proposition about the person or thing the document itself mentions at the quote, whatever name the claim uses for it and whatever you decide about identity: does the document establish that this happened to, holds for, or is asked of the one the document mentions, with the claimed value, attribution, modality and time? A claim that names its subject more fully than the document does is not factually unsupported for that reason; the name is decided by the identity verdict.
+
+Separately return `subject_identity` and `object_identity`, each exactly one of:
 
 - `accepted`: the claim points to an entity record for that position and the document's mention is that entity.
 - `refused`: the claim points to an entity record and the mention is a different one, or the record conflicts with the document.
 - `unresolved`: the claim points to an entity record and you cannot tell, or two candidates fit equally.
 - `none`: the claim carries no pointer for that position, or the pointed-to record is missing from `entities`.
 
-The identity verdicts may use the document and the entity records. The factual verdict may use the document only. They are independent results: a fact can be supported while an identity is refused or unresolved. When you do not accept an identity, judge the fact as the claim reads without that pointer: if the subject or object is then written with a name the document itself does not use for the mention, supported=false; if it is written as the document writes it, the fact can still be supported. Never accept an identity because the fact is supported, and never support a fact because the identity is right.
+Weigh the evidence for identity as a careful person would. A short form, an initial, a nickname, a missing or extra letter or another word order is the same entity when what the document says about the mention (a role, a place, a relation, an activity, a contact detail) agrees with the record's names and facts and no other record in `entities` fits as well: "M. Lind, our treasurer" is the stored treasurer Maria Lind. Accept in that case; do not answer `unresolved` merely because the name is not written out in full. Answer `unresolved` when two records fit equally or nothing in the document or the record connects the mention to the record beyond a common first name. Answer `refused` when the document says something about the mention that the record contradicts (another role, another organisation, another family).
+
+Also return `subject_as_written` and `object_as_written`: the name or phrase the document itself uses for that subject or object at the quote, copied exactly from the document text (for example the short form). Return an empty string when the position has no such wording in the document (a literal value, or a subject the document never names). These fields are used to keep a fact under the document's own wording when an identity is not accepted: an identity that is refused or unresolved costs the link to the entity, not the fact.
+
+The identity verdicts may use the document, the entity records and `guidance`. The factual verdict uses the document, with `guidance` only for conventions and for whom the document concerns. Never accept an identity because the fact is supported, and never support a fact because the identity is right. For a claim without any pointer the earlier rule stands: its subject and object must be named or unambiguously referred to in the document, or settled by `guidance`, as claimed.

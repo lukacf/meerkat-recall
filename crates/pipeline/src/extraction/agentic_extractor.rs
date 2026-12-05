@@ -1759,6 +1759,86 @@ fn parse_structured_output(output: &Value) -> Result<Vec<RawAssertion>, Pipeline
     Ok(raw_assertions)
 }
 
+/// Whether two records carry exactly the same security envelope (set order
+/// is immaterial).
+fn same_security_envelope(
+    left: &elephant_types::records::base::Security,
+    right: &elephant_types::records::base::Security,
+) -> bool {
+    fn sorted(values: &[String]) -> Vec<&String> {
+        let mut values: Vec<&String> = values.iter().collect();
+        values.sort();
+        values.dedup();
+        values
+    }
+    left.policy_id == right.policy_id
+        && left.level == right.level
+        && sorted(&left.labels) == sorted(&right.labels)
+        && sorted(&left.handling) == sorted(&right.handling)
+}
+
+/// Environment variable naming a local directory into which every support
+/// verification exchange is written. Diagnostic only and off by default: the
+/// files contain source text and claims.
+const SUPPORT_CAPTURE_DIR_ENV: &str = "PIPELINE_SUPPORT_CAPTURE_DIR";
+
+fn support_capture_dir() -> Option<std::path::PathBuf> {
+    std::env::var(SUPPORT_CAPTURE_DIR_ENV)
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Write the verifier requests of one call and the verdicts it returned to
+/// the capture directory, when one is configured. A write failure is logged
+/// and never affects verification.
+#[cfg(feature = "meerkat-extraction")]
+fn capture_support_exchange(
+    ctx: &ExtractionContext,
+    requests: &[String],
+    verdicts: &[super::support::OccurrenceSupportVerdict],
+    identity: &[super::support_context::ClaimIdentityVerdicts],
+) {
+    let Some(dir) = support_capture_dir() else {
+        return;
+    };
+    let record = json!({
+        "revision": ctx.revision_id.to_string(),
+        "node": ctx.node_id.to_string(),
+        "repair": ctx.is_repair(),
+        "requests": requests
+            .iter()
+            .map(|request| serde_json::from_str::<serde_json::Value>(request).unwrap_or_default())
+            .collect::<Vec<_>>(),
+        "verdicts": verdicts
+            .iter()
+            .map(|verdict| json!({
+                "index": verdict.index,
+                "supported": verdict.supported,
+                "occurrence": verdict.occurrence,
+            }))
+            .collect::<Vec<_>>(),
+        "identity": identity
+            .iter()
+            .map(|verdict| json!({
+                "index": verdict.index,
+                "subject": format!("{:?}", verdict.subject.identity),
+                "subject_as_written": verdict.subject.as_written,
+                "object": format!("{:?}", verdict.object.identity),
+                "object_as_written": verdict.object.as_written,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let name = format!(
+        "{}-{}.json",
+        ctx.node_id.to_string().replace([':', '/'], "_"),
+        chrono::Utc::now().timestamp_millis()
+    );
+    if let Err(error) = std::fs::write(dir.join(name), record.to_string()) {
+        tracing::warn!(%error, "support capture could not be written");
+    }
+}
+
 /// Read the stored records of the entities that claims point to by id, for
 /// the verifier. Only what the extractor itself could read through its entity
 /// tools: the record's names and type, and facts held in the same
@@ -1795,9 +1875,10 @@ async fn load_support_entities(
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|fact| {
-                crate::scheduler::grounding::same_authorization_partition(&fact.base, &entity.base)
-            })
+            // Facts under exactly the record's own security envelope: what a
+            // reader of the record may read. A fact's subject list always
+            // names its entity and is not part of this comparison.
+            .filter(|fact| same_security_envelope(&fact.base.security, &entity.base.security))
             .map(|fact| {
                 let object = fact.object_text.clone().unwrap_or_else(|| {
                     fact.object_literal
@@ -2481,6 +2562,10 @@ impl AgenticExtractor {
             subject_identity: Option<String>,
             #[serde(default)]
             object_identity: Option<String>,
+            #[serde(default)]
+            subject_as_written: Option<String>,
+            #[serde(default)]
+            object_as_written: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -2545,6 +2630,12 @@ impl AgenticExtractor {
                 });
                 decision_required.push(field);
             }
+            // The document's own wording for each position, used when an
+            // identity is not accepted; empty when the position has none.
+            for field in ["subject_as_written", "object_as_written"] {
+                decision_properties[field] = json!({"type": "string"});
+                decision_required.push(field);
+            }
         }
         let schema = OutputSchema::new(json!({
             "type": "object", "additionalProperties": false,
@@ -2561,6 +2652,7 @@ impl AgenticExtractor {
         let mut usage = 0_u64;
         let mut verdicts = Vec::with_capacity(candidates.len());
         let mut identity_verdicts = Vec::with_capacity(candidates.len());
+        let mut captured_requests: Vec<String> = Vec::new();
         let mut verification_identity: Option<String> = None;
         for batch in candidates.chunks(32) {
             let observed_tokens = boxed_extraction_phase(|| {
@@ -2668,6 +2760,9 @@ impl AgenticExtractor {
             };
             let prompt =
                 super::support_context::support_batch_input(evidence_context, batch, &document)?;
+            if support_capture_dir().is_some() {
+                captured_requests.push(prompt.clone());
+            }
             let result = boxed_extraction_phase(|| agent.run(ContentInput::Text(prompt)))
                 .await
                 .map_err(|error| {
@@ -2725,7 +2820,17 @@ impl AgenticExtractor {
                     let object = super::support_context::IdentityVerdict::parse(
                         decision.object_identity.as_deref(),
                     )?;
-                    identity_verdicts.push((decision.index, subject, object));
+                    identity_verdicts.push(super::support_context::ClaimIdentityVerdicts {
+                        index: decision.index,
+                        subject: super::support_context::PositionVerdict {
+                            identity: subject,
+                            as_written: decision.subject_as_written.clone(),
+                        },
+                        object: super::support_context::PositionVerdict {
+                            identity: object,
+                            as_written: decision.object_as_written.clone(),
+                        },
+                    });
                 }
                 verdicts.push(OccurrenceSupportVerdict {
                     index: decision.index,
@@ -2734,20 +2839,32 @@ impl AgenticExtractor {
                 });
             }
         }
-        // An entity pointer survives only an accepted identity verdict. With
-        // any other verdict the claim continues without the pointer, as a
-        // claim about the document's own occurrence, and its receipt is
-        // minted for that pointer-less claim.
-        let identity_tally =
-            super::support_context::apply_identity_verdicts(assertions, &identity_verdicts);
+        // An entity pointer survives only an accepted identity verdict. Any
+        // other verdict costs the link, never the fact: the claim continues
+        // without the pointer under the document's own wording, and its
+        // receipt is minted for that claim. A claim that has no wording in
+        // the document to continue under gets no receipt.
+        let identity_tally = super::support_context::apply_identity_verdicts(
+            assertions,
+            &identity_verdicts,
+            document.text,
+        );
+        for verdict in &mut verdicts {
+            if identity_tally.unsupportable.contains(&verdict.index) {
+                verdict.supported = false;
+            }
+        }
+        capture_support_exchange(ctx, &captured_requests, &verdicts, &identity_verdicts);
         if identity_tally.pointers > 0 {
             eprintln!(
-                "[agentic] identity verdicts: pointers={} accepted={} refused={} unresolved={} none={}",
+                "[agentic] identity verdicts: pointers={} accepted={} refused={} unresolved={} none={} reworded={} unsupportable={}",
                 identity_tally.pointers,
                 identity_tally.accepted,
                 identity_tally.refused,
                 identity_tally.unresolved,
-                identity_tally.none
+                identity_tally.none,
+                identity_tally.reworded,
+                identity_tally.unsupportable.len()
             );
         }
         if let Some(identity) = verification_identity {
@@ -3741,6 +3858,31 @@ mod tests {
             "default".to_string(),
             Security::default(),
         )
+    }
+
+    #[test]
+    fn entity_facts_are_shown_under_the_records_own_security_envelope_only() {
+        use elephant_types::records::base::Security;
+        let envelope = |level: i32, labels: &[&str]| Security {
+            policy_id: "policy-v1".into(),
+            level,
+            labels: labels.iter().map(|label| (*label).to_string()).collect(),
+            handling: vec![],
+        };
+        let record = envelope(1, &["team", "staff"]);
+        assert!(same_security_envelope(
+            &record,
+            &envelope(1, &["staff", "team"])
+        ));
+        assert!(!same_security_envelope(
+            &record,
+            &envelope(2, &["team", "staff"])
+        ));
+        assert!(!same_security_envelope(&record, &envelope(1, &["team"])));
+        assert!(!same_security_envelope(
+            &record,
+            &envelope(1, &["team", "staff", "board"])
+        ));
     }
 
     #[test]

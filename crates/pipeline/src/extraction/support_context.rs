@@ -182,17 +182,28 @@ pub(crate) fn effective_context(
     }
 }
 
-/// System prompt of the verifier for `context`. Quote-only is the base
-/// prompt, byte for byte.
-pub(crate) fn support_system_prompt(context: SupportEvidenceContext) -> String {
-    let base = include_str!("../../prompts/assertion_support.txt");
-    match context {
-        SupportEvidenceContext::Quote => base.to_string(),
-        SupportEvidenceContext::Document => format!(
-            "{base}\n{}",
-            include_str!("../../prompts/assertion_support_document.txt")
-        ),
+/// System prompt of the verifier for `context`. Quote-only without the
+/// occurrence rule is the base prompt, byte for byte; `occurrence` adds the
+/// occurrence section of the rule.
+pub(crate) fn support_system_prompt(context: SupportEvidenceContext, occurrence: bool) -> String {
+    let mut prompt = include_str!("../../prompts/assertion_support.txt").to_string();
+    if occurrence {
+        prompt.push('\n');
+        prompt.push_str(include_str!(
+            "../../prompts/assertion_support_occurrence.txt"
+        ));
     }
+    if context == SupportEvidenceContext::Document {
+        prompt.push('\n');
+        prompt.push_str(include_str!("../../prompts/assertion_support_document.txt"));
+        if occurrence {
+            prompt.push('\n');
+            prompt.push_str(include_str!(
+                "../../prompts/assertion_support_document_occurrence.txt"
+            ));
+        }
+    }
+    prompt
 }
 
 /// Contract label for the verifier identity; `None` for quote-only, whose
@@ -530,7 +541,7 @@ mod tests {
     fn quote_context_keeps_the_prompt_and_the_input_byte_for_byte() {
         let batch = [candidate(Some("2026-11-19T14:30:00Z"), Some("minute"))];
         assert_eq!(
-            support_system_prompt(SupportEvidenceContext::Quote),
+            support_system_prompt(SupportEvidenceContext::Quote, false),
             include_str!("../../prompts/assertion_support.txt")
         );
         assert_eq!(
@@ -572,9 +583,30 @@ mod tests {
             sent["event_time_reading"],
             "local time 2026-11-19T15:30:00+01:00 in Europe/Stockholm"
         );
-        let prompt = support_system_prompt(SupportEvidenceContext::Document);
+        let prompt = support_system_prompt(SupportEvidenceContext::Document, false);
         assert!(prompt.starts_with(include_str!("../../prompts/assertion_support.txt")));
         assert!(prompt.ends_with(include_str!("../../prompts/assertion_support_document.txt")));
+        // Without the occurrence rule the verifier is not asked about
+        // occurrences in either context; with it, in both.
+        assert!(!prompt.to_lowercase().contains("decide occurrence"));
+        assert!(!support_system_prompt(SupportEvidenceContext::Quote, false)
+            .to_lowercase()
+            .contains("decide occurrence"));
+        let with_rule = support_system_prompt(SupportEvidenceContext::Document, true);
+        assert!(with_rule.contains(include_str!(
+            "../../prompts/assertion_support_occurrence.txt"
+        )));
+        assert!(with_rule.ends_with(include_str!(
+            "../../prompts/assertion_support_document_occurrence.txt"
+        )));
+        assert_eq!(
+            support_system_prompt(SupportEvidenceContext::Quote, true),
+            format!(
+                "{}\n{}",
+                include_str!("../../prompts/assertion_support.txt"),
+                include_str!("../../prompts/assertion_support_occurrence.txt")
+            )
+        );
         // The request carries no entity records and asks for no identity.
         assert!(input.get("entities").is_none());
         assert!(!prompt.contains("subject_identity"));

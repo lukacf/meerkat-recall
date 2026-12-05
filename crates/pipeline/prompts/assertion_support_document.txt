@@ -17,6 +17,4 @@ Conventions and context from `guidance`. Judge a claim as the extractor was aske
 
 WHO. The subject and object of a claim must be named or unambiguously referred to in the document as claimed, or settled by `guidance` as described above. A fuller form of a name is supported when the document itself writes that fuller form for the same one, or when `guidance` names the one this document concerns that way. A name, role, relation or type that appears neither in the document nor in `guidance` is unsupported. A supplied entity identifier remains a tentative hint and is not evidence of identity.
 
-Decide occurrence as described above, reading "its exact quote establishes" as "the document establishes at the quote".
-
 When the document does not settle a question, supported=false. Text elsewhere in the document that concerns another person, item, section or date does not support this claim, and co-occurrence in one document is not a relationship.

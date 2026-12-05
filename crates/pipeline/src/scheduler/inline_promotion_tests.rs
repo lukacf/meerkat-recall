@@ -2279,18 +2279,20 @@ async fn checked_translation_rebinds_receipt_and_decision_together_and_a_moved_q
 }
 
 #[test]
-fn event_projection_rule_is_on_unless_explicitly_turned_off() {
-    for on in [
+fn event_projection_rule_is_off_unless_explicitly_turned_on() {
+    use crate::extraction::occurrence_rule_from;
+    for off in [
         None,
         Some(""),
-        Some("1"),
-        Some("true"),
-        Some("yes"),
+        Some("0"),
+        Some("false"),
+        Some(" no "),
+        Some("off"),
         Some("anything"),
     ] {
-        assert!(event_projection_requires_evidence_from(on), "{on:?}");
+        assert!(!occurrence_rule_from(off), "{off:?}");
     }
-    for off in ["0", "false", "FALSE", " no ", "off"] {
-        assert!(!event_projection_requires_evidence_from(Some(off)), "{off}");
+    for on in ["1", "true", "TRUE", " yes ", "on"] {
+        assert!(occurrence_rule_from(Some(on)), "{on}");
     }
 }

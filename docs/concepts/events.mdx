@@ -99,7 +99,7 @@ an event, not whether there is one.
 
 The decision is stored beside the support receipt on the staged assertion and
 is bound to it: to the claim, its quote, the revision and the coordinates.
-Every receipt minted from this release on records, in its fingerprinted
+Every receipt minted while the rule is on records, in its fingerprinted
 verifier identity, that it was minted under the occurrence contract; the
 suffix ` [occurrence-contract:...]` is reserved and a verifier cannot use it
 in its own identity. Work minted under the contract whose decision is lost
@@ -112,11 +112,15 @@ truncated, moved or combined with another one. They do not authenticate a
 writer: whoever can replace a staged record can recompute its hashes.
 
 An event that already exists for the same source revision and claim is still
-refined, whatever the decision. Set `EVENT_PROJECTION_REQUIRE_EVIDENCE=false`
-to restore the earlier projection, in which every promoted assertion created
-an event. The setting changes projection only: the verifier is still asked
-for the occurrence decision with the new schema and prompt, and receipts are
-still minted under the contract.
+refined, whatever the decision.
+
+The rule is opt-in. It is on only when `EVENT_PROJECTION_REQUIRE_EVIDENCE` is
+`1`, `true`, `yes` or `on`. Unset or any other value keeps the earlier
+behaviour in full: the verifier's prompt and response schema are unchanged,
+it is not asked about occurrences, receipts are minted as before (without
+the contract marker) and every promoted assertion creates an event. Work
+verified while the rule was off is earlier work if the rule is turned on
+later.
 
 **Rollback.** A release from before this rule decodes staged assertions that
 carry the decision (it ignores the field and drops it when it rewrites the

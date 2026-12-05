@@ -2466,17 +2466,27 @@ impl AgenticExtractor {
         let evidence_context =
             super::support_context::effective_context(configured_context, &document);
         let evidence_digest = super::support_context::evidence_digest(evidence_context, &document);
-        let system_prompt = super::support_context::support_system_prompt(evidence_context);
+        // The occurrence rule decides whether the verifier is asked about
+        // occurrences at all. Off: prompt, schema and receipts are what they
+        // were before the rule.
+        let occurrence_rule = super::support::occurrence_rule_enabled();
+        let system_prompt =
+            super::support_context::support_system_prompt(evidence_context, occurrence_rule);
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
+        let mut decision_properties = json!({
+            "index": {"type": "integer", "minimum": 0},
+            "supported": {"type": "boolean"}
+        });
+        let mut decision_required = vec!["index", "supported"];
+        if occurrence_rule {
+            decision_properties["occurrence"] = json!({"type": "boolean"});
+            decision_required.push("occurrence");
+        }
         let schema = OutputSchema::new(json!({
             "type": "object", "additionalProperties": false,
             "required": ["decisions"], "properties": {"decisions": {
                 "type": "array", "items": {"type": "object", "additionalProperties": false,
-                    "required": ["index", "supported", "occurrence"], "properties": {
-                        "index": {"type": "integer", "minimum": 0},
-                        "supported": {"type": "boolean"},
-                        "occurrence": {"type": "boolean"}
-                    }}
+                    "required": decision_required, "properties": decision_properties}
             }}
         }))
         .map_err(|error| PipelineError::ConfigError(error.to_string()))?
@@ -2643,15 +2653,32 @@ impl AgenticExtractor {
         }
         let recorded_verifier = verification_identity.clone();
         if let Some(identity) = verification_identity {
-            // One call decides support and occurrence, so one identity
-            // (model, governed binding and prompt hash) names both.
-            apply_occurrence_support_verdicts(
-                assertions,
-                &candidates,
-                &verdicts,
-                &identity,
-                &identity,
-            )?;
+            if occurrence_rule {
+                // One call decides support and occurrence, so one identity
+                // (model, governed binding and prompt hash) names both.
+                apply_occurrence_support_verdicts(
+                    assertions,
+                    &candidates,
+                    &verdicts,
+                    &identity,
+                    &identity,
+                )?;
+            } else {
+                // The verifier was not asked about occurrences: receipts as
+                // before the rule. A decision it returned unasked is ignored.
+                super::support::apply_support_verdicts_before_occurrence_contract(
+                    assertions,
+                    &candidates,
+                    &verdicts
+                        .iter()
+                        .map(|verdict| super::support::SupportVerdict {
+                            index: verdict.index,
+                            supported: verdict.supported,
+                        })
+                        .collect::<Vec<_>>(),
+                    &identity,
+                )?;
+            }
         }
         *records = super::support_context::claim_verdict_records(
             proposed,
@@ -2662,7 +2689,13 @@ impl AgenticExtractor {
                 .collect::<Vec<_>>(),
             &verdicts
                 .iter()
-                .map(|verdict| (verdict.index, verdict.supported, verdict.occurrence))
+                .map(|verdict| {
+                    (
+                        verdict.index,
+                        verdict.supported,
+                        verdict.occurrence.filter(|_| occurrence_rule),
+                    )
+                })
                 .collect::<Vec<_>>(),
             evidence_digest.as_deref(),
             recorded_verifier.as_deref(),
@@ -4727,8 +4760,7 @@ mod tests {
             // A separate, tool-free call verifies support after extraction.
             let verified = LlmStreamResult::new(
                 vec![AssistantBlock::Text {
-                    text: r#"{"decisions":[{"index":0,"supported":true,"occurrence":false}]}"#
-                        .to_string(),
+                    text: r#"{"decisions":[{"index":0,"supported":true}]}"#.to_string(),
                     meta: None,
                 }],
                 StopReason::EndTurn,
@@ -4830,7 +4862,7 @@ mod tests {
     }
 
     fn decision(index: usize, supported: bool) -> serde_json::Value {
-        json!({"index": index, "supported": supported, "occurrence": false})
+        json!({"index": index, "supported": supported})
     }
 
     #[test]

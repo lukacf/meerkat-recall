@@ -101,7 +101,7 @@ pub struct PromotionOptions {
     pub disambiguator: Option<Arc<dyn PromotionDisambiguator>>,
     /// Whether a NEW timeline event needs the claim's verification to
     /// establish an occurrence. `None` reads
-    /// `EVENT_PROJECTION_REQUIRE_EVIDENCE` (on unless turned off).
+    /// `EVENT_PROJECTION_REQUIRE_EVIDENCE` (off unless turned on).
     pub event_projection_requires_evidence: Option<bool>,
 }
 
@@ -1839,29 +1839,11 @@ fn event_time_precision(raw: &RawAssertion) -> TimePrecision {
         .unwrap_or(TimePrecision::Unknown)
 }
 
-/// Environment variable that turns the occurrence rule for NEW timeline
-/// events off (`0`, `false`, `no`, `off`): every promoted assertion then
-/// creates an event, as before the rule. Unset, empty or any other value:
-/// the rule is on. The setting changes projection only: the verifier's
-/// schema and prompt still ask for the occurrence decision, and receipts are
-/// still minted under the occurrence contract.
-const EVENT_PROJECTION_REQUIRE_EVIDENCE_ENV: &str = "EVENT_PROJECTION_REQUIRE_EVIDENCE";
-
+/// Whether a NEW timeline event needs a verified occurrence: the setting
+/// `EVENT_PROJECTION_REQUIRE_EVIDENCE`, off unless explicitly turned on. Off:
+/// every promoted assertion creates an event, as before the rule.
 fn event_projection_requires_evidence() -> bool {
-    event_projection_requires_evidence_from(
-        std::env::var(EVENT_PROJECTION_REQUIRE_EVIDENCE_ENV)
-            .ok()
-            .as_deref(),
-    )
-}
-
-fn event_projection_requires_evidence_from(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
+    crate::extraction::occurrence_rule_enabled()
 }
 
 fn event_auto_approve_threshold() -> f32 {

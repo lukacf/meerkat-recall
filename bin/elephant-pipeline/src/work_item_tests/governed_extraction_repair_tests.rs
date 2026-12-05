@@ -248,13 +248,9 @@ async fn spy_dispatch(
                 let mut decisions: Vec<_> = candidates
                     .iter()
                     .map(|candidate| {
-                        // The fixture's supported claims are an arrival
-                        // and a departure: both are occurrences.
-                        let supported = independently_supported(candidate);
                         json!({
                             "index":candidate["index"],
-                            "supported":supported,
-                            "occurrence":supported
+                            "supported":independently_supported(candidate)
                         })
                     })
                     .collect();

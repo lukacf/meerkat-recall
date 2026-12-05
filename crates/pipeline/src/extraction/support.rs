@@ -575,6 +575,66 @@ pub(crate) fn apply_support_verdicts(
     Ok(())
 }
 
+/// Environment variable that turns the occurrence rule on (`1`, `true`,
+/// `yes`, `on`). Unset or any other value: off, the behaviour from before
+/// the rule. With the rule on, the verifier is also asked whether each claim
+/// describes an occurrence, receipts are minted under the occurrence
+/// contract, and a NEW timeline event is projected only for a claim with a
+/// valid positive decision. With it off, the verifier's prompt, schema and
+/// receipts are what they were before the rule and every promoted assertion
+/// creates an event.
+pub const EVENT_PROJECTION_REQUIRE_EVIDENCE_ENV: &str = "EVENT_PROJECTION_REQUIRE_EVIDENCE";
+
+/// Whether the occurrence rule is on for this process.
+pub(crate) fn occurrence_rule_enabled() -> bool {
+    occurrence_rule_from(
+        std::env::var(EVENT_PROJECTION_REQUIRE_EVIDENCE_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Only an explicit positive value turns the rule on.
+pub(crate) fn occurrence_rule_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Bind the decisions of one verification call made WITHOUT the occurrence
+/// contract (the rule is off): a receipt for every supported claim, exactly
+/// as before the contract existed, with the verifier identity unmarked. If
+/// the rule is turned on later, such receipts are earlier work.
+pub(crate) fn apply_support_verdicts_before_occurrence_contract(
+    assertions: &mut [RawAssertion],
+    candidates: &[SupportCandidate],
+    verdicts: &[SupportVerdict],
+    model: &str,
+) -> Result<(), PipelineError> {
+    let expected: std::collections::BTreeSet<_> =
+        candidates.iter().map(|candidate| candidate.index).collect();
+    let returned: std::collections::BTreeSet<_> =
+        verdicts.iter().map(|verdict| verdict.index).collect();
+    if model.trim().is_empty() || verdicts.len() != expected.len() || returned != expected {
+        return Err(PipelineError::ValidationError(
+            "Support verifier must return exactly one decision for every candidate".into(),
+        ));
+    }
+    reject_reserved_identity(model)?;
+    for verdict in verdicts {
+        let assertion = assertions.get_mut(verdict.index).ok_or_else(|| {
+            PipelineError::ValidationError("Support verifier returned an invalid index".into())
+        })?;
+        if verdict.supported {
+            assertion.support_verification = Some(SupportVerification::bound(assertion, model));
+        }
+    }
+    Ok(())
+}
+
 /// Bind the decisions of one verification call made under the occurrence
 /// contract: a receipt for every supported claim, and beside it the
 /// occurrence decision of the same call.

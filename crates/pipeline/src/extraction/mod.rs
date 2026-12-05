@@ -27,6 +27,8 @@ pub use allowed_tools::*;
 pub(crate) use extractor::ExtractionRepairContext;
 pub use extractor::*;
 pub use plan::*;
+pub use support::EVENT_PROJECTION_REQUIRE_EVIDENCE_ENV;
+pub(crate) use support::{occurrence_rule_enabled, occurrence_rule_from};
 pub use support::{
     verify_assertion_support, AssertionSupportVerifier, OccurrenceEvidence,
     OccurrenceSupportVerdict, OccurrenceVerification, SupportCandidate, SupportVerdict,

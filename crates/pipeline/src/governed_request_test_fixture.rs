@@ -167,18 +167,13 @@ impl RequestFixture {
                 let decisions = &projected["properties"]["decisions"];
                 assert_eq!(decisions["type"], "array");
                 assert_eq!(decisions["items"]["additionalProperties"], false);
-                // Support and occurrence are decided in the same call.
                 assert_eq!(
                     decisions["items"]["required"],
-                    json!(["index", "supported", "occurrence"])
+                    json!(["index", "supported"])
                 );
                 assert_eq!(decisions["items"]["properties"]["index"]["type"], "integer");
                 assert_eq!(
                     decisions["items"]["properties"]["supported"]["type"],
-                    "boolean"
-                );
-                assert_eq!(
-                    decisions["items"]["properties"]["occurrence"]["type"],
                     "boolean"
                 );
             }

@@ -2537,14 +2537,39 @@ impl AgenticExtractor {
 
     /// Independent, tool-free support verification using the same governed
     /// provider binding as extraction. Batched to keep response schemas bounded.
+    #[cfg(test)]
     async fn verify_support(
         &self,
         assertions: &mut [RawAssertion],
         ctx: &ExtractionContext,
         extraction_tokens: u64,
         overall_started: Instant,
-        #[allow(unused_variables)] llm: Arc<dyn AgentLlmClient>,
+        llm: Arc<dyn AgentLlmClient>,
     ) -> Result<u64, PipelineError> {
+        let mut records = Vec::new();
+        self.verify_support_recorded(
+            assertions,
+            ctx,
+            extraction_tokens,
+            overall_started,
+            llm,
+            &mut records,
+        )
+        .await
+    }
+
+    /// [`Self::verify_support`], also writing one record per proposed claim
+    /// into `records`: its verdicts and whether it was accepted.
+    async fn verify_support_recorded(
+        &self,
+        assertions: &mut [RawAssertion],
+        ctx: &ExtractionContext,
+        extraction_tokens: u64,
+        overall_started: Instant,
+        #[allow(unused_variables)] llm: Arc<dyn AgentLlmClient>,
+        records: &mut Vec<super::ClaimVerdictRecord>,
+    ) -> Result<u64, PipelineError> {
+        let proposed = super::support_context::ProposedClaim::snapshot(assertions);
         use super::support::{
             apply_occurrence_support_verdicts, support_candidates, OccurrenceSupportVerdict,
         };
@@ -2878,6 +2903,17 @@ impl AgenticExtractor {
                 &identity,
             )?;
         }
+        *records = super::support_context::claim_verdict_records(
+            &proposed,
+            assertions,
+            &verdicts
+                .iter()
+                .map(|verdict| (verdict.index, verdict.supported, verdict.occurrence))
+                .collect::<Vec<_>>(),
+            &identity_verdicts,
+            &entities,
+            evidence_digest.as_deref(),
+        );
         Ok(usage)
     }
 
@@ -3056,13 +3092,15 @@ impl AgenticExtractor {
                 "[agentic] direct support begin: assertions={}",
                 raw_assertions.len()
             );
+            let mut claim_verdicts = Vec::new();
             let verification_tokens = boxed_extraction_phase(|| {
-                self.verify_support(
+                self.verify_support_recorded(
                     &mut raw_assertions,
                     &ctx,
                     direct_result.usage.total_tokens(),
                     overall_started,
                     llm.clone(),
+                    &mut claim_verdicts,
                 )
             })
             .await?;
@@ -3116,6 +3154,7 @@ impl AgenticExtractor {
                 u32::try_from(tokens_used).unwrap_or(u32::MAX),
                 self.config.model.clone(),
             )
+            .with_claim_verdicts(claim_verdicts)
             .with_action_disposition_proposals(action_proposals));
         }
 
@@ -3326,10 +3365,11 @@ impl AgenticExtractor {
             "[agentic] support begin: assertions={}",
             raw_assertions.len()
         );
+        let mut claim_verdicts = Vec::new();
         // Keep the separately governed verifier's state out of the extraction
         // poll frame. Its original budget, approvals and observer stay intact.
         let verification_tokens = boxed_extraction_phase(|| {
-            self.verify_support(
+            self.verify_support_recorded(
                 &mut raw_assertions,
                 &ctx,
                 run_result
@@ -3338,6 +3378,7 @@ impl AgenticExtractor {
                     .saturating_add(fallback_tokens),
                 overall_started,
                 llm.clone(),
+                &mut claim_verdicts,
             )
         })
         .await?;
@@ -3394,6 +3435,7 @@ impl AgenticExtractor {
             u32::try_from(tokens_used).unwrap_or(u32::MAX),
             self.config.model.clone(),
         )
+        .with_claim_verdicts(claim_verdicts)
         .with_action_disposition_proposals(action_proposals))
     }
 }

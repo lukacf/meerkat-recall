@@ -33,7 +33,8 @@ pub use support::{
     SupportVerification, OCCURRENCE_CONTRACT_VERSION, SUPPORT_VERIFIER_VERSION,
 };
 pub use support_context::{
-    configured_support_evidence_context, parse_support_evidence_context, SupportEvidenceContext,
+    configured_support_evidence_context, parse_support_evidence_context, ClaimVerdictRecord,
+    IdentityDecisionRecord, SupportEvidenceContext, CLAIM_VERDICT_CONTRACT,
     SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES, SUPPORT_EVIDENCE_CONTEXT_ENV,
 };
 pub use unsupported_claims::{

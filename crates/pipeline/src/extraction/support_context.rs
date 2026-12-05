@@ -475,6 +475,182 @@ pub(crate) fn apply_identity_verdicts(
     tally
 }
 
+/// Version of the per-claim verdict record.
+pub const CLAIM_VERDICT_CONTRACT: &str = "claim-verdict-v1";
+
+/// The verifier's decision on one entity pointer, as recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct IdentityDecisionRecord {
+    /// `accepted`, `refused`, `unresolved` or `none`.
+    pub decision: String,
+    /// The entity the extractor proposed for this position.
+    pub target: String,
+    /// Update time of the target record shown to the verifier, when one was
+    /// shown: the incarnation the decision is about.
+    pub target_updated_at: Option<String>,
+}
+
+/// What independent verification decided about one PROPOSED claim, whether
+/// or not the claim was accepted. Kept beside the accepted assertions of the
+/// staged extraction, so a refused claim and an unresolved identity are
+/// records and a retry cannot mistake a rejected sibling for an accepted one.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct ClaimVerdictRecord {
+    /// [`CLAIM_VERDICT_CONTRACT`].
+    pub contract: String,
+    /// Position of the claim in the extractor's proposal.
+    pub proposal_index: usize,
+    /// Subject as proposed.
+    pub subject_text: String,
+    /// Predicate as proposed.
+    pub predicate_text: String,
+    /// Object text as proposed, for an entity object.
+    pub object_text: Option<String>,
+    /// Literal as proposed, for a literal object.
+    pub object_literal: Option<Value>,
+    /// Evidence span as proposed (offsets in the revision once staged).
+    pub evidence_start: u32,
+    /// Evidence span end.
+    pub evidence_end: u32,
+    /// Event time as proposed and parsed.
+    pub source_event_time: Option<DateTime<Utc>>,
+    /// Whether the claim reached the verifier: false when its evidence span
+    /// failed the exact checks, in which case no verdict exists.
+    pub verified: bool,
+    /// The factual verdict, when the claim was verified.
+    pub supported: Option<bool>,
+    /// The occurrence decision, when one was given.
+    pub occurrence: Option<bool>,
+    /// Identity decision for a proposed subject entity, when one was proposed
+    /// and the verifier decides identity.
+    pub subject_identity: Option<IdentityDecisionRecord>,
+    /// Identity decision for a proposed object entity.
+    pub object_identity: Option<IdentityDecisionRecord>,
+    /// Whether the claim holds a valid support receipt after verification:
+    /// the exact accepted set is the records with `accepted`.
+    pub accepted: bool,
+    /// Subject under which the claim continues, when it differs from the
+    /// proposed one (the document's own wording after a lost link).
+    pub accepted_subject_text: Option<String>,
+    /// Object under which the claim continues, when it differs.
+    pub accepted_object_text: Option<String>,
+    /// Digest of the evidence shown to the verifier (document context).
+    pub evidence_digest: Option<String>,
+}
+
+/// A proposed claim as it stood before verification changed anything.
+#[derive(Debug, Clone)]
+pub(crate) struct ProposedClaim {
+    subject_text: String,
+    predicate_text: String,
+    object_text: Option<String>,
+    object_literal: Option<Value>,
+    evidence_start: u32,
+    evidence_end: u32,
+    source_event_time: Option<DateTime<Utc>>,
+    subject_entity_id: Option<String>,
+    object_entity_id: Option<String>,
+}
+
+impl ProposedClaim {
+    /// Snapshot every proposed claim.
+    pub(crate) fn snapshot(assertions: &[super::RawAssertion]) -> Vec<Self> {
+        assertions
+            .iter()
+            .map(|assertion| Self {
+                subject_text: assertion.subject_text.clone(),
+                predicate_text: assertion.predicate_text.clone(),
+                object_text: assertion.object_text.clone(),
+                object_literal: assertion
+                    .object_literal
+                    .as_ref()
+                    .and_then(|literal| serde_json::to_value(literal).ok()),
+                evidence_start: assertion.evidence_span.start,
+                evidence_end: assertion.evidence_span.end,
+                source_event_time: assertion.source_event_time,
+                subject_entity_id: assertion.subject_entity_id.clone(),
+                object_entity_id: assertion.object_entity_id.clone(),
+            })
+            .collect()
+    }
+}
+
+/// One record per proposed claim, from the proposal snapshot, the verdicts
+/// and the claims as they stand after verification.
+///
+/// `verdicts`: (proposal index, supported, occurrence) for every claim that
+/// reached the verifier. `identity`: the identity verdicts (empty when the
+/// verifier does not decide identity). `entities`: the records shown.
+pub(crate) fn claim_verdict_records(
+    proposed: &[ProposedClaim],
+    after: &[super::RawAssertion],
+    verdicts: &[(usize, bool, Option<bool>)],
+    identity: &[ClaimIdentityVerdicts],
+    entities: &[SupportEntity],
+    evidence_digest: Option<&str>,
+) -> Vec<ClaimVerdictRecord> {
+    let decision = |verdict: IdentityVerdict| match verdict {
+        IdentityVerdict::Accepted => "accepted",
+        IdentityVerdict::Refused => "refused",
+        IdentityVerdict::Unresolved => "unresolved",
+        IdentityVerdict::None => "none",
+    };
+    let identity_record = |target: &Option<String>, verdict: Option<IdentityVerdict>| {
+        let target = target
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        Some(IdentityDecisionRecord {
+            decision: decision(verdict?).to_string(),
+            target: target.to_string(),
+            target_updated_at: entities
+                .iter()
+                .find(|entity| entity.id == target)
+                .map(|entity| entity.updated_at.clone()),
+        })
+    };
+    proposed
+        .iter()
+        .enumerate()
+        .map(|(index, claim)| {
+            let verdict = verdicts.iter().find(|(at, _, _)| *at == index);
+            let identities = identity.iter().find(|verdict| verdict.index == index);
+            let now = after.get(index);
+            let accepted = now.is_some_and(|assertion| assertion.validate_support().is_ok());
+            ClaimVerdictRecord {
+                contract: CLAIM_VERDICT_CONTRACT.to_string(),
+                proposal_index: index,
+                subject_text: claim.subject_text.clone(),
+                predicate_text: claim.predicate_text.clone(),
+                object_text: claim.object_text.clone(),
+                object_literal: claim.object_literal.clone(),
+                evidence_start: claim.evidence_start,
+                evidence_end: claim.evidence_end,
+                source_event_time: claim.source_event_time,
+                verified: verdict.is_some(),
+                supported: verdict.map(|(_, supported, _)| *supported),
+                occurrence: verdict.and_then(|(_, _, occurrence)| *occurrence),
+                subject_identity: identity_record(
+                    &claim.subject_entity_id,
+                    identities.map(|verdict| verdict.subject.identity),
+                ),
+                object_identity: identity_record(
+                    &claim.object_entity_id,
+                    identities.map(|verdict| verdict.object.identity),
+                ),
+                accepted,
+                accepted_subject_text: now
+                    .filter(|assertion| accepted && assertion.subject_text != claim.subject_text)
+                    .map(|assertion| assertion.subject_text.clone()),
+                accepted_object_text: now
+                    .filter(|assertion| accepted && assertion.object_text != claim.object_text)
+                    .and_then(|assertion| assertion.object_text.clone()),
+                evidence_digest: evidence_digest.map(str::to_string),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -967,5 +1143,128 @@ mod tests {
         );
         assert_eq!(assertions[0].subject_text, "Ada Lovelace");
         assert_eq!(tally.pointers, 0);
+    }
+    #[test]
+    fn every_proposed_claim_gets_a_verdict_record_accepted_or_not() {
+        use crate::extraction::{AssertionValidator, SupportVerification};
+        use elephant_types::records::assertion::EvidenceSpan;
+        use elephant_types::{Link, RecordId, TableName};
+        let claim = |subject: &str, pointer: Option<&str>| super::super::RawAssertion {
+            support_verification: None,
+            subject_text: subject.into(),
+            predicate_text: "member_of".into(),
+            object_text: Some("the board".into()),
+            object_literal: None,
+            evidence_span: EvidenceSpan {
+                revision: Link::new(RecordId::new_v4(TableName::DocRevision)),
+                node: Some(Link::new(RecordId::new_v4(TableName::DocNode))),
+                start: 0,
+                end: 4,
+                quote_hash: AssertionValidator::hash_quote("text"),
+            },
+            confidence: 0.9,
+            quote: Some("text".into()),
+            source_event_time: None,
+            source_event_time_precision: None,
+            event_title: None,
+            event_lineage_key: None,
+            subject_entity_id: pointer.map(str::to_string),
+            subject_entity_type: None,
+            object_entity_id: None,
+            object_entity_type: None,
+            significance: None,
+        };
+        // Proposal: an accepted claim with an accepted identity, a claim
+        // whose identity is unresolved and that continues under the
+        // document's wording, a refused claim, and a claim that never
+        // reached the verifier.
+        let mut assertions = vec![
+            claim("Ada Lovelace", Some("entity:a")),
+            claim("Ada Lovelace", Some("entity:a")),
+            claim("Grace", None),
+            claim("Edith", None),
+        ];
+        let proposed = ProposedClaim::snapshot(&assertions);
+        let position = |identity, as_written: Option<&str>| PositionVerdict {
+            identity,
+            as_written: as_written.map(str::to_string),
+        };
+        let identity = vec![
+            ClaimIdentityVerdicts {
+                index: 0,
+                subject: position(IdentityVerdict::Accepted, Some("Ada")),
+                object: position(IdentityVerdict::None, None),
+            },
+            ClaimIdentityVerdicts {
+                index: 1,
+                subject: position(IdentityVerdict::Unresolved, Some("Ada")),
+                object: position(IdentityVerdict::None, None),
+            },
+            ClaimIdentityVerdicts {
+                index: 2,
+                subject: position(IdentityVerdict::None, None),
+                object: position(IdentityVerdict::None, None),
+            },
+        ];
+        apply_identity_verdicts(&mut assertions, &identity, "Ada joined the board.");
+        for index in [0, 1] {
+            assertions[index].support_verification =
+                Some(SupportVerification::verified(&assertions[index], "fixture"));
+        }
+        let shown = [entity("entity:a", "2026-11-01T00:00:00Z")];
+        let records = claim_verdict_records(
+            &proposed,
+            &assertions,
+            &[(0, true, Some(false)), (1, true, None), (2, false, None)],
+            &identity,
+            &shown,
+            Some("digest"),
+        );
+        assert_eq!(records.len(), 4, "one record per proposed claim");
+        assert!(records
+            .iter()
+            .all(|record| record.contract == CLAIM_VERDICT_CONTRACT));
+        // Accepted with its identity: bound to the target incarnation shown.
+        assert!(records[0].accepted && records[0].supported == Some(true));
+        assert_eq!(records[0].occurrence, Some(false));
+        let decision = records[0].subject_identity.as_ref().unwrap();
+        assert_eq!(decision.decision, "accepted");
+        assert_eq!(decision.target, "entity:a");
+        assert_eq!(
+            decision.target_updated_at.as_deref(),
+            Some("2026-11-01T00:00:00Z")
+        );
+        assert_eq!(records[0].accepted_subject_text, None);
+        // Unresolved is a recorded decision; the fact is accepted under the
+        // document's wording, and the proposal is kept as proposed.
+        assert!(records[1].accepted);
+        assert_eq!(
+            records[1].subject_identity.as_ref().unwrap().decision,
+            "unresolved"
+        );
+        assert_eq!(records[1].subject_text, "Ada Lovelace");
+        assert_eq!(records[1].accepted_subject_text.as_deref(), Some("Ada"));
+        // A refused claim is recorded with its verdict and is not accepted.
+        assert!(records[2].verified && records[2].supported == Some(false));
+        assert!(!records[2].accepted);
+        assert_eq!(records[2].subject_identity, None);
+        // A claim that never reached the verifier has no verdict at all,
+        // which differs from a refusal.
+        assert!(!records[3].verified && records[3].supported.is_none());
+        assert!(!records[3].accepted);
+        assert!(records
+            .iter()
+            .all(|record| record.evidence_digest.as_deref() == Some("digest")));
+        // The exact accepted set.
+        let accepted: Vec<_> = records
+            .iter()
+            .filter(|record| record.accepted)
+            .map(|record| record.proposal_index)
+            .collect();
+        assert_eq!(accepted, [0, 1]);
+        // Round trip through the staged form.
+        let staged = serde_json::to_value(&records).unwrap();
+        let back: Vec<ClaimVerdictRecord> = serde_json::from_value(staged).unwrap();
+        assert_eq!(back, records);
     }
 }

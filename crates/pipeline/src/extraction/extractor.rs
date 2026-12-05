@@ -350,6 +350,9 @@ pub struct ExtractionResult {
     pub tokens_used: u32,
     /// Model used for extraction.
     pub model: String,
+    /// What independent verification decided about every proposed claim,
+    /// accepted or not. Empty when the extractor records none.
+    pub claim_verdicts: Vec<super::ClaimVerdictRecord>,
 }
 
 impl ExtractionResult {
@@ -361,7 +364,15 @@ impl ExtractionResult {
             raw_assertions,
             tokens_used,
             model,
+            claim_verdicts: Vec::new(),
         }
+    }
+
+    /// Attach the per-claim verification records.
+    #[must_use]
+    pub fn with_claim_verdicts(mut self, records: Vec<super::ClaimVerdictRecord>) -> Self {
+        self.claim_verdicts = records;
+        self
     }
 
     /// Attach untrusted proposals separately from extracted factual assertions.
@@ -381,6 +392,7 @@ impl ExtractionResult {
             raw_assertions: Vec::new(),
             tokens_used: 0,
             model,
+            claim_verdicts: Vec::new(),
         }
     }
 

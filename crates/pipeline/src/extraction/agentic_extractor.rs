@@ -2644,15 +2644,12 @@ impl AgenticExtractor {
         // occurrences at all. Off: prompt, schema and receipts are what they
         // were before the rule.
         let occurrence_rule = settings.occurrence_rule;
-        // Request correlation belongs to the new verification contract: on
-        // only when verdict records are produced for this extraction. Off:
-        // no id in the request, and the prompt, schema and decoder from
-        // before correlation.
-        let correlate = settings.correlate
-            && verdict_records_required(
-                evidence_context,
-                super::unsupported_claims::configured_unsupported_claims()?,
-            );
+        // Request correlation belongs to the new verification contract,
+        // which was decided from the settings this run started with. It
+        // does not depend on what this verification narrows to or records.
+        // Off: no id in the request, and the prompt, schema and decoder
+        // from before correlation.
+        let correlate = settings.new_contract;
         let system_prompt = super::support_context::support_system_prompt(
             evidence_context,
             occurrence_rule,
@@ -3818,7 +3815,7 @@ mod tests {
     impl AgentLlmClient for MockLlmClient {
         async fn stream_response(
             &self,
-            _messages: &[Message],
+            messages: &[Message],
             _tools: &[Arc<ToolDef>],
             _max_tokens: u32,
             _temperature: Option<f32>,
@@ -3834,6 +3831,7 @@ mod tests {
                 ));
             }
             let (blocks, stop_reason, usage) = responses.remove(0).into_parts();
+            let blocks = echo_request_id(messages, blocks);
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let usage =
                 meerkat_core::TurnUsage::host_declared(self.provider(), self.model(), usage)
@@ -3848,6 +3846,47 @@ mod tests {
         fn model(&self) -> &str {
             "mock-model"
         }
+    }
+
+    /// The scripted verifier follows the request protocol like a compliant
+    /// model: when the request is correlated and the scripted answer is a
+    /// decisions object without an id, the request's id is echoed. Tests of
+    /// a missing or foreign id use their own verifier.
+    fn echo_request_id(messages: &[Message], blocks: Vec<AssistantBlock>) -> Vec<AssistantBlock> {
+        let mut texts = Vec::new();
+        for message in messages {
+            if let Message::User(user) = message {
+                if let Ok(value) = serde_json::to_value(user) {
+                    string_leaves(&value, &mut texts);
+                }
+            }
+        }
+        let Some(request_id) = texts
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .find_map(|input| input.get("request_id").cloned())
+        else {
+            return blocks;
+        };
+        blocks
+            .into_iter()
+            .map(|block| match block {
+                AssistantBlock::Text { text, meta } => {
+                    let text = match serde_json::from_str::<serde_json::Value>(&text) {
+                        Ok(serde_json::Value::Object(mut answer))
+                            if answer.contains_key("decisions")
+                                && !answer.contains_key("request_id") =>
+                        {
+                            answer.insert("request_id".into(), request_id.clone());
+                            serde_json::Value::Object(answer).to_string()
+                        }
+                        _ => text,
+                    };
+                    AssistantBlock::Text { text, meta }
+                }
+                other => other,
+            })
+            .collect()
     }
 
     #[derive(Debug)]
@@ -5422,7 +5461,7 @@ mod tests {
                 VerifierSettings {
                     context: SupportEvidenceContext::Document,
                     occurrence_rule: false,
-                    correlate: false,
+                    new_contract: false,
                 },
                 &mut assertions,
                 &proposed,
@@ -5633,7 +5672,7 @@ mod tests {
                 VerifierSettings {
                     context: SupportEvidenceContext::Document,
                     occurrence_rule: false,
-                    correlate: false,
+                    new_contract: false,
                 },
                 &mut assertions,
                 &proposed,
@@ -5848,14 +5887,14 @@ mod tests {
     /// Returns the outcome, the claims and the verdict records.
     async fn verify_two_claims(
         ctx: &ExtractionContext,
-        correlate: bool,
+        settings: crate::extraction::support_context::VerifierSettings,
         verifier: Arc<CorrelationVerifier>,
     ) -> (
         Result<u64, PipelineError>,
         Vec<RawAssertion>,
         Vec<crate::extraction::ClaimVerdictRecord>,
     ) {
-        use crate::extraction::support_context::{ProposedClaim, VerifierSettings};
+        use crate::extraction::support_context::ProposedClaim;
         let mut config = make_config();
         config.model = "mock-model".into();
         let extractor = AgenticExtractor::new(config);
@@ -5877,10 +5916,7 @@ mod tests {
         let mut records = Vec::new();
         let result = extractor
             .verify_support_recorded(
-                VerifierSettings {
-                    correlate,
-                    ..VerifierSettings::default()
-                },
+                settings,
                 &mut assertions,
                 &proposed,
                 ctx,
@@ -5895,14 +5931,21 @@ mod tests {
 
     #[test]
     fn a_response_with_the_id_of_another_request_is_refused_before_any_receipt() {
-        use crate::extraction::support_context::SUPPORT_PROTOCOL_FAILURE_PREFIX;
-        run_factory_test(|| async {
+        use crate::extraction::support_context::{
+            VerifierSettings, SUPPORT_PROTOCOL_FAILURE_PREFIX,
+        };
+        // A run under the new contract.
+        let correlated = VerifierSettings {
+            new_contract: true,
+            ..VerifierSettings::default()
+        };
+        run_factory_test(move || async move {
             let ctx = make_context();
             // The original request: its id is sent with the candidates and
             // the exact echo is accepted.
             let verifier = CorrelationVerifier::new(Echo::Exact);
             let (result, assertions, records) =
-                verify_two_claims(&ctx, true, verifier.clone()).await;
+                verify_two_claims(&ctx, correlated, verifier.clone()).await;
             result.expect("the response echoes its request");
             let sent = verifier.requests.lock().expect("requests lock")[0].clone();
             let first_id = sent["request_id"].as_str().expect("an id").to_string();
@@ -5937,7 +5980,7 @@ mod tests {
             });
             let verifier = CorrelationVerifier::new(Echo::Exact);
             let (result, _, repair_records) =
-                verify_two_claims(&repair, true, verifier.clone()).await;
+                verify_two_claims(&repair, correlated, verifier.clone()).await;
             result.expect("the repair response echoes its request");
             let second = repair_records[0]
                 .verification_request
@@ -5948,7 +5991,7 @@ mod tests {
             assert_ne!(repair_records[0].verifier, records[0].verifier);
             // An equal-shaped original request is distinct too.
             let (_, _, again) =
-                verify_two_claims(&ctx, true, CorrelationVerifier::new(Echo::Exact)).await;
+                verify_two_claims(&ctx, correlated, CorrelationVerifier::new(Echo::Exact)).await;
             assert_ne!(
                 again[0]
                     .verification_request
@@ -5962,7 +6005,7 @@ mod tests {
             // supported: a protocol failure. Nothing of it is applied.
             let verifier = CorrelationVerifier::new(Echo::Other(first_id.clone()));
             let (result, assertions, records) =
-                verify_two_claims(&ctx, true, verifier.clone()).await;
+                verify_two_claims(&ctx, correlated, verifier.clone()).await;
             let asked = verifier.requests.lock().expect("requests lock")[0].clone();
             assert_ne!(asked["request_id"], json!(first_id));
             assert!(
@@ -5980,9 +6023,40 @@ mod tests {
                 .all(|assertion| assertion.support_verification.is_none()));
             assert!(records.is_empty());
 
+            // A document run whose verification narrows to quote-only (the
+            // revision has no window) is still a new-contract run: its
+            // quote-only request is correlated, and the binding records the
+            // context that was in effect.
+            let narrowed = make_context().with_document_text(Some(
+                "A longer revision. Alice works at Acme Corp as a software engineer.".into(),
+            ));
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, assertions, records) = verify_two_claims(
+                &narrowed,
+                VerifierSettings {
+                    context: crate::extraction::SupportEvidenceContext::Document,
+                    ..correlated
+                },
+                verifier.clone(),
+            )
+            .await;
+            result.expect("the narrowed request echoes its id");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert!(sent["request_id"].is_string());
+            assert!(sent.get("document").is_none());
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+            let request = records[0]
+                .verification_request
+                .as_ref()
+                .expect("a bound request");
+            assert_eq!(request.evidence_context, "quote");
+            assert_eq!(request.selected_window, None);
+
             // A response without any id is refused as well.
             let (result, assertions, records) =
-                verify_two_claims(&ctx, true, CorrelationVerifier::new(Echo::Omitted)).await;
+                verify_two_claims(&ctx, correlated, CorrelationVerifier::new(Echo::Omitted)).await;
             assert!(result.is_err());
             assert!(assertions
                 .iter()
@@ -5993,13 +6067,15 @@ mod tests {
 
     #[test]
     fn an_uncorrelated_request_carries_no_id_and_keeps_the_strict_response() {
-        run_factory_test(|| async {
+        // A run with every setting at its default.
+        let uncorrelated = crate::extraction::support_context::VerifierSettings::default();
+        run_factory_test(move || async move {
             let ctx = make_context();
             // Correlation off: the bare candidate list, the response from
             // before correlation, and the identity as it was.
             let verifier = CorrelationVerifier::new(Echo::Omitted);
             let (result, assertions, records) =
-                verify_two_claims(&ctx, false, verifier.clone()).await;
+                verify_two_claims(&ctx, uncorrelated, verifier.clone()).await;
             result.expect("the response from before correlation");
             let sent = verifier.requests.lock().expect("requests lock")[0].clone();
             assert!(sent.is_array());
@@ -6019,7 +6095,7 @@ mod tests {
             assert!(decode_support_decisions(unasked, false, Some("y")).is_err());
             let (result, assertions, _) = verify_two_claims(
                 &ctx,
-                false,
+                uncorrelated,
                 CorrelationVerifier::new(Echo::Other("x".into())),
             )
             .await;

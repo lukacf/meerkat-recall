@@ -119,10 +119,12 @@ pub(crate) struct VerifierSettings {
     pub context: SupportEvidenceContext,
     /// Whether the verifier is asked about occurrences.
     pub occurrence_rule: bool,
-    /// Whether every verifier request carries an id that the response must
-    /// echo. Part of the new verification contract: off when the evidence
-    /// context and the unsupported-claims policy are at their defaults.
-    pub correlate: bool,
+    /// Whether this run is under the new verification contract, as decided
+    /// by [`new_verification_contract`] from the settings the run started
+    /// with, before anything is dispatched. Under it every verifier request
+    /// carries an id that the response must echo. It does not depend on
+    /// what a verification later narrows to or produces.
+    pub new_contract: bool,
 }
 
 impl VerifierSettings {
@@ -137,10 +139,40 @@ impl VerifierSettings {
         Ok(Self {
             context,
             occurrence_rule: super::support::occurrence_rule_enabled(),
-            correlate: context != SupportEvidenceContext::Quote
-                || policy != super::UnsupportedClaims::Reject,
+            new_contract: new_verification_contract(
+                context,
+                policy,
+                super::support::occurrence_rule_enabled(),
+            ),
         })
     }
+}
+
+/// Whether an extraction run with these CONFIGURED settings is under the
+/// new verification contract: any of the evidence context, the
+/// unsupported-claims policy and the occurrence rule is not at its default.
+///
+/// This is the one eligibility decision, taken from the settings a run
+/// starts with and before any request is dispatched. Request correlation
+/// follows it, and sealing is meant to follow it too. A `document` run whose
+/// verification narrows to quote-only, and a quote-only run with the
+/// rejecting policy and the occurrence rule on, are new-contract runs. With
+/// all three at their defaults the request, prompt, schema and decoder are
+/// the ones from before the contract.
+#[must_use]
+pub const fn new_verification_contract(
+    context: SupportEvidenceContext,
+    policy: super::UnsupportedClaims,
+    occurrence_rule: bool,
+) -> bool {
+    occurrence_rule
+        || !matches!(
+            (context, policy),
+            (
+                SupportEvidenceContext::Quote,
+                super::UnsupportedClaims::Reject
+            )
+        )
 }
 
 /// The document a batch of candidates was quoted from, as the verifier may
@@ -1667,6 +1699,26 @@ mod tests {
                 format!("{plain}\n{section}")
             );
         }
+    }
+
+    #[test]
+    fn the_new_contract_is_decided_from_the_configured_settings() {
+        use crate::extraction::UnsupportedClaims::{Drop, DropAfterRepair, Reject};
+        use SupportEvidenceContext::{Document, Quote};
+        // Everything at its default: the contract from before.
+        assert!(!new_verification_contract(Quote, Reject, false));
+        // Any one setting off its default is the new contract, also the
+        // occurrence rule alone with quote-only and the rejecting policy.
+        for (context, policy, occurrence_rule) in [
+            (Quote, Reject, true),
+            (Document, Reject, false),
+            (Quote, Drop, false),
+            (Quote, DropAfterRepair, false),
+            (Document, Drop, true),
+        ] {
+            assert!(new_verification_contract(context, policy, occurrence_rule));
+        }
+        assert!(!VerifierSettings::default().new_contract);
     }
 
     #[test]

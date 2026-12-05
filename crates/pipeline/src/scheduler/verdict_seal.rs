@@ -135,6 +135,10 @@ pub struct VerdictSeal {
     /// The proposal positions the verifier accepted, in order, derived from
     /// the complete verdicts.
     pub accepted: Vec<usize>,
+    /// Whether the proposal answers a repair request. With the frozen
+    /// policy and the complete verdicts it determines which rows must be
+    /// staged.
+    pub repair: bool,
     /// What the staged rows are.
     pub outcome: SealedOutcome,
     /// The staged rows, in staged order.
@@ -286,15 +290,38 @@ fn sealed_requests(records: &[ClaimVerdictRecord]) -> Result<Vec<SealedRequest>,
     Ok(requests)
 }
 
+/// The rows the frozen policy requires to be staged for these verdicts in
+/// this phase, and what they are.
+fn required_outcome(
+    records: &[ClaimVerdictRecord],
+    settings: &VerificationSnapshot,
+    repair: bool,
+) -> (Vec<usize>, SealedOutcome) {
+    let required = crate::extraction::unsupported_claims::required_positions(
+        records,
+        settings.policy(),
+        repair,
+    );
+    let outcome = if required == accepted_indices(records) {
+        SealedOutcome::Accepted
+    } else {
+        SealedOutcome::RejectedProposal
+    };
+    (required, outcome)
+}
+
 /// Build the seal of an extraction about to be staged.
 ///
-/// The expected outcome comes from the verifier's complete verdicts
-/// (`records`), never from the rows about to be staged: the accepted subset
-/// is the claims the records accept. `kept` is the producer's statement of
-/// which proposal position each staged row is. The rows must be either
-/// exactly the accepted subset, or the whole proposal (a rejected proposal
-/// kept for the one repair), and each must be the claim at its position as
-/// the verifier was asked about it.
+/// The permissible outcome is derived first, from the frozen policy, the
+/// phase (`repair`: the proposal answers a repair request) and the
+/// verifier's complete verdicts (`records`), never from the rows about to
+/// be staged: [`required_positions`] says which proposal positions must be
+/// staged, and the outcome is `accepted` when those are exactly the claims
+/// the records accept, otherwise a rejected proposal kept whole for the one
+/// repair. Only then is `kept`, the producer's statement of which proposal
+/// position each staged row is, compared with it; a producer cannot choose
+/// between the two. Each row must be the claim at its position as the
+/// verifier was asked about it.
 ///
 /// # Errors
 ///
@@ -307,6 +334,7 @@ pub(crate) fn build_seal(
     records: &[ClaimVerdictRecord],
     assertions: &[SerializedRawAssertion],
     kept: &[usize],
+    repair: bool,
     settings: &VerificationSnapshot,
 ) -> Result<VerdictSeal, PipelineError> {
     let refuse = |reason: &str| {
@@ -319,16 +347,12 @@ pub(crate) fn build_seal(
     }
     let requests = sealed_requests(records).map_err(|reason| refuse(&reason))?;
     let accepted = accepted_indices(records);
-    let whole: Vec<usize> = (0..records.len()).collect();
-    let outcome = if kept == accepted.as_slice() {
-        SealedOutcome::Accepted
-    } else if kept == whole.as_slice() {
-        SealedOutcome::RejectedProposal
-    } else {
+    let (required, outcome) = required_outcome(records, settings, repair);
+    if kept != required.as_slice() {
         return Err(refuse(
-            "the staged rows are neither the accepted claims nor the whole proposal",
+            "the staged rows are not the ones the frozen policy requires for these verdicts",
         ));
-    };
+    }
     if kept.len() != assertions.len() {
         return Err(refuse("a staged row has no position in the proposal"));
     }
@@ -362,6 +386,7 @@ pub(crate) fn build_seal(
         records_sha256: canonical_sha256(&records_value),
         proposed: records.len(),
         accepted,
+        repair,
         outcome,
         staged,
         verifier: records.iter().find_map(|record| record.verifier.clone()),
@@ -715,10 +740,12 @@ fn run_provenance(
     if accepted != seal.accepted {
         return Err("the accepted claims of the records are not the sealed ones".into());
     }
-    let expected: Vec<usize> = match seal.outcome {
-        SealedOutcome::Accepted => accepted,
-        SealedOutcome::RejectedProposal => (0..records.len()).collect(),
-    };
+    // Which rows must be staged, and what they are, follows from the
+    // frozen policy, the phase and the verdicts; the seal agrees or fails.
+    let (expected, outcome) = required_outcome(&records, &seal.settings, seal.repair);
+    if outcome != seal.outcome {
+        return Err("the sealed outcome is not the one the frozen policy requires".into());
+    }
     let sealed_positions: Vec<usize> = seal
         .staged
         .iter()
@@ -802,6 +829,16 @@ mod tests {
         VerificationSnapshot::new(
             crate::extraction::SupportEvidenceContext::Document,
             crate::extraction::UnsupportedClaims::Drop,
+            false,
+            None,
+        )
+    }
+
+    /// Sealed-format settings under which one refusal rejects the proposal.
+    fn rejecting() -> VerificationSnapshot {
+        VerificationSnapshot::new(
+            crate::extraction::SupportEvidenceContext::Document,
+            crate::extraction::UnsupportedClaims::Reject,
             false,
             None,
         )
@@ -930,8 +967,16 @@ mod tests {
         let artifact_id = RecordId::new_v4(TableName::WorkArtifact);
         if seal {
             data[CLAIM_VERDICTS_ARTIFACT_KEY] = serde_json::to_value(&records).expect("records");
-            let seal = build_seal(&revision, &node, &records, &staged, &[0, 2], &settings())
-                .expect("seal");
+            let seal = build_seal(
+                &revision,
+                &node,
+                &records,
+                &staged,
+                &[0, 2],
+                false,
+                &settings(),
+            )
+            .expect("seal");
             // The attempt froze its format before dispatch.
             assert_eq!(
                 freeze_format(&storage, SPACE, &run_id, settings())
@@ -1018,18 +1063,44 @@ mod tests {
         );
         crate::extraction::support_context::correlate_for_test(&mut records);
         let staged = vec![serialized(&proposal[1])];
-        let seal =
-            build_seal(&revision, &node, &records, &staged, &[1], &settings()).expect("seal");
+        let seal = build_seal(
+            &revision,
+            &node,
+            &records,
+            &staged,
+            &[1],
+            false,
+            &settings(),
+        )
+        .expect("seal");
         assert_eq!(seal.staged.len(), 1);
         assert_eq!(seal.staged[0].proposal_index, 1);
         assert!(seal.staged[0].receipt.is_some());
         // The refused claim's position is not the staged claim, and a
         // statement that is incomplete or out of order seals nothing.
         for wrong in [&[0][..], &[][..], &[0, 1][..]] {
-            assert!(build_seal(&revision, &node, &records, &staged, wrong, &settings()).is_err());
+            assert!(build_seal(
+                &revision,
+                &node,
+                &records,
+                &staged,
+                wrong,
+                false,
+                &settings()
+            )
+            .is_err());
         }
         let both = vec![serialized(&proposal[0]), serialized(&proposal[1])];
-        assert!(build_seal(&revision, &node, &records, &both, &[1, 0], &settings()).is_err());
+        assert!(build_seal(
+            &revision,
+            &node,
+            &records,
+            &both,
+            &[1, 0],
+            false,
+            &settings()
+        )
+        .is_err());
     }
 
     /// A run of `item` (a new item when `None`), with nothing frozen.
@@ -1083,9 +1154,13 @@ mod tests {
 
     /// Stage `rows` (positions `kept` of the sealed fixture's proposal) as a
     /// new artifact of a new run, sealed from the fixture's records.
-    async fn restaged(sealed: &Sealed, kept: &[usize]) -> (WorkArtifact, VerdictSeal) {
+    async fn restaged(
+        sealed: &Sealed,
+        kept: &[usize],
+        settings: VerificationSnapshot,
+    ) -> (WorkArtifact, VerdictSeal) {
         let run = new_run(&sealed.storage, None).await;
-        freeze_format(&sealed.storage, SPACE, &run.base.id, settings())
+        freeze_format(&sealed.storage, SPACE, &run.base.id, settings.clone())
             .await
             .expect("frozen");
         let records: Vec<ClaimVerdictRecord> =
@@ -1103,7 +1178,8 @@ mod tests {
             &records,
             &rows,
             kept,
-            &settings(),
+            false,
+            &settings,
         )
         .expect("seal");
         let mut artifact = sealed.artifact.clone();
@@ -1126,12 +1202,12 @@ mod tests {
     async fn a_rejected_proposal_is_sealed_whole_and_can_never_be_published() {
         let sealed = sealed_extraction(true).await;
         // The accepted set is derived from the verdicts, not from the rows.
-        let (_, accepted) = restaged(&sealed, &[0, 2]).await;
+        let (_, accepted) = restaged(&sealed, &[0, 2], settings()).await;
         assert_eq!(accepted.outcome, SealedOutcome::Accepted);
         assert_eq!(accepted.accepted, [0, 2]);
         assert_eq!(accepted.proposed, 3);
         // The whole proposal, of which one claim was refused.
-        let (artifact, seal) = restaged(&sealed, &[0, 1, 2]).await;
+        let (artifact, seal) = restaged(&sealed, &[0, 1, 2], rejecting()).await;
         assert_eq!(seal.outcome, SealedOutcome::RejectedProposal);
         assert_eq!(seal.accepted, [0, 2]);
         let read = provenance(&sealed.storage, SPACE, &artifact)
@@ -1181,6 +1257,7 @@ mod tests {
             &records,
             &[serialized(&sealed.proposal[0])],
             &[0],
+            false,
             &settings(),
         )
         .is_err());
@@ -1197,7 +1274,7 @@ mod tests {
         assert_eq!(validated[0].status, ArtifactStatus::Rejected);
 
         // Marked validated behind validation's back: an integrity failure.
-        let (mut forged, _) = restaged(&sealed, &[0, 1, 2]).await;
+        let (mut forged, _) = restaged(&sealed, &[0, 1, 2], rejecting()).await;
         forged.status = ArtifactStatus::Validated;
         forged.validated_at = Some(chrono::Utc::now());
         let forged_run = forged.work_run.id().clone();
@@ -1211,6 +1288,202 @@ mod tests {
             .await
             .expect_err("a rejected proposal cannot be resumed as validated");
         assert!(is_integrity_failure(&error), "{error}");
+    }
+
+    /// The producer does not choose the outcome. Which rows must be staged
+    /// follows from the frozen policy, the phase and the verdicts.
+    #[tokio::test]
+    async fn the_outcome_is_derived_from_policy_phase_and_verdicts_not_from_the_kept_rows() {
+        let sealed = sealed_extraction(true).await;
+        let records: Vec<ClaimVerdictRecord> =
+            serde_json::from_value(sealed.artifact.data[CLAIM_VERDICTS_ARTIFACT_KEY].clone())
+                .unwrap();
+        let payload: ExtractionArtifactData =
+            serde_json::from_value(sealed.artifact.data.clone()).unwrap();
+        let revision: RecordId = payload.revision_id.parse().unwrap();
+        let node: RecordId = payload.node_id.parse().unwrap();
+        let rows = |kept: &[usize]| -> Vec<SerializedRawAssertion> {
+            kept.iter()
+                .map(|index| serialized(&sealed.proposal[*index]))
+                .collect()
+        };
+        let dropping = settings();
+        let after_repair = VerificationSnapshot::new(
+            crate::extraction::SupportEvidenceContext::Document,
+            crate::extraction::UnsupportedClaims::DropAfterRepair,
+            false,
+            None,
+        );
+        // The fixture's verdicts: accepted, refused, accepted.
+        for (name, settings, repair, kept, outcome) in [
+            // Mixed first proposal under reject: whole, and rejected. Staged
+            // as only its accepted rows it cannot be sealed.
+            (
+                "reject first whole",
+                rejecting(),
+                false,
+                &[0, 1, 2][..],
+                Some(SealedOutcome::RejectedProposal),
+            ),
+            (
+                "reject first accepted rows only",
+                rejecting(),
+                false,
+                &[0, 2][..],
+                None,
+            ),
+            (
+                "reject repair accepted rows only",
+                rejecting(),
+                true,
+                &[0, 2][..],
+                None,
+            ),
+            (
+                "reject repair whole",
+                rejecting(),
+                true,
+                &[0, 1, 2][..],
+                Some(SealedOutcome::RejectedProposal),
+            ),
+            // Drop: the accepted rows, in both phases; never the whole.
+            (
+                "drop first accepted",
+                dropping.clone(),
+                false,
+                &[0, 2][..],
+                Some(SealedOutcome::Accepted),
+            ),
+            (
+                "drop first whole",
+                dropping.clone(),
+                false,
+                &[0, 1, 2][..],
+                None,
+            ),
+            (
+                "drop repair accepted",
+                dropping.clone(),
+                true,
+                &[0, 2][..],
+                Some(SealedOutcome::Accepted),
+            ),
+            // Drop after repair: whole first, accepted rows in the repair.
+            (
+                "drop_after_repair first whole",
+                after_repair.clone(),
+                false,
+                &[0, 1, 2][..],
+                Some(SealedOutcome::RejectedProposal),
+            ),
+            (
+                "drop_after_repair first accepted",
+                after_repair.clone(),
+                false,
+                &[0, 2][..],
+                None,
+            ),
+            (
+                "drop_after_repair repair accepted",
+                after_repair.clone(),
+                true,
+                &[0, 2][..],
+                Some(SealedOutcome::Accepted),
+            ),
+            (
+                "drop_after_repair repair whole",
+                after_repair,
+                true,
+                &[0, 1, 2][..],
+                None,
+            ),
+        ] {
+            let seal = build_seal(
+                &revision,
+                &node,
+                &records,
+                &rows(kept),
+                kept,
+                repair,
+                &settings,
+            );
+            assert_eq!(seal.ok().map(|seal| seal.outcome), outcome, "{name}");
+        }
+
+        // An all-negative first proposal under drop: the whole proposal is
+        // required (it takes the one repair); nothing staged is not an
+        // accepted empty set. In the repair phase the empty set is.
+        let mut refused = sealed.proposal.clone();
+        for claim in &mut refused {
+            claim.support_verification = None;
+        }
+        let proposed = ProposedClaim::snapshot(&refused);
+        let mut negative = claim_verdict_records(
+            &proposed,
+            &refused,
+            &[0, 1, 2],
+            &[(0, false, None), (1, false, None), (2, false, None)],
+            Some("digest"),
+            Some("verifier-a"),
+        );
+        crate::extraction::support_context::correlate_for_test(&mut negative);
+        let whole: Vec<SerializedRawAssertion> = refused.iter().map(serialized).collect();
+        assert!(build_seal(&revision, &node, &negative, &[], &[], false, &dropping).is_err());
+        let first = build_seal(
+            &revision,
+            &node,
+            &negative,
+            &whole,
+            &[0, 1, 2],
+            false,
+            &dropping,
+        )
+        .expect("the whole all-negative proposal");
+        assert_eq!(first.outcome, SealedOutcome::RejectedProposal);
+        assert!(first.accepted.is_empty());
+        let repaired = build_seal(&revision, &node, &negative, &[], &[], true, &dropping)
+            .expect("an empty repair result");
+        assert_eq!(repaired.outcome, SealedOutcome::Accepted);
+        assert!(repaired.repair);
+        assert!(build_seal(
+            &revision,
+            &node,
+            &negative,
+            &whole,
+            &[0, 1, 2],
+            true,
+            &dropping
+        )
+        .is_err());
+
+        // Validation derives the same thing again: a seal that states
+        // another outcome than its policy, phase and verdicts require is
+        // refused, whatever the staged rows are.
+        let run = WorkRunRepository::new(sealed.storage.clone())
+            .get(SPACE, &sealed.run_id)
+            .await
+            .unwrap()
+            .expect("run");
+        let key = sealed.artifact.base.id.to_string();
+        let mut edited = run.clone();
+        edited.metrics.custom.get_mut(VERDICT_SEALS_KEY).unwrap()[&key]["outcome"] =
+            json!("rejected_proposal");
+        let reason = run_provenance(Some(&edited), SPACE, &sealed.artifact)
+            .err()
+            .unwrap_or_default();
+        assert!(reason.contains("frozen policy"), "{reason}");
+        // Under reject the fixture's two accepted rows are not publishable.
+        let mut edited = run.clone();
+        edited.metrics.custom.insert(
+            VERIFICATION_FORMAT_KEY.into(),
+            serde_json::to_value(rejecting()).unwrap(),
+        );
+        edited.metrics.custom.get_mut(VERDICT_SEALS_KEY).unwrap()[&key]["settings"] =
+            serde_json::to_value(rejecting()).unwrap();
+        let reason = run_provenance(Some(&edited), SPACE, &sealed.artifact)
+            .err()
+            .unwrap_or_default();
+        assert!(reason.contains("frozen policy"), "{reason}");
     }
 
     #[tokio::test]
@@ -1228,6 +1501,7 @@ mod tests {
             &[],
             &[],
             &[],
+            false,
             &settings(),
         )
         .expect("an empty proposal is sealed");
@@ -1452,7 +1726,7 @@ mod tests {
         freeze_format(&sealed.storage, SPACE, &run.base.id, settings())
             .await
             .expect("frozen");
-        let (staged, seal) = restaged(&sealed, &[0, 2]).await;
+        let (staged, seal) = restaged(&sealed, &[0, 2], settings()).await;
         let artifact_id = RecordId::new_v4(TableName::WorkArtifact);
         // Nothing sealed yet: the attempt may extract.
         refuse_orphan_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id)
@@ -1473,7 +1747,7 @@ mod tests {
         );
         // A second verification with another outcome cannot replace the
         // seal, through the seal writer or through a plain run update.
-        let (_, other) = restaged(&sealed, &[0, 1, 2]).await;
+        let (_, other) = restaged(&sealed, &[0, 1, 2], rejecting()).await;
         assert!(
             write_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id, &other)
                 .await
@@ -1544,7 +1818,16 @@ mod tests {
             serialized(&sealed.proposal[0]),
             serialized(&sealed.proposal[2]),
         ];
-        let seal = build_seal(&revision, &node, &records, &rows, &[0, 2], &settings()).unwrap();
+        let seal = build_seal(
+            &revision,
+            &node,
+            &records,
+            &rows,
+            &[0, 2],
+            false,
+            &settings(),
+        )
+        .unwrap();
         // One batch decided all three claims; the seal lists it with the
         // effective context, which is separate from the configured one.
         assert_eq!(seal.requests.len(), 1);
@@ -1576,7 +1859,7 @@ mod tests {
             ("disordered", &disordered),
         ] {
             assert!(
-                build_seal(&revision, &node, edited, &rows, &[0, 2], &settings()).is_err(),
+                build_seal(&revision, &node, edited, &rows, &[0, 2], false, &settings()).is_err(),
                 "{name}"
             );
         }
@@ -1635,6 +1918,7 @@ mod tests {
             &records,
             std::slice::from_ref(&row),
             &[0],
+            false,
             &settings(),
         )
         .expect("seal");

@@ -2108,6 +2108,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             &records,
             &staged,
             &extraction_result.staged_proposal_indices,
+            repairing,
             settings,
         )?;
         boxed_extraction_work(|| {

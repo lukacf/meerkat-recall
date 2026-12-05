@@ -1029,7 +1029,8 @@ mod tests {
         verdict_seal::freeze_format(&storage, &space, &run.base.id, settings.clone())
             .await
             .unwrap();
-        let seal = verdict_seal::build_seal(&revision, &node, &[], &[], &[], &settings).unwrap();
+        let seal =
+            verdict_seal::build_seal(&revision, &node, &[], &[], &[], false, &settings).unwrap();
         verdict_seal::write_seal(&storage, &space, &run.base.id, &sealed.base.id, &seal)
             .await
             .unwrap();

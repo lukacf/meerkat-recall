@@ -106,6 +106,51 @@ pub(crate) fn apply_unsupported_claims_policy(
     before - staged_after_policy(assertions, records, policy, is_repair).len()
 }
 
+/// The proposal positions that `policy` requires to be staged, derived from
+/// the complete verdicts alone: independent of what a producer kept.
+///
+/// - `Reject`, and the first proposal under `DropAfterRepair`: the whole
+///   proposal. It is publishable only when every claim was accepted.
+/// - The first proposal under `Drop`: the accepted claims when the verifier
+///   accepted at least one and decided every claim (no invalid evidence, no
+///   supported claim without a receipt); otherwise the whole proposal, which
+///   then takes the one repair.
+/// - A repair proposal under either dropping policy: the accepted claims.
+pub(crate) fn required_positions(
+    records: &[super::ClaimVerdictRecord],
+    policy: UnsupportedClaims,
+    is_repair: bool,
+) -> Vec<usize> {
+    use super::ClaimDisposition;
+    let all = || (0..records.len()).collect::<Vec<_>>();
+    let accepted = || {
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.disposition == ClaimDisposition::Accepted)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+    };
+    match (policy, is_repair) {
+        (UnsupportedClaims::Reject, _) | (UnsupportedClaims::DropAfterRepair, false) => all(),
+        (UnsupportedClaims::Drop, false) => {
+            let undecided = records.iter().any(|record| {
+                matches!(
+                    record.disposition,
+                    ClaimDisposition::InvalidEvidence | ClaimDisposition::SupportedWithoutReceipt
+                )
+            });
+            let accepted = accepted();
+            if accepted.is_empty() || undecided {
+                all()
+            } else {
+                accepted
+            }
+        }
+        (UnsupportedClaims::DropAfterRepair | UnsupportedClaims::Drop, true) => accepted(),
+    }
+}
+
 /// [`apply_unsupported_claims_policy`], returning the positions in the
 /// verified proposal of the claims that remain, in order.
 pub(crate) fn staged_after_policy(
@@ -388,5 +433,46 @@ mod tests {
             1
         );
         assert!(all_refused.is_empty());
+    }
+
+    /// The positions a producer keeps and the positions the verdicts
+    /// require are the same thing, derived twice: once while the proposal
+    /// is trimmed, once from the records alone for the seal.
+    #[test]
+    fn the_positions_the_verdicts_require_are_the_positions_the_policy_keeps() {
+        use UnsupportedClaims::{Drop, DropAfterRepair, Reject};
+        let proposals: [&[Option<bool>]; 7] = [
+            &[],
+            &[Some(true), Some(true)],
+            &[Some(true), Some(false), Some(true)],
+            &[Some(false), Some(false)],
+            &[Some(true), None],
+            &[Some(false), None],
+            &[None],
+        ];
+        for verdicts in proposals {
+            for policy in [Reject, DropAfterRepair, Drop] {
+                for is_repair in [false, true] {
+                    let (mut assertions, records) = verified(verdicts);
+                    let kept = staged_after_policy(&mut assertions, &records, policy, is_repair);
+                    assert_eq!(
+                        required_positions(&records, policy, is_repair),
+                        kept,
+                        "{verdicts:?} {policy:?} repair={is_repair}"
+                    );
+                }
+            }
+        }
+        // The two controls by name. A mixed first proposal under reject is
+        // required whole; an all-negative first proposal under drop too.
+        let (_, mixed) = verified(&[Some(true), Some(false), Some(true)]);
+        assert_eq!(required_positions(&mixed, Reject, false), [0, 1, 2]);
+        assert_eq!(required_positions(&mixed, Drop, false), [0, 2]);
+        let (_, negative) = verified(&[Some(false), Some(false)]);
+        assert_eq!(required_positions(&negative, Drop, false), [0, 1]);
+        assert_eq!(
+            required_positions(&negative, Drop, true),
+            Vec::<usize>::new()
+        );
     }
 }

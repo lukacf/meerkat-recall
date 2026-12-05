@@ -5048,6 +5048,88 @@ mod tests {
     }
 
     #[test]
+    fn the_agentic_verifier_decides_occurrence_only_with_the_rule_on() {
+        use crate::extraction::OccurrenceEvidence;
+        run_factory_test(|| async {
+            let with_occurrence = |occurrences: [bool; 5]| {
+                json!([
+                    {"index": 0, "supported": false, "occurrence": occurrences[0]},
+                    {"index": 1, "supported": true, "occurrence": occurrences[1]},
+                    {"index": 2, "supported": false, "occurrence": occurrences[2]},
+                    {"index": 3, "supported": true, "occurrence": occurrences[3]},
+                    {"index": 4, "supported": false, "occurrence": occurrences[4]},
+                ])
+            };
+            // Rule on: the response must carry the decision, receipts are
+            // minted under the occurrence contract with the decision bound
+            // to them, and the records carry it.
+            crate::extraction::support::set_occurrence_rule_for_test(Some(true));
+            let result = run_mixed_window(with_occurrence([false, true, false, false, false]))
+                .await
+                .expect("a complete response with occurrence decisions");
+            let receipt = |index: usize| {
+                result.raw_assertions[index]
+                    .support_verification
+                    .as_ref()
+                    .expect("receipt")
+            };
+            assert!(receipt(1).minted_under_occurrence_contract());
+            assert!(receipt(3).minted_under_occurrence_contract());
+            assert_eq!(
+                result.raw_assertions[1].occurrence_evidence(),
+                OccurrenceEvidence::Occurrence
+            );
+            assert_eq!(
+                result.raw_assertions[3].occurrence_evidence(),
+                OccurrenceEvidence::NotAnOccurrence
+            );
+            assert_eq!(result.claim_verdicts[1].occurrence, Some(true));
+            assert_eq!(result.claim_verdicts[3].occurrence, Some(false));
+            // A response without the decision does not satisfy the schema of
+            // the rule and approves nothing.
+            assert!(run_mixed_window(json!([
+                decision(0, false),
+                decision(1, true),
+                decision(2, false),
+                decision(3, true),
+                decision(4, false),
+            ]))
+            .await
+            .is_err());
+
+            // Rule off: the verifier is not asked, receipts are what they
+            // were before the rule (earlier work if it is turned on later)
+            // and nothing about occurrences is recorded.
+            crate::extraction::support::set_occurrence_rule_for_test(Some(false));
+            let result = run_mixed_window(json!([
+                decision(0, false),
+                decision(1, true),
+                decision(2, false),
+                decision(3, true),
+                decision(4, false),
+            ]))
+            .await
+            .expect("a complete response without occurrence decisions");
+            for index in [1, 3] {
+                let receipt = result.raw_assertions[index]
+                    .support_verification
+                    .as_ref()
+                    .expect("receipt");
+                assert!(!receipt.minted_under_occurrence_contract());
+                assert_eq!(
+                    result.raw_assertions[index].occurrence_evidence(),
+                    OccurrenceEvidence::LegacyContract
+                );
+            }
+            assert!(result
+                .claim_verdicts
+                .iter()
+                .all(|record| record.occurrence.is_none()));
+            crate::extraction::support::set_occurrence_rule_for_test(None);
+        });
+    }
+
+    #[test]
     fn all_negative_window_records_five_refusals_and_accepts_nothing() {
         run_factory_test(|| async {
             let result = run_mixed_window(json!([

@@ -13,7 +13,7 @@ pub use action_disposition::*;
 mod allowed_tools;
 mod extractor;
 mod plan;
-mod support;
+pub(crate) mod support;
 pub(crate) mod support_context;
 mod unsupported_claims;
 mod validator;

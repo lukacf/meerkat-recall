@@ -602,8 +602,26 @@ pub(crate) fn apply_support_verdicts(
 /// creates an event.
 pub const EVENT_PROJECTION_REQUIRE_EVIDENCE_ENV: &str = "EVENT_PROJECTION_REQUIRE_EVIDENCE";
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the occurrence rule for the current thread, overriding the
+    /// process environment, which tests cannot set safely.
+    static OCCURRENCE_RULE_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: turn the occurrence rule on or off for the current thread.
+#[cfg(test)]
+pub(crate) fn set_occurrence_rule_for_test(rule: Option<bool>) {
+    OCCURRENCE_RULE_FOR_TEST.with(|cell| cell.set(rule));
+}
+
 /// Whether the occurrence rule is on for this process.
 pub(crate) fn occurrence_rule_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(rule) = OCCURRENCE_RULE_FOR_TEST.with(std::cell::Cell::get) {
+        return rule;
+    }
     occurrence_rule_from(
         std::env::var(EVENT_PROJECTION_REQUIRE_EVIDENCE_ENV)
             .ok()

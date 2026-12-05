@@ -1167,6 +1167,10 @@ fn a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_n
     });
 }
 
+/// Calls of one verification whose every answer lacks the request id: the
+/// request and its structured-output retries.
+const ASKED: usize = 3;
+
 /// A response WITHOUT the request id never reaches the decisions either:
 /// the verifier's response schema requires the id, so the answer is
 /// invalid structured output. The same request (same id) is asked again
@@ -1182,9 +1186,6 @@ fn a_verifier_response_without_its_request_id_is_refused_and_the_fresh_attempt_a
     scenario(|| async {
         let gauge = Gauge::synthetic();
         let kept = gauge.supported();
-        // Calls of one verification whose every answer lacks the id: the
-        // request and its structured-output retries.
-        const ASKED: usize = 3;
         let mut support = vec![uncorrelated_answer(None); ASKED];
         support.push(verdicts(&BOTH_SUPPORTED, true));
         let Run {
@@ -3087,5 +3088,198 @@ fn expected_failure_an_agentic_answer_without_output_never_reaches_the_fallback_
         Box::pin(fixture.finish_publication()).await;
         assert_eq!(operation(&fixture).await.state, OperationState::Completed);
         assert_published(&gauge, &kept, &published(&fixture).await);
+    });
+}
+
+// Gates-off control against main. With every setting at its default the
+// extraction of the mixed proposal must be main's in every observable
+// part: the extraction requests (prompt, schema, parameters), the verifier
+// requests (prompt, schema, candidates), the staged artifacts, the run
+// metrics and the published rows.
+
+/// `text` with everything that differs between two runs of the same code
+/// replaced: record and operation ids, digests that cover them, times and
+/// the loopback port.
+fn stable(text: &str) -> String {
+    const LOOPBACK: &str = "127.0.0.1:";
+    const fn id_char(byte: u8) -> bool {
+        matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-')
+    }
+    fn time_len(bytes: &[u8]) -> Option<usize> {
+        // YYYY-MM-DDTHH:MM:SS, an optional fraction, then Z or an offset.
+        const SHAPE: &[u8] = b"dddd-dd-ddTdd:dd:dd";
+        if bytes.len() < SHAPE.len()
+            || !SHAPE.iter().zip(bytes).all(|(shape, byte)| match shape {
+                b'd' => byte.is_ascii_digit(),
+                other => other == byte,
+            })
+        {
+            return None;
+        }
+        let mut end = SHAPE.len();
+        if bytes.get(end) == Some(&b'.') {
+            end += 1;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+        }
+        match bytes.get(end) {
+            Some(b'Z') => Some(end + 1),
+            Some(b'+') => Some(end + 6),
+            _ => Some(end),
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(len) = time_len(&bytes[at..]) {
+            out.push_str("<time>");
+            at += len;
+            continue;
+        }
+        let run = bytes[at..]
+            .iter()
+            .take_while(|byte| id_char(**byte))
+            .count();
+        if run >= 32 {
+            out.push_str("<id>");
+            at += run;
+            continue;
+        }
+        if run > 0 {
+            out.push_str(&text[at..at + run]);
+            at += run;
+            continue;
+        }
+        if text[at..].starts_with(LOOPBACK) {
+            out.push_str(LOOPBACK);
+            at += LOOPBACK.len();
+            while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+            out.push_str("<port>");
+            continue;
+        }
+        let next = text[at..].chars().next().expect("a character");
+        out.push(next);
+        at += next.len_utf8();
+    }
+    out
+}
+
+/// Everything observable of the gates-off extraction of the mixed
+/// proposal: rejected whole, repaired once, published.
+async fn gates_off_observation() -> Value {
+    let gauge = Gauge::synthetic();
+    let kept = gauge.supported();
+    let Run {
+        fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start(
+        memory(true).await,
+        true,
+        &gauge,
+        vec![
+            Reply::Output(gauge.proposal.clone()),
+            Reply::Output(gauge.proposal_of(&kept)),
+        ],
+        vec![
+            verdicts(&gauge.decisions, false),
+            verdicts(&BOTH_SUPPORTED, false),
+        ],
+    ))
+    .await;
+    let mut artifacts = Vec::new();
+    let mut metrics = Vec::new();
+    for (attempt_number, expected) in [(1, Err(FailureClass::Transient)), (2, Ok(()))] {
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        let staged = attempt.candidate(&fixture).await;
+        artifacts.push(json!({
+            "attempt": attempt_number,
+            "status": staged.status,
+            "data": staged.data,
+            "validation_errors": staged.validation_errors,
+        }));
+        let custom = attempt.run(&fixture).await.metrics.custom;
+        let mut keys: Vec<_> = custom.keys().cloned().collect();
+        keys.sort();
+        metrics.push(keys);
+        assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, expected);
+    }
+    Box::pin(fixture.finish_publication()).await;
+    assert_eq!(provider.counts(), (2, 2));
+    let facts = published(&fixture).await;
+    assert_published(&gauge, &kept, &facts);
+    let mut rows: Vec<Value> = facts
+        .iter()
+        .map(|fact| {
+            let mut row = json!(fact);
+            for volatile in ["id", "created_at", "updated_at"] {
+                row.as_object_mut().expect("row").remove(volatile);
+            }
+            row
+        })
+        .collect();
+    rows.sort_by_key(|row| row["predicate_raw"].to_string() + &row["subject_text"].to_string());
+    json!({
+        "requests": provider
+            .calls()
+            .iter()
+            .map(|call| json!({"path": call.path, "body": call.body}))
+            .collect::<Vec<_>>(),
+        "artifacts": artifacts,
+        "run_metric_keys": metrics,
+        "published": rows,
+        "events": events(&fixture).await,
+    })
+}
+
+/// SHA-256 of the observation ([`stable`] text of the pretty JSON) on MAIN:
+/// computed on 2026-12-05 by running this test, with this module's support
+/// files and the loopback provider copied over, on main at 3b1cb22 ("Give
+/// extraction the source's declared time before normalization", the merge
+/// base of the change). To derive it again after main legitimately changes
+/// a prompt or a schema: do the same on the new main with
+/// `RECALL_GATES_OFF_CAPTURE=<file>` and take the digest the failure prints.
+const MAIN_GATES_OFF_OBSERVATION: &str =
+    "994cf4d1790b7d7997f51929e2f5fb751a9dfbdac5343d7015f13b1989541030";
+
+/// With every setting at its default, both extraction requests, both
+/// verifier requests (prompt, schema, candidates, parameters), the rejected
+/// and the validated artifact, the metric keys of both runs, the published
+/// rows and the timeline are exactly main's.
+#[test]
+fn with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| async {
+        let observed = stable(
+            &serde_json::to_string_pretty(&Box::pin(gates_off_observation()).await)
+                .expect("observation"),
+        );
+        if let Some(path) = std::env::var_os("RECALL_GATES_OFF_CAPTURE") {
+            std::fs::write(path, &observed).expect("capture file");
+        }
+        // Nothing of the new contract is in it.
+        for absent in [
+            "request_id",
+            "_claim_verdicts",
+            "extraction_verdict_seals",
+            "Also decide occurrence",
+            "local_timezone",
+        ] {
+            assert!(
+                !observed.contains(absent),
+                "{absent} with every setting off"
+            );
+        }
+        assert_eq!(
+            AssertionValidator::hash_quote(&observed),
+            MAIN_GATES_OFF_OBSERVATION,
+            "the gates-off observation differs from main's"
+        );
     });
 }

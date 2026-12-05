@@ -131,6 +131,16 @@ impl SupportVerification {
         self.model.ends_with(OCCURRENCE_CONTRACT_MARKER)
     }
 
+    /// The identity of the verification that minted this receipt, without
+    /// the occurrence contract marker: the value recorded as `verifier` in
+    /// the verdict records of the same verification call.
+    #[must_use]
+    pub fn verifier_identity(&self) -> &str {
+        self.model
+            .strip_suffix(OCCURRENCE_CONTRACT_MARKER)
+            .unwrap_or(&self.model)
+    }
+
     /// Whether the identity carries reserved contract text that is not the
     /// marker of this contract version (a later or malformed marker). Such a
     /// receipt is neither earlier work nor work this code can judge.

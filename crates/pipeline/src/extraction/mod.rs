@@ -14,7 +14,7 @@ mod allowed_tools;
 mod extractor;
 mod plan;
 mod support;
-mod support_context;
+pub(crate) mod support_context;
 mod unsupported_claims;
 mod validator;
 

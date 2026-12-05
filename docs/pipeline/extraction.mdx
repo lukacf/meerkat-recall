@@ -303,8 +303,14 @@ evidence passed the exact checks, the verifier's factual decision as
 returned, the occurrence decision, the disposition (`accepted`,
 `refused_by_verifier`, `invalid_evidence`, `supported_without_receipt`), the
 evidence digest and the identity of the verification. A claim with invalid
-evidence has no verdict, which is not a refusal. Nothing reads the records
-yet.
+evidence has no verdict, which is not a refusal.
+
+When a staged extraction carries records, validation checks the staged
+assertions against them: an assertion that holds a support receipt must be
+one of the proposed claims, in proposal order, that the records show as
+accepted, and its receipt must name the verification the record names. A
+payload without records is earlier work and is validated by its receipts
+alone. Records in a form this release does not know are an error.
 
 ### Extraction budget
 

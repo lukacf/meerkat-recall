@@ -1361,24 +1361,17 @@ async fn a_bad_echo_with_invalid_decisions_stops_on_the_first_response(rule: boo
     }
 }
 
-/// EXPECTED FAILURE, prepared for the echo boundary before decision
-/// validation (not final: to be completed on the head that carries it).
-/// Today a bad echo with malformed decisions fails the verifier schema on
-/// its decisions before the echo is looked at, the agent asks again, and
-/// the valid answer primed second is requested: this test panics on its
-/// first assertion, the dispatch count, in its first case. When the
-/// boundary lands it stops panicking and fails: remove `should_panic`.
+/// A bad echo with malformed decisions stops on the first verifier
+/// response, with the occurrence rule on: 18 cases.
 #[test]
-#[should_panic(expected = "exactly one verifier dispatch")]
-fn expected_failure_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response() {
+fn a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| Box::pin(a_bad_echo_with_invalid_decisions_stops_on_the_first_response(true)));
 }
 
 /// As above with the occurrence rule off.
 #[test]
-#[should_panic(expected = "exactly one verifier dispatch")]
-fn expected_failure_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_without_the_occurrence_rule(
+fn a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_without_the_occurrence_rule(
 ) {
     let _settings = Settings::apply(&NO_OCCURRENCE_RULE);
     scenario(|| Box::pin(a_bad_echo_with_invalid_decisions_stops_on_the_first_response(false)));
@@ -1386,8 +1379,8 @@ fn expected_failure_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifie
 
 /// Control: the RIGHT id with decisions that are invalid structured output
 /// is not a protocol failure and keeps the handling of invalid verifier
-/// output, as on main. The same request (same id) is asked [`ASKED`]
-/// times, nothing is staged and no rejected proposal is recorded, and the
+/// output, as on main. The same request (same id, the identical body) is
+/// sent [`ASKED`] times, nothing is staged and no rejected proposal is recorded, and the
 /// node gets the one fresh extraction: a first proposal, not a repair,
 /// under a new id, whose answer publishes.
 #[test]
@@ -1431,6 +1424,31 @@ fn the_right_request_id_with_invalid_decisions_keeps_the_structured_output_handl
                 .iter()
                 .all(|call| call.request_id.as_ref() == Some(&sent)),
             "the same request is asked again"
+        );
+        // The sends are the same request word for word. Only the output
+        // allowance differs: each send is given what the earlier ones left.
+        let mut allowances = Vec::new();
+        for call in &asked {
+            let mut body = call.body.clone();
+            allowances.push(
+                body.as_object_mut()
+                    .expect("request body")
+                    .remove("max_output_tokens")
+                    .and_then(|allowance| allowance.as_u64())
+                    .expect("output allowance"),
+            );
+            let mut first = asked[0].body.clone();
+            first
+                .as_object_mut()
+                .expect("request body")
+                .remove("max_output_tokens");
+            assert_eq!(body, first, "the identical request is sent again");
+        }
+        assert!(
+            allowances
+                .windows(2)
+                .all(|pair| pair[0] - pair[1] == provider_script::TOKENS_PER_CALL),
+            "{allowances:?}"
         );
         assert!(
             WorkArtifactRepository::new(fixture.storage.clone())

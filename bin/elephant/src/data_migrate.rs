@@ -2030,6 +2030,11 @@ mod tests {
                 WRITE_ONCE_RUN_METRIC_MAPS[0].into(),
                 serde_json::json!({"work_artifact:a": {"records_sha256": "one", "verifier": null}}),
             );
+            // History that was closed and reopened keeps its closure marker.
+            metrics.custom.insert(
+                elephant_storage::work_run_repository::SEALS_CLOSED_KEY.into(),
+                serde_json::json!(true),
+            );
             let run = WorkRun {
                 base: BaseFields::new(
                     RecordId::new_v4(TableName::WorkRun),

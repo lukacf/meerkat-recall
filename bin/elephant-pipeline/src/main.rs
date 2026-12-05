@@ -107,7 +107,8 @@ pub mod config;
 /// custom metrics its run already holds. The run's own record is the
 /// authority for the frozen extraction budget, the frozen verification
 /// format and the verdict seals. Returned metrics may neither replace nor
-/// drop them, may not add a seal (a seal is only stored with its artifact),
+/// drop them, may not add a seal (a seal is only stored with its artifact)
+/// or establish that the run is closed for seals (only the store does),
 /// and may not introduce the budget or the format after execution: both are
 /// frozen by their own write before dispatch, so a value is carried only if
 /// the run already stored it. The run update repeats the write-once rule
@@ -150,7 +151,7 @@ fn merge_settled_metrics(
     )
     .is_err()
     {
-        return refuse("added or changed a verdict seal");
+        return refuse("added or changed a verdict seal or the seal closure");
     }
     for (key, value) in &stored.custom {
         returned
@@ -262,6 +263,25 @@ mod settled_metrics_tests {
             let error = merge_settled_metrics(&stored, &mut returned).unwrap_err();
             assert!(is_integrity_failure(&error), "{key}: {error}");
         }
+        // Returned metrics cannot close a live run for seals, whatever value
+        // they supply; a closure the store recorded is carried.
+        let closed_key = elephant_storage::work_run_repository::SEALS_CLOSED_KEY;
+        for supplied in [json!(true), json!(false)] {
+            let mut returned = metrics(&[(closed_key, supplied)]);
+            let error = merge_settled_metrics(&metrics(&[]), &mut returned).unwrap_err();
+            assert!(is_integrity_failure(&error), "{error}");
+            assert_eq!(
+                classify_failure(&anyhow::Error::new(error)),
+                FailureClass::Terminal
+            );
+        }
+        let stored = metrics(&[(closed_key, json!(true))]);
+        for mut returned in [metrics(&[(closed_key, json!(true))]), metrics(&[])] {
+            merge_settled_metrics(&stored, &mut returned).unwrap();
+            assert_eq!(returned.custom[closed_key], json!(true));
+        }
+        let mut returned = metrics(&[(closed_key, json!(false))]);
+        assert!(merge_settled_metrics(&stored, &mut returned).is_err());
         // A refused seal is the same class of failure.
         let mut returned = metrics(&[(SEALS, json!({"work_artifact:a": {}}))]);
         let error = merge_settled_metrics(&metrics(&[]), &mut returned).unwrap_err();

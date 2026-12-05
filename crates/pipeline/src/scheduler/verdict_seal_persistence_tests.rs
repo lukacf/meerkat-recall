@@ -308,19 +308,45 @@ async fn an_unsealed_artifact_leaves_its_run_untouched() {
 /// Each update is refused as an integrity failure of the terminal class and
 /// leaves the stored run as it was.
 async fn assert_refused(storage: &StorageClient, id: &RecordId, updates: Vec<WorkRun>) {
-    use crate::scheduler::execution_contract::{classify_failure, FailureClass};
+    use crate::scheduler::execution_contract::{
+        classify_failure, durable_failure_text, FailureClass,
+    };
     for (position, update) in updates.into_iter().enumerate() {
         let before = run_of(storage, id).await;
-        let error = PipelineError::from(
-            WorkRunRepository::new(storage.clone())
-                .update(SPACE, id, update)
-                .await
-                .expect_err("the update is refused"),
+        let refused = WorkRunRepository::new(storage.clone())
+            .update(SPACE, id, update)
+            .await
+            .expect_err("the update is refused");
+        // The store's refusal as it arrives unconverted under a worker
+        // stage: terminal, and kept as the stage and the code.
+        let code = elephant_storage::work_run_repository::WRITE_ONCE_CONFLICT;
+        assert!(
+            matches!(&refused, elephant_storage::StorageError::Conflict(stored) if stored == code),
+            "update {position}: {refused}"
         );
-        assert!(is_integrity_failure(&error), "update {position}: {error}");
+        let unconverted = anyhow::Error::new(PipelineError::StorageError(
+            elephant_storage::StorageError::Conflict(code.into()),
+        ))
+        .context("extract_assertions failed");
+        assert_eq!(classify_failure(&unconverted), FailureClass::Terminal);
         assert_eq!(
-            classify_failure(&anyhow::Error::new(error)),
+            durable_failure_text(&unconverted),
+            "extract_assertions failed: extraction_integrity:run_update",
+            "update {position}"
+        );
+        // Converted, it is an integrity failure by its reason, terminal,
+        // and kept as the code alone.
+        let error = PipelineError::from(refused);
+        assert!(is_integrity_failure(&error), "update {position}: {error}");
+        let error = anyhow::Error::new(error);
+        assert_eq!(
+            classify_failure(&error),
             FailureClass::Terminal,
+            "update {position}"
+        );
+        assert_eq!(
+            durable_failure_text(&error),
+            "extraction_integrity:run_update",
             "update {position}"
         );
         assert_eq!(run_of(storage, id).await, before, "update {position}");
@@ -346,6 +372,20 @@ async fn a_refused_run_update_is_a_terminal_integrity_failure_and_a_stale_one_is
         let artifact = candidate(SPACE, &id);
         let key = artifact.base.id.to_string();
         let seal = seal_of_an_empty_proposal();
+
+        // A live run cannot be closed for seals by an update that supplies
+        // the closure marker, whatever the value.
+        let mut closing = run.clone();
+        closing.metrics.custom.insert(
+            elephant_storage::work_run_repository::SEALS_CLOSED_KEY.into(),
+            json!(true),
+        );
+        let mut closing_false = run.clone();
+        closing_false.metrics.custom.insert(
+            elephant_storage::work_run_repository::SEALS_CLOSED_KEY.into(),
+            json!(false),
+        );
+        assert_refused(&storage, &id, vec![closing, closing_false]).await;
 
         // The first seals map cannot come from an update.
         let mut first = run.clone();

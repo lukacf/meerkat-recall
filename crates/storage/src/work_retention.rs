@@ -79,7 +79,13 @@ pub(crate) async fn create_item(
 pub(crate) async fn create_run(client: &StorageClient, record: WorkRun) -> StorageResult<WorkRun> {
     // A seal is only stored with its artifact, by the paired write. A new
     // run cannot arrive with seals; history that has them is transferred.
-    if crate::work_run_repository::holds_seals(&record.metrics.custom) {
+    // Nor can it arrive closed for seals: only the store establishes that.
+    if crate::work_run_repository::holds_seals(&record.metrics.custom)
+        || record
+            .metrics
+            .custom
+            .contains_key(crate::work_run_repository::SEALS_CLOSED_KEY)
+    {
         return Err(StorageError::DataIntegrityError(
             crate::work_run_repository::SEALS_ON_CREATE.to_string(),
         ));
@@ -484,7 +490,7 @@ pub(crate) async fn create_sealed_artifact(
     // One transaction. `updated_at` moves with the seal, so a run update
     // that compared an earlier version of the run reads it again.
     let mut response = client.query_bind_checked(
-        &format!("BEGIN TRANSACTION; LET $run = (SELECT * FROM ONLY $run_id WHERE space_id = $space AND deleted_at IS NONE); IF $run = NONE {{ THROW 'work_run_not_found'; }}; IF $run.completed_at != NONE OR $run.metrics.custom.{CLOSED} != NONE {{ THROW '{SEAL_REFUSED}'; }}; LET $seals = $run.metrics.custom.{SEALS}; IF $seals != NONE AND !type::is::object($seals) {{ THROW '{SEAL_CONFLICT}'; }}; LET $old = IF $seals = NONE {{ NONE }} ELSE {{ $seals[$key] }}; LET $stored = (SELECT work_run FROM ONLY $artifact_id WHERE space_id = $space); LET $created = IF $old = NONE {{ IF $stored != NONE {{ THROW '{SEAL_CONFLICT}'; }}; UPDATE $run_id SET metrics.custom.{SEALS} = object::from_entries(array::concat(object::entries($seals ?? {{}}), [[$key, $seal]])), updated_at = time::now(); CREATE $artifact_id CONTENT $record; RETURN true; }} ELSE {{ IF $old != $seal OR $stored = NONE OR $stored.work_run != $run_id {{ THROW '{SEAL_CONFLICT}'; }}; RETURN false; }}; RETURN $created; COMMIT TRANSACTION;"),
+        &format!("BEGIN TRANSACTION; LET $run = (SELECT * FROM ONLY $run_id WHERE space_id = $space AND deleted_at IS NONE); IF $run = NONE {{ THROW 'work_run_not_found'; }}; IF $run.completed_at != NONE OR $run.metrics.custom.{CLOSED} = true {{ THROW '{SEAL_REFUSED}'; }}; LET $seals = $run.metrics.custom.{SEALS}; IF $seals != NONE AND !type::is::object($seals) {{ THROW '{SEAL_CONFLICT}'; }}; LET $old = IF $seals = NONE {{ NONE }} ELSE {{ $seals[$key] }}; LET $stored = (SELECT work_run FROM ONLY $artifact_id WHERE space_id = $space); LET $created = IF $old = NONE {{ IF $stored != NONE {{ THROW '{SEAL_CONFLICT}'; }}; UPDATE $run_id SET metrics.custom.{SEALS} = object::from_entries(array::concat(object::entries($seals ?? {{}}), [[$key, $seal]])), updated_at = time::now(); CREATE $artifact_id CONTENT $record; RETURN true; }} ELSE {{ IF $old != $seal OR $stored = NONE OR $stored.work_run != $run_id {{ THROW '{SEAL_CONFLICT}'; }}; RETURN false; }}; RETURN $created; COMMIT TRANSACTION;"),
         crate::bindings! { "run_id" => crate::surreal::thing_from_record_id(run_id), "artifact_id" => crate::surreal::thing_from_record_id(&artifact.base.id), "space" => space, "key" => key, "seal" => crate::surreal::stored_native_value(crate::surreal::json_to_surreal(seal)?), "record" => crate::work_artifact_repository::WorkArtifactRepository::work_artifact_to_value(&artifact)? }
     ).await.map_err(|error| {
         let error = refusal(error, SEAL_CONFLICT, StorageError::DataIntegrityError);
@@ -511,6 +517,9 @@ async fn replace_run(
     let held = crate::work_run_repository::WRITE_ONCE_RUN_METRICS
         .iter()
         .chain(crate::work_run_repository::WRITE_ONCE_RUN_METRIC_MAPS.iter())
+        .chain(std::iter::once(
+            &crate::work_run_repository::SEALS_CLOSED_KEY,
+        ))
         .map(|key| format!("$old.metrics.custom.{key} != NONE"))
         .collect::<Vec<_>>()
         .join(" OR ");

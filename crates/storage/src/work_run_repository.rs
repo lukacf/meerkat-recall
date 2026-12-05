@@ -21,7 +21,7 @@ pub use trusted_proposal_context::create_trusted_proposal_context;
 
 /// Custom metrics of a work run that are written once: a stored value is
 /// never replaced or lost by a later update of the run.
-pub const WRITE_ONCE_RUN_METRICS: [&str; 2] = ["extraction_verification_format", SEALS_CLOSED_KEY];
+pub const WRITE_ONCE_RUN_METRICS: [&str; 1] = ["extraction_verification_format"];
 
 /// Custom metric that records that a work run was closed and then written
 /// back as unfinished (by a writer holding an earlier copy of it, also
@@ -30,9 +30,17 @@ pub const WRITE_ONCE_RUN_METRICS: [&str; 2] = ["extraction_verification_format",
 /// Closing an attempt ends its right to add seals for good. A reopened run
 /// reads as unfinished, so the store sets this marker in the transaction
 /// that reopens it, and [`WorkRunRepository::create_sealed_artifact`]
-/// refuses a run that carries it. The marker is write-once like the frozen
-/// format: no later update can drop it. A run that was never reopened
-/// carries no marker.
+/// refuses a run that carries it. A run that was never reopened carries no
+/// marker.
+///
+/// Only the store establishes closure. The marker is first written by the
+/// update that reopens a closed run, or arrives with history imported under
+/// transfer custody. Ordinary creation, an ordinary update and metrics
+/// returned at settlement cannot supply it: a record that offers the key
+/// where the stored run has none is refused, so no caller can take the
+/// right to seal away from a live attempt. Once stored it is carried by
+/// every update and cannot be dropped or changed. Only the exact value the
+/// store writes (`true`) reads as closed.
 pub const SEALS_CLOSED_KEY: &str = "extraction_seals_closed";
 
 /// Custom metrics of a work run that are maps of write-once entries, one
@@ -76,6 +84,15 @@ pub fn preserve_write_once_metrics(
     new: &mut std::collections::HashMap<String, serde_json::Value>,
 ) -> StorageResult<()> {
     let conflict = || StorageError::Conflict(WRITE_ONCE_CONFLICT.into());
+    // The closure marker: carried when stored, never supplied by a caller.
+    match (old.get(SEALS_CLOSED_KEY), new.get(SEALS_CLOSED_KEY)) {
+        (None, None) => {}
+        (Some(stored), None) => {
+            new.insert(SEALS_CLOSED_KEY.to_string(), stored.clone());
+        }
+        (Some(stored), Some(offered)) if offered == stored => {}
+        (None | Some(_), Some(_)) => return Err(conflict()),
+    }
     for key in WRITE_ONCE_RUN_METRICS {
         let Some(stored) = old.get(key) else { continue };
         match new.get(key) {
@@ -154,7 +171,8 @@ pub(crate) const fn reopens(old: &WorkRun, new: &WorkRun) -> bool {
 /// Whether `run` can no longer take a seal: it is finished, or it was
 /// finished once and written back as unfinished.
 pub(crate) fn seals_closed(run: &WorkRun) -> bool {
-    run.completed_at.is_some() || run.metrics.custom.contains_key(SEALS_CLOSED_KEY)
+    run.completed_at.is_some()
+        || run.metrics.custom.get(SEALS_CLOSED_KEY) == Some(&serde_json::Value::Bool(true))
 }
 
 /// Whether `metrics` hold a verdict seal (anything but an absent or empty
@@ -167,7 +185,8 @@ pub(crate) fn holds_seals(metrics: &std::collections::HashMap<String, serde_json
     })
 }
 
-/// Error text of an ordinary run creation that supplies verdict seals.
+/// Error text of an ordinary run creation that supplies verdict seals or
+/// the closure marker.
 pub const SEALS_ON_CREATE: &str = "work_run_created_with_seals";
 
 /// Whether either side holds a write-once run metric.
@@ -175,6 +194,7 @@ fn holds_write_once_metric(metrics: &std::collections::HashMap<String, serde_jso
     WRITE_ONCE_RUN_METRICS
         .iter()
         .chain(WRITE_ONCE_RUN_METRIC_MAPS.iter())
+        .chain(std::iter::once(&SEALS_CLOSED_KEY))
         .any(|key| metrics.contains_key(*key))
 }
 

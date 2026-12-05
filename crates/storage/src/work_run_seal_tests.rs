@@ -389,6 +389,129 @@ async fn ordinary_creation_refuses_seals_surreal() {
     creation_refuses_seals(false).await;
 }
 
+/// No caller can establish closure. A live run created or updated with the
+/// closure marker supplied (whatever its value) is refused and keeps its
+/// right to seal; only the exact value the store writes reads as closed;
+/// a stored marker is carried and cannot be changed.
+async fn closure_cannot_be_supplied(embedded: bool) {
+    let client = client(embedded).await;
+    let runs = WorkRunRepository::new(client.clone());
+    let template = unfinished_run(&client).await;
+
+    // Create with a supplied marker: refused, nothing stored.
+    for supplied in [json!(true), json!(false), json!("closed")] {
+        let mut run = template.clone();
+        run.base.id = RecordId::new_v4(TableName::WorkRun);
+        run.metrics.custom.insert(SEALS_CLOSED_KEY.into(), supplied);
+        assert!(matches!(
+            runs.create(run.clone()).await,
+            Err(StorageError::DataIntegrityError(code)) if code == SEALS_ON_CREATE
+        ));
+        assert!(runs.get(SPACE, &run.base.id).await.unwrap().is_none());
+    }
+
+    // Update of a live, unmarked run with a supplied marker: refused, the
+    // run is unchanged and still seals.
+    let id = template.base.id.clone();
+    for supplied in [json!(true), json!(false), json!("closed")] {
+        let mut update = template.clone();
+        update.metrics.tokens_used = 9;
+        update
+            .metrics
+            .custom
+            .insert(SEALS_CLOSED_KEY.into(), supplied);
+        assert!(matches!(
+            runs.update(SPACE, &id, update).await,
+            Err(StorageError::Conflict(code)) if code == WRITE_ONCE_CONFLICT
+        ));
+        assert_eq!(runs.get(SPACE, &id).await.unwrap().unwrap(), template);
+    }
+    let first = artifact_in(SPACE, &id);
+    assert!(runs
+        .create_sealed_artifact(SPACE, &id, first, seal("a"))
+        .await
+        .unwrap());
+
+    // Only the store's own value reads as closed: a legacy record holding
+    // another value under the key still seals, one holding `true` does not.
+    for (stored, closed) in [
+        (json!(false), false),
+        (json!("closed"), false),
+        (json!(true), true),
+    ] {
+        let mut legacy = template.clone();
+        legacy.base.id = RecordId::new_v4(TableName::WorkRun);
+        legacy
+            .metrics
+            .custom
+            .insert(SEALS_CLOSED_KEY.into(), stored);
+        let legacy = store_legacy_run(&client, legacy).await;
+        let outcome = runs
+            .create_sealed_artifact(
+                SPACE,
+                &legacy.base.id,
+                artifact_in(SPACE, &legacy.base.id),
+                seal("a"),
+            )
+            .await;
+        if closed {
+            assert!(matches!(
+                outcome,
+                Err(StorageError::Conflict(code)) if code == SEAL_REFUSED
+            ));
+        } else {
+            assert!(outcome.unwrap());
+        }
+    }
+
+    // The real closure: close, then a stale write-back. The store writes the
+    // marker; afterwards it is carried, and a writer cannot change it.
+    let mut closed = runs.get(SPACE, &id).await.unwrap().unwrap();
+    closed.completed_at = Some(Utc::now());
+    runs.update(SPACE, &id, closed).await.unwrap();
+    let reopened = runs.update(SPACE, &id, template.clone()).await.unwrap();
+    assert_eq!(
+        reopened.metrics.custom.get(SEALS_CLOSED_KEY),
+        Some(&json!(true))
+    );
+    for offered in [json!(false), json!("open")] {
+        let mut update = reopened.clone();
+        update
+            .metrics
+            .custom
+            .insert(SEALS_CLOSED_KEY.into(), offered);
+        assert!(matches!(
+            runs.update(SPACE, &id, update).await,
+            Err(StorageError::Conflict(code)) if code == WRITE_ONCE_CONFLICT
+        ));
+    }
+    // Repeating the stored value, or omitting it, is carried.
+    let mut same = reopened.clone();
+    same.metrics.tokens_used = 4;
+    runs.update(SPACE, &id, same).await.unwrap();
+    runs.update(SPACE, &id, template.clone()).await.unwrap();
+    let last = runs.get(SPACE, &id).await.unwrap().unwrap();
+    assert_eq!(
+        last.metrics.custom.get(SEALS_CLOSED_KEY),
+        Some(&json!(true))
+    );
+    assert!(matches!(
+        runs.create_sealed_artifact(SPACE, &id, artifact_in(SPACE, &id), seal("b"))
+            .await,
+        Err(StorageError::Conflict(code)) if code == SEAL_REFUSED
+    ));
+}
+
+#[tokio::test]
+async fn closure_cannot_be_supplied_by_a_caller_embedded() {
+    closure_cannot_be_supplied(true).await;
+}
+
+#[tokio::test]
+async fn closure_cannot_be_supplied_by_a_caller_surreal() {
+    closure_cannot_be_supplied(false).await;
+}
+
 /// Fixture only: store `run` as it is, seals included, the way a store
 /// written before seals were paired with their artifacts could hold it. No
 /// repository operation can produce this record.
@@ -588,10 +711,26 @@ fn an_update_carries_stored_seals_and_never_adds_or_changes_one() {
     first.insert(SEALS.to_string(), stored_seals.clone());
     assert!(preserve_write_once_metrics(&stored, &mut first).is_err());
 
+    // Nor can the closure marker: offered where none is stored it is
+    // refused, whatever its value.
+    for offered in [json!(true), json!(false)] {
+        let mut marked = std::collections::HashMap::new();
+        marked.insert(SEALS_CLOSED_KEY.to_string(), offered);
+        assert!(matches!(
+            preserve_write_once_metrics(&stored, &mut marked),
+            Err(StorageError::Conflict(code)) if code == WRITE_ONCE_CONFLICT
+        ));
+    }
+
     stored.insert(SEALS.to_string(), stored_seals.clone());
+    stored.insert(SEALS_CLOSED_KEY.to_string(), json!(true));
     let mut incoming = std::collections::HashMap::new();
     preserve_write_once_metrics(&stored, &mut incoming).unwrap();
     assert_eq!(incoming[SEALS], stored_seals);
+    assert_eq!(incoming[SEALS_CLOSED_KEY], json!(true));
+    let mut reopened = std::collections::HashMap::new();
+    reopened.insert(SEALS_CLOSED_KEY.to_string(), json!(false));
+    assert!(preserve_write_once_metrics(&stored, &mut reopened).is_err());
     for forged in [
         json!({"a": seal("b")}),
         json!({"a": seal("a"), "b": seal("a")}),

@@ -579,7 +579,15 @@ async fn an_integrity_refusal_at_settlement_fails_the_original_attempt_once_and_
     // Each case: what the run stored before dispatch, what the handler
     // returned on success.
     let frozen = serde_json::json!({"version": "v1", "occurrence_rule": true});
-    let cases: [(&str, Stored, Returned); 5] = [
+    let cases: [(&str, Stored, Returned); 6] = [
+        (
+            "supplied seal closure",
+            vec![(format_key, frozen.clone())],
+            (
+                elephant_storage::work_run_repository::SEALS_CLOSED_KEY,
+                serde_json::json!(true),
+            ),
+        ),
         (
             "changed format",
             vec![(format_key, frozen.clone())],
@@ -720,6 +728,7 @@ async fn an_integrity_refusal_at_settlement_fails_the_original_attempt_once_and_
             format_key,
             seals_key,
             EXTRACTION_BUDGET_KEY,
+            elephant_storage::work_run_repository::SEALS_CLOSED_KEY,
         ] {
             assert_eq!(
                 recorded.metrics.custom.get(key),

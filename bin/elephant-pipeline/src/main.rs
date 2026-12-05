@@ -435,6 +435,7 @@ mod work_item_tests {
     )]
 
     mod dispatch_wake_tests;
+    mod gauge_conformance_tests;
     mod governed_extraction_repair_tests;
     mod grounded_event_tests;
     mod grounded_stage_tests;

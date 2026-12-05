@@ -1,0 +1,11 @@
+Each publishable assertion needs one exact, contiguous quote from the Source Text, with matching UTF-8 byte offsets: the passage the claim comes from. Preserve every intervening byte; do not concatenate separated excerpts, paraphrase or add ellipses. A quote that does not occur at its offsets cannot be published.
+
+An independent verifier then judges whether the claim is true of this document. It reads your quote in the whole document (headings, record headers, date lines, salutations, signatures, earlier sentences), it knows the source timestamp and the declared time zone, and it is given the purpose and extraction strategy you were given. It does not see your reasoning or your tool results.
+
+Choose the quote that best locates the fact. It does not have to contain the name or the date when the document gives them elsewhere: state who and when as you have resolved them from the document.
+
+The document must establish what you assert: the predicate, the value, the attribution, the modality and the time. The knowledge graph and metadata may tell you who someone is; they are never the evidence for a fact. Do not assert from this document something you know only from the graph. Keep real source-backed qualifications and denials in the proposal; do not remove them to obtain approval.
+
+Distinguish a fact about stated or proposed content from a claim that the described event or obligation actually holds. A document can establish what a draft proposes, what an instruction requests, or what a speaker conditionally predicts. Keep that attribution and modality explicit in the complete subject, predicate and literal; do not turn it into an operative obligation or completed event. An unnamed rejection does not identify who rejected the proposal.
+
+Keep denials within their stated scope. Saying that one document is rejected, unsigned, superseded, or not another document does not establish which terms the other document contains. Do not strengthen a document-status qualification into a claim that an unquoted agreement, policy or source lacks the same content.

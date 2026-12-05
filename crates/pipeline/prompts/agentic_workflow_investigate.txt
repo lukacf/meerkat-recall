@@ -1,0 +1,20 @@
+## Workflow
+
+You decide how to work and what to inspect. A careful extraction usually goes like this:
+
+- Read the source text. Understand what it is, whom it concerns and when.
+- Investigate the knowledge graph before you declare entities and facts. For each entity the text involves, look for it under the names and forms it may be stored under. When similar entities come back, read them: their names, type, stored facts and sources. Decide whether the mention is one of them. Reuse an existing entity by giving its id, and rethink your plan when the graph shows something you did not expect.
+- Read exact source text where offsets matter.
+- Stop making tool calls when you are satisfied with coverage and identity.
+
+## Available Tools
+
+All tools are read-only. Use the ones offered to you as often as you need.
+
+- Entities: `search_entities` (records with display name, other names and type; the query `*` lists all, page by page), `get_entity`, `get_entity_context_bundle` (an entity with its facts and relations)
+- Facts: `search_assertions` (by text or by `entity_id`), `list_assertions`, `get_assertion`, `list_truth_slots`
+- Dated events: `search_events`, `get_event`, `list_recent_events`, `list_upcoming_events`
+- Documents and sources: `search_docs`, `get_doc`, `list_doc_chunks`, `get_doc_chunk`, `get_source`; across kinds: `search_all`, `search_scoped`
+- Predicates: `list_predicates`, `get_predicate`
+- `read_text_range`: exact source text at UTF-8 byte offsets (for verifying evidence quotes)
+

@@ -1,0 +1,780 @@
+//! What the independent support verifier may read besides a claim's own quote.
+//!
+//! The default contract is quote-only: a claim is supported when its complete
+//! meaning follows from its one exact quote. A correct claim then fails when
+//! the quote states the fact but the document names the subject in a heading
+//! or gives the date in a week heading or a date line. The `document` context
+//! gives the verifier what the extractor had: the text of the SAME immutable
+//! revision, the time and zone the source declares, and the operator
+//! guidance (space purpose, extraction strategy, document title). It then
+//! judges whether the claim is true of that document, with the quote as the
+//! pointer to where. The document must establish what is asserted and when;
+//! the guidance is trusted operator context that may settle whom a document
+//! concerns and which writing conventions apply, never evidence. Anything
+//! the document does not establish stays unsupported, and the exact check
+//! that every quote is a slice of the revision is unchanged.
+//!
+//! Nothing is added to a claim, its evidence span or its receipt format. The
+//! verifier identity bound into every receipt carries the composed prompt's
+//! hash, the context contract and a digest of the evidence that was shown
+//! (revision text, declared time and zone, guidance), so a receipt names the
+//! contract and the evidence that minted it.
+//!
+//! This module also defines the per-claim verdict record.
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::support::SupportCandidate;
+use crate::error::PipelineError;
+
+/// Environment variable that selects the verifier's evidence context:
+/// `quote` (default; also unset or blank) or `document`.
+pub const SUPPORT_EVIDENCE_CONTEXT_ENV: &str = "PIPELINE_SUPPORT_EVIDENCE_CONTEXT";
+
+/// Largest selected text, in bytes, that is given to the verifier as document
+/// context. A larger window is verified quote-only, which is the stricter
+/// contract.
+pub const SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES: usize = 262_144;
+
+/// Label of the document-context contract inside the verifier identity.
+const DOCUMENT_CONTEXT_CONTRACT: &str = "document-context-v1";
+
+/// What the verifier may read besides each claim's own quote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SupportEvidenceContext {
+    /// Each claim is judged against its exact quote alone.
+    #[default]
+    Quote,
+    /// The quote establishes the asserted content; the selected text of the
+    /// same revision and the source's declared time and zone may resolve
+    /// referents and dates.
+    Document,
+}
+
+/// Read the setting of [`SUPPORT_EVIDENCE_CONTEXT_ENV`].
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError` for a value that is neither blank, `quote`
+/// nor `document`, or that is present but not valid Unicode. The value is
+/// not echoed. An invalid setting never selects the wider context.
+pub fn parse_support_evidence_context(
+    read: Result<String, std::env::VarError>,
+) -> Result<SupportEvidenceContext, PipelineError> {
+    let invalid = || {
+        PipelineError::ConfigError(format!(
+            "support_evidence_context_invalid: {SUPPORT_EVIDENCE_CONTEXT_ENV} must be `quote` or `document`"
+        ))
+    };
+    match read {
+        Err(std::env::VarError::NotPresent) => Ok(SupportEvidenceContext::Quote),
+        Err(std::env::VarError::NotUnicode(_)) => Err(invalid()),
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "" | "quote" => Ok(SupportEvidenceContext::Quote),
+            "document" => Ok(SupportEvidenceContext::Document),
+            _ => Err(invalid()),
+        },
+    }
+}
+
+/// The configured evidence context of this process.
+///
+/// # Errors
+///
+/// See [`parse_support_evidence_context`].
+pub fn configured_support_evidence_context() -> Result<SupportEvidenceContext, PipelineError> {
+    parse_support_evidence_context(std::env::var(SUPPORT_EVIDENCE_CONTEXT_ENV))
+}
+
+/// The document a batch of candidates was quoted from, as the verifier may
+/// read it. Every field is source data or source-declared metadata.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SupportDocument<'a> {
+    /// Selected text of the immutable revision; every quote is a slice of it.
+    pub text: &'a str,
+    /// Time the source declares for the document, if any.
+    pub source_time: Option<DateTime<Utc>>,
+    /// Zone declared for the source's offset-less clock times, if any.
+    pub local_timezone: Option<chrono_tz::Tz>,
+    /// The operator's extraction guidance the extractor was given (space
+    /// purpose and extraction strategy) and the document title. Trusted
+    /// operator context, never source evidence.
+    pub guidance: SupportGuidance<'a>,
+}
+
+/// Largest guidance text, in bytes, handed to the verifier; a longer one is
+/// left out.
+pub(crate) const SUPPORT_GUIDANCE_MAX_BYTES: usize = 65_536;
+
+/// What the extractor was told besides the document, as the verifier may
+/// read it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SupportGuidance<'a> {
+    /// Purpose of the knowledge space.
+    pub purpose: Option<&'a str>,
+    /// Extraction strategy (skill) text.
+    pub strategy: Option<&'a str>,
+    /// Title of the document.
+    pub title: Option<&'a str>,
+}
+
+impl SupportGuidance<'_> {
+    fn value(&self) -> Value {
+        let bounded = |text: Option<&str>| {
+            text.map(str::trim)
+                .filter(|text| !text.is_empty() && text.len() <= SUPPORT_GUIDANCE_MAX_BYTES)
+                .map(str::to_string)
+        };
+        json!({
+            "purpose": bounded(self.purpose),
+            "strategy": bounded(self.strategy),
+            "document_title": bounded(self.title),
+        })
+    }
+}
+
+/// Digest of everything besides the claims that the verifier is shown in
+/// `context`: `None` for quote-only. It goes into the verifier identity, so
+/// a receipt is bound to the revision text, the declared time and zone and
+/// the exact entity records (with their update times) used for the verdict.
+pub(crate) fn evidence_digest(
+    context: SupportEvidenceContext,
+    document: &SupportDocument<'_>,
+) -> Option<String> {
+    if context == SupportEvidenceContext::Quote {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    digest.update(DOCUMENT_CONTEXT_CONTRACT.as_bytes());
+    digest.update(document_value(document).to_string().as_bytes());
+    Some(hex::encode(digest.finalize()))
+}
+
+fn document_value(document: &SupportDocument<'_>) -> Value {
+    json!({
+        "document": {
+            "text": document.text,
+            "source_time": document.source_time.map(|time| time.to_rfc3339()),
+            "local_timezone": document.local_timezone.map(|zone| zone.name()),
+        },
+        "guidance": document.guidance.value(),
+    })
+}
+
+/// The context that applies to one verification call: the configured one,
+/// narrowed to quote-only when the selected text is empty or too large to
+/// hand to the verifier. Narrowing is always toward the stricter contract.
+pub(crate) fn effective_context(
+    configured: SupportEvidenceContext,
+    document: &SupportDocument<'_>,
+) -> SupportEvidenceContext {
+    match configured {
+        SupportEvidenceContext::Document
+            if !document.text.is_empty()
+                && document.text.len() <= SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES =>
+        {
+            SupportEvidenceContext::Document
+        }
+        _ => SupportEvidenceContext::Quote,
+    }
+}
+
+/// System prompt of the verifier for `context`. Quote-only is the base
+/// prompt, byte for byte.
+pub(crate) fn support_system_prompt(context: SupportEvidenceContext) -> String {
+    let base = include_str!("../../prompts/assertion_support.txt");
+    match context {
+        SupportEvidenceContext::Quote => base.to_string(),
+        SupportEvidenceContext::Document => format!(
+            "{base}\n{}",
+            include_str!("../../prompts/assertion_support_document.txt")
+        ),
+    }
+}
+
+/// Contract label for the verifier identity; `None` for quote-only, whose
+/// identity is unchanged.
+pub(crate) const fn context_contract(context: SupportEvidenceContext) -> Option<&'static str> {
+    match context {
+        SupportEvidenceContext::Quote => None,
+        SupportEvidenceContext::Document => Some(DOCUMENT_CONTEXT_CONTRACT),
+    }
+}
+
+/// The claimed event time restated for comparison with document text: a
+/// calendar date for day or coarser precision, otherwise the local clock
+/// time in the declared zone. `None` when the claim has no time, or has a
+/// clock time and no zone is declared.
+fn event_time_reading(claim: &Value, zone: Option<chrono_tz::Tz>) -> Option<String> {
+    let time: DateTime<Utc> = serde_json::from_value(claim.get("event_time")?.clone()).ok()?;
+    // The precision as the claim serializes it (`TimePrecision`, snake case).
+    match claim.get("event_precision").and_then(Value::as_str) {
+        Some("day") => Some(format!("calendar date {}", time.format("%Y-%m-%d"))),
+        Some("month") => Some(format!("calendar month {}", time.format("%Y-%m"))),
+        Some("year") => Some(format!("calendar year {}", time.format("%Y"))),
+        _ => zone.map(|zone| {
+            format!(
+                "local time {} in {}",
+                time.with_timezone(&zone).format("%Y-%m-%dT%H:%M:%S%:z"),
+                zone.name()
+            )
+        }),
+    }
+}
+
+/// The verifier's input for one batch. Quote-only: the bare candidate list,
+/// byte for byte as before. Document: one object with the document and the
+/// candidates, each claim's time restated for comparison.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError` when the input cannot be serialized.
+pub(crate) fn support_batch_input(
+    context: SupportEvidenceContext,
+    batch: &[SupportCandidate],
+    document: &SupportDocument<'_>,
+) -> Result<String, PipelineError> {
+    let config = |error: serde_json::Error| PipelineError::ConfigError(error.to_string());
+    if context == SupportEvidenceContext::Quote {
+        return serde_json::to_string(batch).map_err(config);
+    }
+    let mut candidates = Vec::with_capacity(batch.len());
+    for candidate in batch {
+        let mut value = serde_json::to_value(candidate).map_err(config)?;
+        if let (Some(reading), Some(object)) = (
+            event_time_reading(&candidate.claim, document.local_timezone),
+            value.as_object_mut(),
+        ) {
+            object.insert("event_time_reading".into(), json!(reading));
+        }
+        candidates.push(value);
+    }
+    let mut input = document_value(document);
+    if let Some(object) = input.as_object_mut() {
+        object.insert("candidates".into(), Value::Array(candidates));
+    }
+    serde_json::to_string(&input).map_err(config)
+}
+
+/// Version of the per-claim verdict record.
+pub const CLAIM_VERDICT_CONTRACT: &str = "claim-verdict-v1";
+
+/// Why a proposed claim is or is not part of the accepted set. The factual
+/// decision of the verifier is recorded separately in
+/// [`ClaimVerdictRecord::supported`]; the two are different facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimDisposition {
+    /// The verifier supported the claim and it holds a valid receipt.
+    Accepted,
+    /// The verifier was asked and explicitly did not support the claim.
+    RefusedByVerifier,
+    /// The claim's evidence span failed the exact checks against the text,
+    /// so the verifier was never asked. This is not a negative verdict.
+    InvalidEvidence,
+    /// The verifier supported the claim but it holds no valid receipt.
+    SupportedWithoutReceipt,
+}
+
+/// What independent verification decided about one PROPOSED claim, whether
+/// or not the claim was accepted. Kept beside the accepted assertions of the
+/// staged extraction: a refused claim is a record, a claim with malformed
+/// evidence is a different record, and the accepted set is explicit.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct ClaimVerdictRecord {
+    /// [`CLAIM_VERDICT_CONTRACT`].
+    pub contract: String,
+    /// Position of the claim in the extractor's proposal.
+    pub proposal_index: usize,
+    /// The complete claim exactly as the extractor proposed it, before any
+    /// normalization: subject, predicate, object, literal, entity types and
+    /// ids, confidence, significance, event time, precision and title.
+    pub claim: Value,
+    /// Evidence span as proposed (offsets in the revision once staged).
+    pub evidence_start: u32,
+    /// Evidence span end as proposed.
+    pub evidence_end: u32,
+    /// SHA-256 of the exact quote as proposed, when the extractor gave one.
+    pub quote_sha256: Option<String>,
+    /// Whether the proposed evidence passed the exact checks against the
+    /// text, which is the condition for asking the verifier.
+    pub evidence_valid: bool,
+    /// The verifier's factual decision exactly as returned; `None` when the
+    /// verifier was not asked about this claim.
+    pub supported: Option<bool>,
+    /// The verifier's occurrence decision, when one was returned.
+    pub occurrence: Option<bool>,
+    /// Whether and why the claim is part of the accepted set.
+    pub disposition: ClaimDisposition,
+    /// Digest of the evidence shown to the verifier (document context).
+    pub evidence_digest: Option<String>,
+    /// Identity of the verification that decided this claim: the model, the
+    /// governed provider binding, the request policy, the prompt hash and,
+    /// in the document context, the contract label and evidence digest. The
+    /// same identity is bound into the receipts of the accepted claims, so a
+    /// negative decision names its verification as exactly as a positive
+    /// one. Absent when the verifier was not asked.
+    pub verifier: Option<String>,
+}
+
+/// A proposed claim exactly as the extractor returned it, captured before
+/// normalization or verification changes anything.
+#[derive(Debug, Clone)]
+pub(crate) struct ProposedClaim {
+    claim: Value,
+    evidence_start: u32,
+    evidence_end: u32,
+    quote_sha256: Option<String>,
+}
+
+impl ProposedClaim {
+    /// Snapshot every proposed claim. Call on the parsed extractor output,
+    /// before evidence normalization.
+    pub(crate) fn snapshot(assertions: &[super::RawAssertion]) -> Vec<Self> {
+        assertions
+            .iter()
+            .map(|assertion| Self {
+                claim: json!({
+                    "subject": assertion.subject_text,
+                    "predicate": assertion.predicate_text,
+                    "object": assertion.object_text,
+                    "literal": assertion.object_literal,
+                    "subject_type": assertion.subject_entity_type,
+                    "object_type": assertion.object_entity_type,
+                    "subject_entity": assertion.subject_entity_id,
+                    "object_entity": assertion.object_entity_id,
+                    "event_time": assertion.source_event_time,
+                    "event_precision": assertion.source_event_time_precision,
+                    "event_title": assertion.event_title,
+                    "confidence": assertion.confidence,
+                    "significance": assertion.significance,
+                }),
+                evidence_start: assertion.evidence_span.start,
+                evidence_end: assertion.evidence_span.end,
+                quote_sha256: assertion
+                    .quote
+                    .as_deref()
+                    .map(super::AssertionValidator::hash_quote),
+            })
+            .collect()
+    }
+}
+
+/// One record per proposed claim.
+///
+/// `proposed`: the snapshot taken before normalization, in proposal order
+/// (normalization keeps order and count). `after`: the claims after
+/// verification. `asked`: the proposal indices that reached the verifier.
+/// `verdicts`: (proposal index, supported, occurrence) exactly as returned.
+pub(crate) fn claim_verdict_records(
+    proposed: &[ProposedClaim],
+    after: &[super::RawAssertion],
+    asked: &[usize],
+    verdicts: &[(usize, bool, Option<bool>)],
+    evidence_digest: Option<&str>,
+    verifier: Option<&str>,
+) -> Vec<ClaimVerdictRecord> {
+    proposed
+        .iter()
+        .enumerate()
+        .map(|(index, claim)| {
+            let evidence_valid = asked.contains(&index);
+            let verdict = verdicts.iter().find(|(at, _, _)| *at == index);
+            let supported = verdict.map(|(_, supported, _)| *supported);
+            let receipt = after
+                .get(index)
+                .is_some_and(|assertion| assertion.validate_support().is_ok());
+            let disposition = match (evidence_valid, supported, receipt) {
+                (false, _, _) => ClaimDisposition::InvalidEvidence,
+                (true, Some(true), true) => ClaimDisposition::Accepted,
+                (true, Some(true), false) => ClaimDisposition::SupportedWithoutReceipt,
+                (true, _, _) => ClaimDisposition::RefusedByVerifier,
+            };
+            ClaimVerdictRecord {
+                contract: CLAIM_VERDICT_CONTRACT.to_string(),
+                proposal_index: index,
+                claim: claim.claim.clone(),
+                evidence_start: claim.evidence_start,
+                evidence_end: claim.evidence_end,
+                quote_sha256: claim.quote_sha256.clone(),
+                evidence_valid,
+                supported,
+                occurrence: verdict.and_then(|(_, _, occurrence)| *occurrence),
+                disposition,
+                evidence_digest: evidence_digest.map(str::to_string),
+                verifier: verdict.and(verifier).map(str::to_string),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    const TEXT: &str = "Weekly letter, week 46\nThursday: the library closes at 15:30.";
+
+    fn candidate(event_time: Option<&str>, precision: Option<&str>) -> SupportCandidate {
+        SupportCandidate {
+            index: 3,
+            claim: json!({
+                "subject": "The library",
+                "predicate": "closes_at",
+                "event_time": event_time,
+                "event_precision": precision,
+            }),
+            quote: "Thursday: the library closes at 15:30.".into(),
+            predicate_truth: None,
+        }
+    }
+
+    fn document(zone: Option<chrono_tz::Tz>) -> SupportDocument<'static> {
+        SupportDocument {
+            text: TEXT,
+            source_time: Some("2026-11-13T09:00:00Z".parse().unwrap()),
+            local_timezone: zone,
+            guidance: SupportGuidance::default(),
+        }
+    }
+
+    #[test]
+    fn operator_guidance_reaches_the_verifier_as_context_and_is_bound() {
+        let guided = SupportDocument {
+            guidance: SupportGuidance {
+                purpose: Some("Library operations"),
+                strategy: Some(" A week-only item is dated on its Monday. "),
+                title: Some("Weekly letter"),
+            },
+            ..document(None)
+        };
+        let input: Value = serde_json::from_str(
+            &support_batch_input(
+                SupportEvidenceContext::Document,
+                &[candidate(None, None)],
+                &guided,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(input["guidance"]["purpose"], "Library operations");
+        assert_eq!(
+            input["guidance"]["strategy"],
+            "A week-only item is dated on its Monday."
+        );
+        assert_eq!(input["guidance"]["document_title"], "Weekly letter");
+        // Guidance is not part of the document text.
+        assert_eq!(input["document"]["text"], TEXT);
+        // The verdict is bound to the guidance that was shown.
+        assert_ne!(
+            evidence_digest(SupportEvidenceContext::Document, &guided),
+            evidence_digest(SupportEvidenceContext::Document, &document(None))
+        );
+        // Absent or oversized guidance is null, never truncated.
+        let large = "x".repeat(SUPPORT_GUIDANCE_MAX_BYTES + 1);
+        let oversized = SupportDocument {
+            guidance: SupportGuidance {
+                purpose: None,
+                strategy: Some(&large),
+                title: Some("  "),
+            },
+            ..document(None)
+        };
+        let input: Value = serde_json::from_str(
+            &support_batch_input(
+                SupportEvidenceContext::Document,
+                &[candidate(None, None)],
+                &oversized,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(input["guidance"]["purpose"].is_null());
+        assert!(input["guidance"]["strategy"].is_null());
+        assert!(input["guidance"]["document_title"].is_null());
+    }
+
+    #[test]
+    fn evidence_context_setting_defaults_to_quote_and_refuses_unknown_values() {
+        use std::env::VarError;
+        let parse = parse_support_evidence_context;
+        assert_eq!(
+            parse(Err(VarError::NotPresent)).unwrap(),
+            SupportEvidenceContext::Quote
+        );
+        for quote in ["", "  ", "quote", " Quote "] {
+            assert_eq!(
+                parse(Ok(quote.into())).unwrap(),
+                SupportEvidenceContext::Quote
+            );
+        }
+        assert_eq!(
+            parse(Ok(" DOCUMENT ".into())).unwrap(),
+            SupportEvidenceContext::Document
+        );
+        // A misspelt or unknown value is an error, never the wider context,
+        // and the value is not echoed.
+        for bad in ["documents", "all", "true", "1"] {
+            let error = parse(Ok(bad.into())).unwrap_err().to_string();
+            assert!(error.contains("support_evidence_context_invalid"));
+            assert!(!error.contains(&format!("`{bad}`")));
+        }
+        assert!(parse(Err(VarError::NotUnicode("x".into()))).is_err());
+    }
+
+    #[test]
+    fn quote_context_keeps_the_prompt_and_the_input_byte_for_byte() {
+        let batch = [candidate(Some("2026-11-19T14:30:00Z"), Some("minute"))];
+        assert_eq!(
+            support_system_prompt(SupportEvidenceContext::Quote),
+            include_str!("../../prompts/assertion_support.txt")
+        );
+        assert_eq!(
+            support_batch_input(
+                SupportEvidenceContext::Quote,
+                &batch,
+                &document(Some(chrono_tz::Europe::Stockholm))
+            )
+            .unwrap(),
+            serde_json::to_string(&batch).unwrap()
+        );
+        assert_eq!(context_contract(SupportEvidenceContext::Quote), None);
+    }
+
+    #[test]
+    fn document_context_carries_the_revision_text_declared_time_and_zone() {
+        let batch = [candidate(Some("2026-11-19T14:30:00Z"), Some("minute"))];
+        let input: Value = serde_json::from_str(
+            &support_batch_input(
+                SupportEvidenceContext::Document,
+                &batch,
+                &document(Some(chrono_tz::Europe::Stockholm)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(input["document"]["text"], TEXT);
+        assert_eq!(
+            input["document"]["source_time"],
+            "2026-11-13T09:00:00+00:00"
+        );
+        assert_eq!(input["document"]["local_timezone"], "Europe/Stockholm");
+        let sent = &input["candidates"][0];
+        // The candidate is unchanged apart from the restated time.
+        assert_eq!(sent["index"], 3);
+        assert_eq!(sent["quote"], batch[0].quote);
+        assert_eq!(sent["claim"], batch[0].claim);
+        assert_eq!(
+            sent["event_time_reading"],
+            "local time 2026-11-19T15:30:00+01:00 in Europe/Stockholm"
+        );
+        let prompt = support_system_prompt(SupportEvidenceContext::Document);
+        assert!(prompt.starts_with(include_str!("../../prompts/assertion_support.txt")));
+        assert!(prompt.ends_with(include_str!("../../prompts/assertion_support_document.txt")));
+        // The request carries no entity records and asks for no identity.
+        assert!(input.get("entities").is_none());
+        assert!(!prompt.contains("subject_identity"));
+        assert_eq!(
+            context_contract(SupportEvidenceContext::Document),
+            Some("document-context-v1")
+        );
+    }
+
+    #[test]
+    fn event_time_reading_is_a_calendar_value_or_a_declared_local_time_never_a_guess() {
+        let zone = Some(chrono_tz::Europe::Stockholm);
+        let reading =
+            |time, precision, zone| event_time_reading(&candidate(time, precision).claim, zone);
+        assert_eq!(
+            reading(Some("2026-11-12T00:00:00Z"), Some("day"), zone).unwrap(),
+            "calendar date 2026-11-12"
+        );
+        // A calendar value does not depend on any zone.
+        assert_eq!(
+            reading(Some("2026-11-12T00:00:00Z"), Some("day"), None).unwrap(),
+            "calendar date 2026-11-12"
+        );
+        assert_eq!(
+            reading(Some("2026-11-01T00:00:00Z"), Some("month"), None).unwrap(),
+            "calendar month 2026-11"
+        );
+        assert_eq!(
+            reading(Some("2027-01-01T00:00:00Z"), Some("year"), None).unwrap(),
+            "calendar year 2027"
+        );
+        // Summer time: the offset is the zone's, not a fixed one.
+        assert_eq!(
+            reading(Some("2026-06-10T13:00:00Z"), Some("minute"), zone).unwrap(),
+            "local time 2026-06-10T15:00:00+02:00 in Europe/Stockholm"
+        );
+        // A clock time without a declared zone is not restated.
+        assert_eq!(
+            reading(Some("2026-11-19T14:30:00Z"), Some("minute"), None),
+            None
+        );
+        assert_eq!(reading(Some("2026-11-19T14:30:00Z"), None, None), None);
+        assert_eq!(reading(None, Some("day"), zone), None);
+    }
+
+    #[test]
+    fn document_context_narrows_to_quote_for_an_empty_or_oversized_selection() {
+        let configured = SupportEvidenceContext::Document;
+        assert_eq!(
+            effective_context(configured, &document(None)),
+            SupportEvidenceContext::Document
+        );
+        let empty = SupportDocument {
+            text: "",
+            ..document(None)
+        };
+        assert_eq!(
+            effective_context(configured, &empty),
+            SupportEvidenceContext::Quote
+        );
+        let large = "x".repeat(SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES + 1);
+        let oversized = SupportDocument {
+            text: &large,
+            ..document(None)
+        };
+        assert_eq!(
+            effective_context(configured, &oversized),
+            SupportEvidenceContext::Quote
+        );
+        let limit = SupportDocument {
+            text: &large[1..],
+            ..document(None)
+        };
+        assert_eq!(
+            effective_context(configured, &limit),
+            SupportEvidenceContext::Document
+        );
+        // Quote-only is never widened.
+        assert_eq!(
+            effective_context(SupportEvidenceContext::Quote, &document(None)),
+            SupportEvidenceContext::Quote
+        );
+    }
+
+    #[test]
+    fn every_proposed_claim_gets_a_record_of_its_original_form_decision_and_disposition() {
+        use crate::extraction::{AssertionValidator, SupportVerification};
+        use elephant_types::records::assertion::EvidenceSpan;
+        use elephant_types::{Link, RecordId, TableName};
+        const TEXT: &str = "Ada joined the board.";
+        let claim =
+            |subject: &str, start: u32, end: u32, quote: Option<&str>| super::super::RawAssertion {
+                support_verification: None,
+                subject_text: subject.into(),
+                predicate_text: "member_of".into(),
+                object_text: Some("the board".into()),
+                object_literal: None,
+                evidence_span: EvidenceSpan {
+                    revision: Link::new(RecordId::new_v4(TableName::DocRevision)),
+                    node: Some(Link::new(RecordId::new_v4(TableName::DocNode))),
+                    start,
+                    end,
+                    quote_hash: quote
+                        .map(AssertionValidator::hash_quote)
+                        .unwrap_or_default(),
+                },
+                confidence: 0.9,
+                quote: quote.map(str::to_string),
+                source_event_time: None,
+                source_event_time_precision: None,
+                event_title: Some("Board".into()),
+                event_lineage_key: None,
+                subject_entity_id: Some("entity:hint".into()),
+                subject_entity_type: Some("person".into()),
+                object_entity_id: None,
+                object_entity_type: Some("group".into()),
+                significance: Some("high".into()),
+            };
+        // As proposed: an accepted claim, a refused claim, a claim whose
+        // evidence does not match the text, and a supported claim that for
+        // some reason ends without a receipt.
+        let proposal = vec![
+            claim("Ada", 0, 21, Some(TEXT)),
+            claim("Grace", 0, 21, Some(TEXT)),
+            claim("Edith", 3, 9, Some("not in the text")),
+            claim("Mary", 0, 21, Some(TEXT)),
+        ];
+        let proposed = ProposedClaim::snapshot(&proposal);
+        // Normalization then clears the evidence of the mismatched claim and
+        // verification mints one receipt; the records must not follow that.
+        let mut after = proposal.clone();
+        after[2].evidence_span.start = 0;
+        after[2].evidence_span.end = 0;
+        after[2].quote = None;
+        after[0].support_verification = Some(SupportVerification::verified(&after[0], "fixture"));
+        let records = claim_verdict_records(
+            &proposed,
+            &after,
+            &[0, 1, 3],
+            &[(0, true, Some(false)), (1, false, None), (3, true, None)],
+            Some("digest"),
+            Some("verifier-identity"),
+        );
+        assert_eq!(records.len(), 4, "one record per proposed claim");
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record.contract, CLAIM_VERDICT_CONTRACT);
+            assert_eq!(record.proposal_index, index);
+            assert_eq!(record.evidence_digest.as_deref(), Some("digest"));
+        }
+        // The complete original claim, not the normalized one.
+        assert_eq!(records[0].claim["subject"], "Ada");
+        assert_eq!(records[0].claim["subject_entity"], "entity:hint");
+        assert_eq!(records[0].claim["object_type"], "group");
+        assert_eq!(records[0].claim["event_title"], "Board");
+        assert_eq!(records[0].claim["significance"], "high");
+        assert_eq!(
+            records[0].quote_sha256.as_deref(),
+            Some(AssertionValidator::hash_quote(TEXT).as_str())
+        );
+        assert_eq!((records[2].evidence_start, records[2].evidence_end), (3, 9));
+        assert_eq!(
+            records[2].quote_sha256.as_deref(),
+            Some(AssertionValidator::hash_quote("not in the text").as_str())
+        );
+        // The factual decision and the disposition are separate facts.
+        assert_eq!(records[0].supported, Some(true));
+        assert_eq!(records[0].occurrence, Some(false));
+        assert_eq!(records[0].disposition, ClaimDisposition::Accepted);
+        assert_eq!(records[1].supported, Some(false));
+        assert_eq!(records[1].disposition, ClaimDisposition::RefusedByVerifier);
+        // Malformed evidence is not a negative verdict: the verifier was
+        // never asked, and no verification is named.
+        assert!(!records[2].evidence_valid);
+        assert_eq!(records[2].supported, None);
+        assert_eq!(records[2].disposition, ClaimDisposition::InvalidEvidence);
+        assert_eq!(records[2].verifier, None);
+        // A positive decision without a receipt is not acceptance.
+        assert_eq!(records[3].supported, Some(true));
+        assert_eq!(
+            records[3].disposition,
+            ClaimDisposition::SupportedWithoutReceipt
+        );
+        // Positive and negative decisions name the same verification.
+        for index in [0, 1, 3] {
+            assert_eq!(
+                records[index].verifier.as_deref(),
+                Some("verifier-identity")
+            );
+        }
+        // The exact accepted set.
+        let accepted: Vec<_> = records
+            .iter()
+            .filter(|record| record.disposition == ClaimDisposition::Accepted)
+            .map(|record| record.proposal_index)
+            .collect();
+        assert_eq!(accepted, [0]);
+        // Round trip through the staged form.
+        let staged = serde_json::to_value(&records).unwrap();
+        assert_eq!(staged[2]["disposition"], "invalid_evidence");
+        let back: Vec<ClaimVerdictRecord> = serde_json::from_value(staged).unwrap();
+        assert_eq!(back, records);
+    }
+}

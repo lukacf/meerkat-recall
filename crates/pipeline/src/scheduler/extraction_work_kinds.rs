@@ -104,6 +104,12 @@ pub struct ExtractAssertionsResult {
     pub model: String,
 }
 
+/// Key of the staged extraction payload under which the per-claim verdict
+/// records are kept ([`crate::extraction::ClaimVerdictRecord`]). Optional:
+/// absent when the extractor recorded none, and ignored by readers that do
+/// not know it.
+pub const CLAIM_VERDICTS_ARTIFACT_KEY: &str = "_claim_verdicts";
+
 /// Serialized extraction result for storage in work_artifact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractionArtifactData {
@@ -1736,6 +1742,19 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     // revision, while the document's source link is read again later and
     // could name another source if the mapping changed in between.
     .with_source_timestamp(declared_source_time(&lineage.source))
+    // The node is only a part of its revision: the rest (headings, date
+    // lines, the sender) is context for the extractor and the verifier. The
+    // revision is copied only in the document evidence context and only
+    // when it is small enough to be used there.
+    .with_document_text(
+        ((start > 0 || end < revision.text.len())
+            && revision.text.len() <= crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
+            && matches!(
+                crate::extraction::configured_support_evidence_context(),
+                Ok(crate::extraction::SupportEvidenceContext::Document)
+            ))
+        .then(|| revision.text.clone()),
+    )
     .with_media_attachments(media_attachments);
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {
@@ -1926,6 +1945,34 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
 
     let mut artifact_data = serde_json::to_value(&artifact_data)
         .map_err(|error| PipelineError::ConfigError(error.to_string()))?;
+    if !extraction_result.claim_verdicts.is_empty() {
+        // One record per proposed claim, accepted or not, beside the accepted
+        // assertions. Spans are translated to revision offsets like theirs.
+        let offset = u32::try_from(start).map_err(|_| {
+            PipelineError::InvalidInput("Extraction span start exceeds u32 range".to_string())
+        })?;
+        let records: Vec<_> = extraction_result
+            .claim_verdicts
+            .iter()
+            .cloned()
+            .map(|mut record| {
+                record.evidence_start = record.evidence_start.saturating_add(offset);
+                record.evidence_end = record.evidence_end.saturating_add(offset);
+                record
+            })
+            .collect();
+        artifact_data
+            .as_object_mut()
+            .ok_or_else(|| {
+                PipelineError::ValidationError("Extraction payload is not an object".into())
+            })?
+            .insert(
+                CLAIM_VERDICTS_ARTIFACT_KEY.into(),
+                serde_json::to_value(records).map_err(|_| {
+                    PipelineError::ValidationError("Claim verdict encoding failed".into())
+                })?,
+            );
+    }
     if !action_proposals.is_empty() {
         artifact_data
             .as_object_mut()

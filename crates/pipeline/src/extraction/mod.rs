@@ -14,6 +14,8 @@ mod allowed_tools;
 mod extractor;
 mod plan;
 mod support;
+mod support_context;
+mod unsupported_claims;
 mod validator;
 
 #[cfg(feature = "meerkat-extraction")]
@@ -29,6 +31,15 @@ pub use support::{
     verify_assertion_support, AssertionSupportVerifier, OccurrenceEvidence,
     OccurrenceSupportVerdict, OccurrenceVerification, SupportCandidate, SupportVerdict,
     SupportVerification, OCCURRENCE_CONTRACT_VERSION, SUPPORT_VERIFIER_VERSION,
+};
+pub use support_context::{
+    configured_support_evidence_context, parse_support_evidence_context, ClaimDisposition,
+    ClaimVerdictRecord, SupportEvidenceContext, CLAIM_VERDICT_CONTRACT,
+    SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES, SUPPORT_EVIDENCE_CONTEXT_ENV,
+};
+pub use unsupported_claims::{
+    configured_unsupported_claims, parse_unsupported_claims, UnsupportedClaims,
+    UNSUPPORTED_CLAIMS_ENV,
 };
 pub use validator::*;
 

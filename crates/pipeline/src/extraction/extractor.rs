@@ -46,13 +46,40 @@ pub struct ExtractionBudget {
     pub max_wall_time_secs: u32,
 }
 
+/// Environment variable that raises or lowers the token budget of one
+/// extraction (agent turns, tool results and verification together).
+pub const EXTRACT_MAX_TOKENS_ENV: &str = "PIPELINE_EXTRACT_MAX_TOKENS";
+
+/// Environment variable that raises or lowers the wall-clock budget, in
+/// seconds, of one extraction. The work item deadline
+/// (`PIPELINE_WORK_ITEM_TIMEOUT_SECS`) still applies and should be at least
+/// as long.
+pub const EXTRACT_MAX_WALL_SECS_ENV: &str = "PIPELINE_EXTRACT_MAX_WALL_SECS";
+
+const DEFAULT_EXTRACT_MAX_TOKENS: u32 = 500_000;
+const DEFAULT_EXTRACT_MAX_WALL_SECS: u32 = 600;
+
+/// A positive integer setting, or `default` when unset, blank, zero or not a
+/// number.
+fn positive_setting(raw: Option<&str>, default: u32) -> u32 {
+    raw.and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
 impl Default for ExtractionBudget {
     fn default() -> Self {
         Self {
             // Total token budget (input + output) for the meerkat agent.
             // Must accommodate: document text + prompt + skill body + output JSON.
-            max_tokens: 500_000,
-            max_wall_time_secs: 600,
+            max_tokens: positive_setting(
+                std::env::var(EXTRACT_MAX_TOKENS_ENV).ok().as_deref(),
+                DEFAULT_EXTRACT_MAX_TOKENS,
+            ),
+            max_wall_time_secs: positive_setting(
+                std::env::var(EXTRACT_MAX_WALL_SECS_ENV).ok().as_deref(),
+                DEFAULT_EXTRACT_MAX_WALL_SECS,
+            ),
         }
     }
 }
@@ -140,6 +167,10 @@ pub struct ExtractionContext {
     pub sidecar_text: Option<String>,
     /// Optional source timestamp for the evidence item backing this extraction.
     pub source_timestamp: Option<DateTime<Utc>>,
+    /// Complete text of the revision when `node_text` is only a part of it.
+    /// Context for the extractor and the verifier; evidence spans always
+    /// refer to `node_text`.
+    pub document_text: Option<String>,
     /// Media attachments relevant to this node span.
     pub media_attachments: Vec<ExtractionMediaAttachment>,
     pub(crate) repair: Option<ExtractionRepairContext>,
@@ -179,6 +210,7 @@ impl ExtractionContext {
             doc_title: None,
             sidecar_text: None,
             source_timestamp: None,
+            document_text: None,
             media_attachments: Vec::new(),
             repair: None,
             work_run_id: None,
@@ -243,6 +275,13 @@ impl ExtractionContext {
     /// Sets source timestamp context for multimodal extraction.
     pub fn with_source_timestamp(mut self, source_timestamp: Option<DateTime<Utc>>) -> Self {
         self.source_timestamp = source_timestamp;
+        self
+    }
+
+    /// Sets the complete revision text when the node is only a part of it.
+    #[must_use]
+    pub fn with_document_text(mut self, document_text: Option<String>) -> Self {
+        self.document_text = document_text;
         self
     }
 
@@ -311,6 +350,9 @@ pub struct ExtractionResult {
     pub tokens_used: u32,
     /// Model used for extraction.
     pub model: String,
+    /// What independent verification decided about every proposed claim,
+    /// accepted or not. Empty when the extractor records none.
+    pub claim_verdicts: Vec<super::ClaimVerdictRecord>,
 }
 
 impl ExtractionResult {
@@ -322,7 +364,15 @@ impl ExtractionResult {
             raw_assertions,
             tokens_used,
             model,
+            claim_verdicts: Vec::new(),
         }
+    }
+
+    /// Attach the per-claim verification records.
+    #[must_use]
+    pub fn with_claim_verdicts(mut self, records: Vec<super::ClaimVerdictRecord>) -> Self {
+        self.claim_verdicts = records;
+        self
     }
 
     /// Attach untrusted proposals separately from extracted factual assertions.
@@ -342,6 +392,7 @@ impl ExtractionResult {
             raw_assertions: Vec::new(),
             tokens_used: 0,
             model,
+            claim_verdicts: Vec::new(),
         }
     }
 
@@ -1154,6 +1205,17 @@ mod tests {
             "default".to_string(),
             Security::default(),
         )
+    }
+
+    #[test]
+    fn extraction_budget_setting_accepts_positive_integers_only() {
+        assert_eq!(positive_setting(None, 600), 600);
+        assert_eq!(positive_setting(Some(""), 600), 600);
+        assert_eq!(positive_setting(Some("0"), 600), 600);
+        assert_eq!(positive_setting(Some("-5"), 600), 600);
+        assert_eq!(positive_setting(Some("many"), 600), 600);
+        assert_eq!(positive_setting(Some(" 1800 "), 600), 1800);
+        assert_eq!(positive_setting(Some("2000000"), 500_000), 2_000_000);
     }
 
     #[test]

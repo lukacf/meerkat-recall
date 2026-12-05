@@ -259,7 +259,7 @@ struct LlmResponse {
 /// without a UTC offset. It suits an installation in which one zone describes
 /// every offset-less input; an explicit offset in the value always wins.
 /// Unset or empty: no zone is declared and such values are dropped (see
-/// [`parse_source_event_time_in_zone`]). A nonempty value that is not an IANA
+/// `parse_source_event_time_in_zone`). A nonempty value that is not an IANA
 /// zone name is a configuration error ([`parse_source_local_timezone_setting`]).
 pub const SOURCE_LOCAL_TIMEZONE_ENV: &str = "PIPELINE_SOURCE_LOCAL_TIMEZONE";
 
@@ -423,6 +423,8 @@ fn declared_source_timezone() -> Option<chrono_tz::Tz> {
 /// present but not valid Unicode, is not blank and not an IANA time zone
 /// name, or differs from the zone already fixed for this process.
 pub fn validate_agentic_extraction_settings() -> Result<(), PipelineError> {
+    super::support_context::configured_support_evidence_context()?;
+    super::unsupported_claims::configured_unsupported_claims()?;
     validate_agentic_extraction_settings_in(
         &SOURCE_LOCAL_TIMEZONE,
         std::env::var(SOURCE_LOCAL_TIMEZONE_ENV),
@@ -974,6 +976,45 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
 
 const EXTRACTION_PROMPT_TEMPLATE: &str = include_str!("../../prompts/extraction.txt");
 const EVIDENCE_CONTEXT_GUIDANCE: &str = include_str!("../../prompts/evidence_context.txt");
+/// The same guidance when the verifier reads the document and the declared
+/// entity records (`PIPELINE_SUPPORT_EVIDENCE_CONTEXT=document`).
+const EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE: &str =
+    include_str!("../../prompts/evidence_context_document.txt");
+
+/// Adapt a built extraction prompt to the `document` evidence context: the
+/// extractor is told what the verifier will read, is given its own document
+/// id for the document tools, and, when its text is only a part of the
+/// revision, the whole revision as context. Quote-only: unchanged.
+fn apply_document_context(
+    prompt: &mut String,
+    context: super::support_context::SupportEvidenceContext,
+    ctx: &ExtractionContext,
+) {
+    if context != super::support_context::SupportEvidenceContext::Document {
+        return;
+    }
+    *prompt = prompt.replacen(
+        EVIDENCE_CONTEXT_GUIDANCE,
+        EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE,
+        1,
+    );
+    if let Some(doc_id) = ctx.doc_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        prompt.push_str("\n\nThis document's id (for the document tools):\n");
+        prompt.push_str(doc_id.trim());
+    }
+    if let Some(document) = ctx.document_text.as_deref().filter(|document| {
+        !document.is_empty()
+            && document.len() <= super::support_context::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
+    }) {
+        prompt.push_str(
+            "\n\nWhole document (context only). The Source Text above is one part of this \
+             document. Use the rest to understand who and when; evidence quotes and their \
+             byte offsets must come from the Source Text.\n---\n",
+        );
+        prompt.push_str(document);
+        prompt.push_str("\n---\n");
+    }
+}
 const AGENTIC_EXTRACTION_PROMPT_TEMPLATE: &str =
     include_str!("../../prompts/agentic_extraction.txt");
 
@@ -1289,6 +1330,33 @@ struct AgenticPromptInput<'a> {
     sidecar_text: Option<&'a str>,
     source_timestamp: Option<&'a DateTime<Utc>>,
     media_attachments: &'a [crate::extraction::ExtractionMediaAttachment],
+    /// Replace the fixed four-step workflow and three-tool list of the base
+    /// prompt with the investigation workflow and the full read-only tool
+    /// list.
+    investigate: bool,
+}
+
+/// The base prompt with its workflow and tool sections replaced by the
+/// investigation text. The base text is returned unchanged if its section
+/// markers are not found exactly once.
+fn investigation_template(template: &str) -> String {
+    const START: &str = "## Workflow\n";
+    const END: &str = "## What to Extract\n";
+    match (template.find(START), template.find(END)) {
+        (Some(start), Some(end))
+            if start < end
+                && template.matches(START).count() == 1
+                && template.matches(END).count() == 1 =>
+        {
+            format!(
+                "{}{}{}",
+                &template[..start],
+                include_str!("../../prompts/agentic_workflow_investigate.txt"),
+                &template[end..]
+            )
+        }
+        _ => template.to_string(),
+    }
 }
 
 /// Builds the agentic extraction prompt.
@@ -1306,9 +1374,15 @@ fn build_agentic_extraction_prompt(input: AgenticPromptInput<'_>) -> String {
         sidecar_text,
         source_timestamp,
         media_attachments,
+        investigate,
     } = input;
-    let mut template = AGENTIC_EXTRACTION_PROMPT_TEMPLATE
-        .replace("{{EVIDENCE_CONTEXT}}", EVIDENCE_CONTEXT_GUIDANCE);
+    // Trusted template text only; caller and source content come later.
+    let base = if investigate {
+        investigation_template(AGENTIC_EXTRACTION_PROMPT_TEMPLATE)
+    } else {
+        AGENTIC_EXTRACTION_PROMPT_TEMPLATE.to_string()
+    };
+    let mut template = base.replace("{{EVIDENCE_CONTEXT}}", EVIDENCE_CONTEXT_GUIDANCE);
 
     resolve_conditional(&mut template, "EXTRACTION_SKILL", skill_body);
     resolve_conditional(&mut template, "SPACE_PURPOSE", purpose);
@@ -2315,13 +2389,44 @@ impl AgenticExtractor {
 
     /// Independent, tool-free support verification using the same governed
     /// provider binding as extraction. Batched to keep response schemas bounded.
+    #[cfg(test)]
     async fn verify_support(
         &self,
         assertions: &mut [RawAssertion],
         ctx: &ExtractionContext,
         extraction_tokens: u64,
         overall_started: Instant,
+        llm: Arc<dyn AgentLlmClient>,
+    ) -> Result<u64, PipelineError> {
+        let proposed = super::support_context::ProposedClaim::snapshot(assertions);
+        let mut records = Vec::new();
+        self.verify_support_recorded(
+            assertions,
+            &proposed,
+            ctx,
+            extraction_tokens,
+            overall_started,
+            llm,
+            &mut records,
+        )
+        .await
+    }
+
+    /// Verify support and write one record per proposed claim into
+    /// `records`: the claim as proposed, the verifier's decision and the
+    /// claim's disposition. `proposed` is the snapshot of the extractor's
+    /// output taken before evidence normalization, in the same order as
+    /// `assertions`.
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_support_recorded(
+        &self,
+        assertions: &mut [RawAssertion],
+        proposed: &[super::support_context::ProposedClaim],
+        ctx: &ExtractionContext,
+        extraction_tokens: u64,
+        overall_started: Instant,
         #[allow(unused_variables)] llm: Arc<dyn AgentLlmClient>,
+        records: &mut Vec<super::ClaimVerdictRecord>,
     ) -> Result<u64, PipelineError> {
         use super::support::{
             apply_occurrence_support_verdicts, support_candidates, OccurrenceSupportVerdict,
@@ -2333,6 +2438,35 @@ impl AgenticExtractor {
             decisions: Vec<OccurrenceSupportVerdict>,
         }
         let candidates = support_candidates(assertions, &ctx.node_text);
+        // What the verifier may read besides each quote. An invalid setting
+        // is an error here: verification fails, it never widens or approves.
+        let configured_context = super::support_context::configured_support_evidence_context()?;
+        // The whole revision when the node is a part of it and it fits; every
+        // quote is a slice of the node, which is a slice of the revision.
+        let document_text = ctx
+            .document_text
+            .as_deref()
+            .filter(|document| {
+                document.len() <= super::support_context::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
+                    && document.contains(ctx.node_text.as_str())
+            })
+            .unwrap_or(&ctx.node_text);
+        let document = super::support_context::SupportDocument {
+            text: document_text,
+            source_time: ctx.source_timestamp,
+            local_timezone: declared_source_timezone(),
+            // What the extractor was told: the verifier judges with the
+            // same operator context, which is never source evidence.
+            guidance: super::support_context::SupportGuidance {
+                purpose: ctx.purpose.as_deref(),
+                strategy: ctx.skill_body.as_deref(),
+                title: ctx.doc_title.as_deref(),
+            },
+        };
+        let evidence_context =
+            super::support_context::effective_context(configured_context, &document);
+        let evidence_digest = super::support_context::evidence_digest(evidence_context, &document);
+        let system_prompt = super::support_context::support_system_prompt(evidence_context);
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
         let schema = OutputSchema::new(json!({
             "type": "object", "additionalProperties": false,
@@ -2389,9 +2523,21 @@ impl AgenticExtractor {
                     )
                 })
                 .await?;
-                serde_json::to_string(&json!({ "model": build.model, "binding": binding,
+                let mut identity = json!({ "model": build.model, "binding": binding,
                     "request_policy": "space-governed-defaults-v1",
-                    "prompt": super::AssertionValidator::hash_quote(include_str!("../../prompts/assertion_support.txt")) }))
+                    "prompt": super::AssertionValidator::hash_quote(&system_prompt) });
+                // Quote-only keeps the identity it always had. A wider
+                // context names its contract beside the composed prompt hash.
+                if let (Some(contract), Some(fields)) = (
+                    super::support_context::context_contract(evidence_context),
+                    identity.as_object_mut(),
+                ) {
+                    fields.insert("evidence_context".into(), json!(contract));
+                    // Binds the verdict to the revision text, the declared
+                    // time and zone and the entity record versions shown.
+                    fields.insert("evidence".into(), json!(evidence_digest));
+                }
+                serde_json::to_string(&identity)
                     .map_err(|error| PipelineError::ConfigError(error.to_string()))?
             } else {
                 #[cfg(test)]
@@ -2415,9 +2561,7 @@ impl AgenticExtractor {
                 ));
             }
             verification_identity = Some(binding_identity);
-            build.system_prompt = meerkat_core::SystemPromptOverride::Set(
-                include_str!("../../prompts/assertion_support.txt").to_string(),
-            );
+            build.system_prompt = meerkat_core::SystemPromptOverride::Set(system_prompt.clone());
             build.output_schema = Some(schema.clone());
             build.override_builtins = ToolCategoryOverride::Disable;
             build.override_memory = ToolCategoryOverride::Disable;
@@ -2447,8 +2591,8 @@ impl AgenticExtractor {
                         )
                     })?
             };
-            let prompt = serde_json::to_string(batch)
-                .map_err(|error| PipelineError::ConfigError(error.to_string()))?;
+            let prompt =
+                super::support_context::support_batch_input(evidence_context, batch, &document)?;
             let result = boxed_extraction_phase(|| agent.run(ContentInput::Text(prompt)))
                 .await
                 .map_err(|error| {
@@ -2497,6 +2641,7 @@ impl AgenticExtractor {
             }
             verdicts.extend(response.decisions);
         }
+        let recorded_verifier = verification_identity.clone();
         if let Some(identity) = verification_identity {
             // One call decides support and occurrence, so one identity
             // (model, governed binding and prompt hash) names both.
@@ -2508,6 +2653,20 @@ impl AgenticExtractor {
                 &identity,
             )?;
         }
+        *records = super::support_context::claim_verdict_records(
+            proposed,
+            assertions,
+            &candidates
+                .iter()
+                .map(|candidate| candidate.index)
+                .collect::<Vec<_>>(),
+            &verdicts
+                .iter()
+                .map(|verdict| (verdict.index, verdict.supported, verdict.occurrence))
+                .collect::<Vec<_>>(),
+            evidence_digest.as_deref(),
+            recorded_verifier.as_deref(),
+        );
         Ok(usage)
     }
 
@@ -2557,8 +2716,15 @@ impl AgenticExtractor {
             sidecar_text: ctx.sidecar_text.as_deref(),
             source_timestamp: ctx.source_timestamp.as_ref(),
             media_attachments: &ctx.media_attachments,
+            investigate: super::support_context::configured_support_evidence_context()?
+                == super::support_context::SupportEvidenceContext::Document,
         });
         append_repair_context(&mut prompt, &ctx)?;
+        apply_document_context(
+            &mut prompt,
+            super::support_context::configured_support_evidence_context()?,
+            &ctx,
+        );
         append_action_disposition_guidance(&mut prompt);
         let prompt_ms = prompt_started.elapsed().as_millis();
 
@@ -2598,6 +2764,11 @@ impl AgenticExtractor {
                 &ctx.known_entities,
             );
             append_repair_context(&mut direct_prompt, &ctx)?;
+            apply_document_context(
+                &mut direct_prompt,
+                super::support_context::configured_support_evidence_context()?,
+                &ctx,
+            );
             append_action_disposition_guidance(&mut direct_prompt);
             let mut direct_build = AgentBuildConfig::new(self.config.model.clone());
             #[cfg(test)]
@@ -2669,22 +2840,41 @@ impl AgenticExtractor {
             );
 
             let normalize_started = Instant::now();
+            // The proposal exactly as returned, before normalization.
+            let proposed = super::support_context::ProposedClaim::snapshot(&raw_assertions);
             let mut raw_assertions = normalize_extracted_assertions(raw_assertions, &ctx);
             eprintln!(
                 "[agentic] direct support begin: assertions={}",
                 raw_assertions.len()
             );
+            let mut claim_verdicts = Vec::new();
             let verification_tokens = boxed_extraction_phase(|| {
-                self.verify_support(
+                self.verify_support_recorded(
                     &mut raw_assertions,
+                    &proposed,
                     &ctx,
                     direct_result.usage.total_tokens(),
                     overall_started,
                     llm.clone(),
+                    &mut claim_verdicts,
                 )
             })
             .await?;
             eprintln!("[agentic] direct support complete");
+            let dropped_unsupported = super::unsupported_claims::apply_unsupported_claims_policy(
+                &mut raw_assertions,
+                super::unsupported_claims::configured_unsupported_claims()?,
+                ctx.is_repair(),
+            );
+            if dropped_unsupported > 0 {
+                // Counts only: a claim is model output derived from source text.
+                tracing::warn!(
+                    dropped = dropped_unsupported,
+                    kept = raw_assertions.len(),
+                    repair = ctx.is_repair(),
+                    "unsupported_claims_dropped: claims without independent support were removed from the proposal"
+                );
+            }
             let normalize_ms = normalize_started.elapsed().as_millis();
 
             let tokens_used = direct_result
@@ -2720,6 +2910,7 @@ impl AgenticExtractor {
                 u32::try_from(tokens_used).unwrap_or(u32::MAX),
                 self.config.model.clone(),
             )
+            .with_claim_verdicts(claim_verdicts)
             .with_action_disposition_proposals(action_proposals));
         }
 
@@ -2825,6 +3016,11 @@ impl AgenticExtractor {
                     &ctx.known_entities,
                 );
                 append_repair_context(&mut fallback_prompt, &ctx)?;
+                apply_document_context(
+                    &mut fallback_prompt,
+                    super::support_context::configured_support_evidence_context()?,
+                    &ctx,
+                );
                 append_action_disposition_guidance(&mut fallback_prompt);
                 let mut fallback_build = AgentBuildConfig::new(self.config.model.clone());
                 #[cfg(test)]
@@ -2920,16 +3116,20 @@ impl AgenticExtractor {
         eprintln!("[agentic] parsed: assertions={}", raw_assertions.len());
 
         let normalize_started = Instant::now();
+        // The proposal exactly as returned, before normalization.
+        let proposed = super::support_context::ProposedClaim::snapshot(&raw_assertions);
         let mut raw_assertions = normalize_extracted_assertions(raw_assertions, &ctx);
         eprintln!(
             "[agentic] support begin: assertions={}",
             raw_assertions.len()
         );
+        let mut claim_verdicts = Vec::new();
         // Keep the separately governed verifier's state out of the extraction
         // poll frame. Its original budget, approvals and observer stay intact.
         let verification_tokens = boxed_extraction_phase(|| {
-            self.verify_support(
+            self.verify_support_recorded(
                 &mut raw_assertions,
+                &proposed,
                 &ctx,
                 run_result
                     .usage
@@ -2937,10 +3137,25 @@ impl AgenticExtractor {
                     .saturating_add(fallback_tokens),
                 overall_started,
                 llm.clone(),
+                &mut claim_verdicts,
             )
         })
         .await?;
         eprintln!("[agentic] support complete");
+        let dropped_unsupported = super::unsupported_claims::apply_unsupported_claims_policy(
+            &mut raw_assertions,
+            super::unsupported_claims::configured_unsupported_claims()?,
+            ctx.is_repair(),
+        );
+        if dropped_unsupported > 0 {
+            // Counts only: a claim is model output derived from source text.
+            tracing::warn!(
+                dropped = dropped_unsupported,
+                kept = raw_assertions.len(),
+                repair = ctx.is_repair(),
+                "unsupported_claims_dropped: claims without independent support were removed from the proposal"
+            );
+        }
         let normalize_ms = normalize_started.elapsed().as_millis();
 
         let tokens_used = run_result
@@ -2979,6 +3194,7 @@ impl AgenticExtractor {
             u32::try_from(tokens_used).unwrap_or(u32::MAX),
             self.config.model.clone(),
         )
+        .with_claim_verdicts(claim_verdicts)
         .with_action_disposition_proposals(action_proposals))
     }
 }
@@ -4539,6 +4755,252 @@ mod tests {
         });
     }
 
+    /// A text window whose proposal mixes supported and unsupported claims
+    /// over ONE quoted sentence: two readings the sentence states, and three
+    /// relations it does not.
+    const MIXED_TEXT: &str = "Bench log. During the morning run, the north valve opened at 2.0 turns and the south valve opened at 1.5 turns. No endurance run was made.";
+    const MIXED_QUOTE: &str = "During the morning run, the north valve opened at 2.0 turns and the south valve opened at 1.5 turns.";
+
+    fn mixed_proposal() -> String {
+        let start = MIXED_TEXT.find(MIXED_QUOTE).expect("quote in text");
+        let claim = |subject: &str,
+                     predicate: &str,
+                     object: Option<&str>,
+                     literal: Option<&str>| {
+            json!({
+                "subject_text": subject,
+                "predicate_text": predicate,
+                "object_text": object,
+                "object_literal": literal.map(|value| json!({"type": "string", "value": value})),
+                "evidence": {"start": start, "end": start + MIXED_QUOTE.len(), "quote": MIXED_QUOTE},
+                "confidence": 1.0,
+                "source_event_time": null,
+                "source_event_time_precision": null,
+                "event_title": null,
+                "subject_entity_id": null,
+                "subject_entity_type": "device",
+                "object_entity_id": null,
+                "object_entity_type": object.map(|_| "device"),
+                "significance": null
+            })
+        };
+        json!({
+            "action_disposition_proposals": [],
+            "assertions": [
+                claim("north valve", "supplied_by", Some("south valve"), None),
+                claim("north valve", "opened_at", None, Some("2.0 turns")),
+                claim("south valve", "calibrates", Some("north valve"), None),
+                claim("south valve", "opened_at", None, Some("1.5 turns")),
+                claim("bench log", "established_endurance", None, Some("five years")),
+            ]
+        })
+        .to_string()
+    }
+
+    fn scripted(text: String) -> LlmStreamResult {
+        LlmStreamResult::new(
+            vec![AssistantBlock::Text { text, meta: None }],
+            StopReason::EndTurn,
+            Usage {
+                input_tokens: 5,
+                output_tokens: 5,
+                ..Usage::default()
+            },
+        )
+    }
+
+    /// Run the mixed proposal against a scripted verifier answer.
+    async fn run_mixed_window(
+        decisions: serde_json::Value,
+    ) -> Result<crate::extraction::ExtractionResult, PipelineError> {
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let mut ctx = make_context();
+        ctx.node_text = MIXED_TEXT.to_string();
+        let dispatcher = Arc::new(RecordingDispatcher::new(
+            Arc::new(Mutex::new(Vec::new())),
+            Vec::new(),
+        ));
+        let llm = Arc::new(MockLlmClient::new(vec![
+            scripted(mixed_proposal()),
+            scripted(json!({ "decisions": decisions }).to_string()),
+        ]));
+        extractor.run_agent(ctx, dispatcher, llm).await
+    }
+
+    fn decision(index: usize, supported: bool) -> serde_json::Value {
+        json!({"index": index, "supported": supported, "occurrence": false})
+    }
+
+    #[test]
+    fn mixed_window_records_five_decisions_and_accepts_exactly_the_supported_two() {
+        run_factory_test(|| async {
+            let result = run_mixed_window(json!([
+                decision(0, false),
+                decision(1, true),
+                decision(2, false),
+                decision(3, true),
+                decision(4, false),
+            ]))
+            .await
+            .expect("a complete verifier response");
+
+            // Every proposed claim has an explicit, indexed decision.
+            use crate::extraction::ClaimDisposition;
+            let records = &result.claim_verdicts;
+            assert_eq!(records.len(), 5);
+            for (index, record) in records.iter().enumerate() {
+                let supported = [1, 3].contains(&index);
+                assert_eq!(record.proposal_index, index);
+                assert!(record.evidence_valid, "claim {index} reached the verifier");
+                assert_eq!(record.supported, Some(supported));
+                assert_eq!(
+                    record.disposition,
+                    if supported {
+                        ClaimDisposition::Accepted
+                    } else {
+                        ClaimDisposition::RefusedByVerifier
+                    }
+                );
+                // Negative and positive decisions name the same verification.
+                assert_eq!(record.verifier, records[1].verifier);
+                assert!(record.verifier.is_some());
+                // Bound to the proposed claim, its exact span and quote.
+                assert_eq!(
+                    &MIXED_TEXT[record.evidence_start as usize..record.evidence_end as usize],
+                    MIXED_QUOTE
+                );
+                assert_eq!(
+                    record.quote_sha256.as_deref(),
+                    Some(crate::extraction::AssertionValidator::hash_quote(MIXED_QUOTE).as_str())
+                );
+            }
+            assert_eq!(records[1].claim["subject"], "north valve");
+            assert_eq!(records[1].claim["literal"]["value"], "2.0 turns");
+            assert_eq!(records[3].claim["subject"], "south valve");
+            assert_eq!(records[3].claim["literal"]["value"], "1.5 turns");
+            assert_eq!(records[0].claim["predicate"], "supplied_by");
+            assert_eq!(records[2].claim["predicate"], "calibrates");
+            assert_eq!(records[4].claim["predicate"], "established_endurance");
+
+            // Receipts exist for exactly the two supported claims, at their
+            // original positions.
+            let receipts: Vec<bool> = result
+                .raw_assertions
+                .iter()
+                .map(|assertion| assertion.validate_support().is_ok())
+                .collect();
+            assert_eq!(receipts, [false, true, false, true, false]);
+
+            // The dropping policy publishes exactly those two; the default
+            // policy leaves the proposal whole for rejection and repair.
+            let mut dropped = result.raw_assertions.clone();
+            assert_eq!(
+                crate::extraction::unsupported_claims::apply_unsupported_claims_policy(
+                    &mut dropped,
+                    crate::extraction::UnsupportedClaims::Drop,
+                    false,
+                ),
+                3
+            );
+            let published: Vec<(&str, &str)> = dropped
+                .iter()
+                .map(|assertion| {
+                    (
+                        assertion.subject_text.as_str(),
+                        assertion.predicate_text.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                published,
+                [("north valve", "opened_at"), ("south valve", "opened_at")]
+            );
+            let mut kept = result.raw_assertions.clone();
+            assert_eq!(
+                crate::extraction::unsupported_claims::apply_unsupported_claims_policy(
+                    &mut kept,
+                    crate::extraction::UnsupportedClaims::Reject,
+                    false,
+                ),
+                0
+            );
+            assert_eq!(kept.len(), 5);
+        });
+    }
+
+    #[test]
+    fn all_negative_window_records_five_refusals_and_accepts_nothing() {
+        run_factory_test(|| async {
+            let result = run_mixed_window(json!([
+                decision(0, false),
+                decision(1, false),
+                decision(2, false),
+                decision(3, false),
+                decision(4, false),
+            ]))
+            .await
+            .expect("a complete negative response is a valid response");
+            assert_eq!(result.claim_verdicts.len(), 5);
+            assert!(result.claim_verdicts.iter().all(|record| {
+                record.evidence_valid
+                    && record.supported == Some(false)
+                    && record.disposition == crate::extraction::ClaimDisposition::RefusedByVerifier
+            }));
+            assert!(result
+                .raw_assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_err()));
+        });
+    }
+
+    #[test]
+    fn incomplete_duplicate_or_foreign_verifier_response_approves_nothing() {
+        run_factory_test(|| async {
+            for (name, decisions) in [
+                (
+                    "duplicate index",
+                    json!([
+                        decision(0, false),
+                        decision(0, true),
+                        decision(2, false),
+                        decision(3, true),
+                        decision(4, false),
+                    ]),
+                ),
+                (
+                    "missing decision",
+                    json!([
+                        decision(0, false),
+                        decision(1, true),
+                        decision(2, false),
+                        decision(3, true),
+                    ]),
+                ),
+                (
+                    "decision for a claim that was not asked",
+                    json!([
+                        decision(0, false),
+                        decision(1, true),
+                        decision(2, false),
+                        decision(3, true),
+                        decision(7, true),
+                    ]),
+                ),
+                ("empty response", json!([])),
+            ] {
+                // A malformed or incomplete response is a verifier failure:
+                // the extraction fails as a whole and no claim is approved,
+                // not even the ones the response marked as supported.
+                assert!(
+                    run_mixed_window(decisions).await.is_err(),
+                    "{name} must not be accepted"
+                );
+            }
+        });
+    }
+
     #[test]
     fn test_agentic_extractor_returns_untrusted_action_proposal_separate_from_facts() {
         run_factory_test(|| async {
@@ -5366,6 +5828,7 @@ mod tests {
                 sidecar_text: None,
                 source_timestamp: None,
                 media_attachments: &[],
+                investigate: false,
             });
             assert!(prompt.contains(EVIDENCE_CONTEXT_GUIDANCE));
             assert!(prompt.contains(purpose));
@@ -5686,6 +6149,7 @@ mod tests {
                     },
                 ),
             }],
+            investigate: false,
         });
 
         assert!(prompt.contains("Document title:\nObservation frame"));

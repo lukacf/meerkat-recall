@@ -258,6 +258,83 @@ Every dropped value is counted and logged at `warn` as
 `local_time_not_resolvable_in_declared_zone` or `unparseable`. The value
 itself is not logged.
 
+### Evidence context of the support verifier
+
+Every claim is verified independently before it can be published. By default
+the verifier reads the claim and its one exact quote and nothing else, so a
+claim fails when the quote states the fact but the document names the subject
+in a heading or record header, or gives the date in a week heading, a date
+line or a weekday.
+
+`PIPELINE_SUPPORT_EVIDENCE_CONTEXT` selects what the verifier may read:
+
+| Value | Verifier input |
+|-------|----------------|
+| `quote` (default; unset or blank) | Each claim and its quote. Unchanged. |
+| `document` | Also the text of the same immutable revision (the whole revision when the extracted node is a part of it), the time the source declares for the document, the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`, and the operator guidance the extractor was given (space purpose, extraction strategy, document title). |
+
+In `document` mode the verifier judges whether the claim is true of the
+document, with the quote as the pointer to where. The document must establish
+what is asserted and when: predicate, value, attribution, modality and time.
+The guidance is trusted operator context, never evidence: it may settle whom
+a document concerns and which writing conventions apply. An entity id on a
+claim stays a hint. The exact check that every quote is a slice of the
+revision is unchanged. A selection that is empty or larger than 256 KiB is
+verified quote-only. An unknown value is a configuration error and never
+selects the wider context.
+
+Receipts minted in `document` mode carry, in their verifier identity, the
+contract `document-context-v1`, the hash of the composed prompt and a digest
+of the evidence shown: the revision text, the declared time and zone, and
+the guidance.
+
+The same setting changes what the extraction agent is told: that the
+verifier reads the document and the guidance, its own document id for the
+document tools, the whole revision as context when its text is a part of it,
+and, in place of the fixed four-step workflow and three-tool list, an
+investigation workflow that names the full read-only tool set.
+
+### Verdict records
+
+Verification writes one record per proposed claim into the staged extraction
+payload under the optional key `_claim_verdicts`: the complete claim as the
+extractor proposed it, its proposed span and quote hash, whether its
+evidence passed the exact checks, the verifier's factual decision as
+returned, the occurrence decision, the disposition (`accepted`,
+`refused_by_verifier`, `invalid_evidence`, `supported_without_receipt`), the
+evidence digest and the identity of the verification. A claim with invalid
+evidence has no verdict, which is not a refusal. Nothing reads the records
+yet.
+
+### Extraction budget
+
+One extraction (agent turns, tool results and verification) is bounded by
+`PIPELINE_EXTRACT_MAX_TOKENS` (default 500000),
+`PIPELINE_EXTRACT_MAX_WALL_SECS` (default 600) and
+`PIPELINE_MAX_EXTRACT_TOOL_CALLS` (default 24). The work item deadline
+`PIPELINE_WORK_ITEM_TIMEOUT_SECS` (default 420) applies as well and should
+not be shorter than the wall-clock budget.
+
+### Unsupported claims
+
+`PIPELINE_UNSUPPORTED_CLAIMS` selects what happens to claims the verifier
+did not support:
+
+| Value | Behaviour |
+|-------|-----------|
+| `reject` (default; unset or blank) | One unsupported claim rejects the whole proposal of its text window. The extractor is asked once for a complete new proposal; a second rejection withholds the window. Unchanged. |
+| `drop_after_repair` | The first proposal is rejected and repaired as above. Claims still unsupported in the repair proposal are removed from it and the rest is published. |
+| `drop` | Unsupported claims are removed from every proposal. No repair is requested for them. |
+
+A dropping policy never publishes an unsupported claim: a claim stays only
+when its own receipt validates against it. It does publish the supported
+claims of a window without the removed ones, so a qualification that was
+proposed as a separate claim and not supported is absent from the result.
+Choose it when losing every claim of a window is worse than that. Each
+removal is logged at warn as `unsupported_claims_dropped` with counts only.
+An unknown value is a configuration error and never selects a dropping
+policy.
+
 ## Artifact Commit Boundary
 
 After extraction, Meerkat Recall does not write graph rows directly from raw assertions. Instead:

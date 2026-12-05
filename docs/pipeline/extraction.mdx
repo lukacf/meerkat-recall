@@ -387,8 +387,8 @@ verifier's prompt, schema and response are unchanged.
 
 The payload cannot vouch for itself, so the producer also seals the outcome
 its verdicts call for in the work run that owns the artifact (run metrics,
-key `extraction_verdict_seals`, one entry per artifact, written before the
-artifact exists): the revision and node, the frozen settings, a digest of
+key `extraction_verdict_seals`, one entry per artifact, written in the
+transaction that creates the artifact): the revision and node, the frozen settings, a digest of
 the records, the correlated verifier requests in batch order (id, binding,
 the evidence context in effect for the batch, which can be narrower than the
 configured one in the frozen settings, the selected window and the proposal
@@ -402,15 +402,17 @@ ids, event time and title, evidence span and quote hash, support receipt,
 occurrence decision), the fingerprint of its receipt and a digest of its
 occurrence decision.
 
-The frozen format and every seal are write-once in the store. Each update
-of a work run compares them inside its own transaction: a value the update
-lacks is carried over (an update built from an earlier read cannot lose
-it), a new seal entry can be added, and an update that would change a stored
-value is refused. A seal whose artifact was never staged (the process
-stopped between the two writes) authorizes nothing: it is found only under
-its own run and artifact id and matches only the rows it was made from. The
-attempt that wrote it does not verify a second time; the next attempt of
-the work item, with its own charge, does the work.
+The frozen format and every seal are write-once in the store. A seal is
+added only together with its artifact, in one transaction on both storage
+backends: either both are stored or neither is, the same write retried
+changes nothing, and a different seal for a sealed artifact is refused as an
+integrity failure. Each update of a work run compares the format and the
+seals inside its own transaction: a value the update lacks is carried over
+(an update built from an earlier read cannot lose it), and an update or a
+success settlement that would change a stored value, or add or replace a
+seal, is refused. Because no seal exists without its artifact, an
+interrupted attempt leaves either the sealed artifact, which is replayed
+without a second verification, or nothing, which is an ordinary retry.
 
 A staged artifact must agree with its run exactly: at first validation,
 when a previously validated artifact is resumed after a restart, and once

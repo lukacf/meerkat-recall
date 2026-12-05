@@ -103,6 +103,126 @@ use elephant_types::{Link, RecordId};
 
 pub mod config;
 
+/// Merge the metrics a handler returned for a successful attempt with the
+/// custom metrics its run already holds. The run's own record is the
+/// authority for the frozen extraction budget, the frozen verification
+/// format and the verdict seals: returned metrics may neither replace nor
+/// drop them, and may not add a seal (a seal is only stored with its
+/// artifact). The run update repeats the write-once rule inside its
+/// transaction. Every other stored key is kept where the handler returned
+/// none.
+///
+/// Returns why completion must be refused; `returned` is then not for use.
+fn merge_settled_metrics(
+    stored: &WorkRunMetrics,
+    returned: &mut WorkRunMetrics,
+) -> Result<(), &'static str> {
+    let frozen_key = elephant_pipeline::scheduler::extraction_repair::EXTRACTION_BUDGET_KEY;
+    if stored.custom.get(frozen_key).is_some_and(|original| {
+        returned
+            .custom
+            .get(frozen_key)
+            .is_some_and(|returned| returned != original)
+    }) {
+        return Err("Returned metrics changed frozen extraction input; refusing completion");
+    }
+    if elephant_storage::work_run_repository::preserve_write_once_metrics(
+        &stored.custom,
+        &mut returned.custom,
+    )
+    .is_err()
+    {
+        return Err("Returned metrics changed a sealed extraction reference; refusing completion");
+    }
+    for (key, value) in &stored.custom {
+        returned
+            .custom
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod settled_metrics_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{merge_settled_metrics, WorkRunMetrics};
+    use elephant_pipeline::scheduler::extraction_repair::EXTRACTION_BUDGET_KEY;
+    use elephant_storage::work_run_repository::{
+        WRITE_ONCE_RUN_METRICS, WRITE_ONCE_RUN_METRIC_MAPS,
+    };
+    use serde_json::json;
+
+    const SEALS: &str = WRITE_ONCE_RUN_METRIC_MAPS[0];
+    const FORMAT: &str = WRITE_ONCE_RUN_METRICS[0];
+
+    fn metrics(custom: &[(&str, serde_json::Value)]) -> WorkRunMetrics {
+        let mut metrics = WorkRunMetrics::default();
+        for (key, value) in custom {
+            metrics.custom.insert((*key).to_string(), value.clone());
+        }
+        metrics
+    }
+
+    #[test]
+    fn returned_metrics_never_add_or_replace_a_seal_format_or_budget() {
+        let seals = json!({"work_artifact:a": {"records_sha256": "one"}});
+        let stored = metrics(&[
+            (SEALS, seals.clone()),
+            (FORMAT, json!({"version": "v1"})),
+            (EXTRACTION_BUDGET_KEY, json!({"limit": 2})),
+            ("kept", json!("stored")),
+            ("shared", json!("stored")),
+        ]);
+
+        // A handler that returns none of them keeps what is stored; its own
+        // keys win everywhere else.
+        let mut returned = metrics(&[("shared", json!("returned")), ("new", json!(1))]);
+        merge_settled_metrics(&stored, &mut returned).unwrap();
+        assert_eq!(returned.custom[SEALS], seals);
+        assert_eq!(returned.custom[FORMAT], json!({"version": "v1"}));
+        assert_eq!(returned.custom[EXTRACTION_BUDGET_KEY], json!({"limit": 2}));
+        assert_eq!(returned.custom["kept"], json!("stored"));
+        assert_eq!(returned.custom["shared"], json!("returned"));
+        assert_eq!(returned.custom["new"], json!(1));
+
+        // Returning the stored seals unchanged is not a collision.
+        let mut returned = metrics(&[(SEALS, seals.clone())]);
+        merge_settled_metrics(&stored, &mut returned).unwrap();
+        assert_eq!(returned.custom[SEALS], seals);
+
+        // A changed, added or replaced seal refuses completion.
+        for colliding in [
+            json!({"work_artifact:a": {"records_sha256": "other"}}),
+            json!({"work_artifact:a": {"records_sha256": "one"}, "work_artifact:b": {}}),
+            json!(null),
+            json!("replaced"),
+        ] {
+            let mut returned = metrics(&[(SEALS, colliding)]);
+            assert!(merge_settled_metrics(&stored, &mut returned).is_err());
+        }
+        // So does a seal returned for a run that sealed nothing.
+        let mut returned = metrics(&[(SEALS, seals)]);
+        assert!(merge_settled_metrics(&metrics(&[]), &mut returned).is_err());
+        // A changed format and a changed budget are refused.
+        let mut returned = metrics(&[(FORMAT, json!({"version": "v2"}))]);
+        assert!(merge_settled_metrics(&stored, &mut returned).is_err());
+        let mut returned = metrics(&[(EXTRACTION_BUDGET_KEY, json!({"limit": 9}))]);
+        assert!(merge_settled_metrics(&stored, &mut returned).is_err());
+    }
+
+    #[test]
+    fn a_run_without_seals_merges_as_before() {
+        let stored = metrics(&[("kept", json!("stored")), ("shared", json!("stored"))]);
+        let mut returned = metrics(&[("shared", json!("returned"))]);
+        merge_settled_metrics(&stored, &mut returned).unwrap();
+        assert_eq!(
+            returned.custom,
+            metrics(&[("kept", json!("stored")), ("shared", json!("returned"))]).custom
+        );
+    }
+}
+
 // These are cumulative process totals, not usage attributed to this work item.
 fn record_summary_process_totals(metrics: &mut WorkRunMetrics) {
     metrics.custom.insert(
@@ -755,6 +875,11 @@ mod work_item_tests {
         if let Ok(metrics) = &result {
             let preserved = run.metrics.custom.clone();
             run.metrics = metrics.clone();
+            // The stored format and seals win over anything returned.
+            elephant_storage::work_run_repository::preserve_write_once_metrics(
+                &preserved,
+                &mut run.metrics.custom,
+            )?;
             for (key, value) in preserved {
                 run.metrics.custom.entry(key).or_insert(value);
             }
@@ -7453,25 +7578,9 @@ async fn run_work_queue_loop(
                                         record_summary_process_totals(&mut run_metrics);
                                         run_metrics.custom.insert("attempt_fence".to_string(), item.payload["_attempt_fence"].clone());
                                         run_metrics.custom.insert("cost_ledger_id".to_string(), serde_json::json!(ledger_id.to_string()));
-                                        let frozen_key = elephant_pipeline::scheduler::extraction_repair::EXTRACTION_BUDGET_KEY;
-                                        if updated_run.metrics.custom.get(frozen_key).is_some_and(|original| {
-                                            run_metrics.custom.get(frozen_key).is_some_and(|returned| returned != original)
-                                        }) {
-                                            error!("Returned metrics changed frozen extraction input; refusing completion");
+                                        if let Err(refusal) = merge_settled_metrics(&updated_run.metrics, &mut run_metrics) {
+                                            error!("{refusal}");
                                             return;
-                                        }
-                                        // The frozen verification format and the verdict seals are
-                                        // write-once: returned metrics may neither replace nor drop
-                                        // them. The run update repeats this inside its transaction.
-                                        if let Err(error) = elephant_storage::work_run_repository::preserve_write_once_metrics(
-                                            &updated_run.metrics.custom,
-                                            &mut run_metrics.custom,
-                                        ) {
-                                            error!(%error, "Returned metrics changed a sealed extraction reference; refusing completion");
-                                            return;
-                                        }
-                                        for (key, value) in &updated_run.metrics.custom {
-                                            run_metrics.custom.entry(key.clone()).or_insert_with(|| value.clone());
                                         }
                                         updated_run.metrics = run_metrics.clone();
                                         updated_run.success = true;

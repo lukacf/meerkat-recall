@@ -11,7 +11,7 @@
 //!   select the sealed format. A run without it is earlier work or an
 //!   attempt with every setting at its default; only such a run's artifacts
 //!   are read as before.
-//! - one SEAL per artifact, written before the artifact exists: the outcome
+//! - one SEAL per artifact, committed with the artifact: the outcome
 //!   the verifier's complete verdicts call for. It names the revision and
 //!   node, a digest of the verdict records, the ordered accepted subset of
 //!   the proposal, whether the staged rows are that accepted set or a
@@ -628,30 +628,48 @@ pub(crate) fn frozen_format(run: &WorkRun) -> Result<Option<VerificationSnapshot
     Ok(Some(frozen))
 }
 
-/// Seal `seal` for `artifact_id` in the work run that produces the artifact.
-/// Call before the artifact is created. Sealing the same value again is a
-/// no-op.
+/// Create the staged `artifact` and commit `seal` for it in the work run
+/// that produces it, as one storage transaction
+/// ([`WorkRunRepository::create_sealed_artifact`]). Nothing else adds a
+/// seal: run updates and the success settlement carry stored seals forward
+/// and refuse an addition or a replacement.
+///
+/// - No seal for the artifact: the seal and the artifact are stored
+///   together; if either cannot be stored, neither is.
+/// - The identical seal with its artifact is already stored (the same
+///   operation retried): nothing is written.
+/// - A different seal, a seal without its artifact, or the artifact without
+///   a seal: refused, nothing changes.
+///
+/// Crash recovery: the pair is atomic, so no recovery path exists. An
+/// interrupted producer leaves either the artifact with its seal, which the
+/// producer replays without verifying again, or neither, which is an
+/// ordinary retry. A failure after verification therefore cannot leave a
+/// seal that ends the attempt and discards the verified proposal, and a
+/// seal never exists without its artifact to vouch for a later candidate.
 ///
 /// # Errors
 ///
-/// `PipelineError::ValidationError` when the run is missing, has not frozen
-/// the seal's settings as its format, holds unreadable seals, or already
-/// holds a different seal for the artifact.
-pub(crate) async fn write_seal(
+/// `PipelineError::ValidationError` when the run is missing or has not
+/// frozen the seal's settings as its format; an integrity failure
+/// ([`INTEGRITY_FAILURE_PREFIX`], terminal, neither retried nor repaired)
+/// when the run cannot seal this artifact; storage errors otherwise.
+pub(crate) async fn write_sealed_artifact(
     storage: &StorageClient,
     space_id: &str,
     work_run_id: &RecordId,
-    artifact_id: &RecordId,
+    artifact: WorkArtifact,
     seal: &VerdictSeal,
 ) -> Result<(), PipelineError> {
     let repo = WorkRunRepository::new(storage.clone());
-    let mut run = repo
+    let run = repo
         .get(space_id, work_run_id)
         .await
         .map_err(PipelineError::StorageError)?
         .ok_or_else(|| {
             PipelineError::ValidationError("Extraction run to seal is missing".into())
         })?;
+    // The format is write-once in the store: what is read here stays.
     if frozen_format(&run).map_err(integrity_error)?.as_ref() != Some(&seal.settings) {
         return Err(PipelineError::ValidationError(
             "Extraction run did not freeze the settings of the seal before dispatch".into(),
@@ -659,68 +677,81 @@ pub(crate) async fn write_seal(
     }
     let value = serde_json::to_value(seal)
         .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
-    let seals = run
-        .metrics
-        .custom
-        .entry(VERDICT_SEALS_KEY.to_string())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let Some(map) = seals.as_object_mut() else {
-        return Err(PipelineError::ValidationError(
-            "Extraction run holds unreadable verdict seals".into(),
-        ));
-    };
-    let key = artifact_id.to_string();
-    match map.get(&key) {
+    match repo
+        .create_sealed_artifact(space_id, work_run_id, artifact, value)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(elephant_storage::StorageError::DataIntegrityError(code)) => Err(integrity_error(
+            format!("the producing run cannot seal this artifact ({code})"),
+        )),
+        Err(error) => Err(PipelineError::StorageError(error)),
+    }
+}
+
+/// Test fixture: a run that holds `seal` for `artifact_id` while no artifact
+/// is stored under that id, so that a test can judge payloads it holds in
+/// memory or stages itself against the seal. The product cannot reach this
+/// state ([`write_sealed_artifact`] stores both or neither); the fixture
+/// commits the pair with a placeholder artifact and removes the placeholder.
+/// Sealing the same value again is a no-op, a different one is refused.
+#[cfg(test)]
+pub(crate) async fn write_seal(
+    storage: &StorageClient,
+    space_id: &str,
+    work_run_id: &RecordId,
+    artifact_id: &RecordId,
+    seal: &VerdictSeal,
+) -> Result<(), PipelineError> {
+    use elephant_types::records::base::BaseFields;
+    let run = WorkRunRepository::new(storage.clone())
+        .get(space_id, work_run_id)
+        .await
+        .map_err(PipelineError::StorageError)?;
+    let value = serde_json::to_value(seal)
+        .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
+    let existing = run
+        .as_ref()
+        .and_then(|run| run.metrics.custom.get(VERDICT_SEALS_KEY))
+        .and_then(|seals| seals.get(artifact_id.to_string()));
+    match existing {
         Some(existing) if existing == &value => return Ok(()),
         Some(_) => {
             return Err(PipelineError::ValidationError(
                 "Extraction run already seals a different proposal for this artifact".into(),
             ))
         }
-        None => {
-            map.insert(key, value);
-        }
+        None => {}
     }
-    repo.update(space_id, work_run_id, run)
-        .await
-        .map_err(PipelineError::StorageError)?;
-    Ok(())
-}
-
-/// Refuse to extract again in a run that already sealed a verified
-/// proposal for `artifact_id` and never staged it (the process stopped
-/// between the two writes).
-///
-/// The seal stays where it is and authorizes nothing: it is looked up only
-/// under this run and this artifact id, and it matches only the exact rows
-/// and records it was made from, which were never stored. The attempt is
-/// over. Verifying a second time inside it would be a verification the
-/// attempt was not charged for, so the work item's next attempt, a new run
-/// with its own artifact id and its own charge, does the work.
-///
-/// # Errors
-///
-/// `PipelineError::InvalidState` naming `extraction_seal_without_artifact`.
-pub(crate) async fn refuse_orphan_seal(
-    storage: &StorageClient,
-    space_id: &str,
-    work_run_id: &RecordId,
-    artifact_id: &RecordId,
-) -> Result<(), PipelineError> {
-    let run = WorkRunRepository::new(storage.clone())
-        .get(space_id, work_run_id)
-        .await
-        .map_err(PipelineError::StorageError)?;
-    let sealed = run
-        .as_ref()
-        .and_then(|run| run.metrics.custom.get(VERDICT_SEALS_KEY))
-        .and_then(|seals| seals.get(artifact_id.to_string()))
-        .is_some();
-    if sealed {
-        return Err(PipelineError::InvalidState(
-            "extraction_seal_without_artifact: this attempt sealed a verified proposal and did not stage it; the attempt is over and is not verified a second time"
-                .into(),
-        ));
+    let placeholder = WorkArtifact {
+        base: BaseFields::new(artifact_id.clone(), space_id.into(), "test".into()),
+        work_run: elephant_types::Link::new(work_run_id.clone()),
+        artifact_type: super::extraction_work_kinds::KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE.into(),
+        data: serde_json::json!({}),
+        status: elephant_types::records::work::ArtifactStatus::Draft,
+        validation_errors: None,
+        validated_at: None,
+        committed_at: None,
+    };
+    write_sealed_artifact(storage, space_id, work_run_id, placeholder, seal).await?;
+    if let Some(store) = storage.embedded_store() {
+        store
+            .mutate(|tx| {
+                tx.hard_delete::<WorkArtifact>(space_id, artifact_id)?;
+                Ok(())
+            })
+            .await
+            .map_err(PipelineError::StorageError)?;
+    } else {
+        storage
+            .query_bind_checked(
+                "DELETE $id;",
+                elephant_storage::bindings! {
+                    "id" => elephant_storage::surreal::thing_from_record_id(artifact_id),
+                },
+            )
+            .await
+            .map_err(PipelineError::StorageError)?;
     }
     Ok(())
 }
@@ -911,6 +942,10 @@ fn is_withheld_marker(artifact: &WorkArtifact) -> bool {
     serde_json::from_value::<ExtractionArtifactData>(artifact.data.clone())
         .is_ok_and(|payload| payload.withheld.is_some() && payload.assertions.is_empty())
 }
+
+#[cfg(test)]
+#[path = "verdict_seal_persistence_tests.rs"]
+mod persistence_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1934,10 +1969,11 @@ mod tests {
             .sealed_format());
     }
 
-    /// The process stops after the seal is written and before the artifact
-    /// is created.
+    /// A seal under which no artifact is stored (the fixture's state; the
+    /// producer stores both or neither) cannot be replaced and authorizes
+    /// no other candidate.
     #[tokio::test]
-    async fn a_seal_whose_artifact_was_never_staged_authorizes_nothing_and_ends_its_attempt() {
+    async fn a_seal_without_a_stored_artifact_cannot_be_replaced_and_authorizes_nothing() {
         let sealed = sealed_extraction(true).await;
         let run = new_run(&sealed.storage, None).await;
         freeze_format(&sealed.storage, SPACE, &run.base.id, settings())
@@ -1945,30 +1981,25 @@ mod tests {
             .expect("frozen");
         let (staged, seal) = restaged(&sealed, &[0, 2], settings()).await;
         let artifact_id = RecordId::new_v4(TableName::WorkArtifact);
-        // Nothing sealed yet: the attempt may extract.
-        refuse_orphan_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id)
-            .await
-            .expect("no seal, no refusal");
         write_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id, &seal)
             .await
             .expect("sealed");
-        // Interrupted here. The same run is entered again: it does not
-        // extract and verify a second time.
-        let error = refuse_orphan_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id)
+        // Another outcome cannot replace the seal, through the paired
+        // write or through a plain run update.
+        // The other seal is made under the settings the run froze, so only
+        // the write-once rule can refuse it.
+        let (mut candidate, _) = restaged(&sealed, &[0, 2], settings()).await;
+        let mut other = seal.clone();
+        other.staged.pop();
+        candidate.base.id = artifact_id.clone();
+        candidate.work_run = Link::new(run.base.id.clone());
+        let error = write_sealed_artifact(&sealed.storage, SPACE, &run.base.id, candidate, &other)
             .await
-            .expect_err("the attempt is over");
+            .expect_err("another seal for a sealed artifact is refused");
         assert!(
-            matches!(&error, PipelineError::InvalidState(reason)
-                if reason.starts_with("extraction_seal_without_artifact")),
+            matches!(&error, PipelineError::ValidationError(reason)
+                if reason.starts_with(INTEGRITY_FAILURE_PREFIX)),
             "{error}"
-        );
-        // A second verification with another outcome cannot replace the
-        // seal, through the seal writer or through a plain run update.
-        let (_, other) = restaged(&sealed, &[0, 1, 2], rejecting()).await;
-        assert!(
-            write_seal(&sealed.storage, SPACE, &run.base.id, &artifact_id, &other)
-                .await
-                .is_err()
         );
         let repo = WorkRunRepository::new(sealed.storage.clone());
         let mut replaced = repo.get(SPACE, &run.base.id).await.unwrap().unwrap();

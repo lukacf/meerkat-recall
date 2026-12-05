@@ -1719,13 +1719,6 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         }
     }
 
-    // An attempt that sealed a verified proposal and stopped before staging
-    // it does not extract and verify a second time.
-    boxed_extraction_work(|| {
-        super::verdict_seal::refuse_orphan_seal(storage, space_id, work_run_id, &artifact_id)
-    })
-    .await?;
-
     // Load space config, then resolve extraction purpose/skill from
     // space config + doc/source metadata + source type defaults.
     let space_config_repo = SpaceConfigRepository::new(storage.clone());
@@ -2089,9 +2082,9 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             .insert("_source_window".into(), serde_json::json!([start, end]));
         boxed_extraction_work(|| context.ensure_current(storage)).await?;
     }
-    if let Some(settings) = &extraction_result.verification {
+    let seal = if let Some(settings) = &extraction_result.verification {
         // Seal the outcome the verdicts call for in the run that owns the
-        // artifact, outside the payload, before the artifact exists.
+        // artifact, outside the payload. It is committed with the artifact.
         let records: Vec<crate::extraction::ClaimVerdictRecord> = serde_json::from_value(
             artifact_data
                 .get(CLAIM_VERDICTS_ARTIFACT_KEY)
@@ -2102,7 +2095,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         let staged: Vec<SerializedRawAssertion> =
             serde_json::from_value(artifact_data.get("assertions").cloned().unwrap_or_default())
                 .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
-        let seal = super::verdict_seal::build_seal(
+        Some(super::verdict_seal::build_seal(
             revision_id,
             node_id,
             &records,
@@ -2110,12 +2103,10 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             &extraction_result.staged_proposal_indices,
             repairing,
             settings,
-        )?;
-        boxed_extraction_work(|| {
-            super::verdict_seal::write_seal(storage, space_id, work_run_id, &artifact_id, &seal)
-        })
-        .await?;
-    }
+        )?)
+    } else {
+        None
+    };
     // Create this producer's immutable work artifact.
     let mut base = BaseFields::new(artifact_id.clone(), space_id.to_string(), actor.to_string());
     base.security = node.base.security.clone();
@@ -2138,10 +2129,28 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         committed_at: None,
     };
 
-    artifact_repo
-        .create(artifact)
-        .await
-        .map_err(PipelineError::StorageError)?;
+    match &seal {
+        // One transaction: the artifact and its seal exist together or not
+        // at all, so a failure here leaves no seal behind.
+        Some(seal) => {
+            boxed_extraction_work(|| {
+                super::verdict_seal::write_sealed_artifact(
+                    storage,
+                    space_id,
+                    work_run_id,
+                    artifact,
+                    seal,
+                )
+            })
+            .await?;
+        }
+        None => {
+            artifact_repo
+                .create(artifact)
+                .await
+                .map_err(PipelineError::StorageError)?;
+        }
+    }
     if let Some(context) = &source_stage {
         if let Some(max_attempts) = configured_max_attempts {
             let outcome = boxed_extraction_work(|| {

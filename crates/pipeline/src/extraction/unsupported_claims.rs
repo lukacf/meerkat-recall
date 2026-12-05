@@ -70,27 +70,67 @@ pub fn configured_unsupported_claims() -> Result<UnsupportedClaims, PipelineErro
 }
 
 /// Apply `policy` to a verified proposal and return how many claims were
-/// removed. `is_repair`: the proposal answers a repair request.
+/// removed. `records` are the verdict records of the same proposal, in
+/// proposal order (one per claim of `assertions` as verified). `is_repair`:
+/// the proposal answers a repair request.
 ///
-/// A claim is kept only when its own receipt validates against it, the same
-/// test promotion applies. Removal is by that test alone, never by a stored
-/// index or an earlier verdict.
+/// A FIRST proposal under `Drop` loses only claims the verifier explicitly
+/// refused, and only when it is a mixed proposal: at least one claim was
+/// accepted and every claim was actually judged. It is left whole, so that
+/// the window is rejected and the one bounded repair runs as under `Reject`,
+/// when
+///
+/// - nothing was accepted (an all-negative proposal is not turned into an
+///   empty one), or
+/// - a claim never reached the verifier because its evidence failed the
+///   exact checks, or holds a positive decision without a receipt. Malformed
+///   evidence is not a refusal; the extractor gets its chance to correct it.
+///
+/// A REPAIR proposal under either dropping policy keeps exactly the claims
+/// whose own receipt validates, the test promotion applies. The correction
+/// was bounded and has been used; what is still unsupported is not published.
+///
+/// No receipt is minted, kept or moved here.
 pub(crate) fn apply_unsupported_claims_policy(
     assertions: &mut Vec<RawAssertion>,
+    records: &[super::ClaimVerdictRecord],
     policy: UnsupportedClaims,
     is_repair: bool,
 ) -> usize {
-    let drops = match policy {
-        UnsupportedClaims::Reject => false,
-        UnsupportedClaims::DropAfterRepair => is_repair,
-        UnsupportedClaims::Drop => true,
-    };
-    if !drops {
-        return 0;
-    }
+    use super::ClaimDisposition;
     let before = assertions.len();
-    assertions.retain(|assertion| assertion.validate_support().is_ok());
-    before - assertions.len()
+    match (policy, is_repair) {
+        (UnsupportedClaims::Reject, _) | (UnsupportedClaims::DropAfterRepair, false) => 0,
+        (UnsupportedClaims::Drop, false) => {
+            let complete = records.len() == assertions.len();
+            let accepted = records
+                .iter()
+                .any(|record| record.disposition == ClaimDisposition::Accepted);
+            let undecided = records.iter().any(|record| {
+                matches!(
+                    record.disposition,
+                    ClaimDisposition::InvalidEvidence | ClaimDisposition::SupportedWithoutReceipt
+                )
+            });
+            if !complete || !accepted || undecided {
+                return 0;
+            }
+            let mut index = 0;
+            assertions.retain(|assertion| {
+                let record = &records[index];
+                index += 1;
+                // Removed only on an explicit refusal; an accepted claim
+                // must also still hold its receipt.
+                record.disposition == ClaimDisposition::Accepted
+                    && assertion.validate_support().is_ok()
+            });
+            before - assertions.len()
+        }
+        (UnsupportedClaims::DropAfterRepair | UnsupportedClaims::Drop, true) => {
+            assertions.retain(|assertion| assertion.validate_support().is_ok());
+            before - assertions.len()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +138,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-    use crate::extraction::{AssertionValidator, SupportVerification};
+    use crate::extraction::support_context::{claim_verdict_records, ProposedClaim};
+    use crate::extraction::{AssertionValidator, ClaimVerdictRecord, SupportVerification};
     use elephant_types::records::assertion::EvidenceSpan;
     use elephant_types::{Link, RecordId, TableName};
 
@@ -132,15 +173,42 @@ mod tests {
         }
     }
 
-    /// A proposal of three claims: supported, unsupported, and one whose
-    /// receipt was minted for a different claim.
-    fn proposal() -> Vec<RawAssertion> {
-        let mut supported = claim("The pump", 0, 14);
-        supported.support_verification = Some(SupportVerification::verified(&supported, "fixture"));
-        let unsupported = claim("The valve", 15, 33);
-        let mut moved = claim("The tank", 15, 33);
-        moved.support_verification = Some(SupportVerification::verified(&supported, "fixture"));
-        vec![supported, unsupported, moved]
+    /// A verified proposal and its records. `verdicts[i]`: `Some(supported)`
+    /// when claim `i` reached the verifier, `None` when its evidence was
+    /// invalid and it was never asked.
+    fn verified(verdicts: &[Option<bool>]) -> (Vec<RawAssertion>, Vec<ClaimVerdictRecord>) {
+        let subjects = ["The pump", "The valve", "The tank", "The pipe"];
+        let mut assertions: Vec<RawAssertion> = verdicts
+            .iter()
+            .enumerate()
+            .map(|(index, _)| claim(subjects[index], 0, 14))
+            .collect();
+        let proposed = ProposedClaim::snapshot(&assertions);
+        for (assertion, verdict) in assertions.iter_mut().zip(verdicts) {
+            if *verdict == Some(true) {
+                assertion.support_verification =
+                    Some(SupportVerification::verified(assertion, "fixture"));
+            }
+        }
+        let asked: Vec<usize> = verdicts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, verdict)| verdict.map(|_| index))
+            .collect();
+        let decided: Vec<(usize, bool, Option<bool>)> = verdicts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, verdict)| verdict.map(|supported| (index, supported, None)))
+            .collect();
+        let records = claim_verdict_records(
+            &proposed,
+            &assertions,
+            &asked,
+            &decided,
+            None,
+            Some("fixture"),
+        );
+        (assertions, records)
     }
 
     fn subjects(assertions: &[RawAssertion]) -> Vec<&str> {
@@ -177,11 +245,12 @@ mod tests {
     #[test]
     fn reject_policy_leaves_every_proposal_untouched() {
         for is_repair in [false, true] {
-            let mut assertions = proposal();
+            let (mut assertions, records) = verified(&[Some(true), Some(false), None]);
             let untouched = assertions.clone();
             assert_eq!(
                 apply_unsupported_claims_policy(
                     &mut assertions,
+                    &records,
                     UnsupportedClaims::Reject,
                     is_repair
                 ),
@@ -192,48 +261,107 @@ mod tests {
     }
 
     #[test]
-    fn drop_after_repair_keeps_a_first_proposal_and_trims_only_the_repair() {
-        let mut first = proposal();
+    fn drop_removes_explicit_refusals_from_a_mixed_first_proposal_only() {
+        // Mixed and fully judged: the refused claim goes, the accepted stay.
+        let (mut assertions, records) = verified(&[Some(true), Some(false), Some(true)]);
         assert_eq!(
-            apply_unsupported_claims_policy(&mut first, UnsupportedClaims::DropAfterRepair, false),
-            0
-        );
-        assert_eq!(first.len(), 3, "the first proposal still goes to repair");
-
-        let mut repair = proposal();
-        assert_eq!(
-            apply_unsupported_claims_policy(&mut repair, UnsupportedClaims::DropAfterRepair, true),
-            2
-        );
-        assert_eq!(subjects(&repair), ["The pump"]);
-    }
-
-    #[test]
-    fn drop_keeps_only_claims_whose_own_receipt_validates() {
-        for is_repair in [false, true] {
-            let mut assertions = proposal();
-            assert_eq!(
-                apply_unsupported_claims_policy(
-                    &mut assertions,
-                    UnsupportedClaims::Drop,
-                    is_repair
-                ),
-                2
-            );
-            // The claim without a receipt and the claim carrying another
-            // claim's receipt are both gone; the kept claim still validates.
-            assert_eq!(subjects(&assertions), ["The pump"]);
-            assert!(assertions[0].validate_support().is_ok());
-        }
-    }
-
-    #[test]
-    fn drop_can_leave_an_empty_proposal_and_never_supplies_support() {
-        let mut assertions = vec![claim("The valve", 15, 33)];
-        assert_eq!(
-            apply_unsupported_claims_policy(&mut assertions, UnsupportedClaims::Drop, false),
+            apply_unsupported_claims_policy(
+                &mut assertions,
+                &records,
+                UnsupportedClaims::Drop,
+                false
+            ),
             1
         );
-        assert!(assertions.is_empty());
+        assert_eq!(subjects(&assertions), ["The pump", "The tank"]);
+        assert!(assertions
+            .iter()
+            .all(|assertion| assertion.validate_support().is_ok()));
+    }
+
+    #[test]
+    fn drop_leaves_an_all_negative_first_proposal_whole_for_the_bounded_repair() {
+        let (mut assertions, records) = verified(&[Some(false), Some(false)]);
+        assert_eq!(
+            apply_unsupported_claims_policy(
+                &mut assertions,
+                &records,
+                UnsupportedClaims::Drop,
+                false
+            ),
+            0
+        );
+        // Not an empty proposal: the window is rejected and repaired as
+        // under the default policy.
+        assert_eq!(assertions.len(), 2);
+    }
+
+    #[test]
+    fn drop_does_not_treat_malformed_evidence_as_a_refusal() {
+        // One accepted claim, one explicit refusal, and one claim whose
+        // evidence never reached the verifier: nothing is removed, so the
+        // extractor gets the bounded correction for the malformed claim.
+        let (mut assertions, records) = verified(&[Some(true), Some(false), None]);
+        assert_eq!(
+            apply_unsupported_claims_policy(
+                &mut assertions,
+                &records,
+                UnsupportedClaims::Drop,
+                false
+            ),
+            0
+        );
+        assert_eq!(assertions.len(), 3);
+        // The same holds when the records do not cover the proposal.
+        let (mut assertions, records) = verified(&[Some(true), Some(false)]);
+        assert_eq!(
+            apply_unsupported_claims_policy(
+                &mut assertions,
+                &records[..1],
+                UnsupportedClaims::Drop,
+                false
+            ),
+            0
+        );
+        assert_eq!(assertions.len(), 2);
+    }
+
+    #[test]
+    fn a_repair_proposal_keeps_exactly_the_claims_with_a_valid_receipt() {
+        for policy in [UnsupportedClaims::DropAfterRepair, UnsupportedClaims::Drop] {
+            let (mut assertions, records) = verified(&[Some(true), Some(false), None]);
+            // A receipt minted for another claim does not validate either.
+            let (other, _) = verified(&[Some(true)]);
+            assertions[2].support_verification = other[0].support_verification.clone();
+            assert_eq!(
+                apply_unsupported_claims_policy(&mut assertions, &records, policy, true),
+                2
+            );
+            assert_eq!(subjects(&assertions), ["The pump"]);
+        }
+        // The first proposal is untouched under drop_after_repair.
+        let (mut first, records) = verified(&[Some(true), Some(false)]);
+        assert_eq!(
+            apply_unsupported_claims_policy(
+                &mut first,
+                &records,
+                UnsupportedClaims::DropAfterRepair,
+                false
+            ),
+            0
+        );
+        assert_eq!(first.len(), 2);
+        // A repair can end empty; the caller withholds the window then.
+        let (mut all_refused, records) = verified(&[Some(false)]);
+        assert_eq!(
+            apply_unsupported_claims_policy(
+                &mut all_refused,
+                &records,
+                UnsupportedClaims::Drop,
+                true
+            ),
+            1
+        );
+        assert!(all_refused.is_empty());
     }
 }

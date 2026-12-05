@@ -2903,6 +2903,7 @@ impl AgenticExtractor {
             eprintln!("[agentic] direct support complete");
             let dropped_unsupported = super::unsupported_claims::apply_unsupported_claims_policy(
                 &mut raw_assertions,
+                &claim_verdicts,
                 super::unsupported_claims::configured_unsupported_claims()?,
                 ctx.is_repair(),
             );
@@ -3185,6 +3186,7 @@ impl AgenticExtractor {
         eprintln!("[agentic] support complete");
         let dropped_unsupported = super::unsupported_claims::apply_unsupported_claims_policy(
             &mut raw_assertions,
+            &claim_verdicts,
             super::unsupported_claims::configured_unsupported_claims()?,
             ctx.is_repair(),
         );
@@ -4939,6 +4941,7 @@ mod tests {
             assert_eq!(
                 crate::extraction::unsupported_claims::apply_unsupported_claims_policy(
                     &mut dropped,
+                    &result.claim_verdicts,
                     crate::extraction::UnsupportedClaims::Drop,
                     false,
                 ),
@@ -4961,6 +4964,7 @@ mod tests {
             assert_eq!(
                 crate::extraction::unsupported_claims::apply_unsupported_claims_policy(
                     &mut kept,
+                    &result.claim_verdicts,
                     crate::extraction::UnsupportedClaims::Reject,
                     false,
                 ),

@@ -1195,85 +1195,193 @@ const ASKED: usize = 3;
 fn a_missing_or_unusable_request_id_stops_on_the_first_verifier_response() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
-        let gauge = Gauge::synthetic();
-        let kept = gauge.supported();
-        for (name, request_id, reason) in [
-            ("missing", None, "no request id"),
-            ("null", Some(Value::Null), "no request id"),
-            ("not a string", Some(json!(7)), "an unusable request id"),
-            ("a list", Some(json!(["x"])), "an unusable request id"),
-            ("empty", Some(json!("")), "the id of another request"),
-        ] {
-            // Behind the refused answer: what a retry of the verifier, a
-            // repair or a fresh first proposal would be answered with.
-            let Run {
-                fixture,
-                provider,
-                extractor,
-                item,
-            } = Box::pin(start(
-                memory(true).await,
+        for (name, request_id, reason) in unusable_ids() {
+            Box::pin(stops_on_the_first_response(
+                name,
                 true,
-                &gauge,
-                vec![
-                    Reply::Output(gauge.proposal_of(&kept)),
-                    Reply::Output(gauge.proposal_of(&kept)),
-                ],
-                vec![
-                    uncorrelated_answer(request_id),
-                    verdicts(&BOTH_SUPPORTED, true),
-                ],
+                uncorrelated_answer(request_id),
+                reason,
             ))
             .await;
-            let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
-            assert_eq!(attempt.item.attempts, 1, "{name}");
-            let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
-            assert_eq!(
-                provider.calls_of(Role::Support).len(),
-                1,
-                "{name}: exactly one verifier dispatch"
-            );
-            assert_eq!(provider.counts(), (1, 1), "{name}");
-            assert_eq!(provider.remaining(), (1, 1), "{name}");
-            let error = result.as_ref().expect_err("unusable echo refused");
-            assert!(
-                format!("{error:#}").ends_with(&format!(
-                    "support_protocol_failure: the verifier response carries {reason}"
-                )),
-                "{name}: {error:#}"
-            );
-            assert_eq!(classify_failure(error), FailureClass::Terminal, "{name}");
-            Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
-            assert_eq!(
-                Box::pin(attempt.settle(&fixture, result)).await,
-                Err(FailureClass::Terminal),
-                "{name}: settled on the original attempt"
-            );
-            assert_eq!(
-                operation(&fixture).await.state,
-                OperationState::FailedTerminal,
-                "{name}"
-            );
-            let settled = WorkItemRepository::new(fixture.storage.clone())
-                .get(fixture.space(), &item)
-                .await
-                .expect("queue lookup")
-                .expect("extraction work retained");
-            assert_eq!(settled.status, WorkItemStatus::Failed, "{name}");
-            assert_eq!(settled.attempts, 1, "{name}: no second attempt");
-            assert!(
-                runnable(&fixture)
-                    .await
-                    .iter()
-                    .all(|queued| queued.kind != EXTRACT_ASSERTIONS_KIND),
-                "{name}: no repair and no fresh first proposal is queued"
-            );
-            assert_eq!(extractor.contexts().len(), 1, "{name}");
-            Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
-            assert_eq!(provider.counts(), (1, 1), "{name}");
-            assert_eq!(provider.remaining(), (1, 1), "{name}");
         }
     });
+}
+
+/// The forms of a missing or unusable `request_id` with the reason the
+/// protocol failure names.
+fn unusable_ids() -> [(&'static str, Option<Value>, &'static str); 5] {
+    [
+        ("missing", None, "no request id"),
+        ("null", Some(Value::Null), "no request id"),
+        ("not a string", Some(json!(7)), "an unusable request id"),
+        ("a list", Some(json!(["x"])), "an unusable request id"),
+        ("empty", Some(json!("")), "the id of another request"),
+    ]
+}
+
+/// One extraction whose FIRST verifier answer is `refused` and whose
+/// second scripted answer is valid for whatever request would come next.
+/// The first response must end the attempt with
+/// `support_protocol_failure: the verifier response carries {reason}`:
+/// exactly one verifier dispatch, the valid answer never requested,
+/// terminal on attempt 1, nothing applied, no repair and no fresh first
+/// proposal. `rule` is whether the occurrence rule is on.
+async fn stops_on_the_first_response(name: &str, rule: bool, refused: Reply, reason: &str) {
+    let gauge = Gauge::synthetic();
+    let kept = gauge.supported();
+    let Run {
+        fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start(
+        memory(true).await,
+        true,
+        &gauge,
+        vec![
+            Reply::Output(gauge.proposal_of(&kept)),
+            Reply::Output(gauge.proposal_of(&kept)),
+        ],
+        vec![refused, verdicts(&BOTH_SUPPORTED, rule)],
+    ))
+    .await;
+    let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    assert_eq!(attempt.item.attempts, 1, "{name}");
+    let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+    assert_eq!(
+        provider.calls_of(Role::Support).len(),
+        1,
+        "{name}: exactly one verifier dispatch"
+    );
+    assert_eq!(provider.counts(), (1, 1), "{name}");
+    assert_eq!(
+        provider.remaining(),
+        (1, 1),
+        "{name}: the valid answer primed second is never requested"
+    );
+    let asked = &provider.calls_of(Role::Support)[0];
+    assert!(asked.request_id.is_some(), "{name}: a correlated request");
+    assert_eq!(
+        provider_script::contains_text(&asked.body, "Also decide occurrence"),
+        rule,
+        "{name}"
+    );
+    let error = result.as_ref().expect_err("unusable echo refused");
+    assert!(
+        format!("{error:#}").ends_with(&format!(
+            "support_protocol_failure: the verifier response carries {reason}"
+        )),
+        "{name}: {error:#}"
+    );
+    assert_eq!(classify_failure(error), FailureClass::Terminal, "{name}");
+    Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
+    assert_eq!(
+        Box::pin(attempt.settle(&fixture, result)).await,
+        Err(FailureClass::Terminal),
+        "{name}: settled on the original attempt"
+    );
+    assert_eq!(
+        operation(&fixture).await.state,
+        OperationState::FailedTerminal,
+        "{name}"
+    );
+    let settled = WorkItemRepository::new(fixture.storage.clone())
+        .get(fixture.space(), &item)
+        .await
+        .expect("queue lookup")
+        .expect("extraction work retained");
+    assert_eq!(settled.status, WorkItemStatus::Failed, "{name}");
+    assert_eq!(settled.attempts, 1, "{name}: no second attempt");
+    assert!(
+        runnable(&fixture)
+            .await
+            .iter()
+            .all(|queued| queued.kind != EXTRACT_ASSERTIONS_KIND),
+        "{name}: no repair and no fresh first proposal is queued"
+    );
+    assert_eq!(extractor.contexts().len(), 1, "{name}");
+    Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
+    assert_eq!(provider.counts(), (1, 1), "{name}");
+    assert_eq!(provider.remaining(), (1, 1), "{name}");
+}
+
+/// The opt-in set without the occurrence rule.
+const NO_OCCURRENCE_RULE: [(&str, &str); 3] = [
+    ("PIPELINE_SUPPORT_EVIDENCE_CONTEXT", "document"),
+    ("PIPELINE_UNSUPPORTED_CLAIMS", "drop"),
+    ("PIPELINE_SOURCE_LOCAL_TIMEZONE", "Europe/Stockholm"),
+];
+
+/// Decisions that are invalid structured output for the verifier schema in
+/// either occurrence setting.
+fn invalid_decisions() -> [(&'static str, Value); 3] {
+    [
+        (
+            "decisions without a verdict",
+            json!([{"index": 0}, {"index": 1}]),
+        ),
+        ("decisions that are text", json!("both supported")),
+        (
+            "an unknown decision field",
+            json!([
+                {"index": 0, "supported": true, "sure": true},
+                {"index": 1, "supported": true, "sure": true}
+            ]),
+        ),
+    ]
+}
+
+/// A bad echo TOGETHER with malformed decisions: the echo is checked on
+/// the first response, before the decisions can send the envelope into the
+/// structured-output retries. Every unusable form of the id and the id of
+/// another request, each with every form of [`invalid_decisions`], with
+/// the occurrence rule `rule` on or off. Returns nothing: every case must
+/// stop on its first response.
+async fn a_bad_echo_with_invalid_decisions_stops_on_the_first_response(rule: bool) {
+    let mut ids: Vec<_> = unusable_ids().into_iter().collect();
+    ids.push((
+        "foreign",
+        Some(json!("0123456789abcdef0123456789abcdef")),
+        "the id of another request",
+    ));
+    for (id_name, request_id, reason) in ids {
+        for (decisions_name, decisions) in invalid_decisions() {
+            let mut answer = json!({"decisions": decisions});
+            if let Some(id) = request_id.clone() {
+                answer["request_id"] = id;
+            }
+            Box::pin(stops_on_the_first_response(
+                &format!("{id_name} id, {decisions_name}, occurrence rule {rule}"),
+                rule,
+                Reply::Verbatim(answer),
+                reason,
+            ))
+            .await;
+        }
+    }
+}
+
+/// EXPECTED FAILURE, prepared for the echo boundary before decision
+/// validation (not final: to be completed on the head that carries it).
+/// Today a bad echo with malformed decisions fails the verifier schema on
+/// its decisions before the echo is looked at, the agent asks again, and
+/// the valid answer primed second is requested: this test panics on its
+/// first assertion, the dispatch count, in its first case. When the
+/// boundary lands it stops panicking and fails: remove `should_panic`.
+#[test]
+#[should_panic(expected = "exactly one verifier dispatch")]
+fn expected_failure_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| Box::pin(a_bad_echo_with_invalid_decisions_stops_on_the_first_response(true)));
+}
+
+/// As above with the occurrence rule off.
+#[test]
+#[should_panic(expected = "exactly one verifier dispatch")]
+fn expected_failure_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_without_the_occurrence_rule(
+) {
+    let _settings = Settings::apply(&NO_OCCURRENCE_RULE);
+    scenario(|| Box::pin(a_bad_echo_with_invalid_decisions_stops_on_the_first_response(false)));
 }
 
 /// Control: the RIGHT id with decisions that are invalid structured output

@@ -271,7 +271,7 @@ line or a weekday.
 | Value | Verifier input |
 |-------|----------------|
 | `quote` (default; unset or blank) | Each claim and its quote. Unchanged. |
-| `document` | Also the text of the same immutable revision (the whole revision when the extracted node is a part of it), the time the source declares for the document, the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`, and the guidance the extractor was given, each piece with its origin: `operator_context` (purpose and extraction strategy set by an operator) and `source_metadata` (the document title, and a purpose taken from document or source metadata). |
+| `document` | Also the text of the same immutable revision (the whole revision when the extracted node is a part of it), the time the source declares for the document, the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`, and the guidance the extractor was given, each piece with its origin: `operator_context` (purpose and extraction strategy bound by an operator), `source_selected_guidance` (an operator template that only metadata selected) and `source_metadata` (the document title, and a purpose taken from document or source metadata). |
 
 In `document` mode the verifier judges whether the claim is true of the
 document, with the quote as the pointer to where. The document must establish
@@ -280,8 +280,22 @@ Guidance is never evidence, and its origin decides its role. Only what an
 operator set independently of any document is trusted operator context that
 may settle whom a document concerns and which writing conventions apply: the
 purpose of the space configuration or of `PIPELINE_DEFAULT_EXTRACTION_PURPOSE`,
-and the extraction strategy, which is always read from the operator's skill
-directory (the request also names what selected it). The document title and
+and the extraction strategy when operator configuration independently binds
+its template to the space or input scope. The strategy text is always read
+from the operator's skill directory, but that an operator wrote a template
+does not establish that its roster or conventions apply to a given document.
+A template is bound when the space configuration's `skill`,
+`PIPELINE_SKILL_BY_SOURCE_TYPE_JSON` for the source type or
+`PIPELINE_DEFAULT_EXTRACTION_SKILL` names the same template that was
+resolved, whatever level of the cascade selected it; document metadata that
+names the template the space is configured with is therefore bound. A
+template that only document or source metadata selected (by name or by
+domain) still guides the extraction agent, and the verifier still honours
+its writing conventions, but it reaches the verifier as
+`source_selected_guidance`, without the authority to settle whom a document
+concerns. The request names what selected the template in either case.
+Being listed in operator context proves no claim: it can only tell whom a
+reference that the document itself makes is about. The document title and
 a purpose resolved from document or source metadata arrived with the source:
 the verifier gets them as source metadata, context about the source without
 authority. A name that appears only in a title or in a source-supplied

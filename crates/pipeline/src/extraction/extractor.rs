@@ -162,6 +162,12 @@ pub struct ExtractionContext {
     /// What selected the extraction skill behind `skill_body` among the
     /// operator's templates. Carried to the support verifier as a label.
     pub skill_origin: super::GuidanceOrigin,
+    /// Whether operator-controlled configuration (the space configuration
+    /// or a deployment setting) independently names the same extraction
+    /// skill for this space or input scope. Only then may the skill text
+    /// settle for the support verifier whom a document concerns. `false`
+    /// when the caller does not state it.
+    pub skill_operator_bound: bool,
     /// Entities already identified from earlier chunks of this document.
     pub known_entities: Vec<KnownEntity>,
     /// Optional extraction skill body (loaded from SKILL.md via FilesystemSkillSource).
@@ -218,6 +224,7 @@ impl ExtractionContext {
             purpose: None,
             purpose_origin: super::GuidanceOrigin::Unspecified,
             skill_origin: super::GuidanceOrigin::Unspecified,
+            skill_operator_bound: false,
             known_entities: Vec::new(),
             skill_body: None,
             doc_id: None,
@@ -269,6 +276,14 @@ impl ExtractionContext {
     #[must_use]
     pub fn with_skill_origin(mut self, origin: super::GuidanceOrigin) -> Self {
         self.skill_origin = origin;
+        self
+    }
+
+    /// States whether operator-controlled configuration independently binds
+    /// the extraction skill to this space or input scope.
+    #[must_use]
+    pub fn with_skill_operator_bound(mut self, bound: bool) -> Self {
+        self.skill_operator_bound = bound;
         self
     }
 

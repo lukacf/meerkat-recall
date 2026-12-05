@@ -2626,6 +2626,7 @@ impl AgenticExtractor {
                 purpose_origin: ctx.purpose_origin,
                 strategy: ctx.skill_body.as_deref(),
                 strategy_selected_by: ctx.skill_origin,
+                strategy_operator_bound: ctx.skill_operator_bound,
                 title: ctx.doc_title.as_deref(),
             },
         };
@@ -5509,10 +5510,12 @@ mod tests {
         });
     }
 
-    /// A verifier that applies the stated rule for WHO mechanically, from
-    /// the request alone: a claim is supported only when its subject is
-    /// named in the document text or in `operator_context`. A name that
-    /// appears only in `source_metadata` supports nothing. It stands in for
+    /// A verifier that applies the stated rules mechanically, from the
+    /// request alone. WHO: a claim is supported only when its subject is
+    /// named in the document text or in `operator_context`; a name that
+    /// appears only in `source_selected_guidance` or `source_metadata`
+    /// supports nothing. WHAT: the claimed value must be in the document
+    /// text; no guidance supplies it. It stands in for
     /// a model that follows the prompt; it shows what the request lets a
     /// verifier tell apart.
     struct OriginRuleVerifier {
@@ -5553,9 +5556,18 @@ mod tests {
                 .flatten()
                 .map(|candidate| {
                     let subject = candidate["claim"]["subject"].as_str().unwrap_or_default();
+                    let value = candidate["claim"]["literal"]["value"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let grounded = !value.is_empty()
+                        && input["document"]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(value));
                     json!({
                         "index": candidate["index"],
-                        "supported": !subject.is_empty() && established.contains(subject),
+                        "supported": grounded
+                            && !subject.is_empty()
+                            && established.contains(subject),
                     })
                 })
                 .collect();
@@ -5583,6 +5595,14 @@ mod tests {
     /// A note that does not name whom it concerns, and a claim about Bo Ek.
     /// Returns whether the claim was supported and the verifier request.
     async fn verify_unnamed_note(ctx: ExtractionContext) -> (bool, serde_json::Value) {
+        verify_unnamed_note_claiming(ctx, "Friday").await
+    }
+
+    /// The same note with a claim about Bo Ek whose value is `day`.
+    async fn verify_unnamed_note_claiming(
+        ctx: ExtractionContext,
+        day: &str,
+    ) -> (bool, serde_json::Value) {
         use crate::extraction::support_context::{
             ProposedClaim, SupportEvidenceContext, VerifierSettings,
         };
@@ -5595,7 +5615,7 @@ mod tests {
         let parsed = parse_llm_output(
             &json!({"assertions": [{
                 "subject_text": "Bo Ek", "predicate_text": "appointment_moved_to",
-                "object_text": null, "object_literal": {"type": "string", "value": "Friday"},
+                "object_text": null, "object_literal": {"type": "string", "value": day},
                 "evidence": {"start": 0, "end": NOTE.len(), "quote": NOTE},
                 "confidence": 0.9, "subject_entity_type": "person", "object_entity_type": null
             }]})
@@ -5682,23 +5702,63 @@ mod tests {
                 json!({"text": PURPOSE, "origin": "space_config"})
             );
             assert!(request["source_metadata"]["purpose"].is_null());
+        });
+    }
 
-            // The operator's template, with what selected it.
+    #[test]
+    fn a_template_settles_who_only_when_operator_configuration_binds_it() {
+        use crate::extraction::GuidanceOrigin;
+        // An operator-installed template with a roster, and one revision
+        // that does not name whom it concerns.
+        const TEMPLATE: &str = "Notes in this space are about Bo Ek.";
+        let strategy = |selected_by: &str| json!({"text": TEMPLATE, "origin": "operator_template", "selected_by": selected_by});
+        run_factory_test(move || async move {
+            // Document metadata alone selected the template: it reaches the
+            // verifier without operator authority and cannot supply the
+            // person.
             let (supported, request) = verify_unnamed_note(
                 make_context()
-                    .with_skill_body(Some("Notes here are about Bo Ek.".into()))
-                    .with_skill_origin(GuidanceOrigin::SpaceConfig),
+                    .with_skill_body(Some(TEMPLATE.into()))
+                    .with_skill_origin(GuidanceOrigin::DocumentMetadata),
             )
             .await;
-            assert!(supported);
+            assert!(
+                !supported,
+                "a metadata-selected template must not settle who"
+            );
+            assert_eq!(
+                request["source_selected_guidance"]["strategy"],
+                strategy("document_metadata")
+            );
+            assert!(request["operator_context"]["strategy"].is_null());
+            assert!(!request["operator_context"].to_string().contains("Bo Ek"));
+            // Likewise a caller that states nothing about the template.
+            let (supported, _) =
+                verify_unnamed_note(make_context().with_skill_body(Some(TEMPLATE.into()))).await;
+            assert!(!supported);
+
+            // The same template, the same revision, still selected through
+            // document metadata, and the space configuration names that
+            // template: the reference is resolved.
+            let bound = || {
+                make_context()
+                    .with_skill_body(Some(TEMPLATE.into()))
+                    .with_skill_origin(GuidanceOrigin::DocumentMetadata)
+                    .with_skill_operator_bound(true)
+            };
+            let (supported, request) = verify_unnamed_note(bound()).await;
+            assert!(supported, "a space-bound template settles who");
             assert_eq!(
                 request["operator_context"]["strategy"],
-                json!({
-                    "text": "Notes here are about Bo Ek.",
-                    "origin": "operator_template",
-                    "selected_by": "space_config",
-                })
+                strategy("document_metadata")
             );
+            assert!(request["source_selected_guidance"]["strategy"].is_null());
+
+            // The fact itself must still come from the revision: the
+            // roster names the person, it does not make a day the note
+            // does not state supported.
+            let (supported, _) = verify_unnamed_note_claiming(bound(), "Monday").await;
+            assert!(!supported, "membership alone proves no claim");
         });
     }
 

@@ -831,6 +831,12 @@ struct ExtractionGuidance {
     skill_id: Option<String>,
     requested_skill_id: Option<String>,
     skill_source: &'static str,
+    /// Whether operator-controlled configuration independently names the
+    /// resolved skill for this space or input scope: the space
+    /// configuration, the operator's source-type map or the operator's
+    /// default. Decided by the identity of the template, not by which level
+    /// of the cascade selected it.
+    skill_operator_bound: bool,
     resolution_trace: Vec<String>,
 }
 
@@ -1269,7 +1275,30 @@ fn resolve_extraction_guidance(
         true,
     );
 
+    // The templates that operator-controlled configuration binds to this
+    // space or input scope. Routing is unchanged: metadata may still select
+    // a template for the extractor. For the support verifier a template
+    // that only metadata selected has no authority over whom a document
+    // concerns, so the resolved template is compared with these.
+    let operator_bound_skills: Vec<String> = [
+        space_config
+            .and_then(|cfg| cfg.skill.as_deref())
+            .map(ToString::to_string),
+        source.and_then(|s| source_type_skill_from_env(s.type_)),
+        std::env::var("PIPELINE_DEFAULT_EXTRACTION_SKILL").ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|configured| canonical_skill_id(&configured))
+    .filter(|configured| !configured.is_empty())
+    .collect();
+    let skill_operator_bound = skill.as_ref().is_some_and(|(selected, _)| {
+        let selected = canonical_skill_id(selected);
+        !selected.is_empty() && operator_bound_skills.contains(&selected)
+    });
+
     ExtractionGuidance {
+        skill_operator_bound,
         purpose: purpose.as_ref().map(|(p, _)| p.clone()),
         purpose_source: purpose.map(|(_, src)| src).unwrap_or("none"),
         skill_id: skill.as_ref().map(|(s, _)| canonical_skill_id(s)),
@@ -1773,6 +1802,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_skill_origin(crate::extraction::GuidanceOrigin::from_resolution_source(
         guidance.skill_source,
     ))
+    .with_skill_operator_bound(guidance.skill_operator_bound)
     .with_purpose(guidance.purpose)
     .with_skill_body(skill_body)
     .with_known_entities(known_entities)
@@ -3739,6 +3769,56 @@ mod routing_tests {
             GuidanceOrigin::from_resolution_source("none"),
             GuidanceOrigin::Unspecified
         );
+    }
+
+    #[test]
+    fn a_template_is_operator_bound_by_its_identity_not_by_what_selected_it() {
+        let metadata_skill = |skill: &str| serde_json::json!({ "extraction_skill": skill });
+        let space = make_space_config("space-1", None, Some("extraction/fiction"));
+        // The space configuration alone.
+        let resolved = resolve_extraction_guidance(Some(&space), None, None);
+        assert_eq!(resolved.skill_source, "space_config");
+        assert!(resolved.skill_operator_bound);
+        // Document metadata selects the SAME template the space is
+        // configured with: routing says the metadata won, and the template
+        // is still bound by the operator.
+        let same = make_doc("space-1", metadata_skill("extraction/fiction"));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&same), None);
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert_eq!(resolved.skill_id.as_deref(), Some("extraction/fiction"));
+        assert!(resolved.skill_operator_bound);
+        // An alias of the same template is the same template.
+        let alias = make_doc("space-1", metadata_skill("fiction"));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&alias), None);
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert!(resolved.skill_operator_bound);
+        // Metadata alone selects another operator-installed template:
+        // routing is unchanged, the template is not bound.
+        let other = make_doc("space-1", metadata_skill("extraction/technical-docs"));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&other), None);
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert_eq!(
+            resolved.skill_id.as_deref(),
+            Some("extraction/technical-docs")
+        );
+        assert!(!resolved.skill_operator_bound);
+        // The same for source metadata and for a domain in metadata.
+        let source = make_source(
+            "space-1",
+            SourceType::Web,
+            metadata_skill("extraction/technical-docs"),
+        );
+        let resolved = resolve_extraction_guidance(Some(&space), None, Some(&source));
+        assert_eq!(resolved.skill_source, "source.metadata");
+        assert!(!resolved.skill_operator_bound);
+        let unconfigured = make_space_config("space-1", None, None);
+        let domain = make_doc("space-1", serde_json::json!({ "domain": "fiction" }));
+        let resolved = resolve_extraction_guidance(Some(&unconfigured), Some(&domain), None);
+        assert_eq!(resolved.skill_source, "doc.domain");
+        assert!(!resolved.skill_operator_bound);
+        // No space skill and metadata selection: nothing binds it.
+        let resolved = resolve_extraction_guidance(Some(&unconfigured), Some(&same), None);
+        assert!(!resolved.skill_operator_bound);
     }
 
     #[test]

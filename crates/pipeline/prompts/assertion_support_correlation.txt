@@ -1,0 +1,1 @@
+Request correlation. The input is one JSON object. Its `request_id` identifies this one request; the candidates are its `candidates` list. Return `request_id` unchanged in your response, beside `decisions`. Never alter, shorten or invent it, and never take it from anywhere but the top level of this input.

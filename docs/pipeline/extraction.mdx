@@ -333,6 +333,26 @@ evidence digest and the identity of the verification. A claim with invalid
 evidence has no verdict, which is not a refusal. With both settings at their
 defaults nothing is recorded and the staged payload is unchanged.
 
+In the same case every verifier request is correlated with its response. The
+pipeline generates an opaque id for each request (one batch of candidates)
+before it is sent, sends it as `request_id` with the candidates and requires
+the response to echo exactly that id. The echo is checked before any decision
+of the response is read. A response without the id, or with the id of
+another request, is a protocol failure (`support_protocol_failure:`): none
+of its decisions is applied, no receipt is minted, nothing is staged and no
+grounding repair is requested; the work item fails like any other verifier
+failure. An original request and a repair request never share an id, also
+when their batches are equal. Each record of a claim the verifier was asked
+about carries `verification_request`: the `id`, the `batch` position, the
+effective `evidence_context`, the `selected_window`, and `request_sha256`,
+which binds the id to the work run, revision and node, whether the request
+is a repair, the batch, the composed prompt, the exact input that was sent
+and the evidence digest. The verifier identity in the records and receipts
+carries `requests`, a digest over the ids and bindings of all requests of
+the verification, so the seal covers them through the records and the
+receipts. With both settings at their defaults no id is sent and the
+verifier's prompt, schema and response are unchanged.
+
 The payload cannot vouch for itself, so the producer also seals what it
 staged in the work run that owns the artifact (run metrics, key
 `extraction_verdict_seals`, one entry per artifact): the revision and node

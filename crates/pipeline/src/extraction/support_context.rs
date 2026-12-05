@@ -33,7 +33,11 @@
 //! and zone, guidance), so a receipt names the contract and the evidence
 //! that minted it.
 //!
-//! This module also defines the per-claim verdict record.
+//! This module also defines the per-claim verdict record and the correlation
+//! of each verifier request with its response: an opaque id generated
+//! before dispatch, sent with the candidates, echoed exactly by the response
+//! and checked before any decision is applied, bound to the request and to
+//! the verdicts it produced.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -111,6 +115,10 @@ pub(crate) struct VerifierSettings {
     pub context: SupportEvidenceContext,
     /// Whether the verifier is asked about occurrences.
     pub occurrence_rule: bool,
+    /// Whether every verifier request carries an id that the response must
+    /// echo. Part of the new verification contract: off when the evidence
+    /// context and the unsupported-claims policy are at their defaults.
+    pub correlate: bool,
 }
 
 impl VerifierSettings {
@@ -120,9 +128,13 @@ impl VerifierSettings {
     ///
     /// See [`parse_support_evidence_context`].
     pub(crate) fn from_env() -> Result<Self, PipelineError> {
+        let context = configured_support_evidence_context()?;
+        let policy = super::unsupported_claims::configured_unsupported_claims()?;
         Ok(Self {
-            context: configured_support_evidence_context()?,
+            context,
             occurrence_rule: super::support::occurrence_rule_enabled(),
+            correlate: context != SupportEvidenceContext::Quote
+                || policy != super::UnsupportedClaims::Reject,
         })
     }
 }
@@ -425,7 +437,11 @@ fn document_value(document: &SupportDocument<'_>) -> Value {
 /// System prompt of the verifier for `context`. Quote-only without the
 /// occurrence rule is the base prompt, byte for byte; `occurrence` adds the
 /// occurrence section of the rule.
-pub(crate) fn support_system_prompt(context: SupportEvidenceContext, occurrence: bool) -> String {
+pub(crate) fn support_system_prompt(
+    context: SupportEvidenceContext,
+    occurrence: bool,
+    correlate: bool,
+) -> String {
     let mut prompt = include_str!("../../prompts/assertion_support.txt").to_string();
     if occurrence {
         prompt.push('\n');
@@ -443,7 +459,192 @@ pub(crate) fn support_system_prompt(context: SupportEvidenceContext, occurrence:
             ));
         }
     }
+    if correlate {
+        prompt.push('\n');
+        prompt.push_str(include_str!(
+            "../../prompts/assertion_support_correlation.txt"
+        ));
+    }
     prompt
+}
+
+/// Label of the request correlation contract inside a request binding.
+const REQUEST_CORRELATION_CONTRACT: &str = "verifier-request-v1";
+
+/// Prefix of the error for a verifier response that does not belong to the
+/// request it answers. A protocol failure: nothing of that response is
+/// applied, no receipt is minted, and it is not a grounding outcome.
+pub const SUPPORT_PROTOCOL_FAILURE_PREFIX: &str = "support_protocol_failure:";
+
+/// One request to the verifier (one batch of candidates), as bound to the
+/// decisions it produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct VerificationRequest {
+    /// Opaque id generated before dispatch, sent with the candidates and
+    /// echoed exactly by the response whose decisions were applied.
+    pub id: String,
+    /// Position of the batch in its verification, from 0.
+    pub batch: usize,
+    /// SHA-256 that binds the id to the request: the work run, revision and
+    /// node, whether it is a repair, the batch position, the hash of the
+    /// composed system prompt, the hash of the exact input that was sent
+    /// (the id, the ordered candidates and, in the document context, the
+    /// document, the node's window and every quote position), the evidence
+    /// digest and the effective settings.
+    pub request_sha256: String,
+    /// The evidence context in effect for the request: `quote` or
+    /// `document`.
+    pub evidence_context: String,
+    /// The node's byte window (start, end) in the text shown to the
+    /// verifier; `None` in the quote-only context.
+    pub selected_window: Option<[usize; 2]>,
+}
+
+/// A new opaque request id. Random, so an original request and a repair
+/// request are distinct also when their batches are equal.
+pub(crate) fn new_request_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// What a request id is bound to, besides the exact input.
+pub(crate) struct RequestScope<'a> {
+    /// The work run of the extraction, when it has one.
+    pub work_run: Option<String>,
+    /// Revision the claims were extracted from.
+    pub revision: String,
+    /// Node the claims were extracted from.
+    pub node: String,
+    /// Whether the extraction is a repair of a rejected proposal.
+    pub repair: bool,
+    /// The composed system prompt of the verifier.
+    pub system_prompt: &'a str,
+    /// The effective evidence context.
+    pub context: SupportEvidenceContext,
+    /// The node's window in the text shown to the verifier.
+    pub window: (usize, usize),
+    /// Whether the verifier is asked about occurrences.
+    pub occurrence_rule: bool,
+    /// The evidence digest of the verification.
+    pub evidence_digest: Option<&'a str>,
+}
+
+/// Bind request `id` of batch `batch` to the exact `input` that is sent and
+/// to its scope.
+pub(crate) fn bind_request(
+    id: &str,
+    batch: usize,
+    input: &str,
+    scope: &RequestScope<'_>,
+) -> VerificationRequest {
+    let sha256 = |text: &str| hex::encode(Sha256::digest(text.as_bytes()));
+    let (evidence_context, selected_window) = match scope.context {
+        SupportEvidenceContext::Quote => ("quote", None),
+        SupportEvidenceContext::Document => ("document", Some([scope.window.0, scope.window.1])),
+    };
+    let bound = json!({
+        "contract": REQUEST_CORRELATION_CONTRACT,
+        "id": id,
+        "batch": batch,
+        "work_run": scope.work_run,
+        "revision": scope.revision,
+        "node": scope.node,
+        "repair": scope.repair,
+        "system_prompt_sha256": sha256(scope.system_prompt),
+        "input_sha256": sha256(input),
+        "evidence": scope.evidence_digest,
+        "settings": {
+            "evidence_context": evidence_context,
+            "selected_window": selected_window,
+            "occurrence_rule": scope.occurrence_rule,
+        },
+    });
+    VerificationRequest {
+        id: id.to_string(),
+        batch,
+        request_sha256: sha256(&bound.to_string()),
+        evidence_context: evidence_context.to_string(),
+        selected_window,
+    }
+}
+
+/// Require the exact echo of the request id.
+///
+/// # Errors
+///
+/// `PipelineError::ValidationError` with
+/// [`SUPPORT_PROTOCOL_FAILURE_PREFIX`] when the response carries no id or
+/// another id. Neither id is echoed in the error.
+pub(crate) fn require_request_echo(
+    sent: &str,
+    returned: Option<&str>,
+) -> Result<(), PipelineError> {
+    match returned {
+        Some(returned) if returned == sent => Ok(()),
+        Some(_) => Err(PipelineError::ValidationError(format!(
+            "{SUPPORT_PROTOCOL_FAILURE_PREFIX} the verifier response carries the id of another request"
+        ))),
+        None => Err(PipelineError::ValidationError(format!(
+            "{SUPPORT_PROTOCOL_FAILURE_PREFIX} the verifier response carries no request id"
+        ))),
+    }
+}
+
+/// One verifier request whose response passed its checks.
+pub(crate) struct AnsweredBatch {
+    /// Proposal indices of the candidates of the batch.
+    pub indices: Vec<usize>,
+    /// The correlated request; `None` when requests are not correlated.
+    pub request: Option<VerificationRequest>,
+}
+
+/// SHA-256 over the correlated requests of one verification, in batch
+/// order: each id with its request binding. `None` when requests are not
+/// correlated. It can be recomputed from the `verification_request` of the
+/// verdict records.
+pub(crate) fn requests_digest(batches: &[AnsweredBatch]) -> Option<String> {
+    let requests: Vec<[&str; 2]> = batches
+        .iter()
+        .filter_map(|batch| batch.request.as_ref())
+        .map(|request| [request.id.as_str(), request.request_sha256.as_str()])
+        .collect();
+    (!requests.is_empty())
+        .then(|| hex::encode(Sha256::digest(json!(requests).to_string().as_bytes())))
+}
+
+/// The verifier identity of a verification with correlated requests: the
+/// identity with the digest of its requests beside it, so every receipt
+/// names the requests whose responses minted it. One identity for the whole
+/// verification. Without correlated requests the identity is unchanged.
+pub(crate) fn correlated_identity(identity: &str, batches: &[AnsweredBatch]) -> String {
+    let Some(digest) = requests_digest(batches) else {
+        return identity.to_string();
+    };
+    match serde_json::from_str::<Value>(identity) {
+        Ok(Value::Object(mut fields)) => {
+            fields.insert("requests".into(), json!(digest));
+            Value::Object(fields).to_string()
+        }
+        _ => json!({ "verifier": identity, "requests": digest }).to_string(),
+    }
+}
+
+/// Name, in every record of a claim the verifier was asked about, the
+/// request that decided it.
+pub(crate) fn bind_verification_requests(
+    records: &mut [ClaimVerdictRecord],
+    batches: &[AnsweredBatch],
+) {
+    for record in records
+        .iter_mut()
+        .filter(|record| record.supported.is_some())
+    {
+        if let Some(batch) = batches
+            .iter()
+            .find(|batch| batch.indices.contains(&record.proposal_index))
+        {
+            record.verification_request = batch.request.clone();
+        }
+    }
 }
 
 /// Contract label for the verifier identity; `None` for quote-only, whose
@@ -516,10 +717,19 @@ pub(crate) fn support_batch_input(
     batch: &[SupportCandidate],
     document: &SupportDocument<'_>,
     positions: &[QuotePosition],
+    request_id: Option<&str>,
 ) -> Result<String, PipelineError> {
     let config = |error: serde_json::Error| PipelineError::ConfigError(error.to_string());
     if context == SupportEvidenceContext::Quote {
-        return serde_json::to_string(batch).map_err(config);
+        return match request_id {
+            // Uncorrelated quote-only: the bare list, byte for byte.
+            None => serde_json::to_string(batch).map_err(config),
+            Some(id) => serde_json::to_string(&json!({
+                "request_id": id,
+                "candidates": batch,
+            }))
+            .map_err(config),
+        };
     }
     let mut candidates = Vec::with_capacity(batch.len());
     for candidate in batch {
@@ -555,6 +765,9 @@ pub(crate) fn support_batch_input(
     let mut input = document_value(document);
     if let Some(object) = input.as_object_mut() {
         object.insert("candidates".into(), Value::Array(candidates));
+        if let Some(id) = request_id {
+            object.insert("request_id".into(), json!(id));
+        }
     }
     serde_json::to_string(&input).map_err(config)
 }
@@ -618,6 +831,11 @@ pub struct ClaimVerdictRecord {
     /// negative decision names its verification as exactly as a positive
     /// one. Absent when the verifier was not asked.
     pub verifier: Option<String>,
+    /// The correlated verifier request whose response decided this claim.
+    /// Absent when the verifier was not asked or requests are not
+    /// correlated, and in records written before correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_request: Option<VerificationRequest>,
 }
 
 /// A proposed claim exactly as the extractor returned it, captured before
@@ -706,6 +924,7 @@ pub(crate) fn claim_verdict_records(
                 disposition,
                 evidence_digest: evidence_digest.map(str::to_string),
                 verifier: verdict.and(verifier).map(str::to_string),
+                verification_request: None,
             }
         })
         .collect()
@@ -765,6 +984,7 @@ mod tests {
                 &[candidate(None, None)],
                 &guided,
                 &positions(),
+                None,
             )
             .unwrap(),
         )
@@ -947,7 +1167,7 @@ mod tests {
     fn quote_context_keeps_the_prompt_and_the_input_byte_for_byte() {
         let batch = [candidate(Some("2026-11-19T14:30:00Z"), Some("minute"))];
         assert_eq!(
-            support_system_prompt(SupportEvidenceContext::Quote, false),
+            support_system_prompt(SupportEvidenceContext::Quote, false, false),
             include_str!("../../prompts/assertion_support.txt")
         );
         assert_eq!(
@@ -956,6 +1176,7 @@ mod tests {
                 &batch,
                 &document(Some(chrono_tz::Europe::Stockholm)),
                 &[],
+                None,
             )
             .unwrap(),
             serde_json::to_string(&batch).unwrap()
@@ -972,6 +1193,7 @@ mod tests {
                 &batch,
                 &document(Some(chrono_tz::Europe::Stockholm)),
                 &positions(),
+                None,
             )
             .unwrap(),
         )
@@ -991,16 +1213,18 @@ mod tests {
             sent["event_time_reading"],
             "local time 2026-11-19T15:30:00+01:00 in Europe/Stockholm"
         );
-        let prompt = support_system_prompt(SupportEvidenceContext::Document, false);
+        let prompt = support_system_prompt(SupportEvidenceContext::Document, false, false);
         assert!(prompt.starts_with(include_str!("../../prompts/assertion_support.txt")));
         assert!(prompt.ends_with(include_str!("../../prompts/assertion_support_document.txt")));
         // Without the occurrence rule the verifier is not asked about
         // occurrences in either context; with it, in both.
         assert!(!prompt.to_lowercase().contains("decide occurrence"));
-        assert!(!support_system_prompt(SupportEvidenceContext::Quote, false)
-            .to_lowercase()
-            .contains("decide occurrence"));
-        let with_rule = support_system_prompt(SupportEvidenceContext::Document, true);
+        assert!(
+            !support_system_prompt(SupportEvidenceContext::Quote, false, false)
+                .to_lowercase()
+                .contains("decide occurrence")
+        );
+        let with_rule = support_system_prompt(SupportEvidenceContext::Document, true, false);
         assert!(with_rule.contains(include_str!(
             "../../prompts/assertion_support_occurrence.txt"
         )));
@@ -1008,7 +1232,7 @@ mod tests {
             "../../prompts/assertion_support_document_occurrence.txt"
         )));
         assert_eq!(
-            support_system_prompt(SupportEvidenceContext::Quote, true),
+            support_system_prompt(SupportEvidenceContext::Quote, true, false),
             format!(
                 "{}\n{}",
                 include_str!("../../prompts/assertion_support.txt"),
@@ -1212,7 +1436,7 @@ mod tests {
         );
         // The verifier request shows that position.
         let input: Value = serde_json::from_str(
-            &support_batch_input(context, &batch, &document, &positions).unwrap(),
+            &support_batch_input(context, &batch, &document, &positions, None).unwrap(),
         )
         .unwrap();
         assert_eq!(input["document"]["text"], REPEATED);
@@ -1237,7 +1461,7 @@ mod tests {
         let first_positions = quote_positions(context, &batch, &claims, &first_document).unwrap();
         assert_eq!(first_positions[0].start, first);
         let first_input: Value = serde_json::from_str(
-            &support_batch_input(context, &batch, &first_document, &first_positions).unwrap(),
+            &support_batch_input(context, &batch, &first_document, &first_positions, None).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1265,7 +1489,7 @@ mod tests {
             .is_empty());
         assert_eq!(evidence_digest(quote_only, &document, &[]), None);
         // A document request without a position for a candidate is refused.
-        assert!(support_batch_input(context, &batch, &document, &[]).is_err());
+        assert!(support_batch_input(context, &batch, &document, &[], None).is_err());
     }
 
     #[test]
@@ -1291,7 +1515,7 @@ mod tests {
         assert_eq!(positions[0].start, start + in_node);
         assert_eq!(&DOCUMENT[positions[0].start..positions[0].end], QUOTE);
         let input: Value = serde_json::from_str(
-            &support_batch_input(context, &batch, &document, &positions).unwrap(),
+            &support_batch_input(context, &batch, &document, &positions, None).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1346,6 +1570,159 @@ mod tests {
             let error = wrong.unwrap_err().to_string();
             assert!(error.contains("support_quote_position_mismatch"), "{error}");
         }
+    }
+
+    fn request_scope<'a>(system_prompt: &'a str, repair: bool) -> RequestScope<'a> {
+        RequestScope {
+            work_run: Some("work_run:fixture".into()),
+            revision: "doc_revision:fixture".into(),
+            node: "doc_node:fixture".into(),
+            repair,
+            system_prompt,
+            context: SupportEvidenceContext::Document,
+            window: (0, TEXT.len()),
+            occurrence_rule: false,
+            evidence_digest: Some("digest"),
+        }
+    }
+
+    #[test]
+    fn a_correlated_request_carries_its_id_and_an_uncorrelated_one_is_unchanged() {
+        let batch = [candidate(None, None)];
+        let quote = SupportEvidenceContext::Quote;
+        let context = SupportEvidenceContext::Document;
+        // Quote-only, correlated: an object with the id and the same list.
+        let input: Value = serde_json::from_str(
+            &support_batch_input(quote, &batch, &document(None), &[], Some("id-1")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(input["request_id"], "id-1");
+        assert_eq!(input["candidates"], serde_json::to_value(&batch).unwrap());
+        assert_eq!(input.as_object().unwrap().len(), 2);
+        // Document, correlated: the id beside the document and candidates.
+        let input: Value = serde_json::from_str(
+            &support_batch_input(context, &batch, &document(None), &positions(), Some("id-2"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(input["request_id"], "id-2");
+        assert_eq!(input["document"]["text"], TEXT);
+        // Uncorrelated: no id anywhere, and quote-only is the bare list.
+        let plain =
+            support_batch_input(context, &batch, &document(None), &positions(), None).unwrap();
+        assert!(!plain.contains("request_id"));
+        assert_eq!(
+            support_batch_input(quote, &batch, &document(None), &[], None).unwrap(),
+            serde_json::to_string(&batch).unwrap()
+        );
+        // The prompt: the correlation section is added last and only then.
+        let section = include_str!("../../prompts/assertion_support_correlation.txt");
+        for (context, occurrence) in [(quote, false), (quote, true), (context, false)] {
+            let plain = support_system_prompt(context, occurrence, false);
+            assert!(!plain.contains("request_id"));
+            assert_eq!(
+                support_system_prompt(context, occurrence, true),
+                format!("{plain}\n{section}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_id_is_bound_to_its_request_and_must_be_echoed_exactly() {
+        // Ids are opaque and distinct.
+        let (one, two) = (new_request_id(), new_request_id());
+        assert_ne!(one, two);
+        assert_eq!(one.len(), 32);
+        // Exact echo only.
+        assert!(require_request_echo(&one, Some(&one)).is_ok());
+        for returned in [None, Some(two.as_str()), Some(""), Some(&one[1..])] {
+            let error = require_request_echo(&one, returned)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(SUPPORT_PROTOCOL_FAILURE_PREFIX), "{error}");
+            // Neither id is echoed.
+            assert!(!error.contains(&one) && !error.contains(&two));
+        }
+        // The binding covers the id, the batch, the exact input, the run,
+        // whether it is a repair, the prompt and the evidence.
+        let bound = bind_request(&one, 0, "input", &request_scope("prompt", false));
+        assert_eq!(bound.id, one);
+        assert_eq!(bound.batch, 0);
+        assert_eq!(bound.evidence_context, "document");
+        assert_eq!(bound.selected_window, Some([0, TEXT.len()]));
+        let other_run = RequestScope {
+            work_run: Some("work_run:other".into()),
+            ..request_scope("prompt", false)
+        };
+        let other_evidence = RequestScope {
+            evidence_digest: Some("other"),
+            ..request_scope("prompt", false)
+        };
+        let quote_only = RequestScope {
+            context: SupportEvidenceContext::Quote,
+            ..request_scope("prompt", false)
+        };
+        for different in [
+            bind_request(&two, 0, "input", &request_scope("prompt", false)),
+            bind_request(&one, 1, "input", &request_scope("prompt", false)),
+            bind_request(&one, 0, "other input", &request_scope("prompt", false)),
+            bind_request(&one, 0, "input", &request_scope("other prompt", false)),
+            bind_request(&one, 0, "input", &request_scope("prompt", true)),
+            bind_request(&one, 0, "input", &other_run),
+            bind_request(&one, 0, "input", &other_evidence),
+            bind_request(&one, 0, "input", &quote_only),
+        ] {
+            assert_ne!(different.request_sha256, bound.request_sha256);
+        }
+        let narrowed = bind_request(&one, 0, "input", &quote_only);
+        assert_eq!(narrowed.evidence_context, "quote");
+        assert_eq!(narrowed.selected_window, None);
+
+        // The identity of a verification names its correlated requests;
+        // without any it is unchanged.
+        let batches = [
+            AnsweredBatch {
+                indices: vec![0, 1],
+                request: Some(bound.clone()),
+            },
+            AnsweredBatch {
+                indices: vec![2],
+                request: Some(bind_request(
+                    &two,
+                    1,
+                    "input",
+                    &request_scope("prompt", false),
+                )),
+            },
+        ];
+        let digest = requests_digest(&batches).unwrap();
+        let identity: Value =
+            serde_json::from_str(&correlated_identity(r#"{"model":"m"}"#, &batches)).unwrap();
+        assert_eq!(identity, json!({"model": "m", "requests": digest}));
+        let plain: Value =
+            serde_json::from_str(&correlated_identity("mock-model", &batches)).unwrap();
+        assert_eq!(plain, json!({"verifier": "mock-model", "requests": digest}));
+        assert_ne!(requests_digest(&batches[..1]), Some(digest));
+        let uncorrelated = [AnsweredBatch {
+            indices: vec![0],
+            request: None,
+        }];
+        assert_eq!(requests_digest(&uncorrelated), None);
+        assert_eq!(
+            correlated_identity("mock-model", &uncorrelated),
+            "mock-model"
+        );
+        // A record written before correlation still reads, and a record
+        // without a request serializes without the field.
+        let record = json!({
+            "contract": CLAIM_VERDICT_CONTRACT, "proposal_index": 0, "claim": {},
+            "evidence_start": 0, "evidence_end": 1, "quote_sha256": null,
+            "evidence_valid": true, "supported": true, "occurrence": null,
+            "disposition": "accepted", "evidence_digest": null, "verifier": "v"
+        });
+        let read: ClaimVerdictRecord = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(read.verification_request, None);
+        assert_eq!(serde_json::to_value(&read).unwrap(), record);
     }
 
     #[test]

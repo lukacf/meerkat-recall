@@ -978,32 +978,50 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
 /// to the occurrence rule, exactly as the prompt and the schema follow it.
 /// Off: the strict support-only response from before the rule, which refuses
 /// an `occurrence` field nobody asked for. On: the occurrence contract.
+///
+/// `request_id` is the id sent with a correlated request, `None` for an
+/// uncorrelated one. Correlated: the response must echo exactly that id,
+/// and this is checked here, before any decision is returned to the caller.
+/// Uncorrelated: the response is the one from before correlation, and a
+/// `request_id` field nobody asked for is refused like any unknown field.
 fn decode_support_decisions(
     output: Value,
     occurrence_rule: bool,
+    request_id: Option<&str>,
 ) -> Result<Vec<super::support::OccurrenceSupportVerdict>, PipelineError> {
     use super::support::{OccurrenceSupportVerdict, SupportVerdict};
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Response {
-        decisions: Vec<SupportVerdict>,
+    struct Response<V> {
+        decisions: Vec<V>,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct OccurrenceResponse {
-        decisions: Vec<OccurrenceSupportVerdict>,
+    struct Correlated<V> {
+        #[serde(default)]
+        request_id: Option<String>,
+        decisions: Vec<V>,
     }
-    let invalid = |error: serde_json::Error| {
-        PipelineError::ExtractionError(format!("Invalid support verification: {error}"))
-    };
+    fn decode<V: serde::de::DeserializeOwned>(
+        output: Value,
+        request_id: Option<&str>,
+    ) -> Result<Vec<V>, PipelineError> {
+        let invalid = |error: serde_json::Error| {
+            PipelineError::ExtractionError(format!("Invalid support verification: {error}"))
+        };
+        let Some(sent) = request_id else {
+            return Ok(serde_json::from_value::<Response<V>>(output)
+                .map_err(invalid)?
+                .decisions);
+        };
+        let response = serde_json::from_value::<Correlated<V>>(output).map_err(invalid)?;
+        super::support_context::require_request_echo(sent, response.request_id.as_deref())?;
+        Ok(response.decisions)
+    }
     if occurrence_rule {
-        return Ok(serde_json::from_value::<OccurrenceResponse>(output)
-            .map_err(invalid)?
-            .decisions);
+        return decode::<OccurrenceSupportVerdict>(output, request_id);
     }
-    Ok(serde_json::from_value::<Response>(output)
-        .map_err(invalid)?
-        .decisions
+    Ok(decode::<SupportVerdict>(output, request_id)?
         .iter()
         .map(|verdict| OccurrenceSupportVerdict::from_support(verdict, None))
         .collect())
@@ -2625,8 +2643,31 @@ impl AgenticExtractor {
         // occurrences at all. Off: prompt, schema and receipts are what they
         // were before the rule.
         let occurrence_rule = settings.occurrence_rule;
-        let system_prompt =
-            super::support_context::support_system_prompt(evidence_context, occurrence_rule);
+        // Request correlation belongs to the new verification contract: on
+        // only when verdict records are produced for this extraction. Off:
+        // no id in the request, and the prompt, schema and decoder from
+        // before correlation.
+        let correlate = settings.correlate
+            && verdict_records_required(
+                evidence_context,
+                super::unsupported_claims::configured_unsupported_claims()?,
+            );
+        let system_prompt = super::support_context::support_system_prompt(
+            evidence_context,
+            occurrence_rule,
+            correlate,
+        );
+        let request_scope = super::support_context::RequestScope {
+            work_run: ctx.work_run_id.as_ref().map(ToString::to_string),
+            revision: ctx.revision_id.to_string(),
+            node: ctx.node_id.to_string(),
+            repair: ctx.is_repair(),
+            system_prompt: &system_prompt,
+            context: evidence_context,
+            window: (window.start, window.end),
+            occurrence_rule,
+            evidence_digest: evidence_digest.as_deref(),
+        };
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
         let mut decision_properties = json!({
             "index": {"type": "integer", "minimum": 0},
@@ -2637,12 +2678,18 @@ impl AgenticExtractor {
             decision_properties["occurrence"] = json!({"type": "boolean"});
             decision_required.push("occurrence");
         }
+        let mut response_properties = json!({"decisions": {
+            "type": "array", "items": {"type": "object", "additionalProperties": false,
+                "required": decision_required, "properties": decision_properties}
+        }});
+        let mut response_required = vec!["decisions"];
+        if correlate {
+            response_properties["request_id"] = json!({"type": "string"});
+            response_required.insert(0, "request_id");
+        }
         let schema = OutputSchema::new(json!({
             "type": "object", "additionalProperties": false,
-            "required": ["decisions"], "properties": {"decisions": {
-                "type": "array", "items": {"type": "object", "additionalProperties": false,
-                    "required": decision_required, "properties": decision_properties}
-            }}
+            "required": response_required, "properties": response_properties
         }))
         .map_err(|error| PipelineError::ConfigError(error.to_string()))?
         .with_name("assertion_support")
@@ -2652,7 +2699,8 @@ impl AgenticExtractor {
         let mut usage = 0_u64;
         let mut verdicts = Vec::with_capacity(candidates.len());
         let mut verification_identity: Option<String> = None;
-        for batch in candidates.chunks(32) {
+        let mut answered: Vec<super::support_context::AnsweredBatch> = Vec::new();
+        for (batch_number, batch) in candidates.chunks(32).enumerate() {
             let observed_tokens = boxed_extraction_phase(|| {
                 measured_extraction_tokens(ctx, extraction_tokens.saturating_add(usage))
             })
@@ -2757,12 +2805,19 @@ impl AgenticExtractor {
                         )
                     })?
             };
+            // The id of this request, generated here on the trusted side
+            // before dispatch and bound to exactly what is sent.
+            let request_id = correlate.then(super::support_context::new_request_id);
             let prompt = super::support_context::support_batch_input(
                 evidence_context,
                 batch,
                 &document,
                 &positions,
+                request_id.as_deref(),
             )?;
+            let request = request_id.as_deref().map(|id| {
+                super::support_context::bind_request(id, batch_number, &prompt, &request_scope)
+            });
             let result = boxed_extraction_phase(|| agent.run(ContentInput::Text(prompt)))
                 .await
                 .map_err(|error| {
@@ -2791,7 +2846,10 @@ impl AgenticExtractor {
                     "Support verifier omitted structured decisions".into(),
                 )
             })?;
-            let decisions = decode_support_decisions(output, occurrence_rule)?;
+            // A response that does not echo this request's id is refused
+            // here, before any of its decisions is looked at.
+            let decisions =
+                decode_support_decisions(output, occurrence_rule, request_id.as_deref())?;
             // Validate each batch before accumulating; duplicate or cross-batch
             // indices cannot manufacture a complete set of supported claims.
             let expected: std::collections::BTreeSet<_> =
@@ -2804,7 +2862,16 @@ impl AgenticExtractor {
                 ));
             }
             verdicts.extend(decisions);
+            answered.push(super::support_context::AnsweredBatch {
+                indices: batch.iter().map(|candidate| candidate.index).collect(),
+                request,
+            });
         }
+        // Every response has been checked against its own request. Receipts
+        // are minted only now, under one identity that names the correlated
+        // requests of this verification (unchanged when there are none).
+        let verification_identity = verification_identity
+            .map(|identity| super::support_context::correlated_identity(&identity, &answered));
         let recorded_verifier = verification_identity.clone();
         if let Some(identity) = verification_identity {
             if occurrence_rule {
@@ -2865,6 +2932,7 @@ impl AgenticExtractor {
             evidence_digest.as_deref(),
             recorded_verifier.as_deref(),
         );
+        super::support_context::bind_verification_requests(records, &answered);
         Ok(usage)
     }
 
@@ -5183,17 +5251,18 @@ mod tests {
             // rule refuses an occurrence decision nobody asked for; with the
             // rule on the same response is the contract.
             let response = json!({ "decisions": [unsolicited.clone()] });
-            let refused = decode_support_decisions(response.clone(), false);
+            let refused = decode_support_decisions(response.clone(), false, None);
             assert!(
                 matches!(&refused, Err(PipelineError::ExtractionError(message))
                     if message.starts_with("Invalid support verification:")
                         && message.contains("occurrence")),
                 "an unsolicited occurrence field must be refused: {refused:?}"
             );
-            let accepted = decode_support_decisions(response, true).expect("the contract");
+            let accepted = decode_support_decisions(response, true, None).expect("the contract");
             assert_eq!(accepted[0].occurrence, Some(true));
             let plain = json!({ "decisions": [decision(0, true)] });
-            let support_only = decode_support_decisions(plain.clone(), false).expect("as before");
+            let support_only =
+                decode_support_decisions(plain.clone(), false, None).expect("as before");
             assert_eq!(
                 (support_only[0].index, support_only[0].supported),
                 (0, true)
@@ -5201,7 +5270,7 @@ mod tests {
             assert_eq!(support_only[0].occurrence, None);
             // A missing decision under the rule stays a missing decision.
             assert_eq!(
-                decode_support_decisions(plain, true).expect("lenient")[0].occurrence,
+                decode_support_decisions(plain, true, None).expect("lenient")[0].occurrence,
                 None
             );
 
@@ -5352,6 +5421,7 @@ mod tests {
                 VerifierSettings {
                     context: SupportEvidenceContext::Document,
                     occurrence_rule: false,
+                    correlate: false,
                 },
                 &mut assertions,
                 &proposed,
@@ -5543,6 +5613,7 @@ mod tests {
                 VerifierSettings {
                     context: SupportEvidenceContext::Document,
                     occurrence_rule: false,
+                    correlate: false,
                 },
                 &mut assertions,
                 &proposed,
@@ -5628,6 +5699,274 @@ mod tests {
                     "selected_by": "space_config",
                 })
             );
+        });
+    }
+
+    /// How the scripted verifier answers the request id.
+    enum Echo {
+        /// The id of the request, as required.
+        Exact,
+        /// A fixed id: a well-formed response that belongs to another request.
+        Other(String),
+        /// The response from before correlation, without an id.
+        Omitted,
+    }
+
+    /// A verifier that supports every candidate and answers the request id
+    /// as told. It records every request it receives.
+    struct CorrelationVerifier {
+        echo: Echo,
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl CorrelationVerifier {
+        fn new(echo: Echo) -> Arc<Self> {
+            Arc::new(Self {
+                echo,
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AgentLlmClient for CorrelationVerifier {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            _tools: &[Arc<ToolDef>],
+            _max_tokens: u32,
+            _temperature: Option<f32>,
+            _provider_params: Option<&ProviderParamsOverride>,
+        ) -> Result<LlmStreamResult, AgentError> {
+            let mut texts = Vec::new();
+            for message in messages {
+                if let Message::User(user) = message {
+                    if let Ok(value) = serde_json::to_value(user) {
+                        string_leaves(&value, &mut texts);
+                    }
+                }
+            }
+            let input = texts
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.is_array() || value.get("candidates").is_some())
+                .ok_or_else(|| AgentError::ConfigError("no verifier request".into()))?;
+            let candidates = input.get("candidates").unwrap_or(&input);
+            let decisions: Vec<serde_json::Value> = candidates
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|candidate| json!({"index": candidate["index"], "supported": true}))
+                .collect();
+            let mut response = json!({ "decisions": decisions });
+            match &self.echo {
+                Echo::Exact => response["request_id"] = input["request_id"].clone(),
+                Echo::Other(id) => response["request_id"] = json!(id),
+                Echo::Omitted => {}
+            }
+            self.requests
+                .lock()
+                .map_err(|_| AgentError::ConfigError("requests lock".into()))?
+                .push(input);
+            let (blocks, stop_reason, usage) = scripted(response.to_string()).into_parts();
+            let usage =
+                meerkat_core::TurnUsage::host_declared(self.provider(), self.model(), usage)
+                    .into_inner();
+            Ok(LlmStreamResult::new(blocks, stop_reason, usage))
+        }
+
+        fn provider(&self) -> meerkat::Provider {
+            meerkat::Provider::Other
+        }
+
+        fn model(&self) -> &str {
+            "mock-model"
+        }
+    }
+
+    /// Verify the same two claims over the default context with `verifier`.
+    /// Returns the outcome, the claims and the verdict records.
+    async fn verify_two_claims(
+        ctx: &ExtractionContext,
+        correlate: bool,
+        verifier: Arc<CorrelationVerifier>,
+    ) -> (
+        Result<u64, PipelineError>,
+        Vec<RawAssertion>,
+        Vec<crate::extraction::ClaimVerdictRecord>,
+    ) {
+        use crate::extraction::support_context::{ProposedClaim, VerifierSettings};
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let claim = |predicate: &str, object: &str| {
+            json!({
+                "subject_text": "Alice", "predicate_text": predicate, "object_text": object,
+                "object_literal": null,
+                "evidence": {"start": 0, "end": 23, "quote": "Alice works at Acme Corp"},
+                "confidence": 0.95, "subject_entity_type": "person", "object_entity_type": "org"
+            })
+        };
+        let parsed = parse_llm_output(
+            &json!({"assertions": [claim("works at", "Acme Corp"), claim("employed by", "Acme Corp")]})
+                .to_string(),
+        )
+        .expect("a valid proposal");
+        let proposed = ProposedClaim::snapshot(&parsed);
+        let mut assertions = normalize_extracted_assertions(parsed, ctx);
+        let mut records = Vec::new();
+        let result = extractor
+            .verify_support_recorded(
+                VerifierSettings {
+                    correlate,
+                    ..VerifierSettings::default()
+                },
+                &mut assertions,
+                &proposed,
+                ctx,
+                0,
+                Instant::now(),
+                verifier,
+                &mut records,
+            )
+            .await;
+        (result, assertions, records)
+    }
+
+    #[test]
+    fn a_response_with_the_id_of_another_request_is_refused_before_any_receipt() {
+        use crate::extraction::support_context::SUPPORT_PROTOCOL_FAILURE_PREFIX;
+        run_factory_test(|| async {
+            let ctx = make_context();
+            // The original request: its id is sent with the candidates and
+            // the exact echo is accepted.
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, assertions, records) =
+                verify_two_claims(&ctx, true, verifier.clone()).await;
+            result.expect("the response echoes its request");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            let first_id = sent["request_id"].as_str().expect("an id").to_string();
+            assert_eq!(sent["candidates"].as_array().map(Vec::len), Some(2));
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+            // The id is bound to its verdicts: in the records and, through
+            // the identity, in the receipts.
+            let first = records[0]
+                .verification_request
+                .clone()
+                .expect("a bound request");
+            assert_eq!(first.id, first_id);
+            assert_eq!(first.batch, 0);
+            assert_eq!(first.evidence_context, "quote");
+            assert_eq!(records[1].verification_request.as_ref(), Some(&first));
+            let identity = records[0].verifier.clone().expect("an identity");
+            assert!(identity.contains("\"requests\""));
+            assert_eq!(records[1].verifier.as_deref(), Some(identity.as_str()));
+            for assertion in &assertions {
+                let receipt = assertion.support_verification.as_ref().expect("a receipt");
+                assert_eq!(receipt.verifier_identity(), identity);
+            }
+
+            // A repair of the same node asks about an equal-shaped batch:
+            // another id and another binding.
+            let mut repair = ctx.clone();
+            repair.repair = Some(crate::extraction::extractor::ExtractionRepairContext {
+                proposal: json!({}),
+                unsupported_indices: Vec::new(),
+            });
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, _, repair_records) =
+                verify_two_claims(&repair, true, verifier.clone()).await;
+            result.expect("the repair response echoes its request");
+            let second = repair_records[0]
+                .verification_request
+                .clone()
+                .expect("a bound request");
+            assert_ne!(second.id, first.id);
+            assert_ne!(second.request_sha256, first.request_sha256);
+            assert_ne!(repair_records[0].verifier, records[0].verifier);
+            // An equal-shaped original request is distinct too.
+            let (_, _, again) =
+                verify_two_claims(&ctx, true, CorrelationVerifier::new(Echo::Exact)).await;
+            assert_ne!(
+                again[0]
+                    .verification_request
+                    .as_ref()
+                    .map(|request| &request.id),
+                Some(&first.id)
+            );
+
+            // A well-formed response that carries the id of the FIRST
+            // request, with the same valid indices and every claim
+            // supported: a protocol failure. Nothing of it is applied.
+            let verifier = CorrelationVerifier::new(Echo::Other(first_id.clone()));
+            let (result, assertions, records) =
+                verify_two_claims(&ctx, true, verifier.clone()).await;
+            let asked = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert_ne!(asked["request_id"], json!(first_id));
+            assert!(
+                matches!(&result, Err(PipelineError::ValidationError(message))
+                    if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)),
+                "a foreign id must be a protocol failure: {result:?}"
+            );
+            assert!(!matches!(
+                result,
+                Err(PipelineError::GroundingRepairRequired
+                    | PipelineError::GroundingRepairExhausted)
+            ));
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.support_verification.is_none()));
+            assert!(records.is_empty());
+
+            // A response without any id is refused as well.
+            let (result, assertions, records) =
+                verify_two_claims(&ctx, true, CorrelationVerifier::new(Echo::Omitted)).await;
+            assert!(result.is_err());
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.support_verification.is_none()));
+            assert!(records.is_empty());
+        });
+    }
+
+    #[test]
+    fn an_uncorrelated_request_carries_no_id_and_keeps_the_strict_response() {
+        run_factory_test(|| async {
+            let ctx = make_context();
+            // Correlation off: the bare candidate list, the response from
+            // before correlation, and the identity as it was.
+            let verifier = CorrelationVerifier::new(Echo::Omitted);
+            let (result, assertions, records) =
+                verify_two_claims(&ctx, false, verifier.clone()).await;
+            result.expect("the response from before correlation");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert!(sent.is_array());
+            assert!(!sent.to_string().contains("request_id"));
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+            assert_eq!(records[0].verification_request, None);
+            assert_eq!(records[0].verifier.as_deref(), Some("mock-model"));
+            assert!(!serde_json::to_string(&records)
+                .expect("records")
+                .contains("verification_request"));
+            // An id nobody asked for is an unknown field, as before.
+            let unasked = json!({"request_id": "x", "decisions": [decision(0, true)]});
+            assert!(decode_support_decisions(unasked.clone(), false, None).is_err());
+            assert!(decode_support_decisions(unasked.clone(), false, Some("x")).is_ok());
+            assert!(decode_support_decisions(unasked, false, Some("y")).is_err());
+            let (result, assertions, _) = verify_two_claims(
+                &ctx,
+                false,
+                CorrelationVerifier::new(Echo::Other("x".into())),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.support_verification.is_none()));
         });
     }
 

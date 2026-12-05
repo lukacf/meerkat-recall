@@ -317,8 +317,15 @@ row; a row linked to a different target is never reused. A missing, deleted,
 merged or type-incompatible target is not honoured and resolution continues
 by name.
 
-The link is written by promotion only. Read tools and the identity sweep do
-not resolve it yet.
+`search_entities` resolves the link when `MCP_RESOLVE_DECLARED_IDENTITY` is
+`1`, `true` or `on` (default off): occurrence rows whose declared target the
+caller may read are returned as that one entity, which lists the folded rows
+under `metadata.declared_occurrences` in the response. A caller who may not
+read the target gets the occurrence row unchanged, as its own document
+writes it. A page can therefore hold fewer items than its limit. The other
+read tools (`get_entity`, `get_entity_context_bundle`, assertion and event
+search) and the identity sweep do not resolve the link yet, and the link is
+not retired when its target is withdrawn or replaced.
 
 ### Extraction budget
 

@@ -643,6 +643,15 @@ impl ToolHandler for SearchEntitiesHandler {
             collected
         };
 
+        // Present the occurrence rows that an accepted declaration links to
+        // an entity the caller may read as that one entity.
+        let items = if resolve_declared_identity_enabled() {
+            self.resolve_declared_identity(ctx, &space_id, items)
+                .await?
+        } else {
+            items
+        };
+
         let output = SearchEntitiesOutput {
             items,
             next_cursor,
@@ -652,6 +661,127 @@ impl ToolHandler for SearchEntitiesHandler {
 
         let response = ToolResponse::success(output);
         serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
+    }
+}
+
+/// Environment variable that makes `search_entities` resolve declared
+/// identity links (`1`, `true`, `on`); anything else, or unset, is off.
+const RESOLVE_DECLARED_IDENTITY_ENV: &str = "MCP_RESOLVE_DECLARED_IDENTITY";
+
+/// Metadata key under which promotion records that an occurrence row is,
+/// by an accepted extractor declaration, an entity of another source.
+const DECLARED_IDENTITY_METADATA_KEY: &str = "declared_identity";
+
+/// Response-only metadata key on a resolved entity: the ids of the visible
+/// occurrence rows that were folded into it.
+const DECLARED_OCCURRENCES_KEY: &str = "declared_occurrences";
+
+fn resolve_declared_identity_enabled() -> bool {
+    resolve_declared_identity_from(std::env::var(RESOLVE_DECLARED_IDENTITY_ENV).ok().as_deref())
+}
+
+fn resolve_declared_identity_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on"
+        )
+    })
+}
+
+/// The id of the entity an occurrence row is declared to be, if any.
+fn declared_identity_target(entity: &Entity) -> Option<&str> {
+    entity
+        .metadata
+        .get(DECLARED_IDENTITY_METADATA_KEY)?
+        .get("entity")?
+        .as_str()
+}
+
+/// Fold occurrence rows into the entity they are declared to be.
+///
+/// `targets` holds, by id, the declared targets that the caller may read.
+/// A row whose target is in `targets` is replaced by that target, once, at
+/// the position of the first row that resolves to it (or of the target
+/// itself when it is in the list); the target carries the folded rows' ids
+/// under a response-only metadata key. A row whose target the caller may
+/// not read, or that has no link, stays exactly as it is: such a caller
+/// sees the document's own wording and learns nothing about the target.
+fn fold_declared_occurrences(
+    items: Vec<Entity>,
+    targets: &std::collections::HashMap<String, Entity>,
+) -> Vec<Entity> {
+    let mut folded: Vec<Entity> = Vec::with_capacity(items.len());
+    let mut position: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut occurrences: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for item in items {
+        let own_id = item.base.id.to_string();
+        let resolved = declared_identity_target(&item)
+            .and_then(|target| targets.get(target))
+            .cloned();
+        let (key, entity, occurrence) = match resolved {
+            Some(target) => (target.base.id.to_string(), target, Some(own_id)),
+            None => (own_id, item, None),
+        };
+        if let Some(occurrence) = occurrence {
+            occurrences.entry(key.clone()).or_default().push(occurrence);
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = position.entry(key) {
+            slot.insert(folded.len());
+            folded.push(entity);
+        }
+    }
+    for (key, rows) in occurrences {
+        if let Some(entity) = position.get(&key).and_then(|at| folded.get_mut(*at)) {
+            if !entity.metadata.is_object() {
+                entity.metadata = Value::Object(serde_json::Map::new());
+            }
+            entity.metadata[DECLARED_OCCURRENCES_KEY] = json!(rows);
+        }
+    }
+    folded
+}
+
+impl SearchEntitiesHandler {
+    /// Load the declared targets of `items` that this caller may read and
+    /// fold the occurrence rows into them. Targets go through the same
+    /// read filter as every other entity row; one that is missing, merged,
+    /// deleted or not visible resolves nothing.
+    async fn resolve_declared_identity(
+        &self,
+        ctx: &ToolContext,
+        space_id: &str,
+        items: Vec<Entity>,
+    ) -> McpResult<Vec<Entity>> {
+        let mut wanted: Vec<String> = Vec::new();
+        for item in &items {
+            if let Some(target) = declared_identity_target(item) {
+                if !wanted.iter().any(|id| id == target) {
+                    wanted.push(target.to_string());
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(items);
+        }
+        let mut candidates = Vec::new();
+        for id in wanted {
+            let Ok(record_id) = parse_id(&id, TableName::Entity) else {
+                continue;
+            };
+            if let Ok(Some(entity)) = Repository::get(&self.repo, space_id, &record_id).await {
+                if entity.status == EntityStatus::Active && !entity.base.is_deleted() {
+                    candidates.push(entity);
+                }
+            }
+        }
+        let visible = crate::current_read::filter(ctx, candidates, "read:entity").await?;
+        let targets = visible
+            .into_iter()
+            .map(|entity| (entity.base.id.to_string(), entity))
+            .collect();
+        Ok(fold_declared_occurrences(items, &targets))
     }
 }
 
@@ -1823,6 +1953,81 @@ mod tests {
             assert_eq!(stored.base.security, existing.base.security);
             assert!(stored.base.deleted_at.is_none());
         }
+    }
+
+    #[test]
+    fn declared_identity_resolution_is_off_unless_switched_on() {
+        assert!(!resolve_declared_identity_from(None));
+        for off in ["", "0", "false", "off", "yes please"] {
+            assert!(!resolve_declared_identity_from(Some(off)), "{off}");
+        }
+        for on in ["1", "true", " ON "] {
+            assert!(resolve_declared_identity_from(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn occurrence_rows_fold_into_a_readable_target_and_stay_as_written_otherwise() {
+        let named = |name: &str| {
+            let mut entity = security_test_entity();
+            entity.base.id = elephant_types::RecordId::new_v4(TableName::Entity);
+            entity.display_name = name.to_string();
+            entity.metadata = json!({});
+            entity
+        };
+        let linked = |name: &str, target: &Entity| {
+            let mut entity = named(name);
+            entity.metadata = json!({
+                DECLARED_IDENTITY_METADATA_KEY: {"entity": target.base.id.to_string()}
+            });
+            entity
+        };
+        let readable = named("Marta Lindqvist");
+        let hidden = named("Hidden Person");
+        let short = linked("Marta L.", &readable);
+        let first_name = linked("Marta", &readable);
+        let secret_link = linked("H.", &hidden);
+        let unlinked = named("Northfield Library");
+        let items = vec![
+            short.clone(),
+            unlinked.clone(),
+            first_name.clone(),
+            secret_link.clone(),
+        ];
+
+        // The caller may read only one of the two targets.
+        let targets: std::collections::HashMap<String, Entity> =
+            [(readable.base.id.to_string(), readable.clone())].into();
+        let folded = fold_declared_occurrences(items.clone(), &targets);
+        let names: Vec<&str> = folded
+            .iter()
+            .map(|entity| entity.display_name.as_str())
+            .collect();
+        // Two occurrence rows became the one entity, at the first position;
+        // the row whose target is not readable is unchanged.
+        assert_eq!(names, ["Marta Lindqvist", "Northfield Library", "H."]);
+        assert_eq!(folded[0].base.id, readable.base.id);
+        assert_eq!(
+            folded[0].metadata[DECLARED_OCCURRENCES_KEY],
+            json!([short.base.id.to_string(), first_name.base.id.to_string()])
+        );
+        assert_eq!(folded[2], secret_link);
+        assert_eq!(folded[1], unlinked);
+
+        // A caller who may read no target sees every row as written and
+        // nothing of any target.
+        let none = std::collections::HashMap::new();
+        assert_eq!(fold_declared_occurrences(items.clone(), &none), items);
+
+        // The target itself in the list is not repeated.
+        let with_target = vec![readable.clone(), short.clone()];
+        let folded = fold_declared_occurrences(with_target, &targets);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].base.id, readable.base.id);
+        assert_eq!(
+            folded[0].metadata[DECLARED_OCCURRENCES_KEY],
+            json!([short.base.id.to_string()])
+        );
     }
 
     #[test]

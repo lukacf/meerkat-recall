@@ -106,25 +106,43 @@ pub mod config;
 /// Merge the metrics a handler returned for a successful attempt with the
 /// custom metrics its run already holds. The run's own record is the
 /// authority for the frozen extraction budget, the frozen verification
-/// format and the verdict seals: returned metrics may neither replace nor
-/// drop them, and may not add a seal (a seal is only stored with its
-/// artifact). The run update repeats the write-once rule inside its
-/// transaction. Every other stored key is kept where the handler returned
-/// none.
+/// format and the verdict seals. Returned metrics may neither replace nor
+/// drop them, may not add a seal (a seal is only stored with its artifact),
+/// and may not introduce the budget or the format after execution: both are
+/// frozen by their own write before dispatch, so a value is carried only if
+/// the run already stored it. The run update repeats the write-once rule
+/// inside its transaction. Every other stored key is kept where the handler
+/// returned none.
 ///
-/// Returns why completion must be refused; `returned` is then not for use.
+/// # Errors
+///
+/// An extraction integrity failure naming what the returned metrics tried
+/// to do. It is deterministic: the attempt is settled once as a terminal
+/// failure and is neither retried nor repaired. `returned` is then not for
+/// use.
 fn merge_settled_metrics(
     stored: &WorkRunMetrics,
     returned: &mut WorkRunMetrics,
-) -> Result<(), &'static str> {
-    let frozen_key = elephant_pipeline::scheduler::extraction_repair::EXTRACTION_BUDGET_KEY;
-    if stored.custom.get(frozen_key).is_some_and(|original| {
-        returned
-            .custom
-            .get(frozen_key)
-            .is_some_and(|returned| returned != original)
-    }) {
-        return Err("Returned metrics changed frozen extraction input; refusing completion");
+) -> Result<(), elephant_pipeline::error::PipelineError> {
+    use elephant_pipeline::scheduler::verdict_seal::INTEGRITY_FAILURE_PREFIX;
+    let refuse = |what: &str| {
+        Err(elephant_pipeline::error::PipelineError::ValidationError(
+            format!("{INTEGRITY_FAILURE_PREFIX} returned metrics {what}"),
+        ))
+    };
+    let budget_key = elephant_pipeline::scheduler::extraction_repair::EXTRACTION_BUDGET_KEY;
+    let format_key = elephant_storage::work_run_repository::WRITE_ONCE_RUN_METRICS[0];
+    for (key, name) in [
+        (budget_key, "frozen extraction budget"),
+        (format_key, "frozen verification format"),
+    ] {
+        match (stored.custom.get(key), returned.custom.get(key)) {
+            (None, Some(_)) => return refuse(&format!("introduced the {name} after execution")),
+            (Some(original), Some(returned)) if returned != original => {
+                return refuse(&format!("changed the {name}"))
+            }
+            _ => {}
+        }
     }
     if elephant_storage::work_run_repository::preserve_write_once_metrics(
         &stored.custom,
@@ -132,7 +150,7 @@ fn merge_settled_metrics(
     )
     .is_err()
     {
-        return Err("Returned metrics changed a sealed extraction reference; refusing completion");
+        return refuse("added or changed a verdict seal");
     }
     for (key, value) in &stored.custom {
         returned
@@ -209,6 +227,49 @@ mod settled_metrics_tests {
         assert!(merge_settled_metrics(&stored, &mut returned).is_err());
         let mut returned = metrics(&[(EXTRACTION_BUDGET_KEY, json!({"limit": 9}))]);
         assert!(merge_settled_metrics(&stored, &mut returned).is_err());
+    }
+
+    /// The budget and the format are frozen before dispatch by their own
+    /// write. A run that stored neither cannot receive one from the metrics
+    /// its handler returned, each key independently; a stored value
+    /// returned unchanged is carried.
+    #[test]
+    fn returned_metrics_cannot_introduce_the_format_or_the_budget() {
+        use elephant_pipeline::scheduler::execution_contract::{
+            classify_failure, retry_action, FailureClass, RetryAction,
+        };
+        use elephant_pipeline::scheduler::verdict_seal::is_integrity_failure;
+        for (key, value) in [
+            (FORMAT, json!({"version": "v1"})),
+            (EXTRACTION_BUDGET_KEY, json!({"limit": 2})),
+        ] {
+            // Absent -> returned: refused as a terminal integrity failure.
+            let stored = metrics(&[("kept", json!("stored"))]);
+            let mut returned = metrics(&[(key, value.clone())]);
+            let error = merge_settled_metrics(&stored, &mut returned).unwrap_err();
+            assert!(is_integrity_failure(&error), "{key}: {error}");
+            let class = classify_failure(&anyhow::Error::new(error));
+            assert_eq!(class, FailureClass::Terminal, "{key}");
+            assert_eq!(retry_action(class, 1, 3, 5, 60), RetryAction::Fail);
+            // Stored -> returned unchanged: carried. Stored -> not
+            // returned: carried. Stored -> returned changed: refused.
+            let stored = metrics(&[(key, value.clone())]);
+            for mut returned in [metrics(&[(key, value.clone())]), metrics(&[])] {
+                merge_settled_metrics(&stored, &mut returned).unwrap();
+                assert_eq!(returned.custom[key], value, "{key}");
+            }
+            let mut returned = metrics(&[(key, json!({"other": true}))]);
+            let error = merge_settled_metrics(&stored, &mut returned).unwrap_err();
+            assert!(is_integrity_failure(&error), "{key}: {error}");
+        }
+        // A refused seal is the same class of failure.
+        let mut returned = metrics(&[(SEALS, json!({"work_artifact:a": {}}))]);
+        let error = merge_settled_metrics(&metrics(&[]), &mut returned).unwrap_err();
+        assert!(is_integrity_failure(&error), "{error}");
+        assert_eq!(
+            classify_failure(&anyhow::Error::new(error)),
+            FailureClass::Terminal
+        );
     }
 
     #[test]
@@ -873,16 +934,12 @@ mod work_item_tests {
         run.success = result.is_ok();
         run.error = result.as_ref().err().map(ToString::to_string);
         if let Ok(metrics) = &result {
-            let preserved = run.metrics.custom.clone();
-            run.metrics = metrics.clone();
-            // The stored format and seals win over anything returned.
-            elephant_storage::work_run_repository::preserve_write_once_metrics(
-                &preserved,
-                &mut run.metrics.custom,
-            )?;
-            for (key, value) in preserved {
-                run.metrics.custom.entry(key).or_insert(value);
-            }
+            // The same merge as the worker's settlement: the stored
+            // budget, format and seals win over anything returned.
+            let stored = run.metrics.clone();
+            let mut returned = metrics.clone();
+            merge_settled_metrics(&stored, &mut returned)?;
+            run.metrics = returned;
         }
         run.metrics
             .custom
@@ -7568,7 +7625,13 @@ async fn run_work_queue_loop(
                                     Err(error) => { error!(%error, "Usage receipts unavailable; refusing completion"); return; }
                                 };
 
-                                match result {
+                                // Returned metrics that would change, add or
+                                // introduce a frozen extraction reference turn the
+                                // attempt into a failure: it is settled below, once,
+                                // with its stored authority and usage, as a terminal
+                                // integrity failure. Nothing is left for lease
+                                // recovery to retry.
+                                let result = match result {
                                     Ok(mut run_metrics) => {
                                         run_metrics.wall_time_ms = wall_time_ms;
                                         if let Err(error) = usage.write_metrics(&mut run_metrics) {
@@ -7578,10 +7641,18 @@ async fn run_work_queue_loop(
                                         record_summary_process_totals(&mut run_metrics);
                                         run_metrics.custom.insert("attempt_fence".to_string(), item.payload["_attempt_fence"].clone());
                                         run_metrics.custom.insert("cost_ledger_id".to_string(), serde_json::json!(ledger_id.to_string()));
-                                        if let Err(refusal) = merge_settled_metrics(&updated_run.metrics, &mut run_metrics) {
-                                            error!("{refusal}");
-                                            return;
+                                        match merge_settled_metrics(&updated_run.metrics, &mut run_metrics) {
+                                            Ok(()) => Ok(run_metrics),
+                                            Err(refusal) => {
+                                                error!(work_item = %item.base.id, %refusal, "Refusing completion");
+                                                Err(anyhow::Error::new(refusal))
+                                            }
                                         }
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                match result {
+                                    Ok(run_metrics) => {
                                         updated_run.metrics = run_metrics.clone();
                                         updated_run.success = true;
                                         if let Err(err) = settlement.persist("record_successful_outcome", || async {

@@ -242,7 +242,171 @@ async fn write_once(embedded: bool) {
     let mut restored = run.clone();
     restored.error = Some("reopened".into());
     runs.update(SPACE, &id, restored).await.unwrap();
-    assert_eq!(stored_seals(&runs, &id).await, Some(both));
+    assert_eq!(stored_seals(&runs, &id).await, Some(both.clone()));
+
+    // The stale copy made the run hot and unfinished again. Its closure
+    // still holds for seals: no new artifact can be sealed in it, whatever
+    // a later stale writer does. History access and the seals are intact.
+    let reopened = runs.get(SPACE, &id).await.unwrap().unwrap();
+    assert!(reopened.completed_at.is_none());
+    assert_eq!(reopened.error.as_deref(), Some("reopened"));
+    assert_eq!(
+        reopened.metrics.custom.get(SEALS_CLOSED_KEY),
+        Some(&json!(true))
+    );
+    let mut again = run.clone();
+    again.metrics.tokens_used = 3;
+    runs.update(SPACE, &id, again).await.unwrap();
+    for offered in [seal("e"), seal("a")] {
+        let after_closure = artifact_in(SPACE, &id);
+        assert!(matches!(
+            runs.create_sealed_artifact(SPACE, &id, after_closure.clone(), offered)
+                .await,
+            Err(StorageError::Conflict(code)) if code == SEAL_REFUSED
+        ));
+        assert!(artifacts
+            .get(SPACE, &after_closure.base.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let last = runs.get(SPACE, &id).await.unwrap().unwrap();
+    assert_eq!(last.metrics.tokens_used, 3);
+    assert_eq!(last.metrics.custom.get(SEALS), Some(&both));
+    assert_eq!(
+        last.metrics.custom.get(SEALS_CLOSED_KEY),
+        Some(&json!(true))
+    );
+    assert!(artifacts
+        .get(SPACE, &artifact.base.id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// A run closed in place (never archived) and written back as unfinished by
+/// a stale writer takes no seal either; a run that was never closed carries
+/// no marker and seals as before.
+async fn closure_is_permanent(embedded: bool) {
+    let client = client(embedded).await;
+    let runs = WorkRunRepository::new(client.clone());
+    let run = unfinished_run(&client).await;
+    let id = run.base.id.clone();
+
+    let mut progress = run.clone();
+    progress.metrics.tokens_used = 1;
+    let written = runs.update(SPACE, &id, progress).await.unwrap();
+    assert!(!written.metrics.custom.contains_key(SEALS_CLOSED_KEY));
+    assert!(runs
+        .create_sealed_artifact(SPACE, &id, artifact_in(SPACE, &id), seal("a"))
+        .await
+        .unwrap());
+
+    let mut closed = runs.get(SPACE, &id).await.unwrap().unwrap();
+    closed.completed_at = Some(Utc::now());
+    closed.error = Some("attempt_interrupted".into());
+    let closed = runs.update(SPACE, &id, closed).await.unwrap();
+    assert!(!closed.metrics.custom.contains_key(SEALS_CLOSED_KEY));
+
+    // The interrupted attempt is still running and writes its copy back.
+    let written = runs.update(SPACE, &id, run.clone()).await.unwrap();
+    assert!(written.completed_at.is_none());
+    assert_eq!(runs.get(SPACE, &id).await.unwrap().unwrap(), written);
+    let late = artifact_in(SPACE, &id);
+    assert!(matches!(
+        runs.create_sealed_artifact(SPACE, &id, late.clone(), seal("b")).await,
+        Err(StorageError::Conflict(code)) if code == SEAL_REFUSED
+    ));
+    assert!(WorkArtifactRepository::new(client.clone())
+        .get(SPACE, &late.base.id)
+        .await
+        .unwrap()
+        .is_none());
+    // Closing it again and reopening it again changes nothing.
+    let mut closed = written.clone();
+    closed.completed_at = Some(Utc::now());
+    runs.update(SPACE, &id, closed).await.unwrap();
+    runs.update(SPACE, &id, run.clone()).await.unwrap();
+    assert!(matches!(
+        runs.create_sealed_artifact(SPACE, &id, late, seal("b")).await,
+        Err(StorageError::Conflict(code)) if code == SEAL_REFUSED
+    ));
+    assert_eq!(
+        stored_seals(&runs, &id)
+            .await
+            .map(|seals| seals.as_object().map(serde_json::Map::len)),
+        Some(Some(1))
+    );
+}
+
+#[tokio::test]
+async fn closure_ends_the_right_to_seal_embedded() {
+    closure_is_permanent(true).await;
+}
+
+#[tokio::test]
+async fn closure_ends_the_right_to_seal_surreal() {
+    closure_is_permanent(false).await;
+}
+
+/// Ordinary creation never installs a seal: a run supplied with a nonempty
+/// seals map (or a value that is not a map) is refused and nothing is
+/// stored. An absent or empty map is created as before. The transfer import
+/// needs exclusive transfer custody.
+async fn creation_refuses_seals(embedded: bool) {
+    let client = client(embedded).await;
+    let runs = WorkRunRepository::new(client.clone());
+    let template = unfinished_run(&client).await;
+    for supplied in [json!({"work_artifact:a": seal("a")}), json!("sealed")] {
+        let mut run = template.clone();
+        run.base.id = RecordId::new_v4(TableName::WorkRun);
+        run.metrics.custom.insert(SEALS.into(), supplied);
+        assert!(matches!(
+            runs.create(run.clone()).await,
+            Err(StorageError::DataIntegrityError(code)) if code == SEALS_ON_CREATE
+        ));
+        assert!(runs.get(SPACE, &run.base.id).await.unwrap().is_none());
+        // Outside a backend transfer the history import is not available.
+        assert!(matches!(
+            runs.import_for_transfer(run.clone()).await,
+            Err(StorageError::Conflict(_))
+        ));
+        assert!(runs.get(SPACE, &run.base.id).await.unwrap().is_none());
+    }
+    let mut empty = template.clone();
+    empty.base.id = RecordId::new_v4(TableName::WorkRun);
+    empty.metrics.custom.insert(SEALS.into(), json!({}));
+    assert_eq!(runs.create(empty.clone()).await.unwrap(), empty);
+}
+
+#[tokio::test]
+async fn ordinary_creation_refuses_seals_embedded() {
+    creation_refuses_seals(true).await;
+}
+
+#[tokio::test]
+async fn ordinary_creation_refuses_seals_surreal() {
+    creation_refuses_seals(false).await;
+}
+
+/// Fixture only: store `run` as it is, seals included, the way a store
+/// written before seals were paired with their artifacts could hold it. No
+/// repository operation can produce this record.
+async fn store_legacy_run(client: &StorageClient, run: WorkRun) -> WorkRun {
+    if let Some(store) = client.embedded_store() {
+        return store.create(run).await.unwrap();
+    }
+    client
+        .query_bind_checked(
+            "CREATE $id CONTENT $record;",
+            crate::bindings! {
+                "id" => crate::surreal::thing_from_record_id(&run.base.id),
+                "record" => WorkRunRepository::work_run_to_value(&run).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    run
 }
 
 #[tokio::test]
@@ -330,8 +494,8 @@ async fn interrupted_pair_write_stores_nothing_surreal() {
     interrupted_pair(false).await;
 }
 
-/// A seal that exists without its artifact (only possible for a record
-/// written outside the pair transaction) authorizes nothing: offering the
+/// A seal that exists without its artifact (a legacy record: no repository
+/// operation stores one) authorizes nothing: offering the
 /// identical seal again is refused rather than completed.
 async fn orphan_seal(embedded: bool) {
     let client = client(embedded).await;
@@ -344,7 +508,7 @@ async fn orphan_seal(embedded: bool) {
         SEALS.into(),
         json!({ artifact.base.id.to_string(): seal("a") }),
     );
-    let orphaned = runs.create(orphaned).await.unwrap();
+    let orphaned = store_legacy_run(&client, orphaned).await;
     for offered in [seal("a"), seal("b")] {
         assert!(matches!(
             runs.create_sealed_artifact(SPACE, &orphaned.base.id, artifact.clone(), offered)

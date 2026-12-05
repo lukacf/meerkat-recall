@@ -399,3 +399,52 @@ async fn a_refused_run_update_is_a_terminal_integrity_failure_and_a_stale_one_is
         );
     }
 }
+
+/// A producer whose run was closed (interrupted, lease recovered) cannot
+/// seal, also after a stale writer made the run unfinished again. The
+/// refusal has the disposition of a lost attempt, not a retry and not an
+/// integrity failure, and stores nothing.
+#[tokio::test]
+async fn a_closed_run_cannot_seal_and_the_refusal_is_a_lost_attempt() {
+    use crate::scheduler::execution_contract::{classify_failure, FailureClass};
+    for storage in backends().await {
+        let repo = WorkRunRepository::new(storage.clone());
+        let run = frozen_run(&storage).await;
+        let id = run.base.id.clone();
+        let mut closed = run.clone();
+        closed.completed_at = Some(chrono::Utc::now());
+        closed.error = Some("attempt_interrupted".into());
+        repo.update(SPACE, &id, closed).await.expect("closed");
+
+        for reopened in [false, true] {
+            if reopened {
+                // The interrupted attempt writes its earlier copy back.
+                repo.update(SPACE, &id, run.clone()).await.expect("stale");
+                assert!(run_of(&storage, &id).await.completed_at.is_none());
+            }
+            let before = run_of(&storage, &id).await;
+            let artifact = candidate(SPACE, &id);
+            let error = write_sealed_artifact(
+                &storage,
+                SPACE,
+                &id,
+                artifact.clone(),
+                &seal_of_an_empty_proposal(),
+            )
+            .await
+            .expect_err("a closed run cannot seal");
+            assert!(!is_integrity_failure(&error), "{error}");
+            assert_eq!(
+                classify_failure(&anyhow::Error::new(error)),
+                FailureClass::LostLease,
+                "reopened: {reopened}"
+            );
+            assert_eq!(run_of(&storage, &id).await, before);
+            assert!(WorkArtifactRepository::new(storage.clone())
+                .get(SPACE, &artifact.base.id)
+                .await
+                .expect("read")
+                .is_none());
+        }
+    }
+}

@@ -228,6 +228,15 @@ fn classify_storage(error: &StorageError) -> FailureClass {
         StorageError::Conflict(message) if message.contains("stale_attempt") => {
             FailureClass::LostLease
         }
+        // A paired seal-and-artifact write offered to a run that is closed:
+        // the attempt was interrupted or its lease recovered while it was
+        // still running. Its authority is gone, like a lost lease; the
+        // recovery that closed the run decides what the work item does next.
+        StorageError::Conflict(message)
+            if message.contains(elephant_storage::work_run_repository::SEAL_REFUSED) =>
+        {
+            FailureClass::LostLease
+        }
         // An update that would add or change a verdict seal or the frozen
         // verification format: an integrity failure, whichever way the
         // storage error reached this point. Retrying cannot make it right.
@@ -460,13 +469,22 @@ mod tests {
         // that lost a race with a concurrent change of the run.
         for other in [
             "work_run_changed_during_write_once_update",
-            "work_run_seal_refused",
             "any other conflict",
         ] {
             let error =
                 anyhow::Error::new(PipelineError::from(StorageError::Conflict(other.into())));
             assert_eq!(classify_failure(&error), FailureClass::Transient, "{other}");
         }
+        // A seal offered to a closed run has the disposition of a lost
+        // attempt: abandoned by this worker, never retried by it.
+        let closed = anyhow::Error::new(PipelineError::from(StorageError::Conflict(
+            elephant_storage::work_run_repository::SEAL_REFUSED.into(),
+        )));
+        assert_eq!(classify_failure(&closed), FailureClass::LostLease);
+        assert_eq!(
+            retry_action(FailureClass::LostLease, 1, 3, 5, 60),
+            RetryAction::Abandon
+        );
     }
 
     #[test]

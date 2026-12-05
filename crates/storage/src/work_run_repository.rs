@@ -21,7 +21,19 @@ pub use trusted_proposal_context::create_trusted_proposal_context;
 
 /// Custom metrics of a work run that are written once: a stored value is
 /// never replaced or lost by a later update of the run.
-pub const WRITE_ONCE_RUN_METRICS: [&str; 1] = ["extraction_verification_format"];
+pub const WRITE_ONCE_RUN_METRICS: [&str; 2] = ["extraction_verification_format", SEALS_CLOSED_KEY];
+
+/// Custom metric that records that a work run was closed and then written
+/// back as unfinished (by a writer holding an earlier copy of it, also
+/// after the run was archived).
+///
+/// Closing an attempt ends its right to add seals for good. A reopened run
+/// reads as unfinished, so the store sets this marker in the transaction
+/// that reopens it, and [`WorkRunRepository::create_sealed_artifact`]
+/// refuses a run that carries it. The marker is write-once like the frozen
+/// format: no later update can drop it. A run that was never reopened
+/// carries no marker.
+pub const SEALS_CLOSED_KEY: &str = "extraction_seals_closed";
 
 /// Custom metrics of a work run that are maps of write-once entries, one
 /// per work artifact id.
@@ -39,7 +51,8 @@ pub const WRITE_ONCE_CONFLICT: &str = "work_run_write_once_metric_conflict";
 /// stored without its artifact, or whose artifact already exists unsealed.
 pub const SEAL_CONFLICT: &str = "work_run_seal_conflict";
 
-/// Error text of a paired write offered to a run that is already finished.
+/// Error text of a paired write offered to a run that is finished, or was
+/// finished and reopened: the attempt no longer has the right to seal.
 pub const SEAL_REFUSED: &str = "work_run_seal_refused";
 
 /// Carry the write-once metrics stored in `old` into `new`.
@@ -121,6 +134,41 @@ pub fn preserve_write_once_metrics(
     }
     Ok(())
 }
+
+/// Keep the closure of `old` for seal eligibility in `new`, which is about
+/// to replace it: a closed run written back as unfinished is marked with
+/// [`SEALS_CLOSED_KEY`].
+pub(crate) fn preserve_seal_closure(old: &WorkRun, new: &mut WorkRun) {
+    if reopens(old, new) {
+        new.metrics
+            .custom
+            .insert(SEALS_CLOSED_KEY.to_string(), serde_json::Value::Bool(true));
+    }
+}
+
+/// Whether `new` would make the closed run `old` unfinished again.
+pub(crate) const fn reopens(old: &WorkRun, new: &WorkRun) -> bool {
+    old.completed_at.is_some() && new.completed_at.is_none()
+}
+
+/// Whether `run` can no longer take a seal: it is finished, or it was
+/// finished once and written back as unfinished.
+pub(crate) fn seals_closed(run: &WorkRun) -> bool {
+    run.completed_at.is_some() || run.metrics.custom.contains_key(SEALS_CLOSED_KEY)
+}
+
+/// Whether `metrics` hold a verdict seal (anything but an absent or empty
+/// seals map).
+pub(crate) fn holds_seals(metrics: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+    WRITE_ONCE_RUN_METRIC_MAPS.iter().any(|key| {
+        metrics
+            .get(*key)
+            .is_some_and(|seals| seals.as_object().is_none_or(|entries| !entries.is_empty()))
+    })
+}
+
+/// Error text of an ordinary run creation that supplies verdict seals.
+pub const SEALS_ON_CREATE: &str = "work_run_created_with_seals";
 
 /// Whether either side holds a write-once run metric.
 fn holds_write_once_metric(metrics: &std::collections::HashMap<String, serde_json::Value>) -> bool {
@@ -269,6 +317,21 @@ impl WorkRunRepository {
     #[must_use]
     pub const fn new(client: StorageClient) -> Self {
         Self { client }
+    }
+
+    /// Preserve a historical run, with the verdict seals it holds, under
+    /// backend-transfer custody.
+    ///
+    /// Ordinary creation ([`Repository::create`]) refuses a run that
+    /// already holds seals, because a seal is only ever stored with its
+    /// artifact. A transfer copies history that was sealed that way in its
+    /// source store, so it keeps the record exactly as it was.
+    ///
+    /// # Errors
+    /// Requires exclusive backend-transfer custody and refuses an existing
+    /// hot or archived identity. The caller must reconcile the transfer.
+    pub async fn import_for_transfer(&self, record: WorkRun) -> StorageResult<WorkRun> {
+        crate::work_retention::import_run_for_transfer(&self.client, record).await
     }
 
     /// Converts a WorkRun to a SurrealDB value for insertion.
@@ -509,8 +572,10 @@ impl WorkRunRepository {
     /// failure after verification cannot leave a seal that blocks or
     /// discards the verified proposal, and a seal can never wait for a
     /// later, different candidate. The run must be the hot, unfinished run
-    /// the artifact links to: an attempt that was closed as interrupted
-    /// cannot seal afterwards.
+    /// the artifact links to, and it must never have been closed: closing
+    /// an attempt ends its right to seal for good, also when a writer
+    /// holding an earlier copy writes the run back as unfinished or
+    /// restores it from the archive ([`SEALS_CLOSED_KEY`]).
     ///
     /// The seal value and the artifact's type and status are opaque here: a
     /// run may seal several artifacts, an empty proposal or a rejected one.
@@ -522,7 +587,7 @@ impl WorkRunRepository {
     /// already exists unsealed, or an artifact that does not belong to the
     /// run: none of these is resolved by retrying.
     /// `StorageError::Conflict` naming [`SEAL_REFUSED`] when the run is
-    /// finished. `StorageError::NotFound` when the run is missing; other
+    /// finished or was finished before. `StorageError::NotFound` when the run is missing; other
     /// storage failures.
     pub async fn create_sealed_artifact(
         &self,

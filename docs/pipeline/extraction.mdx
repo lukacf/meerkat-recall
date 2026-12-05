@@ -423,6 +423,18 @@ seal, is refused. Because no seal exists without its artifact, an
 interrupted attempt leaves either the sealed artifact, which is replayed
 without a second verification, or nothing, which is an ordinary retry.
 
+A new work run cannot be created with seals; a backend transfer imports
+sealed run history under its exclusive custody. Closing an attempt ends its
+right to seal for good: a run that was finished, also one that a stale
+writer or a restore from the archive made unfinished again, takes no further
+seal, and a producer that tries is treated as an attempt that lost its
+lease. Returned metrics cannot introduce the frozen format or the frozen
+extraction budget after execution, and cannot change them or add a seal. Such
+a result, and a run update that would change a seal or the format, is an
+`extraction_integrity:` failure: the attempt is settled once as a terminal
+failure with its stored authority and usage, and is neither retried nor
+repaired. Genuine transaction conflicts keep their retries.
+
 A staged artifact must agree with its run exactly: at first validation,
 when a previously validated artifact is resumed after a restart, and once
 more at the final bundle comparison before a new commit is written. Any of

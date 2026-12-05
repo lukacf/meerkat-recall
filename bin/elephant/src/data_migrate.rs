@@ -1425,6 +1425,9 @@ async fn copy_snapshot(
         fingerprints,
         dst
     );
+    // Runs keep the verdict seals of their sealed artifacts. Ordinary
+    // creation refuses a run that arrives with seals; the transfer import
+    // preserves the history as it was, under this transfer's custody.
     copy_table!(
         src,
         WorkRunRepository::new(dst.clone()),
@@ -1432,7 +1435,8 @@ async fn copy_snapshot(
         "work_run",
         report,
         fingerprints,
-        dst
+        dst,
+        import_for_transfer
     );
     let item_archives = src
         .scan::<elephant_types::records::WorkItemArchive>()
@@ -2005,6 +2009,93 @@ mod tests {
             hex::encode(Sha256::digest(serde_json::to_vec(&inventory).unwrap()))
         );
         assert_eq!(std::fs::read(&snapshot).unwrap(), original);
+    }
+
+    /// A hot run with verdict seals is history a transfer must keep. The
+    /// ordinary create refuses it; the transfer import stores it exactly,
+    /// only under the exclusive transfer, and never over an existing run.
+    #[tokio::test]
+    async fn sealed_run_history_is_imported_only_under_transfer_custody() {
+        use elephant_storage::work_run_repository::WRITE_ONCE_RUN_METRIC_MAPS;
+        use elephant_types::records::{BaseFields, WorkRunMetrics};
+        use elephant_types::{Link, RecordId, TableName};
+
+        for dst in [
+            StorageClient::new_memory().await.unwrap(),
+            StorageClient::new_embedded().await.unwrap(),
+        ] {
+            let mut metrics = WorkRunMetrics::default();
+            metrics.custom.insert(
+                WRITE_ONCE_RUN_METRIC_MAPS[0].into(),
+                serde_json::json!({"work_artifact:a": {"records_sha256": "one", "verifier": null}}),
+            );
+            let run = WorkRun {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkRun),
+                    "space".into(),
+                    "fixture".into(),
+                ),
+                work_item: Link::new(RecordId::new_v4(TableName::WorkItem)),
+                attempt: 1,
+                started_at: chrono::Utc::now(),
+                completed_at: Some(chrono::Utc::now()),
+                success: true,
+                error: None,
+                metrics,
+                worker_id: "worker".into(),
+                worker_version: "1".into(),
+                model_version: None,
+                prompt_id: None,
+                config_hash: None,
+            };
+            assert!(
+                WorkRunRepository::new(dst.clone())
+                    .import_for_transfer(run.clone())
+                    .await
+                    .is_err(),
+                "no import outside a transfer"
+            );
+            let original = run.clone();
+            let stale = dst
+                .with_transfer_barrier(&"b".repeat(64), move |exclusive| async move {
+                    elephant_migrations::apply_schema(&exclusive).await.unwrap();
+                    let repo = WorkRunRepository::new(exclusive.clone());
+                    assert!(
+                        repo.create(run.clone()).await.is_err(),
+                        "ordinary creation refuses seals, also during a transfer"
+                    );
+                    assert!(repo.get("space", &run.base.id).await.unwrap().is_none());
+                    assert_eq!(repo.import_for_transfer(run.clone()).await.unwrap(), run);
+                    assert_eq!(
+                        repo.get("space", &run.base.id).await.unwrap(),
+                        Some(run.clone())
+                    );
+                    assert!(
+                        repo.import_for_transfer(run.clone()).await.is_err(),
+                        "hot identity cannot be overwritten"
+                    );
+                    Ok(exclusive)
+                })
+                .await
+                .unwrap();
+            let mut later = original.clone();
+            later.base.id = RecordId::new_v4(TableName::WorkRun);
+            assert!(
+                WorkRunRepository::new(stale.clone())
+                    .import_for_transfer(later)
+                    .await
+                    .is_err(),
+                "expired transfer client cannot keep import authority"
+            );
+            drop(stale);
+            assert_eq!(
+                WorkRunRepository::new(dst)
+                    .get("space", &original.base.id)
+                    .await
+                    .unwrap(),
+                Some(original)
+            );
+        }
     }
 
     #[tokio::test]

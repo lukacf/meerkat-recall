@@ -1045,13 +1045,13 @@ fn duplicate_foreign_or_missing_verifier_index_publishes_nothing_with_every_sett
 const BOTH_SUPPORTED: [(usize, bool); 2] = [(0, true), (1, true)];
 
 /// The decisions of [`BOTH_SUPPORTED`] as the verifier's answer, sent as
-/// written: without a request id, or with `request_id`.
-fn uncorrelated_answer(request_id: Option<&str>) -> Reply {
+/// written: without a request id, or with `request_id` as given.
+fn uncorrelated_answer(request_id: Option<Value>) -> Reply {
     let Reply::Output(mut answer) = verdicts(&BOTH_SUPPORTED, true) else {
         unreachable!("verdicts are an output");
     };
     if let Some(id) = request_id {
-        answer["request_id"] = json!(id);
+        answer["request_id"] = id;
     }
     Reply::Verbatim(answer)
 }
@@ -1074,6 +1074,10 @@ async fn assert_nothing_applied(fixture: &Fixture, attempt: &StageAttempt) {
         "no rejected proposal: no grounding repair is owed"
     );
     assert!(!custom.contains_key("extraction_verdict_seals"));
+    assert!(
+        !custom.contains_key("grounded_extraction_node_failure_v1"),
+        "no node failure: no fresh extraction is granted"
+    );
     assert!(published(fixture).await.is_empty());
     assert_eq!(entities(fixture).await, 0);
 }
@@ -1121,7 +1125,7 @@ fn a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_n
             true,
             &gauge,
             vec![Reply::Output(gauge.proposal_of(&kept))],
-            vec![uncorrelated_answer(Some(&other))],
+            vec![uncorrelated_answer(Some(json!(other)))],
         ))
         .await;
         let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
@@ -1167,141 +1171,41 @@ fn a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_n
     });
 }
 
-/// Calls of one verification whose every answer lacks the request id: the
-/// request and its structured-output retries.
+/// Calls of one verification whose every answer is invalid structured
+/// output: the request and its structured-output retries.
 const ASKED: usize = 3;
 
-/// A response WITHOUT the request id never reaches the decisions either:
-/// the verifier's response schema requires the id, so the answer is
-/// invalid structured output. The same request (same id) is asked again
-/// inside the attempt, and when every answer lacks the id the attempt fails
-/// as invalid verifier output does on main: nothing is staged, no rejected
-/// proposal is recorded, and the node gets one fresh extraction. That fresh
-/// attempt is a first proposal, not a repair; it asks under a new id, and
-/// the answer made for THAT request publishes.
+/// A correlated verifier response whose `request_id` is missing or
+/// unusable stops on that FIRST response with `support_protocol_failure:`,
+/// exactly as one with the id of another request does. One verifier
+/// dispatch, terminal on the original attempt (attempt 1, no retry), no
+/// applied decision, no receipt, artifact, verdict record, seal, rejection
+/// record or node-failure record, no queued repair and no fresh first
+/// proposal. The error names what was wrong with the id: absent or null,
+/// not a string, or a string that is not this request's id (also the
+/// empty string).
+///
+/// Controls: a matching echo passes (the mixed and restart tests and the
+/// first half of the foreign-id test); the right id with decisions that
+/// are invalid structured output keeps the structured-output handling (the
+/// next test); with every setting off the request and the response carry
+/// no id and equal main's
+/// (`with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains`).
 #[test]
-fn a_verifier_response_without_its_request_id_is_refused_and_the_fresh_attempt_asks_under_a_new_id()
-{
+fn a_missing_or_unusable_request_id_stops_on_the_first_verifier_response() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let gauge = Gauge::synthetic();
         let kept = gauge.supported();
-        let mut support = vec![uncorrelated_answer(None); ASKED];
-        support.push(verdicts(&BOTH_SUPPORTED, true));
-        let Run {
-            fixture,
-            provider,
-            extractor,
-            item,
-        } = Box::pin(start(
-            memory(true).await,
-            true,
-            &gauge,
-            vec![
-                Reply::Output(gauge.proposal_of(&kept)),
-                Reply::Output(gauge.proposal_of(&kept)),
-            ],
-            support,
-        ))
-        .await;
-        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
-        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
-        let error = result.as_ref().expect_err("id-less answers refused");
-        assert_eq!(classify_failure(error), FailureClass::Transient);
-        assert_eq!(provider.counts(), (1, ASKED));
-        let asked = provider.calls_of(Role::Support);
-        let sent = asked[0].request_id.clone().expect("a correlated request");
-        assert!(
-            asked
-                .iter()
-                .all(|call| call.request_id.as_ref() == Some(&sent)),
-            "the same request is asked again, never a new one answered by the old reply"
-        );
-        Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
-        assert_eq!(
-            Box::pin(attempt.settle(&fixture, result)).await,
-            Err(FailureClass::Transient)
-        );
-        assert_eq!(
-            operation(&fixture).await.state,
-            OperationState::FailedRetryable
-        );
-
-        let fresh = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
-        let result = Box::pin(fresh.execute(&fixture, &extractor)).await;
-        assert!(result.is_ok(), "the fresh attempt stages: {result:?}");
-        assert_eq!(
-            extractor
-                .contexts()
-                .iter()
-                .map(|(_, repair)| *repair)
-                .collect::<Vec<_>>(),
-            [false, false],
-            "a fresh first proposal: no grounding repair is requested"
-        );
-        assert_eq!(provider.counts(), (2, ASKED + 1));
-        let again = provider.calls_of(Role::Support)[ASKED]
-            .request_id
-            .clone()
-            .expect("a correlated request");
-        assert_ne!(again, sent, "the fresh attempt has its own id");
-        assert_eq!(Box::pin(fresh.settle(&fixture, result)).await, Ok(()));
-        Box::pin(fixture.finish_publication()).await;
-        assert_eq!(operation(&fixture).await.state, OperationState::Completed);
-        let facts = published(&fixture).await;
-        assert_published(&gauge, &kept, &facts);
-        let run = fresh.run_id.to_string();
-        assert!(
-            facts
-                .iter()
-                .all(|fact| json!(fact)["provenance"]["work_run_id"] == run.as_str()),
-            "every fact comes from the run whose request was answered"
-        );
-        assert_eq!(provider.counts(), (2, ASKED + 1));
-        assert_eq!(provider.remaining(), (0, 0));
-    });
-}
-
-/// EXPECTED FAILURE, prepared for the request-correlation fix of the
-/// verifier (not final: to be completed on the head that carries the fix).
-/// The contract: a correlated verifier response whose `request_id` is
-/// missing or unusable stops on that FIRST response with
-/// `support_protocol_failure:`. Exactly one verifier dispatch, terminal
-/// settlement on the original attempt, no applied decision, receipt or
-/// artifact, no queued repair and no fresh first proposal.
-///
-/// Today the echo is checked after the generic structured-output retries
-/// (the passing test above pins that: three dispatches, then a fresh first
-/// proposal), so this test panics on its first assertion, the dispatch
-/// count, in its first case. Three id-less answers are scripted so that the
-/// old behaviour reaches that assertion and nothing else. When the fix
-/// lands this test stops panicking and fails: remove `should_panic`, check
-/// each unusable form against the fixed decoder, and delete the test above.
-///
-/// Controls that stay as they are: a matching echo passes (the mixed and
-/// restart tests, and the first half of the foreign-id test), and with
-/// every setting off the request and the response carry no id and equal
-/// main's (`with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains`).
-#[test]
-#[should_panic(expected = "exactly one verifier dispatch")]
-fn expected_failure_a_missing_or_unusable_request_id_stops_on_the_first_verifier_response() {
-    let _settings = Settings::apply(&OPT_IN);
-    scenario(|| async {
-        let gauge = Gauge::synthetic();
-        let kept = gauge.supported();
-        let Reply::Output(decisions) = verdicts(&BOTH_SUPPORTED, true) else {
-            unreachable!("verdicts are an output");
-        };
-        for (name, request_id) in [
-            ("missing", None),
-            ("null", Some(Value::Null)),
-            ("empty", Some(json!(""))),
-            ("not a string", Some(json!(7))),
+        for (name, request_id, reason) in [
+            ("missing", None, "no request id"),
+            ("null", Some(Value::Null), "no request id"),
+            ("not a string", Some(json!(7)), "an unusable request id"),
+            ("a list", Some(json!(["x"])), "an unusable request id"),
+            ("empty", Some(json!("")), "the id of another request"),
         ] {
-            let mut answer = decisions.clone();
-            if let Some(id) = request_id {
-                answer["request_id"] = id;
-            }
+            // Behind the refused answer: what a retry of the verifier, a
+            // repair or a fresh first proposal would be answered with.
             let Run {
                 fixture,
                 provider,
@@ -1315,10 +1219,14 @@ fn expected_failure_a_missing_or_unusable_request_id_stops_on_the_first_verifier
                     Reply::Output(gauge.proposal_of(&kept)),
                     Reply::Output(gauge.proposal_of(&kept)),
                 ],
-                vec![Reply::Verbatim(answer); ASKED],
+                vec![
+                    uncorrelated_answer(request_id),
+                    verdicts(&BOTH_SUPPORTED, true),
+                ],
             ))
             .await;
             let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+            assert_eq!(attempt.item.attempts, 1, "{name}");
             let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
             assert_eq!(
                 provider.calls_of(Role::Support).len(),
@@ -1326,10 +1234,12 @@ fn expected_failure_a_missing_or_unusable_request_id_stops_on_the_first_verifier
                 "{name}: exactly one verifier dispatch"
             );
             assert_eq!(provider.counts(), (1, 1), "{name}");
-            assert_eq!(provider.remaining(), (1, ASKED - 1), "{name}");
+            assert_eq!(provider.remaining(), (1, 1), "{name}");
             let error = result.as_ref().expect_err("unusable echo refused");
             assert!(
-                format!("{error:#}").contains("support_protocol_failure:"),
+                format!("{error:#}").ends_with(&format!(
+                    "support_protocol_failure: the verifier response carries {reason}"
+                )),
                 "{name}: {error:#}"
             );
             assert_eq!(classify_failure(error), FailureClass::Terminal, "{name}");
@@ -1359,9 +1269,108 @@ fn expected_failure_a_missing_or_unusable_request_id_stops_on_the_first_verifier
                 "{name}: no repair and no fresh first proposal is queued"
             );
             assert_eq!(extractor.contexts().len(), 1, "{name}");
-            assert!(published(&fixture).await.is_empty(), "{name}");
+            Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
             assert_eq!(provider.counts(), (1, 1), "{name}");
+            assert_eq!(provider.remaining(), (1, 1), "{name}");
         }
+    });
+}
+
+/// Control: the RIGHT id with decisions that are invalid structured output
+/// is not a protocol failure and keeps the handling of invalid verifier
+/// output, as on main. The same request (same id) is asked [`ASKED`]
+/// times, nothing is staged and no rejected proposal is recorded, and the
+/// node gets the one fresh extraction: a first proposal, not a repair,
+/// under a new id, whose answer publishes.
+#[test]
+fn the_right_request_id_with_invalid_decisions_keeps_the_structured_output_handling() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let gauge = Gauge::synthetic();
+        let kept = gauge.supported();
+        // `Reply::Output` echoes the id of the request it answers.
+        let mut support = vec![Reply::Output(json!({"decisions": "both supported"})); ASKED];
+        support.push(verdicts(&BOTH_SUPPORTED, true));
+        let Run {
+            fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start(
+            memory(true).await,
+            true,
+            &gauge,
+            vec![
+                Reply::Output(gauge.proposal_of(&kept)),
+                Reply::Output(gauge.proposal_of(&kept)),
+            ],
+            support,
+        ))
+        .await;
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        let error = result.as_ref().expect_err("invalid decisions refused");
+        assert!(
+            !format!("{error:#}").contains("support_protocol_failure"),
+            "{error:#}"
+        );
+        assert_eq!(classify_failure(error), FailureClass::Transient);
+        assert_eq!(provider.counts(), (1, ASKED));
+        let asked = provider.calls_of(Role::Support);
+        let sent = asked[0].request_id.clone().expect("a correlated request");
+        assert!(
+            asked
+                .iter()
+                .all(|call| call.request_id.as_ref() == Some(&sent)),
+            "the same request is asked again"
+        );
+        assert!(
+            WorkArtifactRepository::new(fixture.storage.clone())
+                .find_by_work_run(&attempt.run_id)
+                .await
+                .expect("run artifacts")
+                .iter()
+                .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE),
+            "nothing is staged"
+        );
+        let custom = attempt.run(&fixture).await.metrics.custom;
+        assert!(!custom.contains_key("grounded_extraction_rejection_v1"));
+        assert_eq!(
+            custom["grounded_extraction_node_failure_v1"]["code"],
+            "structured_output_invalid"
+        );
+        assert_eq!(
+            Box::pin(attempt.settle(&fixture, result)).await,
+            Err(FailureClass::Transient)
+        );
+        assert_eq!(
+            operation(&fixture).await.state,
+            OperationState::FailedRetryable
+        );
+
+        let fresh = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(fresh.execute(&fixture, &extractor)).await;
+        assert!(result.is_ok(), "the fresh attempt stages: {result:?}");
+        assert_eq!(
+            extractor
+                .contexts()
+                .iter()
+                .map(|(_, repair)| *repair)
+                .collect::<Vec<_>>(),
+            [false, false],
+            "a fresh first proposal, not a repair"
+        );
+        let again = provider.calls_of(Role::Support)[ASKED]
+            .request_id
+            .clone()
+            .expect("a correlated request");
+        assert_ne!(again, sent, "the fresh attempt has its own id");
+        assert_eq!(Box::pin(fresh.settle(&fixture, result)).await, Ok(()));
+        Box::pin(fixture.finish_publication()).await;
+        assert_eq!(operation(&fixture).await.state, OperationState::Completed);
+        assert_published(&gauge, &kept, &published(&fixture).await);
+        assert_eq!(provider.counts(), (2, ASKED + 1));
+        assert_eq!(provider.remaining(), (0, 0));
     });
 }
 
@@ -2436,8 +2445,12 @@ fn an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminal
 /// its staged candidate is changed by `damage` before validation. The
 /// candidate must be refused as a whole with an error that starts with
 /// `extraction_integrity:`; the replacement completes nothing and the
-/// earlier revision keeps serving.
-async fn integrity_rejected_replacement(damage: impl FnOnce(&mut WorkArtifact, &Gauge)) {
+/// earlier revision keeps serving. `code` is the reason code the failed
+/// work item and its run must keep.
+async fn integrity_rejected_replacement(
+    code: &str,
+    damage: impl FnOnce(&mut WorkArtifact, &Gauge),
+) {
     let gauge = Gauge::synthetic();
     let dated = Gauge::dated();
     let kept = gauge.supported();
@@ -2510,6 +2523,41 @@ async fn integrity_rejected_replacement(damage: impl FnOnce(&mut WorkArtifact, &
         "{reason}"
     );
 
+    // The durable reason, read back from the store: the failed work item
+    // and its settled run keep the stage and a reason code from the fixed
+    // vocabulary, and nothing of the nested sentence, the claims or the
+    // document.
+    let stored = format!("validate_artifacts failed: extraction_integrity:{code}");
+    let failed: Vec<_> = WorkItemRepository::new(fixture.storage.clone())
+        .find_by_status(fixture.space(), WorkItemStatus::Failed)
+        .await
+        .expect("failed work")
+        .into_iter()
+        .filter(|failed| failed.kind == VALIDATE_ARTIFACTS_KIND)
+        .collect();
+    assert_eq!(failed.len(), 1, "one failed validation");
+    assert_eq!(failed[0].attempts, 1, "the original attempt, not retried");
+    assert_eq!(failed[0].last_error.as_deref(), Some(stored.as_str()));
+    let runs = WorkRunRepository::new(fixture.storage.clone())
+        .find_by_work_item(&failed[0].base.id)
+        .await
+        .expect("validation runs");
+    assert_eq!(runs.len(), 1, "one settled run");
+    assert!(!runs[0].success);
+    assert!(runs[0].completed_at.is_some());
+    assert_eq!(runs[0].error.as_deref(), Some(stored.as_str()));
+    for text in [
+        "upper shelf",
+        "lower shelf",
+        "reached",
+        "degrees",
+        "firing",
+        "Kiln",
+        "built_by",
+    ] {
+        assert!(!stored.contains(text), "no claim or document text: {text}");
+    }
+
     // No new completion, no bundle, and the prior publication serves on.
     let pending = operation(&fixture).await;
     assert_ne!(pending.state, OperationState::Completed);
@@ -2538,14 +2586,17 @@ async fn integrity_rejected_replacement(damage: impl FnOnce(&mut WorkArtifact, &
 fn an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication_keeps_serving() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
-        Box::pin(integrity_rejected_replacement(|staged, dated| {
-            let mut smuggled = staged.data["assertions"][0].clone();
-            smuggled["predicate_text"] = dated.claims()[0]["predicate_text"].clone();
-            staged.data["assertions"]
-                .as_array_mut()
-                .expect("staged claims")
-                .push(smuggled);
-        }))
+        Box::pin(integrity_rejected_replacement(
+            "claims_differ",
+            |staged, dated| {
+                let mut smuggled = staged.data["assertions"][0].clone();
+                smuggled["predicate_text"] = dated.claims()[0]["predicate_text"].clone();
+                staged.data["assertions"]
+                    .as_array_mut()
+                    .expect("staged claims")
+                    .push(smuggled);
+            },
+        ))
     });
 }
 
@@ -2556,14 +2607,17 @@ fn a_replacement_whose_verdict_records_were_stripped_completes_nothing_and_the_p
 ) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
-        Box::pin(integrity_rejected_replacement(|staged, _| {
-            staged
-                .data
-                .as_object_mut()
-                .expect("candidate payload")
-                .remove("_claim_verdicts")
-                .expect("verdict records");
-        }))
+        Box::pin(integrity_rejected_replacement(
+            "records_differ",
+            |staged, _| {
+                staged
+                    .data
+                    .as_object_mut()
+                    .expect("candidate payload")
+                    .remove("_claim_verdicts")
+                    .expect("verdict records");
+            },
+        ))
     });
 }
 
@@ -2574,12 +2628,15 @@ fn a_replacement_with_a_row_edited_after_verification_completes_nothing_and_the_
 ) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
-        Box::pin(integrity_rejected_replacement(|staged, _| {
-            let row = &mut staged.data["assertions"][0];
-            assert_eq!(row["object_literal"], "1040 degrees");
-            row["object_literal"] = json!("1140 degrees");
-            row["typed_object_literal"]["value"] = json!("1140 degrees");
-        }))
+        Box::pin(integrity_rejected_replacement(
+            "claims_differ",
+            |staged, _| {
+                let row = &mut staged.data["assertions"][0];
+                assert_eq!(row["object_literal"], "1040 degrees");
+                row["object_literal"] = json!("1140 degrees");
+                row["typed_object_literal"]["value"] = json!("1140 degrees");
+            },
+        ))
     });
 }
 

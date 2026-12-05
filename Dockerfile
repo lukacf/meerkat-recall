@@ -116,6 +116,12 @@ COPY docs/internal/recall-preview-contract /usr/share/meerkat-recall/docs/intern
 COPY docs/snapshot-durability.md docs/embedded-durable-commits.md /usr/share/meerkat-recall/docs/
 COPY scripts/release/THIRD_PARTY_SOURCE_NOTICES.txt /usr/share/meerkat-recall/third-party/SOURCE_NOTICES.txt
 COPY vendor/meerkat-provider-upstream.json /usr/share/meerkat-recall/third-party/meerkat-provider-upstream.json
+COPY vendor/reblessive-0.4.3 /usr/share/meerkat-recall/third-party/reblessive-0.4.3
+COPY vendor/reblessive-0.4.3-backport.md vendor/reblessive-0.4.3-backport.patch vendor/reblessive-0.4.3-upstream-sha256.json /usr/share/meerkat-recall/third-party/
+COPY vendor/rmcp-1.8.0 /usr/share/meerkat-recall/third-party/rmcp-1.8.0
+COPY vendor/rmcp-1.8.0-backport.md vendor/rmcp-1.8.0-backport.patch vendor/rmcp-1.8.0-upstream-sha256.json /usr/share/meerkat-recall/third-party/
+COPY vendor/rusqlite-0.37.0 /usr/share/meerkat-recall/third-party/rusqlite-0.37.0
+COPY vendor/rusqlite-0.37.0-backport.md vendor/rusqlite-0.37.0-backport.patch vendor/rusqlite-0.37.0-upstream-sha256.json /usr/share/meerkat-recall/third-party/
 COPY vendor/tokenizers-0.22.2 /usr/share/meerkat-recall/third-party/tokenizers-0.22.2
 COPY vendor/rav1e-0.8.1 /usr/share/meerkat-recall/third-party/rav1e-0.8.1
 COPY vendor/surrealdb-core-2.6.5 /usr/share/meerkat-recall/third-party/surrealdb-core-2.6.5

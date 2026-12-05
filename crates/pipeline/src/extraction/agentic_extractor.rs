@@ -1765,6 +1765,48 @@ fn parse_structured_output(output: &Value) -> Result<Vec<RawAssertion>, Pipeline
     Ok(raw_assertions)
 }
 
+/// Whether a verification produces verdict records: only when the evidence
+/// context or the unsupported-claims policy is not at its default. Unit
+/// tests of this crate always record, since they cannot set the process
+/// settings; the decision itself is tested directly.
+fn verdict_records_required(
+    context: super::SupportEvidenceContext,
+    policy: super::UnsupportedClaims,
+) -> bool {
+    cfg!(test) || verdict_records_setting(context, policy)
+}
+
+const fn verdict_records_setting(
+    context: super::SupportEvidenceContext,
+    policy: super::UnsupportedClaims,
+) -> bool {
+    !matches!(
+        (context, policy),
+        (
+            super::SupportEvidenceContext::Quote,
+            super::UnsupportedClaims::Reject
+        )
+    )
+}
+
+/// The verification settings of this process, as sealed with a run's
+/// verdict records.
+fn verification_settings() -> Result<serde_json::Value, PipelineError> {
+    Ok(json!({
+        "evidence_context": match super::support_context::configured_support_evidence_context()? {
+            super::SupportEvidenceContext::Quote => "quote",
+            super::SupportEvidenceContext::Document => "document",
+        },
+        "unsupported_claims": match super::unsupported_claims::configured_unsupported_claims()? {
+            super::UnsupportedClaims::Reject => "reject",
+            super::UnsupportedClaims::DropAfterRepair => "drop_after_repair",
+            super::UnsupportedClaims::Drop => "drop",
+        },
+        "occurrence_rule": super::support::occurrence_rule_enabled(),
+        "local_timezone": declared_source_timezone().map(|zone| zone.name()),
+    }))
+}
+
 fn append_repair_context(
     prompt: &mut String,
     ctx: &ExtractionContext,
@@ -2686,6 +2728,16 @@ impl AgenticExtractor {
                 )?;
             }
         }
+        // Verdict records are part of the new verification format. With the
+        // evidence context and the unsupported-claims policy at their
+        // defaults nothing is recorded and the staged payload is what it was.
+        if !verdict_records_required(
+            evidence_context,
+            super::unsupported_claims::configured_unsupported_claims()?,
+        ) {
+            records.clear();
+            return Ok(usage);
+        }
         *records = super::support_context::claim_verdict_records(
             proposed,
             assertions,
@@ -2951,7 +3003,7 @@ impl AgenticExtractor {
                 u32::try_from(tokens_used).unwrap_or(u32::MAX),
                 self.config.model.clone(),
             )
-            .with_claim_verdicts(claim_verdicts)
+            .with_claim_verdicts(claim_verdicts, Some(verification_settings()?))
             .with_action_disposition_proposals(action_proposals));
         }
 
@@ -3237,7 +3289,7 @@ impl AgenticExtractor {
             u32::try_from(tokens_used).unwrap_or(u32::MAX),
             self.config.model.clone(),
         )
-        .with_claim_verdicts(claim_verdicts)
+        .with_claim_verdicts(claim_verdicts, Some(verification_settings()?))
         .with_action_disposition_proposals(action_proposals))
     }
 }
@@ -4873,6 +4925,27 @@ mod tests {
 
     fn decision(index: usize, supported: bool) -> serde_json::Value {
         json!({"index": index, "supported": supported})
+    }
+
+    #[test]
+    fn verdict_records_belong_to_the_new_verification_settings_only() {
+        use crate::extraction::{SupportEvidenceContext, UnsupportedClaims};
+        // Both settings at their defaults: nothing is recorded or sealed.
+        assert!(!verdict_records_setting(
+            SupportEvidenceContext::Quote,
+            UnsupportedClaims::Reject
+        ));
+        for (context, policy) in [
+            (SupportEvidenceContext::Document, UnsupportedClaims::Reject),
+            (SupportEvidenceContext::Quote, UnsupportedClaims::Drop),
+            (
+                SupportEvidenceContext::Quote,
+                UnsupportedClaims::DropAfterRepair,
+            ),
+            (SupportEvidenceContext::Document, UnsupportedClaims::Drop),
+        ] {
+            assert!(verdict_records_setting(context, policy));
+        }
     }
 
     #[test]

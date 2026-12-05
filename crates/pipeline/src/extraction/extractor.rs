@@ -353,6 +353,9 @@ pub struct ExtractionResult {
     /// What independent verification decided about every proposed claim,
     /// accepted or not. Empty when the extractor records none.
     pub claim_verdicts: Vec<super::ClaimVerdictRecord>,
+    /// The verification settings in force when `claim_verdicts` were
+    /// produced, for the run's seal. `None` when no records were produced.
+    pub verification_settings: Option<serde_json::Value>,
 }
 
 impl ExtractionResult {
@@ -365,12 +368,19 @@ impl ExtractionResult {
             tokens_used,
             model,
             claim_verdicts: Vec::new(),
+            verification_settings: None,
         }
     }
 
-    /// Attach the per-claim verification records.
+    /// Attach the per-claim verification records and the settings they were
+    /// produced under.
     #[must_use]
-    pub fn with_claim_verdicts(mut self, records: Vec<super::ClaimVerdictRecord>) -> Self {
+    pub fn with_claim_verdicts(
+        mut self,
+        records: Vec<super::ClaimVerdictRecord>,
+        settings: Option<serde_json::Value>,
+    ) -> Self {
+        self.verification_settings = settings.filter(|_| !records.is_empty());
         self.claim_verdicts = records;
         self
     }
@@ -393,6 +403,7 @@ impl ExtractionResult {
             tokens_used: 0,
             model,
             claim_verdicts: Vec::new(),
+            verification_settings: None,
         }
     }
 

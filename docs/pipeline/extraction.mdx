@@ -296,21 +296,39 @@ investigation workflow that names the full read-only tool set.
 
 ### Verdict records
 
-Verification writes one record per proposed claim into the staged extraction
-payload under the optional key `_claim_verdicts`: the complete claim as the
-extractor proposed it, its proposed span and quote hash, whether its
+When the evidence context or the unsupported-claims policy is not at its
+default, verification writes one record per proposed claim into the staged
+extraction payload under the key `_claim_verdicts`: the complete claim as
+the extractor proposed it, its proposed span and quote hash, whether its
 evidence passed the exact checks, the verifier's factual decision as
 returned, the occurrence decision, the disposition (`accepted`,
 `refused_by_verifier`, `invalid_evidence`, `supported_without_receipt`), the
 evidence digest and the identity of the verification. A claim with invalid
-evidence has no verdict, which is not a refusal.
+evidence has no verdict, which is not a refusal. With both settings at their
+defaults nothing is recorded and the staged payload is unchanged.
 
-When a staged extraction carries records, validation checks the staged
-assertions against them: an assertion that holds a support receipt must be
-one of the proposed claims, in proposal order, that the records show as
-accepted, and its receipt must name the verification the record names. A
-payload without records is earlier work and is validated by its receipts
-alone. Records in a form this release does not know are an error.
+The payload cannot vouch for itself, so the producer also seals what it
+staged in the work run that owns the artifact (run metrics, key
+`extraction_verdict_seals`, one entry per artifact): the revision and node
+that were verified, a digest of the records, the staged claims by proposal
+index with the fingerprint of the receipt each holds, the verifier identity
+and the verification settings in force.
+
+Before an artifact of such a run can be published, at first validation and
+when a previously validated artifact is resumed after a restart, the staged
+payload must agree with the seal exactly: the same revision and node, the
+same records, the same claims in the same order with the same receipts, and
+receipts only on claims the verifier accepted. A disagreement fails
+validation with a message that starts with `extraction_integrity:`. The
+artifact is refused as a whole: it is not recorded as a rejected proposal,
+not offered to grounding repair, not trimmed to the claims that still check
+out and not validated by its receipts alone, and the prior publication of
+the source stays. A run that sealed nothing is earlier work, or work
+produced with both settings at their defaults; its artifacts carry no
+records and are validated as before. Which format a run requires is decided
+by its seal, not by the settings of the validating process: a sealed
+artifact stays eligible when process settings change, and a sealed run whose
+records are missing fails closed even with the settings off.
 
 ### Extraction budget
 

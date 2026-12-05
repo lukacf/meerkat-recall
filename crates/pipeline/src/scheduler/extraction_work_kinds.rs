@@ -1996,6 +1996,34 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             .insert("_source_window".into(), serde_json::json!([start, end]));
         boxed_extraction_work(|| context.ensure_current(storage)).await?;
     }
+    if !extraction_result.claim_verdicts.is_empty() {
+        // Seal what is about to be staged in the run that owns it, outside
+        // the payload, before the artifact exists.
+        let records: Vec<crate::extraction::ClaimVerdictRecord> = serde_json::from_value(
+            artifact_data
+                .get(CLAIM_VERDICTS_ARTIFACT_KEY)
+                .cloned()
+                .unwrap_or_default(),
+        )
+        .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
+        let staged: Vec<SerializedRawAssertion> =
+            serde_json::from_value(artifact_data.get("assertions").cloned().unwrap_or_default())
+                .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
+        let seal = super::verdict_seal::build_seal(
+            revision_id,
+            node_id,
+            &records,
+            &staged,
+            extraction_result
+                .verification_settings
+                .clone()
+                .unwrap_or(serde_json::Value::Null),
+        )?;
+        boxed_extraction_work(|| {
+            super::verdict_seal::write_seal(storage, space_id, work_run_id, &artifact_id, &seal)
+        })
+        .await?;
+    }
     // Create this producer's immutable work artifact.
     let mut base = BaseFields::new(artifact_id.clone(), space_id.to_string(), actor.to_string());
     base.security = node.base.security.clone();

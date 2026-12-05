@@ -479,85 +479,6 @@ pub mod validate_artifacts {
         errors
     }
 
-    /// Check the staged assertions against the verdict records of the same
-    /// extraction, when the payload carries them.
-    ///
-    /// The records list every claim the extractor proposed with the
-    /// verifier's decision. A staged assertion that holds a support receipt
-    /// must be one of the proposed claims, in proposal order, that the
-    /// records show as accepted, and its receipt must name the verification
-    /// the record names. So a receipt cannot sit on a claim the verifier
-    /// refused or was never asked about, and a claim cannot be added to or
-    /// reordered within the accepted set after verification.
-    ///
-    /// A payload without records is earlier work and is validated by its
-    /// receipts alone, as before. Records in a form this code does not know
-    /// are an error, never ignored.
-    pub(super) fn accepted_set_errors(
-        artifact: &WorkArtifact,
-        assertions: &[crate::scheduler::extraction_work_kinds::SerializedRawAssertion],
-    ) -> Vec<String> {
-        use crate::extraction::{ClaimDisposition, ClaimVerdictRecord, CLAIM_VERDICT_CONTRACT};
-        let Some(staged) = artifact
-            .data
-            .get(crate::scheduler::extraction_work_kinds::CLAIM_VERDICTS_ARTIFACT_KEY)
-        else {
-            return Vec::new();
-        };
-        let records: Vec<ClaimVerdictRecord> = match serde_json::from_value(staged.clone()) {
-            Ok(records) => records,
-            Err(error) => return vec![format!("Invalid claim verdict records: {error}")],
-        };
-        if records.iter().enumerate().any(|(index, record)| {
-            record.contract != CLAIM_VERDICT_CONTRACT || record.proposal_index != index
-        }) {
-            return vec!["Claim verdict records have an unknown contract or order".into()];
-        }
-        let mut errors = Vec::new();
-        let mut next = 0;
-        for (idx, assertion) in assertions.iter().enumerate() {
-            // The proposed claim this assertion is, searching forward only.
-            let found = records[next..].iter().position(|record| {
-                record
-                    .claim
-                    .get("subject")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(assertion.subject_text.as_str())
-                    && record
-                        .claim
-                        .get("predicate")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(assertion.predicate_text.as_str())
-                    && record
-                        .claim
-                        .get("object")
-                        .and_then(serde_json::Value::as_str)
-                        == assertion.object_text.as_deref()
-            });
-            let Some(offset) = found else {
-                errors.push(format!(
-                    "Assertion {idx} is not a claim of the verified proposal"
-                ));
-                continue;
-            };
-            let record = &records[next + offset];
-            next += offset + 1;
-            let Some(receipt) = &assertion.support_verification else {
-                continue;
-            };
-            if record.disposition != ClaimDisposition::Accepted {
-                errors.push(format!(
-                    "Assertion {idx} holds a receipt for a claim the verifier did not accept"
-                ));
-            } else if record.verifier.as_deref() != Some(receipt.verifier_identity()) {
-                errors.push(format!(
-                    "Assertion {idx} holds a receipt from another verification"
-                ));
-            }
-        }
-        errors
-    }
-
     fn validate_knowledge_candidates_payload(
         artifact: &WorkArtifact,
         require_support: bool,
@@ -646,10 +567,6 @@ pub mod validate_artifacts {
             {
                 errors.push(format!("Assertion {idx} event_lineage_key cannot be blank"));
             }
-        }
-
-        if require_support {
-            errors.extend(accepted_set_errors(artifact, &payload.assertions));
         }
 
         errors
@@ -758,6 +675,38 @@ pub mod validate_artifacts {
         Ok(errors)
     }
 
+    /// Refuse an extraction artifact that disagrees with the seal of its run.
+    ///
+    /// # Errors
+    ///
+    /// `PipelineError::ValidationError` whose message starts with
+    /// [`crate::scheduler::verdict_seal::INTEGRITY_FAILURE_PREFIX`].
+    async fn require_integrity(
+        staged_commit: &StagedCommit,
+        space_id: &str,
+        artifact: &WorkArtifact,
+    ) -> Result<(), PipelineError> {
+        if !matches!(
+            artifact.artifact_type.as_str(),
+            KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE | LEGACY_ASSERTION_BATCH_ARTIFACT_TYPE
+        ) {
+            return Ok(());
+        }
+        match crate::scheduler::verdict_seal::integrity_failure(
+            &staged_commit.storage,
+            space_id,
+            artifact,
+        )
+        .await?
+        {
+            None => Ok(()),
+            Some(reason) => Err(PipelineError::ValidationError(format!(
+                "{} {reason}",
+                crate::scheduler::verdict_seal::INTEGRITY_FAILURE_PREFIX
+            ))),
+        }
+    }
+
     /// A repair may reconsider a structurally valid proposal lacking semantic
     /// support. This never validates it for publication or manufactures support.
     pub(crate) async fn unsupported_proposal_indices(
@@ -765,6 +714,13 @@ pub mod validate_artifacts {
         space_id: &str,
         artifact: &WorkArtifact,
     ) -> Result<Option<Vec<usize>>, PipelineError> {
+        // A rejected proposal that no longer matches its seal is not repair
+        // input: the failure is one of integrity, not of grounding.
+        if artifact.artifact_type == KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
+            && artifact.status == ArtifactStatus::Rejected
+        {
+            require_integrity(staged_commit, space_id, artifact).await?;
+        }
         if artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
             || artifact.status != ArtifactStatus::Rejected
             || artifact.base.is_deleted()
@@ -808,6 +764,15 @@ pub mod validate_artifacts {
 
         let mut results = Vec::new();
         for artifact in artifacts {
+            // An artifact that disagrees with what its run sealed is refused
+            // as a whole, before and apart from ordinary validation: it is
+            // neither recorded as a rejected proposal nor repaired.
+            if matches!(
+                artifact.status,
+                ArtifactStatus::Draft | ArtifactStatus::Validated
+            ) {
+                require_integrity(staged_commit, space_id, &artifact).await?;
+            }
             if artifact.status == ArtifactStatus::Draft {
                 let errors = validation_errors(staged_commit, space_id, &artifact).await?;
                 let validated = staged_commit
@@ -992,160 +957,6 @@ mod tests {
     use elephant_types::Link;
 
     const TEST_SPACE: &str = "default";
-
-    /// A staged extraction payload with `kept` of three proposed claims
-    /// (verdicts: accepted, refused, accepted) and their verdict records.
-    fn staged_extraction(
-        kept: &[usize],
-        mutate: impl FnOnce(&mut Vec<crate::extraction::RawAssertion>, &mut serde_json::Value),
-    ) -> (WorkArtifact, ExtractionArtifactData) {
-        use crate::extraction::support_context::{claim_verdict_records, ProposedClaim};
-        use crate::extraction::{AssertionValidator, RawAssertion, SupportVerification};
-        use crate::scheduler::extraction_work_kinds::{
-            SerializedRawAssertion, CLAIM_VERDICTS_ARTIFACT_KEY,
-        };
-        use elephant_types::records::assertion::EvidenceSpan;
-        const TEXT: &str = "The pump runs. The valve is open.";
-        let revision = RecordId::new_v4(TableName::DocRevision);
-        let node = RecordId::new_v4(TableName::DocNode);
-        let claim = |subject: &str| RawAssertion {
-            support_verification: None,
-            subject_text: subject.into(),
-            predicate_text: "has_state".into(),
-            object_text: None,
-            object_literal: None,
-            evidence_span: EvidenceSpan {
-                revision: Link::new(revision.clone()),
-                node: Some(Link::new(node.clone())),
-                start: 0,
-                end: 14,
-                quote_hash: AssertionValidator::hash_quote(&TEXT[0..14]),
-            },
-            confidence: 0.9,
-            quote: Some(TEXT[0..14].into()),
-            source_event_time: None,
-            source_event_time_precision: None,
-            event_title: None,
-            event_lineage_key: None,
-            subject_entity_id: None,
-            subject_entity_type: None,
-            object_entity_id: None,
-            object_entity_type: None,
-            significance: None,
-        };
-        let mut proposal = vec![claim("The pump"), claim("The valve"), claim("The tank")];
-        let proposed = ProposedClaim::snapshot(&proposal);
-        for index in [0, 2] {
-            proposal[index].support_verification = Some(SupportVerification::verified(
-                &proposal[index],
-                "verifier-a",
-            ));
-        }
-        let records = claim_verdict_records(
-            &proposed,
-            &proposal,
-            &[0, 1, 2],
-            &[(0, true, None), (1, false, None), (2, true, None)],
-            None,
-            Some("verifier-a"),
-        );
-        let mut staged: Vec<RawAssertion> =
-            kept.iter().map(|index| proposal[*index].clone()).collect();
-        let mut records = serde_json::to_value(records).expect("records");
-        mutate(&mut staged, &mut records);
-        let payload = ExtractionArtifactData {
-            source_id: None,
-            node_id: node.to_string(),
-            revision_id: revision.to_string(),
-            assertions: staged
-                .iter()
-                .map(|raw| SerializedRawAssertion::from_raw(raw).expect("staged"))
-                .collect(),
-            tokens_used: 0,
-            model: "test".into(),
-            revision_text_len: 33,
-            withheld: None,
-        };
-        let mut data = serde_json::to_value(&payload).expect("payload");
-        if !records.is_null() {
-            data[CLAIM_VERDICTS_ARTIFACT_KEY] = records;
-        }
-        let mut artifact = make_artifact(&RecordId::new_v4(TableName::WorkRun));
-        artifact.data = data;
-        (artifact, payload)
-    }
-
-    #[test]
-    fn staged_assertions_must_be_the_accepted_claims_of_the_verified_proposal() {
-        use crate::extraction::SupportVerification;
-        use validate_artifacts::accepted_set_errors;
-        let check = |kept: &[usize],
-                     mutate: &dyn Fn(
-            &mut Vec<crate::extraction::RawAssertion>,
-            &mut serde_json::Value,
-        )| {
-            let (artifact, payload) = staged_extraction(kept, |staged, records| {
-                mutate(staged, records);
-            });
-            accepted_set_errors(&artifact, &payload.assertions)
-        };
-        let untouched: &dyn Fn(&mut Vec<crate::extraction::RawAssertion>, &mut serde_json::Value) =
-            &|_, _| {};
-        // The accepted set, and the whole proposal with its refused claim
-        // (the form a rejected window has), both agree with the records.
-        assert!(check(&[0, 2], untouched).is_empty());
-        assert!(check(&[0, 1, 2], untouched).is_empty());
-        // A payload without records is earlier work: receipts alone decide.
-        assert!(check(&[0, 2], &|_, records| *records = serde_json::Value::Null).is_empty());
-
-        // A receipt on the claim the verifier refused.
-        let errors = check(&[0, 1, 2], &|staged, _| {
-            staged[1].support_verification =
-                Some(SupportVerification::verified(&staged[1], "verifier-a"));
-        });
-        assert_eq!(
-            errors,
-            ["Assertion 1 holds a receipt for a claim the verifier did not accept"]
-        );
-        // A claim that was never proposed, even with a valid receipt.
-        let errors = check(&[0, 2], &|staged, _| {
-            staged[1].subject_text = "The boiler".into();
-            staged[1].support_verification =
-                Some(SupportVerification::verified(&staged[1], "verifier-a"));
-        });
-        assert_eq!(
-            errors,
-            ["Assertion 1 is not a claim of the verified proposal"]
-        );
-        // Accepted claims out of proposal order.
-        let errors = check(&[2, 0], untouched);
-        assert_eq!(
-            errors,
-            ["Assertion 1 is not a claim of the verified proposal"]
-        );
-        // A receipt minted by another verification than the record names.
-        let errors = check(&[0, 2], &|staged, _| {
-            staged[0].support_verification =
-                Some(SupportVerification::verified(&staged[0], "verifier-b"));
-        });
-        assert_eq!(
-            errors,
-            ["Assertion 0 holds a receipt from another verification"]
-        );
-        // Records this code cannot read are an error, never ignored.
-        let errors = check(&[0, 2], &|_, records| {
-            records[0]["contract"] = serde_json::json!("claim-verdict-v9");
-        });
-        assert_eq!(
-            errors,
-            ["Claim verdict records have an unknown contract or order"]
-        );
-        let errors = check(&[0, 2], &|_, records| {
-            *records = serde_json::json!({"not": "a list"})
-        });
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].starts_with("Invalid claim verdict records"));
-    }
 
     fn make_artifact(work_run_id: &RecordId) -> WorkArtifact {
         WorkArtifact {

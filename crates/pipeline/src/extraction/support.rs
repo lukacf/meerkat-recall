@@ -131,6 +131,13 @@ impl SupportVerification {
         self.model.ends_with(OCCURRENCE_CONTRACT_MARKER)
     }
 
+    /// The fingerprint that binds this receipt to its claim, quote, revision
+    /// and coordinates.
+    #[must_use]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     /// The identity of the verification that minted this receipt, without
     /// the occurrence contract marker: the value recorded as `verifier` in
     /// the verdict records of the same verification call.

@@ -424,6 +424,7 @@ fn declared_source_timezone() -> Option<chrono_tz::Tz> {
 /// name, or differs from the zone already fixed for this process.
 pub fn validate_agentic_extraction_settings() -> Result<(), PipelineError> {
     super::support_context::configured_support_evidence_context()?;
+    super::unsupported_claims::configured_unsupported_claims()?;
     validate_agentic_extraction_settings_in(
         &SOURCE_LOCAL_TIMEZONE,
         std::env::var(SOURCE_LOCAL_TIMEZONE_ENV),
@@ -2708,6 +2709,20 @@ impl AgenticExtractor {
             })
             .await?;
             eprintln!("[agentic] direct support complete");
+            let dropped_unsupported = super::unsupported_claims::apply_unsupported_claims_policy(
+                &mut raw_assertions,
+                super::unsupported_claims::configured_unsupported_claims()?,
+                ctx.is_repair(),
+            );
+            if dropped_unsupported > 0 {
+                // Counts only: a claim is model output derived from source text.
+                tracing::warn!(
+                    dropped = dropped_unsupported,
+                    kept = raw_assertions.len(),
+                    repair = ctx.is_repair(),
+                    "unsupported_claims_dropped: claims without independent support were removed from the proposal"
+                );
+            }
             let normalize_ms = normalize_started.elapsed().as_millis();
 
             let tokens_used = direct_result
@@ -2964,6 +2979,20 @@ impl AgenticExtractor {
         })
         .await?;
         eprintln!("[agentic] support complete");
+        let dropped_unsupported = super::unsupported_claims::apply_unsupported_claims_policy(
+            &mut raw_assertions,
+            super::unsupported_claims::configured_unsupported_claims()?,
+            ctx.is_repair(),
+        );
+        if dropped_unsupported > 0 {
+            // Counts only: a claim is model output derived from source text.
+            tracing::warn!(
+                dropped = dropped_unsupported,
+                kept = raw_assertions.len(),
+                repair = ctx.is_repair(),
+                "unsupported_claims_dropped: claims without independent support were removed from the proposal"
+            );
+        }
         let normalize_ms = normalize_started.elapsed().as_millis();
 
         let tokens_used = run_result

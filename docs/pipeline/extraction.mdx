@@ -285,6 +285,26 @@ unknown value is a configuration error and never selects the wider context.
 Receipts minted in `document` mode name the contract `document-context-v1`
 in their verifier identity.
 
+### Unsupported claims
+
+`PIPELINE_UNSUPPORTED_CLAIMS` selects what happens to claims the verifier
+did not support:
+
+| Value | Behaviour |
+|-------|-----------|
+| `reject` (default; unset or blank) | One unsupported claim rejects the whole proposal of its text window. The extractor is asked once for a complete new proposal; a second rejection withholds the window. Unchanged. |
+| `drop_after_repair` | The first proposal is rejected and repaired as above. Claims still unsupported in the repair proposal are removed from it and the rest is published. |
+| `drop` | Unsupported claims are removed from every proposal. No repair is requested for them. |
+
+A dropping policy never publishes an unsupported claim: a claim stays only
+when its own receipt validates against it. It does publish the supported
+claims of a window without the removed ones, so a qualification that was
+proposed as a separate claim and not supported is absent from the result.
+Choose it when losing every claim of a window is worse than that. Each
+removal is logged at warn as `unsupported_claims_dropped` with counts only.
+An unknown value is a configuration error and never selects a dropping
+policy.
+
 ## Artifact Commit Boundary
 
 After extraction, Meerkat Recall does not write graph rows directly from raw assertions. Instead:

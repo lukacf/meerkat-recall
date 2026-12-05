@@ -520,6 +520,12 @@ impl GovernedExtractor {
         }
     }
 }
+impl GovernedExtractor {
+    /// The budget and repair flag of every extraction context so far.
+    pub(super) fn contexts(&self) -> Vec<(ExtractionBudget, bool)> {
+        self.contexts.lock().expect("context observer").clone()
+    }
+}
 #[async_trait::async_trait]
 impl Extractor for GovernedExtractor {
     fn manifest(&self) -> &elephant_types::records::work::PluginManifest {
@@ -1267,7 +1273,7 @@ async fn overwrite_partial_receipt(fixture: &Fixture, receipt: &ProviderCallRece
     }
 }
 
-pub(super) async fn expire_and_recover(fixture: &Fixture, attempt: &StageAttempt) {
+async fn expire_and_recover(fixture: &Fixture, attempt: &StageAttempt) {
     let expiry = attempt
         .item
         .lease_expires_at

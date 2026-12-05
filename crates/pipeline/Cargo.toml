@@ -53,6 +53,12 @@ tokio-test = { workspace = true }
 rstest = { workspace = true }
 uuid = { workspace = true }
 tracing-subscriber = { workspace = true }
+# Test-only: the provider HTTP client builders of the pinned SDK and an
+# HTTP/2 fixture that refuses a stream, to check the transport retry policy.
+meerkat-llm-core = { version = "=0.9.18" }
+h2 = "0.4"
+http = "1"
+bytes = "1"
 
 [features]
 default = []

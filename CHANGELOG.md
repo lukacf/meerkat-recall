@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.4] - Candidate
+
+### Fixes
+
+- Assertion extraction can use a source's declared time before ingestion has
+  populated the timestamp field. It reads RFC 3339 metadata from the source
+  associated with the document revision. When the source supplies no usable
+  timestamp, extraction leaves the time unspecified.
+
 ## [0.9.3] - Candidate
 
 ### API and providers

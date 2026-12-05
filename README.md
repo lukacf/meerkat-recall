@@ -12,7 +12,7 @@ lifecycle; Recall adds shared, evidence-backed knowledge. It is an optional,
 independently released component. See the
 [Meerkat introduction](https://docs.rkat.ai/introduction) to choose your starting point.
 
-The current checkout declares Recall 0.9.3, exact-pins the Meerkat 0.9.18 SDK
+The current checkout declares Recall 0.9.4, exact-pins the Meerkat 0.9.18 SDK
 and requires Rust 1.97.
 Published Recall 0.9.2 archives use Meerkat 0.9.18.
 Download the [latest published release](https://github.com/lukacf/meerkat-recall/releases/latest).

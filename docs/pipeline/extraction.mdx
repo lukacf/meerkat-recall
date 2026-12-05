@@ -196,6 +196,68 @@ pub struct RawAssertion {
   Assertions with `significance: "skip"` are recorded in the evidence layer but do not produce rels or attributes. This allows the extractor to note observations without polluting the knowledge graph.
 </Warning>
 
+### Event times without a UTC offset
+
+The extractor returns `source_event_time` as text. A value with a UTC offset
+(`2026-11-05T08:30:00+01:00`, `...Z`) is that instant: an explicit source
+offset always wins. A date, a month (`2026-11`) or a year stays a calendar
+value stored at 00:00Z of its first day.
+
+A date-time without an offset (`2026-11-05T08:30:00` or `2026-11-05 08:30`) is
+a local wall-clock time, and Recall does not guess its zone.
+`PIPELINE_SOURCE_LOCAL_TIMEZONE` (an IANA name such as `Europe/Stockholm`)
+declares a process-wide fallback zone for such values:
+
+| Case | Result |
+|------|--------|
+| Zone declared | Read in that zone. |
+| No zone declared | Dropped: the assertion and its evidence are kept, without an event time. The value is never read as UTC. |
+
+Set the fallback only when one zone describes every offset-less input of the
+installation. An installation that ingests sources written in several zones
+should leave it unset, unless the source or the space establishes the zone by
+other means.
+
+A process has one fallback zone; changing it needs a restart. Settings are
+compared as IANA zone names, exactly: two names with the same current offset
+are different settings, so changing `UTC` to `Etc/UTC` is a settings change
+that needs a restart like any other. The setting is
+validated on one path shared by the extraction worker, its work-item factory
+and the readiness probe, so they agree on whether it is usable:
+
+- Unset or empty is a supported configuration.
+- A nonempty value that is not an IANA zone name is a configuration error
+  (`source_local_timezone_invalid`). So is a variable that is present but
+  not valid Unicode: it is never treated as unset. A setting that differs from the zone
+  already fixed for the process is refused
+  (`source_local_timezone_conflict`). Neither error echoes the value.
+- A worker that claims `extract_assertions` validates before it admits its
+  first extraction work item. With an invalid setting it reports
+  `extraction_configuration_invalid` once and admits no extraction work until
+  the setting is corrected and the worker restarted. Queued extraction work
+  stays runnable, other work kinds proceed and reads are unaffected. The
+  readiness probe reports the extractor unready for the same reason. A worker
+  with extraction disabled is not validated.
+
+**Compatibility.** Earlier releases read the space-separated form
+(`2026-11-05 08:30:00`) as UTC and discarded the `T` form. Both forms now
+follow the table above. A deployment whose offset-less times really are UTC
+selects `PIPELINE_SOURCE_LOCAL_TIMEZONE=Etc/UTC`.
+
+**Clock changes.** Two local readings have no single instant. These results
+are normalization choices of the parser, not an offset supplied by the source:
+
+| Reading | Normalized as |
+|---------|---------------|
+| Repeated hour (clocks set back) | The earlier of the two instants. |
+| Skipped hour (clocks set forward) | The reading taken with the offset in force before the change. |
+
+Every dropped value is counted and logged at `warn` as
+`source_event_time_dropped` with a stable `reason`:
+`offset_less_local_time_without_declared_zone`,
+`local_time_not_resolvable_in_declared_zone` or `unparseable`. The value
+itself is not logged.
+
 ## Artifact Commit Boundary
 
 After extraction, Meerkat Recall does not write graph rows directly from raw assertions. Instead:

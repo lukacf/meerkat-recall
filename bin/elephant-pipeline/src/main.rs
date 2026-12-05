@@ -139,6 +139,40 @@ const AGENTIC_EXTRACTOR_ID: &str = "elephant.extractor.agentic";
 const MANAGED_WIKI_TIMEOUT_SECS: u64 = 4 * 60 * 60;
 const MANAGED_WIKI_LEASE_GRACE_SECS: u64 = 60;
 
+/// Decide, once at worker start, whether this worker admits extraction work.
+///
+/// A worker that would claim `extract_assertions` validates the extraction
+/// settings first. When they are invalid the error is reported once and the
+/// kind is added to the worker's disabled kinds: no extraction work item is
+/// admitted, queued extraction work stays runnable, and every other work
+/// kind proceeds. Extraction stays unready until the configuration is
+/// corrected and the worker restarted. A worker that does not claim the kind
+/// (extraction disabled here) is not validated and not affected.
+///
+/// Returns whether extraction work is admitted.
+#[cfg_attr(not(feature = "meerkat-extraction"), allow(dead_code))]
+fn admit_extraction_work_or_disable<E: std::fmt::Display>(
+    queue_config: &mut WorkQueueWorkerConfig,
+    validate: impl FnOnce() -> Result<(), E>,
+) -> bool {
+    if !queue_config.allows_kind(EXTRACT_ASSERTIONS_KIND) {
+        return false;
+    }
+    match validate() {
+        Ok(()) => true,
+        Err(configuration_error) => {
+            error!(
+                %configuration_error,
+                "extraction_configuration_invalid: this worker admits no extraction work until the configuration is corrected and the worker restarted"
+            );
+            queue_config
+                .disabled_kinds
+                .push(EXTRACT_ASSERTIONS_KIND.to_string());
+            false
+        }
+    }
+}
+
 fn build_semantic_extractor(extractor_id: Option<&str>) -> anyhow::Result<Box<dyn Extractor>> {
     let extractor_id = extractor_id.unwrap_or(AGENTIC_EXTRACTOR_ID);
 
@@ -149,9 +183,9 @@ fn build_semantic_extractor(extractor_id: Option<&str>) -> anyhow::Result<Box<dy
                 .unwrap_or_else(|_| "http://localhost:3000/mcp/agent".to_string());
             let model = std::env::var("PIPELINE_AGENTIC_MODEL")
                 .unwrap_or_else(|_| "gpt-6.1-sol".to_string());
-            return Ok(Box::new(AgenticExtractor::new(
+            return Ok(Box::new(AgenticExtractor::try_new(
                 AgenticExtractorConfig::new(mcp_url, model),
-            )));
+            )?));
         }
         Err(anyhow::anyhow!(
             "Unknown extractor_id for extract_assertions: {extractor_id}"
@@ -8154,7 +8188,16 @@ pub async fn run_pipeline_with_shutdown(
     // Spawn work queue worker
     if config.work_queue.enabled {
         let client = storage_client.clone();
-        let queue_config = config.work_queue.clone();
+        #[cfg_attr(not(feature = "meerkat-extraction"), expect(unused_mut))]
+        let mut queue_config = config.work_queue.clone();
+        // Validate the extraction settings before this worker admits its
+        // first extraction work item. The work-item factory repeats the check
+        // as a fallback.
+        #[cfg(feature = "meerkat-extraction")]
+        admit_extraction_work_or_disable(
+            &mut queue_config,
+            elephant_pipeline::extraction::validate_agentic_extraction_settings,
+        );
         let embed_config = config.embed.clone();
         let rx = shutdown_rx.clone();
 
@@ -8399,6 +8442,58 @@ mod tests {
         let config = PipelineConfig::default();
         assert!(config.embed.enabled);
         assert!(config.promote.enabled);
+    }
+
+    #[test]
+    fn extraction_work_is_admitted_when_the_configuration_is_valid() {
+        let mut config = WorkQueueWorkerConfig::default();
+        let admitted = admit_extraction_work_or_disable(&mut config, || Ok::<(), String>(()));
+        assert!(admitted);
+        assert!(config.allows_kind(EXTRACT_ASSERTIONS_KIND));
+        assert!(config.disabled_kinds.is_empty());
+    }
+
+    #[test]
+    fn invalid_extraction_configuration_admits_no_extraction_work_but_keeps_other_kinds() {
+        let mut config = WorkQueueWorkerConfig::default();
+        let mut validations = 0;
+        let admitted = admit_extraction_work_or_disable(&mut config, || {
+            validations += 1;
+            Err::<(), _>("source_local_timezone_invalid: synthetic")
+        });
+        assert!(!admitted);
+        assert_eq!(validations, 1);
+        assert!(!config.allows_kind(EXTRACT_ASSERTIONS_KIND));
+        // Every other kind is still claimed, so the installation keeps
+        // rendering and committing; reads never depended on this worker.
+        assert!(config.allows_kind("render_doc"));
+        assert!(config.allows_kind("commit_artifacts"));
+        assert_eq!(config.disabled_kinds, vec![EXTRACT_ASSERTIONS_KIND]);
+    }
+
+    #[test]
+    fn a_worker_that_does_not_claim_extraction_is_not_validated() {
+        // Extraction disabled on this worker.
+        let mut disabled = WorkQueueWorkerConfig {
+            disabled_kinds: vec![EXTRACT_ASSERTIONS_KIND.to_string()],
+            ..WorkQueueWorkerConfig::default()
+        };
+        let admitted = admit_extraction_work_or_disable(&mut disabled, || -> Result<(), String> {
+            panic!("a worker without extraction must not validate extraction settings")
+        });
+        assert!(!admitted);
+        assert_eq!(disabled.disabled_kinds, vec![EXTRACT_ASSERTIONS_KIND]);
+
+        // A selector-filtered worker for other kinds.
+        let mut filtered = WorkQueueWorkerConfig {
+            allowed_kinds: vec!["render_doc".to_string()],
+            ..WorkQueueWorkerConfig::default()
+        };
+        let admitted = admit_extraction_work_or_disable(&mut filtered, || -> Result<(), String> {
+            panic!("a worker without extraction must not validate extraction settings")
+        });
+        assert!(!admitted);
+        assert!(filtered.disabled_kinds.is_empty());
     }
 
     #[test]

@@ -1047,9 +1047,46 @@ fn evidence_window(
     super::support_context::resolve_evidence_window(
         configured,
         &ctx.node_text,
+        ctx.node_is_whole_revision,
         ctx.document_text.as_deref(),
         ctx.document_window,
     )
+}
+
+/// What verification of an extraction context will use, for tests that
+/// compose the worker with the resolver.
+#[cfg(test)]
+pub(crate) struct EffectiveVerification {
+    /// The evidence context in effect.
+    pub context: super::support_context::SupportEvidenceContext,
+    /// The node's window in the text the verifier would read.
+    pub window: (usize, usize),
+    /// Length of the text the verifier would read.
+    pub text_len: usize,
+    /// Whether verifier requests are correlated.
+    pub correlated: bool,
+    /// Whether the extractor is told that the verifier reads the document.
+    pub extractor_told_document: bool,
+}
+
+/// See [`EffectiveVerification`]. The settings are those frozen in `ctx`.
+#[cfg(test)]
+pub(crate) fn effective_verification(
+    ctx: &ExtractionContext,
+) -> Result<EffectiveVerification, PipelineError> {
+    let settings = match &ctx.verification {
+        Some(frozen) => frozen.verifier(),
+        None => super::VerificationSnapshot::from_env()?.verifier(),
+    };
+    let (context, window) = evidence_window(settings.context, ctx);
+    Ok(EffectiveVerification {
+        context,
+        window: (window.start, window.end),
+        text_len: window.text.len(),
+        correlated: settings.new_contract,
+        extractor_told_document: agentic_prompt_for(ctx, settings.context)?
+            .contains(EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE),
+    })
 }
 
 /// Adapt a built extraction prompt to the `document` evidence context: the
@@ -5604,7 +5641,8 @@ mod tests {
             ProposedClaim, SupportEvidenceContext, VerifierSettings,
         };
         const NOTE: &str = "The appointment is moved to Friday.";
-        let mut ctx = ctx;
+        // The note is the complete revision.
+        let mut ctx = ctx.with_whole_revision(true);
         ctx.node_text = NOTE.to_string();
         let mut config = make_config();
         config.model = "mock-model".into();
@@ -6011,6 +6049,58 @@ mod tests {
                 .expect("a bound request");
             assert_eq!(request.evidence_context, "quote");
             assert_eq!(request.selected_window, None);
+
+            // An excerpt whose revision was too large to copy (no revision
+            // text, not the whole revision) is not a document either: the
+            // same quote-only, correlated request.
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, _, records) = verify_two_claims(
+                &make_context(),
+                VerifierSettings {
+                    context: crate::extraction::SupportEvidenceContext::Document,
+                    ..correlated
+                },
+                verifier.clone(),
+            )
+            .await;
+            result.expect("the excerpt request echoes its id");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert!(sent["request_id"].is_string());
+            assert_eq!(sent.as_object().map(serde_json::Map::len), Some(2));
+            assert!(sent.get("operator_context").is_none());
+            assert_eq!(
+                records[0]
+                    .verification_request
+                    .as_ref()
+                    .map(|request| request.evidence_context.as_str()),
+                Some("quote")
+            );
+            // The same text proven to be the whole revision is a document.
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let whole = make_context().with_whole_revision(true);
+            let (result, _, records) = verify_two_claims(
+                &whole,
+                VerifierSettings {
+                    context: crate::extraction::SupportEvidenceContext::Document,
+                    ..correlated
+                },
+                verifier.clone(),
+            )
+            .await;
+            result.expect("the document request echoes its id");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert_eq!(sent["document"]["text"], whole.node_text);
+            assert_eq!(
+                sent["document"]["selected_window"],
+                json!({"start": 0, "end": whole.node_text.len()})
+            );
+            assert_eq!(
+                records[0]
+                    .verification_request
+                    .as_ref()
+                    .map(|request| request.evidence_context.as_str()),
+                Some("document")
+            );
 
             // A response without any id is refused as well.
             let (result, assertions, records) =

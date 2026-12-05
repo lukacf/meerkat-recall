@@ -1135,23 +1135,38 @@ fn choose_with_trace<const N: usize>(
     None
 }
 
-/// The revision text and the exact byte window of the extracted node in it,
-/// for the document evidence context. `None` when the node is the whole
-/// revision (the node text is then the document), when the context is not
-/// `document`, or when the revision is too large to be shown.
+/// How the extracted node relates to its revision, for the document
+/// evidence context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevisionContext {
+    /// The node is the complete revision: its text is the document.
+    whole_revision: bool,
+    /// The revision text, when the node is a part of it, the context is
+    /// `document` and the revision is small enough to be shown.
+    document_text: Option<String>,
+    /// The exact byte window of the node in `document_text`.
+    document_window: Option<(usize, usize)>,
+}
+
+/// The relation of the node at `start..end` to its revision. A node that is
+/// the whole revision and an excerpt whose revision is not copied (the
+/// context is not `document`, or the revision is too large to be shown)
+/// both come without a revision text, and they are different facts: only
+/// the first may be presented to the verifier as a document.
 fn revision_context_for_window(
     revision_text: &str,
     start: usize,
     end: usize,
     document_context: bool,
-) -> (Option<String>, Option<(usize, usize)>) {
-    if document_context
-        && (start > 0 || end < revision_text.len())
-        && revision_text.len() <= crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
-    {
-        (Some(revision_text.to_string()), Some((start, end)))
-    } else {
-        (None, None)
+) -> RevisionContext {
+    let whole_revision = start == 0 && end == revision_text.len();
+    let copy = document_context
+        && !whole_revision
+        && revision_text.len() <= crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES;
+    RevisionContext {
+        whole_revision,
+        document_text: copy.then(|| revision_text.to_string()),
+        document_window: copy.then_some((start, end)),
     }
 }
 
@@ -1782,7 +1797,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         super::verdict_seal::attempt_settings(storage, space_id, work_run_id)
     })
     .await?;
-    let (document_text, document_window) = revision_context_for_window(
+    let revision_context = revision_context_for_window(
         &revision.text,
         start,
         end,
@@ -1824,8 +1839,9 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     // revision, while the document's source link is read again later and
     // could name another source if the mapping changed in between.
     .with_source_timestamp(declared_source_time(&lineage.source))
-    .with_document_text(document_text)
-    .with_document_window(document_window)
+    .with_whole_revision(revision_context.whole_revision)
+    .with_document_text(revision_context.document_text)
+    .with_document_window(revision_context.document_window)
     .with_verification(Some(verification.clone()))
     .with_media_attachments(media_attachments);
 
@@ -3865,25 +3881,217 @@ mod routing_tests {
         let start = revision.rfind("Moves on Friday.").expect("second line");
         let end = start + "Moves on Friday.".len();
         assert_ne!(revision.find("Moves on Friday."), Some(start));
-        let (text, window) = revision_context_for_window(revision, start, end, true);
-        assert_eq!(text.as_deref(), Some(revision));
-        assert_eq!(window, Some((start, end)));
-        // Quote context: nothing is copied.
+        let part = revision_context_for_window(revision, start, end, true);
+        assert!(!part.whole_revision);
+        assert_eq!(part.document_text.as_deref(), Some(revision));
+        assert_eq!(part.document_window, Some((start, end)));
+        // Quote context: nothing is copied, and the node is still a part.
         assert_eq!(
             revision_context_for_window(revision, start, end, false),
-            (None, None)
+            RevisionContext {
+                whole_revision: false,
+                document_text: None,
+                document_window: None
+            }
         );
         // The node is the whole revision: the node text is the document.
         assert_eq!(
             revision_context_for_window(revision, 0, revision.len(), true),
-            (None, None)
+            RevisionContext {
+                whole_revision: true,
+                document_text: None,
+                document_window: None
+            }
         );
-        // A revision too large to be shown is not copied.
+        // A revision too large to be shown is not copied, and its excerpt
+        // is NOT the whole revision: the two absences are different facts.
         let large = "x".repeat(crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES + 1);
         assert_eq!(
-            revision_context_for_window(&large, 1, 5, true),
-            (None, None)
+            revision_context_for_window(&large, 100, 120, true),
+            RevisionContext {
+                whole_revision: false,
+                document_text: None,
+                document_window: None
+            }
         );
+    }
+
+    /// Run the extraction worker over the node `span` of a revision with
+    /// `text`, in an attempt whose frozen settings are the document
+    /// evidence context, and return the context the extractor was given.
+    async fn worker_context_in_document_attempt(
+        text: String,
+        span: (u32, u32),
+    ) -> ExtractionContext {
+        let storage = StorageClient::new_embedded().await.unwrap();
+        let mut doc = make_doc("space-1", serde_json::json!({}));
+        doc.text = text;
+        let hash = AssertionValidator::hash_quote(&doc.text);
+        let source = SourceRepository::new(storage.clone())
+            .create(Source::new(
+                base(TableName::Source, "space-1"),
+                SourceType::Manual,
+                hash.clone(),
+            ))
+            .await
+            .unwrap();
+        doc.source = Some(Link::new(source.base.id.clone()));
+        doc.base.provenance.sources = vec![source.base.id.clone()];
+        let doc = DocRepository::new(storage.clone())
+            .create(doc)
+            .await
+            .unwrap();
+        let mut revision_base = base(TableName::DocRevision, "space-1");
+        revision_base.provenance.sources = vec![source.base.id.clone()];
+        revision_base
+            .provenance
+            .chain
+            .push(elephant_types::records::base::ProvenanceStep {
+                step: "source_content".into(),
+                input: source.base.id.to_string(),
+                output: hash.clone(),
+            });
+        let revision = DocRevisionRepository::new(storage.clone())
+            .create(DocRevision {
+                base: revision_base,
+                doc: Link::new(doc.base.id),
+                text: doc.text,
+                text_hash: hash,
+                renderer: RendererMetadata {
+                    name: "retained".into(),
+                    version: "1".into(),
+                    config_hash: None,
+                },
+                manifest: None,
+                status: RevisionStatus::Active,
+                supersedes: None,
+                rendered_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        let node = DocNodeRepository::new(storage.clone())
+            .create(DocNode {
+                base: base(TableName::DocNode, "space-1"),
+                revision: Link::new(revision.base.id.clone()),
+                role: NodeRole::Chunk,
+                span: elephant_types::records::doc_node::TextSpan::new(span.0, span.1),
+                node_key: "body".into(),
+                text: None,
+                parent: None,
+                position: 0,
+                depth: 1,
+                embedding_model: None,
+                collection: None,
+            })
+            .await
+            .unwrap();
+        let item = WorkItemRepository::new(storage.clone())
+            .create(make_work_item("space-1"))
+            .await
+            .unwrap();
+        // The attempt froze the document evidence context before dispatch.
+        let mut run = make_work_run("space-1", item.base.id);
+        run.metrics.custom.insert(
+            super::super::verdict_seal::VERIFICATION_FORMAT_KEY.to_string(),
+            serde_json::to_value(crate::extraction::VerificationSnapshot::new(
+                crate::extraction::SupportEvidenceContext::Document,
+                crate::extraction::UnsupportedClaims::Reject,
+                false,
+                None,
+            ))
+            .unwrap(),
+        );
+        let run = WorkRunRepository::new(storage.clone())
+            .create(run)
+            .await
+            .unwrap();
+        let extractor = CapturingExtractor::new();
+        let seen = extractor.seen.clone();
+        // The capturing extractor verifies nothing, so the worker refuses
+        // its output for this attempt after it has run. The context it was
+        // given is what these tests are about.
+        let outcome = execute_extract_assertions(
+            &storage,
+            &extractor,
+            &node.base.id,
+            &revision.base.id,
+            &run.base.id,
+            "space-1",
+            "oracle",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&outcome, Err(PipelineError::ConfigError(message))
+                if message.contains("did not produce the verification format")),
+            "{outcome:?}"
+        );
+        let captured = seen.lock().expect("seen lock").clone();
+        captured.expect("the extractor was given a context")
+    }
+
+    #[tokio::test]
+    async fn worker_excerpt_of_an_oversized_revision_is_quote_only_and_stays_correlated() {
+        use crate::extraction::effective_verification;
+        use crate::extraction::SupportEvidenceContext;
+        // A revision one byte too large to be shown, and a 20-byte node.
+        let limit = crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES;
+        let mut text = "x".repeat(limit + 1);
+        text.replace_range(100..120, "Ada moves on Friday.");
+        assert_eq!(text.len(), limit + 1);
+        let ctx = worker_context_in_document_attempt(text, (100, 120)).await;
+        assert_eq!(ctx.node_text, "Ada moves on Friday.");
+        // The worker neither copies the revision nor calls the excerpt the
+        // whole revision.
+        assert!(!ctx.node_is_whole_revision);
+        assert_eq!(ctx.document_text, None);
+        assert_eq!(ctx.document_window, None);
+        // The attempt is a document attempt under the new contract.
+        let frozen = ctx.verification.clone().expect("frozen settings");
+        assert_eq!(frozen.context(), SupportEvidenceContext::Document);
+        // Composed with the resolver: quote-only, never a document with the
+        // window 0..20; the extractor gets the quote-only instructions; the
+        // requests stay correlated.
+        let effective = effective_verification(&ctx).expect("resolution");
+        assert_eq!(effective.context, SupportEvidenceContext::Quote);
+        assert!(!effective.extractor_told_document);
+        assert!(effective.correlated);
+    }
+
+    #[tokio::test]
+    async fn worker_small_whole_revision_is_a_document() {
+        use crate::extraction::effective_verification;
+        use crate::extraction::SupportEvidenceContext;
+        let text = "Ada moves on Friday.".to_string();
+        let len = text.len();
+        let ctx = worker_context_in_document_attempt(text, (0, len as u32)).await;
+        assert!(ctx.node_is_whole_revision);
+        assert_eq!(ctx.document_text, None);
+        let effective = effective_verification(&ctx).expect("resolution");
+        assert_eq!(effective.context, SupportEvidenceContext::Document);
+        assert_eq!(effective.window, (0, len));
+        assert_eq!(effective.text_len, len);
+        assert!(effective.extractor_told_document);
+        assert!(effective.correlated);
+    }
+
+    #[tokio::test]
+    async fn worker_small_excerpt_is_a_document_with_its_exact_window() {
+        use crate::extraction::effective_verification;
+        use crate::extraction::SupportEvidenceContext;
+        let text = "# Ada\nMoves on Friday.\n# Bo\nMoves on Friday.\n".to_string();
+        let start = text.rfind("Moves on Friday.").expect("second line");
+        let end = start + "Moves on Friday.".len();
+        let len = text.len();
+        let ctx =
+            worker_context_in_document_attempt(text.clone(), (start as u32, end as u32)).await;
+        assert!(!ctx.node_is_whole_revision);
+        assert_eq!(ctx.document_text.as_deref(), Some(text.as_str()));
+        assert_eq!(ctx.document_window, Some((start, end)));
+        let effective = effective_verification(&ctx).expect("resolution");
+        assert_eq!(effective.context, SupportEvidenceContext::Document);
+        assert_eq!(effective.window, (start, end));
+        assert_eq!(effective.text_len, len);
     }
 
     #[tokio::test]

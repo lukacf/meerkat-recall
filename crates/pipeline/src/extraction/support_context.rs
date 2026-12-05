@@ -328,18 +328,24 @@ pub(crate) struct EvidenceWindow<'a> {
 
 /// The context that applies to one extraction and the text it is judged in.
 ///
-/// `document_text` is the revision when the node is only a part of it and
-/// `document_window` the byte window the node was sliced from. The revision
-/// is used only when slicing it by that window yields `node_text` exactly;
-/// a search for the node text is never used, because the same text can occur
-/// more than once. The configured context is narrowed to quote-only when the
-/// window is absent or does not yield the node, or when the text is empty or
-/// larger than [`SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES`]. Narrowing is always
+/// The verifier is told that the text it reads is the document. That is
+/// true in exactly two cases, and each needs its own proof. `whole_revision`
+/// states that `node_text` IS the complete revision; the node text is then
+/// the document. Otherwise `document_text` is the revision the node is a
+/// part of and `document_window` the byte window the node was sliced from,
+/// and the revision is used only when slicing it by that window yields
+/// `node_text` exactly; a search for the node text is never used, because
+/// the same text can occur more than once. An excerpt whose revision was
+/// not supplied (it was too large to copy, or the caller stated nothing) is
+/// never presented as a document. The configured context is narrowed to
+/// quote-only when neither proof holds, or when the text is empty or larger
+/// than [`SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES`]. Narrowing is always
 /// toward the stricter contract, and the extractor's instructions follow the
 /// same result.
 pub(crate) fn resolve_evidence_window<'a>(
     configured: SupportEvidenceContext,
     node_text: &'a str,
+    whole_revision: bool,
     document_text: Option<&'a str>,
     document_window: Option<(usize, usize)>,
 ) -> (SupportEvidenceContext, EvidenceWindow<'a>) {
@@ -352,7 +358,10 @@ pub(crate) fn resolve_evidence_window<'a>(
         return (SupportEvidenceContext::Quote, node_only);
     }
     let selected = match document_text {
-        None => Some(node_only),
+        // The node is the complete revision.
+        _ if whole_revision => Some(node_only),
+        // An excerpt without its revision is not a document.
+        None => None,
         // `get` is `None` for a reversed or out-of-range window and for one
         // that splits a character.
         Some(document) => document_window
@@ -1409,7 +1418,7 @@ mod tests {
         let resolve = resolve_evidence_window;
         // The node is the whole document: it is its own window.
         assert_eq!(
-            resolve(configured, TEXT, None, None),
+            resolve(configured, TEXT, true, None, None),
             (
                 SupportEvidenceContext::Document,
                 EvidenceWindow {
@@ -1420,30 +1429,55 @@ mod tests {
             )
         );
         assert_eq!(
-            resolve(configured, "", None, None).0,
+            resolve(configured, "", true, None, None).0,
             SupportEvidenceContext::Quote
         );
         let large = "x".repeat(SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES + 1);
         assert_eq!(
-            resolve(configured, &large, None, None).0,
+            resolve(configured, &large, true, None, None).0,
             SupportEvidenceContext::Quote
         );
         assert_eq!(
-            resolve(configured, &large[1..], None, None).0,
+            resolve(configured, &large[1..], true, None, None).0,
             SupportEvidenceContext::Document
         );
         // A small node in a revision that is too large: quote-only, and the
         // text is the node, never the oversized revision.
-        let narrowed = resolve(configured, &large[..4], Some(&large), Some((0, 4)));
+        let narrowed = resolve(configured, &large[..4], false, Some(&large), Some((0, 4)));
         assert_eq!(narrowed.0, SupportEvidenceContext::Quote);
         assert_eq!(narrowed.1.text, &large[..4]);
         assert_eq!(
-            resolve(configured, &large[..4], Some(&large[1..]), Some((0, 4))).0,
+            resolve(
+                configured,
+                &large[..4],
+                false,
+                Some(&large[1..]),
+                Some((0, 4))
+            )
+            .0,
             SupportEvidenceContext::Document
+        );
+        // An excerpt whose revision was not supplied (too large to copy, or
+        // nothing stated) is never presented as a document: quote-only,
+        // with the excerpt as the only text.
+        let excerpt = resolve(configured, "library", false, None, None);
+        assert_eq!(excerpt.0, SupportEvidenceContext::Quote);
+        assert_eq!(
+            excerpt.1,
+            EvidenceWindow {
+                text: "library",
+                start: 0,
+                end: "library".len()
+            }
+        );
+        // A window alone proves nothing without the revision.
+        assert_eq!(
+            resolve(configured, "library", false, None, Some((100, 107))).0,
+            SupportEvidenceContext::Quote
         );
         // A revision without the node's window is not shown.
         assert_eq!(
-            resolve(configured, "library", Some(TEXT), None).0,
+            resolve(configured, "library", false, Some(TEXT), None).0,
             SupportEvidenceContext::Quote
         );
         // Quote-only is never widened.
@@ -1451,6 +1485,7 @@ mod tests {
             resolve(
                 SupportEvidenceContext::Quote,
                 TEXT,
+                true,
                 Some(TEXT),
                 Some((0, TEXT.len()))
             )
@@ -1529,6 +1564,7 @@ mod tests {
         let (effective, window) = resolve_evidence_window(
             context,
             LINE,
+            false,
             Some(REPEATED),
             Some((second, second + LINE.len())),
         );
@@ -1623,7 +1659,7 @@ mod tests {
         let end = start + NODE.len();
         assert!(start > DOCUMENT[..start].chars().count());
         let (effective, window) =
-            resolve_evidence_window(context, NODE, Some(DOCUMENT), Some((start, end)));
+            resolve_evidence_window(context, NODE, false, Some(DOCUMENT), Some((start, end)));
         assert_eq!(effective, context);
         assert_eq!((window.start, window.end), (start, end));
         let document = windowed(window.text, window.start, window.end);
@@ -1663,7 +1699,7 @@ mod tests {
             (start - 1, end - 1),
         ] {
             assert_eq!(
-                resolve_evidence_window(context, NODE, Some(DOCUMENT), Some(unplaced)),
+                resolve_evidence_window(context, NODE, false, Some(DOCUMENT), Some(unplaced)),
                 (SupportEvidenceContext::Quote, node_only),
                 "window {unplaced:?}"
             );

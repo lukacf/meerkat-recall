@@ -314,9 +314,13 @@ of its quote in the revision (`quote_start`, `quote_end`) and which
 occurrence of the same words it is (`quote_occurrence`), so an identical
 line under two headings is two different places. The revision is shown only
 when slicing it by the node's window yields the node text exactly; the node
-text is never searched for. Verification narrows to quote-only when that
-check fails, when the window is missing, or when the text is empty or
-larger than 256 KiB. A quote that cannot be placed at its position fails
+text is never searched for. A node that is the complete revision is its own
+document. An excerpt of a revision that is too large to be shown is not a
+document: its verification is quote-only, the extraction agent gets the
+quote-only instructions, and its requests stay correlated because the run
+is still under the new contract. Verification also narrows to quote-only
+when the window check fails, when the window is missing, or when the text
+is empty or larger than 256 KiB. A quote that cannot be placed at its position fails
 the verification; it is never approved.
 
 Receipts minted in `document` mode carry, in their verifier identity, the

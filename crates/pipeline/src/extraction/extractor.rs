@@ -184,6 +184,12 @@ pub struct ExtractionContext {
     /// Context for the extractor and the verifier; evidence spans always
     /// refer to `node_text`.
     pub document_text: Option<String>,
+    /// Whether `node_text` is proven to be the complete revision. Only then
+    /// may the node text alone be presented to the support verifier as the
+    /// document. `false` when the node is an excerpt or the caller does not
+    /// state it: an excerpt is a document only together with its revision
+    /// (`document_text` and `document_window`).
+    pub node_is_whole_revision: bool,
     /// Byte window (start, end) of `node_text` inside `document_text`. The
     /// verifier reads the revision only when slicing `document_text` by this
     /// window yields `node_text` exactly; otherwise, or when it is absent,
@@ -234,6 +240,7 @@ impl ExtractionContext {
             doc_title: None,
             sidecar_text: None,
             source_timestamp: None,
+            node_is_whole_revision: false,
             document_text: None,
             document_window: None,
             media_attachments: Vec::new(),
@@ -324,6 +331,13 @@ impl ExtractionContext {
     /// Sets source timestamp context for multimodal extraction.
     pub fn with_source_timestamp(mut self, source_timestamp: Option<DateTime<Utc>>) -> Self {
         self.source_timestamp = source_timestamp;
+        self
+    }
+
+    /// States whether the node text is the complete revision.
+    #[must_use]
+    pub fn with_whole_revision(mut self, whole: bool) -> Self {
+        self.node_is_whole_revision = whole;
         self
     }
 

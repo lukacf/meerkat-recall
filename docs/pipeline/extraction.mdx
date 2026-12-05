@@ -389,7 +389,11 @@ The payload cannot vouch for itself, so the producer also seals the outcome
 its verdicts call for in the work run that owns the artifact (run metrics,
 key `extraction_verdict_seals`, one entry per artifact, written before the
 artifact exists): the revision and node, the frozen settings, a digest of
-the records, the proposal positions the verifier accepted, and whether the
+the records, the correlated verifier requests in batch order (id, binding,
+the evidence context in effect for the batch, which can be narrower than the
+configured one in the frozen settings, the selected window and the proposal
+positions the response decided), the proposal positions the verifier
+accepted, and whether the
 staged rows are exactly that accepted set (`accepted`) or the whole proposal
 of which the verifier did not accept every claim (`rejected_proposal`, the
 input of the one repair, never publishable). Every staged row is sealed by

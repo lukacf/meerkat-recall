@@ -5478,13 +5478,26 @@ mod tests {
                     "window {unplaced:?}"
                 );
                 assert!(!request.iter().any(|text| text.contains("# Ada")));
-                let bare = request
+                // Quote-only under the new contract: the request id beside
+                // the same candidate list, and no document.
+                let narrowed = request
                     .iter()
                     .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-                    .find(serde_json::Value::is_array)
+                    .find(|value| value.get("candidates").is_some())
                     .expect("the quote-only request");
+                assert!(narrowed.get("document").is_none());
+                assert!(narrowed.get("request_id").is_some());
+                let bare = &narrowed["candidates"];
                 assert_eq!(bare[0]["quote"], REPEATED_LINE);
                 assert!(bare[0].get("quote_start").is_none());
+                // Narrowed, and still recorded and correlated.
+                assert_eq!(
+                    records[0]
+                        .verification_request
+                        .as_ref()
+                        .map(|request| request.evidence_context.as_str()),
+                    Some("quote")
+                );
                 assert_eq!(records[0].evidence_digest, None);
             }
         });
@@ -5551,12 +5564,16 @@ mod tests {
                     })
                 })
                 .collect();
+            // Answers the request it was sent.
+            let mut response = json!({ "decisions": decisions });
+            if let Some(id) = input.get("request_id") {
+                response["request_id"] = id.clone();
+            }
             self.requests
                 .lock()
                 .map_err(|_| AgentError::ConfigError("requests lock".into()))?
                 .push(input);
-            let (blocks, stop_reason, usage) =
-                scripted(json!({ "decisions": decisions }).to_string()).into_parts();
+            let (blocks, stop_reason, usage) = scripted(response.to_string()).into_parts();
             let usage =
                 meerkat_core::TurnUsage::host_declared(self.provider(), self.model(), usage)
                     .into_inner();
@@ -5613,7 +5630,7 @@ mod tests {
                 VerifierSettings {
                     context: SupportEvidenceContext::Document,
                     occurrence_rule: false,
-                    new_contract: false,
+                    new_contract: true,
                 },
                 &mut assertions,
                 &proposed,
@@ -6024,11 +6041,13 @@ mod tests {
             assert!(assertions
                 .iter()
                 .all(|assertion| assertion.validate_support().is_ok()));
-            assert_eq!(records[0].verification_request, None);
-            assert_eq!(records[0].verifier.as_deref(), Some("mock-model"));
-            assert!(!serde_json::to_string(&records)
-                .expect("records")
-                .contains("verification_request"));
+            // Outside the new contract nothing is recorded; the receipts
+            // name the identity as it was.
+            assert!(records.is_empty());
+            for assertion in &assertions {
+                let receipt = assertion.support_verification.as_ref().expect("a receipt");
+                assert!(!receipt.verifier_identity().contains("requests"));
+            }
             // An id nobody asked for is an unknown field, as before.
             let unasked = json!({"request_id": "x", "decisions": [decision(0, true)]});
             assert!(decode_support_decisions(unasked.clone(), false, None).is_err());

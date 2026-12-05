@@ -94,6 +94,28 @@ pub struct SealedClaim {
     pub occurrence_sha256: Option<String>,
 }
 
+/// One correlated verifier request of the verification, as sealed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedRequest {
+    /// The opaque id generated before dispatch and echoed by the response.
+    pub id: String,
+    /// Position of the batch in the verification, from 0.
+    pub batch: usize,
+    /// The binding of the id to its request (run, revision, node, repair
+    /// flag, batch, prompt, exact input, evidence digest, effective
+    /// settings), as recorded.
+    pub request_sha256: String,
+    /// The evidence context IN EFFECT for the batch (`quote` or
+    /// `document`). The configured one is in [`VerdictSeal::settings`]; a
+    /// configured `document` run can narrow to `quote`.
+    pub evidence_context: String,
+    /// The node's byte window in the text shown to the verifier, if any.
+    pub selected_window: Option<[usize; 2]>,
+    /// The proposal positions the response to this request decided.
+    pub decided: Vec<usize>,
+}
+
 /// What the producer sealed about one staged extraction artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +141,9 @@ pub struct VerdictSeal {
     pub staged: Vec<SealedClaim>,
     /// Identity of the verification, as recorded in the verdict records.
     pub verifier: Option<String>,
+    /// The correlated verifier requests whose responses decided the
+    /// proposal, in batch order, with the positions each one decided.
+    pub requests: Vec<SealedRequest>,
 }
 
 /// SHA-256 over a canonical rendering of `value`: object keys sorted, no
@@ -214,6 +239,53 @@ fn records_malformed(records: &[ClaimVerdictRecord]) -> bool {
     })
 }
 
+/// The correlated requests of a verification, from its records.
+///
+/// Under the sealed format every verdict is the response to a correlated
+/// request: a record with a verdict names its request, a record without one
+/// names none, a request id belongs to one batch with one binding, and the
+/// batches are numbered from 0 in the order they decide the proposal.
+fn sealed_requests(records: &[ClaimVerdictRecord]) -> Result<Vec<SealedRequest>, String> {
+    let mut requests: Vec<SealedRequest> = Vec::new();
+    for record in records {
+        let Some(request) = &record.verification_request else {
+            if record.supported.is_some() {
+                return Err("a verdict names no correlated verifier request".into());
+            }
+            continue;
+        };
+        if record.supported.is_none() {
+            return Err("a claim without a verdict names a verifier request".into());
+        }
+        match requests.iter_mut().find(|known| known.id == request.id) {
+            Some(known) => {
+                if known.batch != request.batch
+                    || known.request_sha256 != request.request_sha256
+                    || known.evidence_context != request.evidence_context
+                    || known.selected_window != request.selected_window
+                {
+                    return Err("one request id is recorded with two bindings".into());
+                }
+                known.decided.push(record.proposal_index);
+            }
+            None => {
+                if request.batch != requests.len() {
+                    return Err("the verifier requests are not in batch order".into());
+                }
+                requests.push(SealedRequest {
+                    id: request.id.clone(),
+                    batch: request.batch,
+                    request_sha256: request.request_sha256.clone(),
+                    evidence_context: request.evidence_context.clone(),
+                    selected_window: request.selected_window,
+                    decided: vec![record.proposal_index],
+                });
+            }
+        }
+    }
+    Ok(requests)
+}
+
 /// Build the seal of an extraction about to be staged.
 ///
 /// The expected outcome comes from the verifier's complete verdicts
@@ -245,6 +317,7 @@ pub(crate) fn build_seal(
     if records_malformed(records) {
         return Err(refuse("the verdict records are out of order"));
     }
+    let requests = sealed_requests(records).map_err(|reason| refuse(&reason))?;
     let accepted = accepted_indices(records);
     let whole: Vec<usize> = (0..records.len()).collect();
     let outcome = if kept == accepted.as_slice() {
@@ -292,6 +365,7 @@ pub(crate) fn build_seal(
         outcome,
         staged,
         verifier: records.iter().find_map(|record| record.verifier.clone()),
+        requests,
     })
 }
 
@@ -632,6 +706,10 @@ fn run_provenance(
     if records_malformed(&records) || records.len() != seal.proposed {
         return Err("the verdict records have an unknown contract, order or count".into());
     }
+    // Every verdict is the response to the request sealed for it.
+    if sealed_requests(&records)? != seal.requests {
+        return Err("the verifier requests of the records are not the sealed ones".into());
+    }
     // The expected outcome is re-derived from the complete verdicts.
     let accepted = accepted_indices(&records);
     if accepted != seal.accepted {
@@ -828,7 +906,7 @@ mod tests {
                 "verifier-a",
             ));
         }
-        let records = claim_verdict_records(
+        let mut records = claim_verdict_records(
             &proposed,
             &proposal,
             &[0, 1, 2],
@@ -836,6 +914,7 @@ mod tests {
             Some("digest"),
             Some("verifier-a"),
         );
+        crate::extraction::support_context::correlate_for_test(&mut records);
         let staged = vec![serialized(&proposal[0]), serialized(&proposal[2])];
         let mut data = serde_json::to_value(ExtractionArtifactData {
             source_id: None,
@@ -929,7 +1008,7 @@ mod tests {
         let proposed = ProposedClaim::snapshot(&proposal);
         proposal[1].support_verification =
             Some(SupportVerification::verified(&proposal[1], "verifier-a"));
-        let records = claim_verdict_records(
+        let mut records = claim_verdict_records(
             &proposed,
             &proposal,
             &[0, 1],
@@ -937,6 +1016,7 @@ mod tests {
             Some("digest"),
             Some("verifier-a"),
         );
+        crate::extraction::support_context::correlate_for_test(&mut records);
         let staged = vec![serialized(&proposal[1])];
         let seal =
             build_seal(&revision, &node, &records, &staged, &[1], &settings()).expect("seal");
@@ -1451,6 +1531,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_verdict_is_sealed_with_the_correlated_request_that_decided_it() {
+        let sealed = sealed_extraction(true).await;
+        let records: Vec<ClaimVerdictRecord> =
+            serde_json::from_value(sealed.artifact.data[CLAIM_VERDICTS_ARTIFACT_KEY].clone())
+                .unwrap();
+        let payload: ExtractionArtifactData =
+            serde_json::from_value(sealed.artifact.data.clone()).unwrap();
+        let revision: RecordId = payload.revision_id.parse().unwrap();
+        let node: RecordId = payload.node_id.parse().unwrap();
+        let rows = [
+            serialized(&sealed.proposal[0]),
+            serialized(&sealed.proposal[2]),
+        ];
+        let seal = build_seal(&revision, &node, &records, &rows, &[0, 2], &settings()).unwrap();
+        // One batch decided all three claims; the seal lists it with the
+        // effective context, which is separate from the configured one.
+        assert_eq!(seal.requests.len(), 1);
+        assert_eq!(seal.requests[0].id, "request-0");
+        assert_eq!(seal.requests[0].batch, 0);
+        assert_eq!(seal.requests[0].decided, [0, 1, 2]);
+        assert_eq!(seal.requests[0].evidence_context, "quote");
+        assert_eq!(
+            seal.settings.evidence_context,
+            crate::extraction::SnapshotEvidenceContext::Document
+        );
+
+        // A verdict that names no request, a second binding for one id and
+        // requests out of batch order cannot be sealed.
+        let mut unbound = records.clone();
+        unbound[1].verification_request = None;
+        let mut rebound = records.clone();
+        if let Some(request) = &mut rebound[2].verification_request {
+            request.request_sha256 = "binding-of-another-request".into();
+        }
+        let mut disordered = records.clone();
+        if let Some(request) = &mut disordered[0].verification_request {
+            request.id = "request-late".into();
+            request.batch = 1;
+        }
+        for (name, edited) in [
+            ("unbound", &unbound),
+            ("rebound", &rebound),
+            ("disordered", &disordered),
+        ] {
+            assert!(
+                build_seal(&revision, &node, edited, &rows, &[0, 2], &settings()).is_err(),
+                "{name}"
+            );
+        }
+
+        // Records whose verdicts name another request than the sealed one
+        // are refused, like any other change of the records.
+        let mut foreign = sealed.artifact.clone();
+        for index in 0..3 {
+            foreign.data[CLAIM_VERDICTS_ARTIFACT_KEY][index]["verification_request"]["id"] =
+                json!("request-of-another-run");
+        }
+        assert!(integrity_failure(&sealed.storage, SPACE, &foreign)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn the_occurrence_decision_is_sealed_beside_the_receipt() {
         let sealed = sealed_extraction(true).await;
         let run = new_run(&sealed.storage, None).await;
@@ -1472,7 +1616,7 @@ mod tests {
             .unwrap()
             .verifier_identity()
             .to_string();
-        let records = claim_verdict_records(
+        let mut records = claim_verdict_records(
             &proposed,
             std::slice::from_ref(&claim),
             &[0],
@@ -1480,6 +1624,7 @@ mod tests {
             Some("digest"),
             Some(&verifier),
         );
+        crate::extraction::support_context::correlate_for_test(&mut records);
         let row = serialized(&claim);
         assert!(row.occurrence_verification.is_some());
         let payload: ExtractionArtifactData =

@@ -4063,7 +4063,7 @@ mod routing_tests {
             let receipt = SupportVerification::verified(&after[0], "fixture-verifier");
             let verifier = receipt.verifier_identity().to_string();
             after[0].support_verification = Some(receipt);
-            let records = claim_verdict_records(
+            let mut records = claim_verdict_records(
                 &proposed,
                 &after,
                 &[0],
@@ -4071,6 +4071,7 @@ mod routing_tests {
                 None,
                 Some(&verifier),
             );
+            crate::extraction::support_context::correlate_for_test(&mut records);
             let settings = ctx.verification.clone().expect("frozen settings");
             let kept = crate::extraction::unsupported_claims::staged_after_policy(
                 &mut after,

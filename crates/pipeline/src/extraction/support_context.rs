@@ -691,6 +691,30 @@ pub(crate) fn bind_verification_requests(
     }
 }
 
+/// Test-only: bind every verdict of `records` to one correlated request,
+/// as a verification with a single batch does.
+#[cfg(test)]
+pub(crate) fn correlate_for_test(records: &mut [ClaimVerdictRecord]) {
+    let indices = records
+        .iter()
+        .filter(|record| record.supported.is_some())
+        .map(|record| record.proposal_index)
+        .collect();
+    bind_verification_requests(
+        records,
+        &[AnsweredBatch {
+            indices,
+            request: Some(VerificationRequest {
+                id: "request-0".into(),
+                batch: 0,
+                request_sha256: "binding-0".into(),
+                evidence_context: "quote".into(),
+                selected_window: None,
+            }),
+        }],
+    );
+}
+
 /// Contract label for the verifier identity; `None` for quote-only, whose
 /// identity is unchanged.
 pub(crate) const fn context_contract(context: SupportEvidenceContext) -> Option<&'static str> {

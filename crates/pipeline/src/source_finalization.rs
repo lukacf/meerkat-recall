@@ -4,7 +4,7 @@
 //! finalizer's own originally captured attempt. Preparation never changes live
 //! canonical records. Missing bundles/indexes remain incomplete across restart.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -246,6 +246,9 @@ async fn finalize_source_revision_once(
     let mut metadata = Vec::new();
     let mut artifact_ids = BTreeSet::new();
     let mut withheld = 0usize;
+    // The occurrence rule each node's claims were verified under, from the
+    // seal of the producing attempt.
+    let mut sealed_event_projection = BTreeMap::new();
     for id in manifest
         .metadata_artifact_ids
         .iter()
@@ -271,6 +274,16 @@ async fn finalize_source_revision_once(
                 }
                 let node_id = RecordId::from_str(&data.node_id).map_err(invalid_id)?;
                 let revision_id = RecordId::from_str(&data.revision_id).map_err(invalid_id)?;
+                // The typed bundle payload has no verdict records. Before a
+                // new write, the validated candidate it was built from is
+                // compared once more with what its producing run froze and
+                // sealed, and the sealed settings decide publication.
+                if let Some(settings) =
+                    sealed_publication_settings(storage, space, manifest, &artifact, &candidate)
+                        .await?
+                {
+                    sealed_event_projection.insert(node_id.to_string(), settings.occurrence_rule);
+                }
                 let assertions = data
                     .assertions
                     .iter()
@@ -324,6 +337,9 @@ async fn finalize_source_revision_once(
     let mut final_options = options.clone();
     final_options.publication = Some(context.clone());
     final_options.commit_id = Some(commit_id.clone());
+    final_options
+        .sealed_event_projection
+        .extend(sealed_event_projection);
     let phase = std::time::Instant::now();
     let mut plan = Box::pin(canonical.prepare_source_replacement(space, publication)).await?;
     tracing::info!(
@@ -435,6 +451,54 @@ async fn required_artifact(
             "source_publication_incomplete:expected_artifact_missing".into(),
         )
     })
+}
+
+/// The settings sealed for a knowledge candidate about to be published, or
+/// `None` for unsealed work, which is published as before.
+///
+/// The candidate must be exactly what its producing run sealed, the seal
+/// must be of an accepted set, and it must name the node and revision the
+/// publication manifest expects for this bundle. The manifest is the
+/// independent statement of what the bundle is: it was fixed when the
+/// source was accepted and names no run.
+///
+/// # Errors
+///
+/// An integrity failure (see
+/// [`crate::scheduler::verdict_seal::is_integrity_failure`]) for any
+/// disagreement; storage errors.
+async fn sealed_publication_settings(
+    storage: &StorageClient,
+    space: &str,
+    manifest: &elephant_storage::source_publication_manifest::SourcePublicationManifest,
+    bundle: &WorkArtifact,
+    candidate: &WorkArtifact,
+) -> PipelineResult<Option<crate::extraction::VerificationSnapshot>> {
+    use crate::scheduler::verdict_seal::{self, Provenance};
+    let provenance = verdict_seal::provenance(storage, space, candidate)
+        .await?
+        .map_err(verdict_seal::integrity_error)?;
+    let Provenance::Sealed(seal) = provenance else {
+        return Ok(None);
+    };
+    if seal.outcome != verdict_seal::SealedOutcome::Accepted {
+        return Err(verdict_seal::integrity_error(
+            "a proposal sealed as rejected reached publication".into(),
+        ));
+    }
+    let expected = manifest
+        .bundles
+        .iter()
+        .find(|expected| expected.artifact_id == bundle.base.id);
+    if !expected.is_some_and(|expected| {
+        expected.node_id.to_string() == seal.node_id
+            && expected.revision_id.to_string() == seal.revision_id
+    }) {
+        return Err(verdict_seal::integrity_error(
+            "the seal names another node or revision than the publication expects".into(),
+        ));
+    }
+    Ok(Some(seal.settings))
 }
 
 async fn checked_candidate(
@@ -859,6 +923,162 @@ mod tests {
             embedding_work_item_ids: Vec::new(),
         };
         (repo, manifest, bundle)
+    }
+
+    /// The final comparison before a new write: the validated candidate
+    /// behind a bundle is compared once more with what its producing run
+    /// froze and sealed, and the sealed settings are the ones returned for
+    /// publication.
+    #[tokio::test]
+    async fn publication_uses_the_sealed_settings_of_an_intact_candidate_only() {
+        use crate::extraction::{SupportEvidenceContext, UnsupportedClaims, VerificationSnapshot};
+        use crate::scheduler::verdict_seal;
+        use elephant_storage::source_publication_manifest::ExpectedSourceBundle;
+        use elephant_storage::work_run_repository::WorkRunRepository;
+        use elephant_types::records::work::{WorkItem, WorkItemStatus, WorkRun, WorkRunMetrics};
+
+        let (_, mut manifest, mut bundle) = candidate_fixture().await;
+        let space = manifest.space_id.clone();
+        let storage = StorageClient::new_embedded().await.unwrap();
+        let item_id = RecordId::new_v4(TableName::WorkItem);
+        elephant_storage::WorkItemRepository::new(storage.clone())
+            .create(WorkItem {
+                base: BaseFields::new(item_id.clone(), space.clone(), "fixture".into()),
+                kind: "extract_assertions".into(),
+                payload: serde_json::json!({}),
+                status: WorkItemStatus::Runnable,
+                priority: 0,
+                idempotency_key: format!("fixture:{item_id}"),
+                attempts: 0,
+                lease_expires_at: None,
+                leased_by: None,
+                run_after: None,
+                last_error: None,
+            })
+            .await
+            .unwrap();
+        let new_run = || async {
+            WorkRunRepository::new(storage.clone())
+                .create(WorkRun {
+                    base: BaseFields::new(
+                        RecordId::new_v4(TableName::WorkRun),
+                        space.clone(),
+                        "fixture".into(),
+                    ),
+                    work_item: Link::new(item_id.clone()),
+                    attempt: 1,
+                    started_at: Utc::now(),
+                    completed_at: None,
+                    success: false,
+                    error: None,
+                    metrics: WorkRunMetrics::default(),
+                    worker_id: "fixture".into(),
+                    worker_version: "fixture".into(),
+                    model_version: None,
+                    prompt_id: None,
+                    config_hash: None,
+                })
+                .await
+                .unwrap()
+        };
+        let node = RecordId::new_v4(TableName::DocNode);
+        let revision = RecordId::new_v4(TableName::DocRevision);
+        let candidate = |run: &WorkRun, sealed_format: bool| {
+            let mut data = serde_json::json!({
+                "source_id": manifest.publication.source_id.to_string(),
+                "node_id": node.to_string(), "revision_id": revision.to_string(),
+                "assertions": [], "tokens_used": 0, "model": "fixture", "revision_text_len": 10,
+            });
+            if sealed_format {
+                data["_claim_verdicts"] = serde_json::json!([]);
+            }
+            WorkArtifact {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkArtifact),
+                    space.clone(),
+                    "fixture".into(),
+                ),
+                work_run: Link::new(run.base.id.clone()),
+                artifact_type: "knowledge_candidates".into(),
+                data,
+                status: ArtifactStatus::Validated,
+                validation_errors: None,
+                validated_at: Some(Utc::now()),
+                committed_at: None,
+            }
+        };
+        manifest.bundles = vec![ExpectedSourceBundle {
+            artifact_id: bundle.base.id.clone(),
+            node_id: node.clone(),
+            node_ids: vec![node.clone()],
+            revision_id: revision.clone(),
+            span_start: 0,
+            span_end: 10,
+        }];
+
+        // Verified with the occurrence rule on, by an attempt that froze
+        // and sealed it. The process running this test has the rule off.
+        let settings = VerificationSnapshot::new(
+            SupportEvidenceContext::Quote,
+            UnsupportedClaims::Reject,
+            true,
+            None,
+        );
+        let run = new_run().await;
+        let sealed = candidate(&run, true);
+        verdict_seal::freeze_format(&storage, &space, &run.base.id, settings.clone())
+            .await
+            .unwrap();
+        let seal =
+            verdict_seal::build_seal(&revision, &node, &[], &[], &[], false, &settings).unwrap();
+        verdict_seal::write_seal(&storage, &space, &run.base.id, &sealed.base.id, &seal)
+            .await
+            .unwrap();
+        bundle.work_run = sealed.work_run.clone();
+        assert_eq!(
+            sealed_publication_settings(&storage, &space, &manifest, &bundle, &sealed)
+                .await
+                .unwrap(),
+            Some(settings.clone())
+        );
+
+        // The candidate changed since it was sealed: no publication.
+        let mut stripped = sealed.clone();
+        stripped
+            .data
+            .as_object_mut()
+            .unwrap()
+            .remove("_claim_verdicts");
+        // The publication expects this bundle for another node.
+        let mut elsewhere = manifest.clone();
+        elsewhere.bundles[0].node_id = RecordId::new_v4(TableName::DocNode);
+        // The manifest does not expect this bundle at all.
+        let mut unexpected = manifest.clone();
+        unexpected.bundles.clear();
+        for (name, manifest, candidate) in [
+            ("stripped records", &manifest, &stripped),
+            ("another node", &elsewhere, &sealed),
+            ("unexpected bundle", &unexpected, &sealed),
+        ] {
+            let error = sealed_publication_settings(&storage, &space, manifest, &bundle, candidate)
+                .await
+                .expect_err(name);
+            assert!(
+                verdict_seal::is_integrity_failure(&error),
+                "{name}: {error}"
+            );
+        }
+
+        // Work of a run that froze and sealed nothing is published as
+        // before: no sealed settings.
+        let plain_run = new_run().await;
+        let plain = candidate(&plain_run, false);
+        assert_eq!(
+            sealed_publication_settings(&storage, &space, &manifest, &bundle, &plain)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

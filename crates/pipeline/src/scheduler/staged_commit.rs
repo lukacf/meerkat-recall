@@ -479,9 +479,15 @@ pub mod validate_artifacts {
         errors
     }
 
+    /// `unverified_evidence`: staged positions whose evidence is known,
+    /// from the trusted verdict records of a sealed rejected proposal, to
+    /// have failed the exact checks. Their missing span and quote hash are
+    /// that recorded outcome, not a defect of the artifact. Only the repair
+    /// gate passes any; publication never does.
     fn validate_knowledge_candidates_payload(
         artifact: &WorkArtifact,
         require_support: bool,
+        unverified_evidence: &std::collections::BTreeSet<usize>,
     ) -> Vec<String> {
         let mut errors = Vec::new();
         let payload = match serde_json::from_value::<ExtractionArtifactData>(artifact.data.clone())
@@ -539,8 +545,13 @@ pub mod validate_artifacts {
             if assertion.predicate_text.trim().is_empty() {
                 errors.push(format!("Assertion {idx} predicate_text cannot be empty"));
             }
-            if assertion.evidence_end <= assertion.evidence_start
-                || assertion.evidence_end > payload.revision_text_len
+            let recorded_invalid = unverified_evidence.contains(&idx)
+                && assertion.evidence_end == assertion.evidence_start
+                && assertion.quote_hash.is_none()
+                && assertion.support_verification.is_none();
+            if !recorded_invalid
+                && (assertion.evidence_end <= assertion.evidence_start
+                    || assertion.evidence_end > payload.revision_text_len)
             {
                 errors.push(format!(
                     "Assertion {idx} has invalid evidence span {}..{}",
@@ -550,10 +561,11 @@ pub mod validate_artifacts {
             if !assertion.confidence.is_finite() || !(0.0..=1.0).contains(&assertion.confidence) {
                 errors.push(format!("Assertion {idx} has invalid confidence"));
             }
-            if !assertion
-                .quote_hash
-                .as_deref()
-                .is_some_and(crate::extraction::AssertionValidator::is_quote_hash)
+            if !recorded_invalid
+                && !assertion
+                    .quote_hash
+                    .as_deref()
+                    .is_some_and(crate::extraction::AssertionValidator::is_quote_hash)
             {
                 errors.push(format!("Assertion {idx} lacks a SHA-256 source quote hash"));
             }
@@ -577,7 +589,14 @@ pub mod validate_artifacts {
         space_id: &str,
         artifact: &WorkArtifact,
     ) -> Result<Vec<String>, PipelineError> {
-        validation_errors_with_support(staged_commit, space_id, artifact, true).await
+        validation_errors_with_support(
+            staged_commit,
+            space_id,
+            artifact,
+            true,
+            &std::collections::BTreeSet::new(),
+        )
+        .await
     }
 
     async fn validation_errors_with_support(
@@ -585,11 +604,16 @@ pub mod validate_artifacts {
         space_id: &str,
         artifact: &WorkArtifact,
         require_support: bool,
+        unverified_evidence: &std::collections::BTreeSet<usize>,
     ) -> Result<Vec<String>, PipelineError> {
         let errors = match artifact.artifact_type.as_str() {
             SOURCE_METADATA_ARTIFACT_TYPE => validate_source_metadata_payload(artifact),
             KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE | LEGACY_ASSERTION_BATCH_ARTIFACT_TYPE => {
-                let mut errors = validate_knowledge_candidates_payload(artifact, require_support);
+                let mut errors = validate_knowledge_candidates_payload(
+                    artifact,
+                    require_support,
+                    unverified_evidence,
+                );
                 if errors.is_empty() {
                     let payload: ExtractionArtifactData =
                         serde_json::from_value(artifact.data.clone())
@@ -620,10 +644,14 @@ pub mod validate_artifacts {
                                     "Artifact source or authorization lineage changed".into(),
                                 );
                             }
+                            // Claims recorded as having no valid evidence
+                            // have none to check against the revision.
                             let assertions = payload
                                 .assertions
                                 .iter()
-                                .map(|assertion| assertion.to_raw(&revision, &node))
+                                .enumerate()
+                                .filter(|(index, _)| !unverified_evidence.contains(index))
+                                .map(|(_, assertion)| assertion.to_raw(&revision, &node))
                                 .collect::<Result<Vec<_>, _>>();
                             match assertions.and_then(|assertions| {
                                 lineage
@@ -675,20 +703,94 @@ pub mod validate_artifacts {
         Ok(errors)
     }
 
+    /// Resolve what the producing run froze and sealed for an extraction
+    /// artifact and refuse an artifact that disagrees with it.
+    ///
+    /// # Errors
+    ///
+    /// `PipelineError::ValidationError` whose message starts with
+    /// [`crate::scheduler::verdict_seal::INTEGRITY_FAILURE_PREFIX`].
+    async fn require_integrity(
+        staged_commit: &StagedCommit,
+        space_id: &str,
+        artifact: &WorkArtifact,
+    ) -> Result<crate::scheduler::verdict_seal::Provenance, PipelineError> {
+        use crate::scheduler::verdict_seal;
+        if !matches!(
+            artifact.artifact_type.as_str(),
+            KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE | LEGACY_ASSERTION_BATCH_ARTIFACT_TYPE
+        ) {
+            return Ok(verdict_seal::Provenance::Unsealed);
+        }
+        verdict_seal::provenance(&staged_commit.storage, space_id, artifact)
+            .await?
+            .map_err(verdict_seal::integrity_error)
+    }
+
     /// A repair may reconsider a structurally valid proposal lacking semantic
     /// support. This never validates it for publication or manufactures support.
+    ///
+    /// A proposal in the sealed format is repair input by its trusted
+    /// verdict records: every claim the verifier did not accept, including
+    /// a claim whose original evidence failed the exact checks and was
+    /// therefore never shown to the verifier. Such a claim has no span and
+    /// no quote hash; that is its recorded outcome and does not make the
+    /// artifact malformed. An artifact that disagrees with its seal is an
+    /// integrity failure (an error, never repair input), and a changed
+    /// source or authorization lineage still yields `None`.
     pub(crate) async fn unsupported_proposal_indices(
         staged_commit: &StagedCommit,
         space_id: &str,
         artifact: &WorkArtifact,
     ) -> Result<Option<Vec<usize>>, PipelineError> {
+        use crate::extraction::ClaimDisposition;
+        // A rejected proposal that no longer matches its seal is not repair
+        // input: the failure is one of integrity, not of grounding.
+        let mut recorded: Option<Vec<ClaimDisposition>> = None;
+        if artifact.artifact_type == KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
+            && artifact.status == ArtifactStatus::Rejected
+        {
+            if let crate::scheduler::verdict_seal::Provenance::Sealed(seal) =
+                require_integrity(staged_commit, space_id, artifact).await?
+            {
+                // The payload's records were just compared with the seal.
+                let records: Vec<crate::extraction::ClaimVerdictRecord> = artifact
+                    .data
+                    .get(crate::scheduler::extraction_work_kinds::CLAIM_VERDICTS_ARTIFACT_KEY)
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| PipelineError::ValidationError(error.to_string()))?
+                    .unwrap_or_default();
+                recorded = Some(
+                    seal.staged
+                        .iter()
+                        .filter_map(|claim| records.get(claim.proposal_index))
+                        .map(|record| record.disposition)
+                        .collect(),
+                );
+            }
+        }
+        let unverified_evidence: std::collections::BTreeSet<usize> = recorded
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, disposition)| **disposition == ClaimDisposition::InvalidEvidence)
+            .map(|(index, _)| index)
+            .collect();
         if artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
             || artifact.status != ArtifactStatus::Rejected
             || artifact.base.is_deleted()
             || artifact.base.space_id != space_id
-            || !validation_errors_with_support(staged_commit, space_id, artifact, false)
-                .await?
-                .is_empty()
+            || !validation_errors_with_support(
+                staged_commit,
+                space_id,
+                artifact,
+                false,
+                &unverified_evidence,
+            )
+            .await?
+            .is_empty()
         {
             return Ok(None);
         }
@@ -700,14 +802,24 @@ pub mod validate_artifacts {
         }
         let payload: ExtractionArtifactData = serde_json::from_value(artifact.data.clone())
             .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
-        let indices: Vec<_> = payload
-            .assertions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, assertion)| {
-                assertion.support_verification.is_none().then_some(index)
-            })
-            .collect();
+        let indices: Vec<_> = match recorded {
+            // Sealed: the claims the verifier did not accept.
+            Some(dispositions) => dispositions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, disposition)| {
+                    (*disposition != ClaimDisposition::Accepted).then_some(index)
+                })
+                .collect(),
+            None => payload
+                .assertions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, assertion)| {
+                    assertion.support_verification.is_none().then_some(index)
+                })
+                .collect(),
+        };
         Ok((!indices.is_empty()).then_some(indices))
     }
 
@@ -725,8 +837,32 @@ pub mod validate_artifacts {
 
         let mut results = Vec::new();
         for artifact in artifacts {
+            // An artifact that disagrees with what its run sealed is refused
+            // as a whole, before and apart from ordinary validation: it is
+            // neither recorded as a rejected proposal nor repaired.
+            let rejected_proposal = if matches!(
+                artifact.status,
+                ArtifactStatus::Draft | ArtifactStatus::Validated
+            ) {
+                require_integrity(staged_commit, space_id, &artifact)
+                    .await?
+                    .is_rejected_proposal()
+            } else {
+                false
+            };
+            if rejected_proposal && artifact.status == ArtifactStatus::Validated {
+                // Sealed as a proposal the verifier did not accept in full:
+                // nothing may have validated it.
+                return Err(crate::scheduler::verdict_seal::integrity_error(
+                    "a proposal sealed as rejected is marked validated".into(),
+                ));
+            }
             if artifact.status == ArtifactStatus::Draft {
-                let errors = validation_errors(staged_commit, space_id, &artifact).await?;
+                let mut errors = validation_errors(staged_commit, space_id, &artifact).await?;
+                if rejected_proposal && errors.is_empty() {
+                    // Never published on the strength of its rows alone.
+                    errors.push("The verifier did not accept every claim of the proposal".into());
+                }
                 let validated = staged_commit
                     .validate(space_id, &artifact.base.id, move |_artifact| {
                         if errors.is_empty() {

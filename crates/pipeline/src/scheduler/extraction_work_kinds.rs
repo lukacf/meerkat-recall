@@ -104,6 +104,12 @@ pub struct ExtractAssertionsResult {
     pub model: String,
 }
 
+/// Key of the staged extraction payload under which the per-claim verdict
+/// records are kept ([`crate::extraction::ClaimVerdictRecord`]). Optional:
+/// absent when the extractor recorded none, and ignored by readers that do
+/// not know it.
+pub const CLAIM_VERDICTS_ARTIFACT_KEY: &str = "_claim_verdicts";
+
 /// Serialized extraction result for storage in work_artifact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractionArtifactData {
@@ -133,6 +139,12 @@ pub struct SerializedRawAssertion {
     /// Independent support verification, never an extractor confidence claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_verification: Option<crate::extraction::SupportVerification>,
+    /// Occurrence decision minted in the same verification call, a sibling
+    /// of the support receipt. A reader that does not know this field ignores
+    /// it and drops it when it rewrites the assertion; the receipt still
+    /// records the contract, so the claim then gets no new event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence_verification: Option<crate::extraction::OccurrenceVerification>,
     /// Raw subject mention text.
     pub subject_text: String,
     /// Raw predicate text.
@@ -201,6 +213,10 @@ impl SerializedRawAssertion {
 
         Ok(Self {
             support_verification: raw.support_verification.clone(),
+            occurrence_verification: raw
+                .support_verification
+                .as_ref()
+                .and_then(|receipt| receipt.occurrence().cloned()),
             subject_text: raw.subject_text.clone(),
             predicate_text: raw.predicate_text.clone(),
             object_text: raw.object_text.clone(),
@@ -246,7 +262,10 @@ impl SerializedRawAssertion {
             }
         }
         Ok(RawAssertion {
-            support_verification: self.support_verification.clone(),
+            support_verification: self
+                .support_verification
+                .clone()
+                .map(|receipt| receipt.with_occurrence(self.occurrence_verification.clone())),
             subject_text: self.subject_text.clone(),
             predicate_text: self.predicate_text.clone(),
             object_text: self.object_text.clone(),
@@ -812,6 +831,12 @@ struct ExtractionGuidance {
     skill_id: Option<String>,
     requested_skill_id: Option<String>,
     skill_source: &'static str,
+    /// Whether operator-controlled configuration independently names the
+    /// resolved skill for this space or input scope: the space
+    /// configuration, the operator's source-type map or the operator's
+    /// default. Decided by the identity of the template, not by which level
+    /// of the cascade selected it.
+    skill_operator_bound: bool,
     resolution_trace: Vec<String>,
 }
 
@@ -1110,6 +1135,75 @@ fn choose_with_trace<const N: usize>(
     None
 }
 
+/// How the extracted node relates to its revision, for the document
+/// evidence context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevisionContext {
+    /// The node is the complete revision: its text is the document.
+    whole_revision: bool,
+    /// The revision text, when the node is a part of it, the context is
+    /// `document` and the revision is small enough to be shown.
+    document_text: Option<String>,
+    /// The exact byte window of the node in `document_text`.
+    document_window: Option<(usize, usize)>,
+}
+
+/// The relation of the node at `start..end` to its revision. A node that is
+/// the whole revision and an excerpt whose revision is not copied (the
+/// context is not `document`, or the revision is too large to be shown)
+/// both come without a revision text, and they are different facts: only
+/// the first may be presented to the verifier as a document.
+fn revision_context_for_window(
+    revision_text: &str,
+    start: usize,
+    end: usize,
+    document_context: bool,
+) -> RevisionContext {
+    let whole_revision = start == 0 && end == revision_text.len();
+    let copy = document_context
+        && !whole_revision
+        && revision_text.len() <= crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES;
+    RevisionContext {
+        whole_revision,
+        document_text: copy.then(|| revision_text.to_string()),
+        document_window: copy.then_some((start, end)),
+    }
+}
+
+/// The template the operator assigned to an input: the outcome of the
+/// skill cascade with document and source metadata omitted, when an
+/// operator-controlled level decides it. The levels keep their routing
+/// order: the space configuration, the operator's source-type map, the
+/// built-in default of the source type, the operator's default. Only the
+/// first level that has a value applies; a lower level is overridden for
+/// this input and assigns nothing to it. `None` when no operator level
+/// applies: nothing is configured, or the built-in source-type default is
+/// what the input would get.
+fn operator_skill_assignment(
+    space_skill: Option<String>,
+    source_type_map_skill: Option<String>,
+    has_source_type_default: bool,
+    default_skill: Option<String>,
+) -> Option<String> {
+    if let Some(assigned) = space_skill.or(source_type_map_skill) {
+        return Some(assigned);
+    }
+    if has_source_type_default {
+        // The built-in default precedes the operator's default in routing
+        // and is not an operator assignment.
+        return None;
+    }
+    default_skill
+}
+
+/// Whether `selected` is the template of the operator's `assignment` for
+/// the input, by template identity.
+fn skill_is_operator_assigned(selected: &str, assignment: Option<&str>) -> bool {
+    let selected = canonical_skill_id(selected);
+    !selected.is_empty()
+        && assignment.is_some_and(|assigned| canonical_skill_id(assigned) == selected)
+}
+
 fn resolve_extraction_guidance(
     space_config: Option<&SpaceConfig>,
     doc: Option<&Doc>,
@@ -1230,7 +1324,27 @@ fn resolve_extraction_guidance(
         true,
     );
 
+    // Routing is unchanged: metadata may still select a template for the
+    // extractor. For the support verifier a template has authority over
+    // whom a document concerns only when it is the one the operator
+    // assigned to this input, so the selected template is compared with
+    // the operator's assignment, resolved with the metadata omitted.
+    let assignment = operator_skill_assignment(
+        space_config
+            .and_then(|cfg| cfg.skill.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        source.and_then(|s| source_type_skill_from_env(s.type_)),
+        source.is_some(),
+        std::env::var("PIPELINE_DEFAULT_EXTRACTION_SKILL").ok(),
+    );
+    let skill_operator_bound = skill
+        .as_ref()
+        .is_some_and(|(selected, _)| skill_is_operator_assigned(selected, assignment.as_deref()));
+
     ExtractionGuidance {
+        skill_operator_bound,
         purpose: purpose.as_ref().map(|(p, _)| p.clone()),
         purpose_source: purpose.map(|(_, src)| src).unwrap_or("none"),
         skill_id: skill.as_ref().map(|(s, _)| canonical_skill_id(s)),
@@ -1701,6 +1815,29 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         .map(|item| resolve_media_attachments_for_span(item, &revision, start as u32, end as u32))
         .unwrap_or_default();
 
+    // The node is only a part of its revision: the rest (headings, date
+    // lines, the sender) is context for the extractor and the verifier. The
+    // revision is copied only in the document evidence context and only
+    // when it is small enough to be used there, together with the exact
+    // window the node text was sliced from.
+    //
+    // The verification settings of this attempt are frozen here, once,
+    // before anything is dispatched: the extractor, the seal, validation
+    // and publication use them and never the settings of a later process.
+    let verification = boxed_extraction_work(|| {
+        super::verdict_seal::attempt_settings(storage, space_id, work_run_id)
+    })
+    .await?;
+    let revision_context = revision_context_for_window(
+        &revision.text,
+        start,
+        end,
+        matches!(
+            verification.context(),
+            crate::extraction::SupportEvidenceContext::Document
+        ),
+    );
+
     // Create extraction context
     let mut ctx = ExtractionContext::new(
         node_id.clone(),
@@ -1710,6 +1847,16 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         node.base.security.clone(),
     )
     .with_storage(Some(storage.clone()))
+    // The origin travels with the guidance: the support verifier treats
+    // only an operator setting as operator context. A purpose taken from
+    // document or source metadata is source metadata there.
+    .with_purpose_origin(crate::extraction::GuidanceOrigin::from_resolution_source(
+        guidance.purpose_source,
+    ))
+    .with_skill_origin(crate::extraction::GuidanceOrigin::from_resolution_source(
+        guidance.skill_source,
+    ))
+    .with_skill_operator_bound(guidance.skill_operator_bound)
     .with_purpose(guidance.purpose)
     .with_skill_body(skill_body)
     .with_known_entities(known_entities)
@@ -1723,6 +1870,10 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     // revision, while the document's source link is read again later and
     // could name another source if the mapping changed in between.
     .with_source_timestamp(declared_source_time(&lineage.source))
+    .with_whole_revision(revision_context.whole_revision)
+    .with_document_text(revision_context.document_text)
+    .with_document_window(revision_context.document_window)
+    .with_verification(Some(verification.clone()))
     .with_media_attachments(media_attachments);
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {
@@ -1913,6 +2064,48 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
 
     let mut artifact_data = serde_json::to_value(&artifact_data)
         .map_err(|error| PipelineError::ConfigError(error.to_string()))?;
+    // The extractor ran under the frozen settings; its result must be in
+    // the format they select, also when it proposed nothing.
+    if extraction_result.verification.as_ref() != Some(&verification).filter(|v| v.sealed_format())
+    {
+        return Err(PipelineError::ConfigError(
+            "The extractor did not produce the verification format its frozen settings require"
+                .into(),
+        ));
+    }
+    if extraction_result.verification.is_some() {
+        // One record per proposed claim, accepted or not, beside the staged
+        // assertions; an empty list for a proposal without claims. Spans are
+        // translated to revision offsets like theirs.
+        let offset = u32::try_from(start).map_err(|_| {
+            PipelineError::InvalidInput("Extraction span start exceeds u32 range".to_string())
+        })?;
+        let records: Vec<_> = extraction_result
+            .claim_verdicts
+            .iter()
+            .cloned()
+            .map(|mut record| {
+                record.evidence_start = record.evidence_start.saturating_add(offset);
+                record.evidence_end = record.evidence_end.saturating_add(offset);
+                if let Some(shown) = &mut record.evidence_shown {
+                    shown.start = shown.start.saturating_add(offset);
+                    shown.end = shown.end.saturating_add(offset);
+                }
+                record
+            })
+            .collect();
+        artifact_data
+            .as_object_mut()
+            .ok_or_else(|| {
+                PipelineError::ValidationError("Extraction payload is not an object".into())
+            })?
+            .insert(
+                CLAIM_VERDICTS_ARTIFACT_KEY.into(),
+                serde_json::to_value(records).map_err(|_| {
+                    PipelineError::ValidationError("Claim verdict encoding failed".into())
+                })?,
+            );
+    }
     if !action_proposals.is_empty() {
         artifact_data
             .as_object_mut()
@@ -1936,6 +2129,31 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             .insert("_source_window".into(), serde_json::json!([start, end]));
         boxed_extraction_work(|| context.ensure_current(storage)).await?;
     }
+    let seal = if let Some(settings) = &extraction_result.verification {
+        // Seal the outcome the verdicts call for in the run that owns the
+        // artifact, outside the payload. It is committed with the artifact.
+        let records: Vec<crate::extraction::ClaimVerdictRecord> = serde_json::from_value(
+            artifact_data
+                .get(CLAIM_VERDICTS_ARTIFACT_KEY)
+                .cloned()
+                .unwrap_or_default(),
+        )
+        .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
+        let staged: Vec<SerializedRawAssertion> =
+            serde_json::from_value(artifact_data.get("assertions").cloned().unwrap_or_default())
+                .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
+        Some(super::verdict_seal::build_seal(
+            revision_id,
+            node_id,
+            &records,
+            &staged,
+            &extraction_result.staged_proposal_indices,
+            repairing,
+            settings,
+        )?)
+    } else {
+        None
+    };
     // Create this producer's immutable work artifact.
     let mut base = BaseFields::new(artifact_id.clone(), space_id.to_string(), actor.to_string());
     base.security = node.base.security.clone();
@@ -1958,10 +2176,28 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         committed_at: None,
     };
 
-    artifact_repo
-        .create(artifact)
-        .await
-        .map_err(PipelineError::StorageError)?;
+    match &seal {
+        // One transaction: the artifact and its seal exist together or not
+        // at all, so a failure here leaves no seal behind.
+        Some(seal) => {
+            boxed_extraction_work(|| {
+                super::verdict_seal::write_sealed_artifact(
+                    storage,
+                    space_id,
+                    work_run_id,
+                    artifact,
+                    seal,
+                )
+            })
+            .await?;
+        }
+        None => {
+            artifact_repo
+                .create(artifact)
+                .await
+                .map_err(PipelineError::StorageError)?;
+        }
+    }
     if let Some(context) = &source_stage {
         if let Some(max_attempts) = configured_max_attempts {
             let outcome = boxed_extraction_work(|| {
@@ -3564,6 +3800,389 @@ mod routing_tests {
         );
     }
 
+    #[test]
+    fn resolved_guidance_names_an_origin_the_verifier_can_weigh() {
+        use crate::extraction::GuidanceOrigin;
+        let space = make_space_config("space-1", Some("space purpose"), Some("technical-docs"));
+        let origins = |guidance: &ExtractionGuidance| {
+            (
+                GuidanceOrigin::from_resolution_source(guidance.purpose_source),
+                GuidanceOrigin::from_resolution_source(guidance.skill_source),
+            )
+        };
+        // Set by the operator in the space configuration.
+        let resolved = resolve_extraction_guidance(Some(&space), None, None);
+        assert_eq!(
+            origins(&resolved),
+            (GuidanceOrigin::SpaceConfig, GuidanceOrigin::SpaceConfig)
+        );
+        assert!(origins(&resolved).0.is_operator_setting());
+        // Document metadata precedes the space configuration in the
+        // cascade. The purpose it supplies is not an operator setting.
+        let doc = make_doc(
+            "space-1",
+            serde_json::json!({"purpose": "doc purpose", "extraction_skill": "extraction/fiction"}),
+        );
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&doc), None);
+        assert_eq!(resolved.purpose.as_deref(), Some("doc purpose"));
+        assert_eq!(
+            origins(&resolved),
+            (
+                GuidanceOrigin::DocumentMetadata,
+                GuidanceOrigin::DocumentMetadata
+            )
+        );
+        assert!(!origins(&resolved).0.is_operator_setting());
+        // Source metadata likewise.
+        let source = make_source(
+            "space-1",
+            SourceType::Web,
+            serde_json::json!({"purpose": "source purpose", "extraction_skill": "extraction/fiction"}),
+        );
+        let resolved = resolve_extraction_guidance(Some(&space), None, Some(&source));
+        assert_eq!(resolved.purpose.as_deref(), Some("source purpose"));
+        assert_eq!(
+            origins(&resolved),
+            (
+                GuidanceOrigin::SourceMetadata,
+                GuidanceOrigin::SourceMetadata
+            )
+        );
+        // Nothing resolved: no origin, which is never an operator setting.
+        assert_eq!(
+            GuidanceOrigin::from_resolution_source("none"),
+            GuidanceOrigin::Unspecified
+        );
+    }
+
+    #[test]
+    fn a_template_is_operator_bound_by_its_identity_not_by_what_selected_it() {
+        let metadata_skill = |skill: &str| serde_json::json!({ "extraction_skill": skill });
+        let space = make_space_config("space-1", None, Some("extraction/fiction"));
+        // The space configuration alone.
+        let resolved = resolve_extraction_guidance(Some(&space), None, None);
+        assert_eq!(resolved.skill_source, "space_config");
+        assert!(resolved.skill_operator_bound);
+        // Document metadata selects the SAME template the space is
+        // configured with: routing says the metadata won, and the template
+        // is still bound by the operator.
+        let same = make_doc("space-1", metadata_skill("extraction/fiction"));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&same), None);
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert_eq!(resolved.skill_id.as_deref(), Some("extraction/fiction"));
+        assert!(resolved.skill_operator_bound);
+        // An alias of the same template is the same template.
+        let alias = make_doc("space-1", metadata_skill("fiction"));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&alias), None);
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert!(resolved.skill_operator_bound);
+        // Metadata alone selects another operator-installed template:
+        // routing is unchanged, the template is not bound.
+        let other = make_doc("space-1", metadata_skill("extraction/technical-docs"));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&other), None);
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert_eq!(
+            resolved.skill_id.as_deref(),
+            Some("extraction/technical-docs")
+        );
+        assert!(!resolved.skill_operator_bound);
+        // The same for source metadata and for a domain in metadata.
+        let source = make_source(
+            "space-1",
+            SourceType::Web,
+            metadata_skill("extraction/technical-docs"),
+        );
+        let resolved = resolve_extraction_guidance(Some(&space), None, Some(&source));
+        assert_eq!(resolved.skill_source, "source.metadata");
+        assert!(!resolved.skill_operator_bound);
+        let unconfigured = make_space_config("space-1", None, None);
+        let domain = make_doc("space-1", serde_json::json!({ "domain": "fiction" }));
+        let resolved = resolve_extraction_guidance(Some(&unconfigured), Some(&domain), None);
+        assert_eq!(resolved.skill_source, "doc.domain");
+        assert!(!resolved.skill_operator_bound);
+        // No space skill and metadata selection: nothing binds it.
+        let resolved = resolve_extraction_guidance(Some(&unconfigured), Some(&same), None);
+        assert!(!resolved.skill_operator_bound);
+    }
+
+    #[test]
+    fn an_overridden_fallback_does_not_bind_a_metadata_selected_template() {
+        const A: &str = "extraction/fiction";
+        const B: &str = "extraction/technical-docs";
+        let some = |skill: &str| Some(skill.to_string());
+        // A space bound to A; the global fallback is B. The fallback is
+        // overridden for this input: the operator's assignment is A.
+        let assignment = operator_skill_assignment(some(A), None, true, some(B));
+        assert_eq!(assignment.as_deref(), Some(A));
+        // Metadata selecting B is source-selected guidance; metadata
+        // selecting A is the operator-bound template.
+        assert!(!skill_is_operator_assigned(B, assignment.as_deref()));
+        assert!(skill_is_operator_assigned(A, assignment.as_deref()));
+        assert!(skill_is_operator_assigned("fiction", assignment.as_deref()));
+        // The same with B also in the operator's source-type map: the
+        // space configuration still decides.
+        let assignment = operator_skill_assignment(some(A), some(B), true, some(B));
+        assert!(!skill_is_operator_assigned(B, assignment.as_deref()));
+        // No space skill: the source-type map assigns.
+        let assignment = operator_skill_assignment(None, some(B), true, some(A));
+        assert_eq!(assignment.as_deref(), Some(B));
+        assert!(skill_is_operator_assigned(B, assignment.as_deref()));
+        assert!(!skill_is_operator_assigned(A, assignment.as_deref()));
+        // Only the operator's default is set and the input has a source:
+        // routing gives the built-in source-type default, so the default
+        // assigns nothing to this input.
+        let assignment = operator_skill_assignment(None, None, true, some(B));
+        assert_eq!(assignment, None);
+        assert!(!skill_is_operator_assigned(B, assignment.as_deref()));
+        // Without a source the operator's default is what applies.
+        let assignment = operator_skill_assignment(None, None, false, some(B));
+        assert!(skill_is_operator_assigned(B, assignment.as_deref()));
+        // Nothing configured binds nothing.
+        assert!(!skill_is_operator_assigned(B, None));
+        assert!(!skill_is_operator_assigned("", some(A).as_deref()));
+
+        // Through the resolver, in a space bound to A: metadata B is
+        // routed to the extractor and is not operator-bound; metadata A is.
+        let space = make_space_config("space-1", None, Some(A));
+        let source = make_source("space-1", SourceType::Web, serde_json::json!({}));
+        let metadata_b = make_doc("space-1", serde_json::json!({ "extraction_skill": B }));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&metadata_b), Some(&source));
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert_eq!(resolved.skill_id.as_deref(), Some(B));
+        assert!(!resolved.skill_operator_bound);
+        let metadata_a = make_doc("space-1", serde_json::json!({ "extraction_skill": A }));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&metadata_a), Some(&source));
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert_eq!(resolved.skill_id.as_deref(), Some(A));
+        assert!(resolved.skill_operator_bound);
+        // The built-in default of the source type (B) does not bind B in a
+        // space without a skill.
+        let unconfigured = make_space_config("space-1", None, None);
+        let resolved =
+            resolve_extraction_guidance(Some(&unconfigured), Some(&metadata_b), Some(&source));
+        assert!(!resolved.skill_operator_bound);
+    }
+
+    #[test]
+    fn revision_context_carries_the_exact_window_of_the_node() {
+        // The same line under two headings; the node is the second one.
+        let revision = "# Ada\nMoves on Friday.\n# Bo\nMoves on Friday.\n";
+        let start = revision.rfind("Moves on Friday.").expect("second line");
+        let end = start + "Moves on Friday.".len();
+        assert_ne!(revision.find("Moves on Friday."), Some(start));
+        let part = revision_context_for_window(revision, start, end, true);
+        assert!(!part.whole_revision);
+        assert_eq!(part.document_text.as_deref(), Some(revision));
+        assert_eq!(part.document_window, Some((start, end)));
+        // Quote context: nothing is copied, and the node is still a part.
+        assert_eq!(
+            revision_context_for_window(revision, start, end, false),
+            RevisionContext {
+                whole_revision: false,
+                document_text: None,
+                document_window: None
+            }
+        );
+        // The node is the whole revision: the node text is the document.
+        assert_eq!(
+            revision_context_for_window(revision, 0, revision.len(), true),
+            RevisionContext {
+                whole_revision: true,
+                document_text: None,
+                document_window: None
+            }
+        );
+        // A revision too large to be shown is not copied, and its excerpt
+        // is NOT the whole revision: the two absences are different facts.
+        let large = "x".repeat(crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES + 1);
+        assert_eq!(
+            revision_context_for_window(&large, 100, 120, true),
+            RevisionContext {
+                whole_revision: false,
+                document_text: None,
+                document_window: None
+            }
+        );
+    }
+
+    /// Run the extraction worker over the node `span` of a revision with
+    /// `text`, in an attempt whose frozen settings are the document
+    /// evidence context, and return the context the extractor was given.
+    async fn worker_context_in_document_attempt(
+        text: String,
+        span: (u32, u32),
+    ) -> ExtractionContext {
+        let storage = StorageClient::new_embedded().await.unwrap();
+        let mut doc = make_doc("space-1", serde_json::json!({}));
+        doc.text = text;
+        let hash = AssertionValidator::hash_quote(&doc.text);
+        let source = SourceRepository::new(storage.clone())
+            .create(Source::new(
+                base(TableName::Source, "space-1"),
+                SourceType::Manual,
+                hash.clone(),
+            ))
+            .await
+            .unwrap();
+        doc.source = Some(Link::new(source.base.id.clone()));
+        doc.base.provenance.sources = vec![source.base.id.clone()];
+        let doc = DocRepository::new(storage.clone())
+            .create(doc)
+            .await
+            .unwrap();
+        let mut revision_base = base(TableName::DocRevision, "space-1");
+        revision_base.provenance.sources = vec![source.base.id.clone()];
+        revision_base
+            .provenance
+            .chain
+            .push(elephant_types::records::base::ProvenanceStep {
+                step: "source_content".into(),
+                input: source.base.id.to_string(),
+                output: hash.clone(),
+            });
+        let revision = DocRevisionRepository::new(storage.clone())
+            .create(DocRevision {
+                base: revision_base,
+                doc: Link::new(doc.base.id),
+                text: doc.text,
+                text_hash: hash,
+                renderer: RendererMetadata {
+                    name: "retained".into(),
+                    version: "1".into(),
+                    config_hash: None,
+                },
+                manifest: None,
+                status: RevisionStatus::Active,
+                supersedes: None,
+                rendered_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        let node = DocNodeRepository::new(storage.clone())
+            .create(DocNode {
+                base: base(TableName::DocNode, "space-1"),
+                revision: Link::new(revision.base.id.clone()),
+                role: NodeRole::Chunk,
+                span: elephant_types::records::doc_node::TextSpan::new(span.0, span.1),
+                node_key: "body".into(),
+                text: None,
+                parent: None,
+                position: 0,
+                depth: 1,
+                embedding_model: None,
+                collection: None,
+            })
+            .await
+            .unwrap();
+        let item = WorkItemRepository::new(storage.clone())
+            .create(make_work_item("space-1"))
+            .await
+            .unwrap();
+        // The attempt froze the document evidence context before dispatch.
+        let mut run = make_work_run("space-1", item.base.id);
+        run.metrics.custom.insert(
+            super::super::verdict_seal::VERIFICATION_FORMAT_KEY.to_string(),
+            serde_json::to_value(crate::extraction::VerificationSnapshot::new(
+                crate::extraction::SupportEvidenceContext::Document,
+                crate::extraction::UnsupportedClaims::Reject,
+                false,
+                None,
+            ))
+            .unwrap(),
+        );
+        let run = WorkRunRepository::new(storage.clone())
+            .create(run)
+            .await
+            .unwrap();
+        let extractor = CapturingExtractor::new();
+        let seen = extractor.seen.clone();
+        // The capturing extractor verifies nothing, so the worker refuses
+        // its output for this attempt after it has run. The context it was
+        // given is what these tests are about.
+        let outcome = execute_extract_assertions(
+            &storage,
+            &extractor,
+            &node.base.id,
+            &revision.base.id,
+            &run.base.id,
+            "space-1",
+            "oracle",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&outcome, Err(PipelineError::ConfigError(message))
+                if message.contains("did not produce the verification format")),
+            "{outcome:?}"
+        );
+        let captured = seen.lock().expect("seen lock").clone();
+        captured.expect("the extractor was given a context")
+    }
+
+    #[tokio::test]
+    async fn worker_excerpt_of_an_oversized_revision_is_quote_only_and_stays_correlated() {
+        use crate::extraction::effective_verification;
+        use crate::extraction::SupportEvidenceContext;
+        // A revision one byte too large to be shown, and a 20-byte node.
+        let limit = crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES;
+        let mut text = "x".repeat(limit + 1);
+        text.replace_range(100..120, "Ada moves on Friday.");
+        assert_eq!(text.len(), limit + 1);
+        let ctx = worker_context_in_document_attempt(text, (100, 120)).await;
+        assert_eq!(ctx.node_text, "Ada moves on Friday.");
+        // The worker neither copies the revision nor calls the excerpt the
+        // whole revision.
+        assert!(!ctx.node_is_whole_revision);
+        assert_eq!(ctx.document_text, None);
+        assert_eq!(ctx.document_window, None);
+        // The attempt is a document attempt under the new contract.
+        let frozen = ctx.verification.clone().expect("frozen settings");
+        assert_eq!(frozen.context(), SupportEvidenceContext::Document);
+        // Composed with the resolver: quote-only, never a document with the
+        // window 0..20; the extractor gets the quote-only instructions; the
+        // requests stay correlated.
+        let effective = effective_verification(&ctx).expect("resolution");
+        assert_eq!(effective.context, SupportEvidenceContext::Quote);
+        assert!(!effective.extractor_told_document);
+        assert!(effective.correlated);
+    }
+
+    #[tokio::test]
+    async fn worker_small_whole_revision_is_a_document() {
+        use crate::extraction::effective_verification;
+        use crate::extraction::SupportEvidenceContext;
+        let text = "Ada moves on Friday.".to_string();
+        let len = text.len();
+        let ctx = worker_context_in_document_attempt(text, (0, len as u32)).await;
+        assert!(ctx.node_is_whole_revision);
+        assert_eq!(ctx.document_text, None);
+        let effective = effective_verification(&ctx).expect("resolution");
+        assert_eq!(effective.context, SupportEvidenceContext::Document);
+        assert_eq!(effective.window, (0, len));
+        assert_eq!(effective.text_len, len);
+        assert!(effective.extractor_told_document);
+        assert!(effective.correlated);
+    }
+
+    #[tokio::test]
+    async fn worker_small_excerpt_is_a_document_with_its_exact_window() {
+        use crate::extraction::effective_verification;
+        use crate::extraction::SupportEvidenceContext;
+        let text = "# Ada\nMoves on Friday.\n# Bo\nMoves on Friday.\n".to_string();
+        let start = text.rfind("Moves on Friday.").expect("second line");
+        let end = start + "Moves on Friday.".len();
+        let len = text.len();
+        let ctx =
+            worker_context_in_document_attempt(text.clone(), (start as u32, end as u32)).await;
+        assert!(!ctx.node_is_whole_revision);
+        assert_eq!(ctx.document_text.as_deref(), Some(text.as_str()));
+        assert_eq!(ctx.document_window, Some((start, end)));
+        let effective = effective_verification(&ctx).expect("resolution");
+        assert_eq!(effective.context, SupportEvidenceContext::Document);
+        assert_eq!(effective.window, (start, end));
+        assert_eq!(effective.text_len, len);
+    }
+
     #[tokio::test]
     async fn extraction_context_carries_the_source_time_declared_before_normalization() {
         use crate::renderer::multimodal::{FakeMediaRender, MultimodalRenderer};
@@ -3685,6 +4304,347 @@ mod routing_tests {
                     .with_timezone(&chrono::Utc)
             ),
             "the extractor is given the source's declared time"
+        );
+    }
+
+    /// An extractor that proposes one claim with a valid quote, which the
+    /// verifier accepts, and one whose quote is not in the text. As the
+    /// agentic extractor does, it clears the malformed evidence, records it
+    /// as never shown to the verifier and keeps the proposal whole.
+    struct MalformedEvidenceExtractor {
+        manifest: PluginManifest,
+    }
+
+    const SUPPORTED_QUOTE: &str = "Alex works in Terminal.";
+
+    #[async_trait]
+    impl Extractor for MalformedEvidenceExtractor {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+
+        async fn extract(
+            &self,
+            ctx: ExtractionContext,
+        ) -> Result<crate::extraction::ExtractionResult, PipelineError> {
+            use crate::extraction::support_context::{claim_verdict_records, ProposedClaim};
+            use crate::extraction::{RawAssertion, SupportVerification};
+            let start = ctx.node_text.find(SUPPORTED_QUOTE).expect("quote in node");
+            let claim = |subject: &str, quote: Option<&str>, span: (u32, u32)| RawAssertion {
+                support_verification: None,
+                subject_text: subject.into(),
+                predicate_text: "works_in".into(),
+                object_text: Some("Terminal".into()),
+                object_literal: None,
+                evidence_span: EvidenceSpan {
+                    revision: Link::new(ctx.revision_id.clone()),
+                    node: Some(Link::new(ctx.node_id.clone())),
+                    start: span.0,
+                    end: span.1,
+                    quote_hash: quote
+                        .map(crate::extraction::AssertionValidator::hash_quote)
+                        .unwrap_or_default(),
+                },
+                confidence: 0.9,
+                quote: quote.map(str::to_string),
+                source_event_time: None,
+                source_event_time_precision: None,
+                event_title: None,
+                event_lineage_key: None,
+                subject_entity_id: None,
+                subject_entity_type: None,
+                object_entity_id: None,
+                object_entity_type: None,
+                significance: None,
+            };
+            let end = start + SUPPORTED_QUOTE.len();
+            let span = (start as u32, end as u32);
+            // As proposed: the second quote does not occur in the text.
+            let proposal = vec![
+                claim("Alex", Some(SUPPORTED_QUOTE), span),
+                claim("Claude", Some("Claude works in Terminal."), (0, 25)),
+            ];
+            let proposed = ProposedClaim::snapshot(&proposal);
+            // As normalized: the malformed evidence is cleared.
+            let mut after = vec![proposal[0].clone(), claim("Claude", None, (0, 0))];
+            let receipt = SupportVerification::verified_before_occurrence_contract(
+                &after[0],
+                "fixture-verifier",
+            );
+            let verifier = receipt.verifier_identity().to_string();
+            after[0].support_verification = Some(receipt);
+            let mut records = claim_verdict_records(
+                &proposed,
+                &after,
+                &[0],
+                &[(0, true, None)],
+                None,
+                Some(&verifier),
+            );
+            crate::extraction::support_context::correlate_for_test(&mut records);
+            let settings = ctx.verification.clone().expect("frozen settings");
+            let kept = crate::extraction::unsupported_claims::staged_after_policy(
+                &mut after,
+                &records,
+                settings.policy(),
+                ctx.is_repair(),
+            );
+            Ok(
+                crate::extraction::ExtractionResult::new(after, 10, "test-model".into())
+                    .with_claim_verdicts(records, Some(settings), kept),
+            )
+        }
+    }
+
+    /// Early-review finding 2: a claim whose original quote is malformed,
+    /// beside a valid accepted claim, under the dropping policy. The
+    /// proposal is staged whole and sealed as rejected, validation rejects
+    /// it, and the repair gate qualifies it for the one repair from the
+    /// trusted verdict that recorded the invalid evidence. Integrity and
+    /// authority failures stay what they were.
+    #[tokio::test]
+    async fn malformed_original_evidence_beside_an_accepted_claim_reaches_the_one_repair() {
+        use crate::extraction::{ClaimDisposition, SupportEvidenceContext, UnsupportedClaims};
+        use crate::renderer::multimodal::{FakeMediaRender, MultimodalRenderer};
+        use crate::renderer::RendererRegistry;
+        use crate::scheduler::staged_commit::{validate_artifacts, StagedCommit};
+        use crate::scheduler::verdict_seal;
+        let storage = StorageClient::new_memory().await.expect("storage");
+        let source = elephant_storage::SourceRepository::new(storage.clone())
+            .create(Source::new(
+                base(TableName::Source, "space-1"),
+                SourceType::Manual,
+                crate::extraction::AssertionValidator::hash_quote("original media fixture"),
+            ))
+            .await
+            .expect("source");
+        let mut input = make_media_doc("space-1");
+        input.source = Some(Link::new(source.base.id));
+        input.media_attachments[1].duration_ms = Some(24_000);
+        let doc = DocRepository::new(storage.clone())
+            .create(input)
+            .await
+            .expect("create doc");
+        let mut renderers = RendererRegistry::new();
+        renderers.register(Box::new(MultimodalRenderer::for_tests(vec![
+            FakeMediaRender {
+                attachment_id: "att-image".into(),
+                derived_text: "Frame details".into(),
+            },
+            FakeMediaRender {
+                attachment_id: "att-video".into(),
+                derived_text: "Alex works in Terminal. Claude reviews code.".into(),
+            },
+        ])));
+        let rendered = super::super::evidence_work_kinds::execute_render_doc(
+            &storage,
+            &renderers,
+            &doc,
+            Some("video/mp4"),
+        )
+        .await
+        .expect("render immutable media revision");
+        let revision = DocRevisionRepository::new(storage.clone())
+            .get_by_id(&rendered.revision_id)
+            .await
+            .expect("load rendered revision")
+            .expect("revision");
+        let binding = revision
+            .manifest
+            .as_ref()
+            .expect("media manifest")
+            .span_bindings
+            .iter()
+            .find(|binding| binding.attachment_id == "att-video")
+            .expect("actual video span");
+        let mut node_base = revision.base.clone();
+        node_base.id = RecordId::new_v4(TableName::DocNode);
+        let node = DocNodeRepository::new(storage.clone())
+            .create(DocNode {
+                base: node_base,
+                revision: Link::new(revision.base.id.clone()),
+                role: NodeRole::Chunk,
+                span: elephant_types::records::doc_node::TextSpan::new(
+                    binding.text_start,
+                    binding.text_end,
+                ),
+                node_key: "chunk-1".to_string(),
+                text: None,
+                parent: None,
+                position: 0,
+                depth: 1,
+                embedding_model: None,
+                collection: None,
+            })
+            .await
+            .expect("create node");
+        let work_item = WorkItemRepository::new(storage.clone())
+            .create(make_work_item("space-1"))
+            .await
+            .expect("create work item");
+        let run_repo = WorkRunRepository::new(storage.clone());
+        let extractor = MalformedEvidenceExtractor {
+            manifest: CapturingExtractor::new().manifest,
+        };
+        let staged_commit = StagedCommit::new(storage.clone());
+
+        // One attempt per case, each with its settings frozen before
+        // dispatch as the worker does.
+        let attempt = |policy: Option<UnsupportedClaims>| {
+            let storage = storage.clone();
+            let run_repo = WorkRunRepository::new(storage.clone());
+            let item = work_item.base.id.clone();
+            let extractor = &extractor;
+            let node_id = node.base.id.clone();
+            let revision_id = revision.base.id.clone();
+            let staged_commit = &staged_commit;
+            async move {
+                let run = run_repo
+                    .create(make_work_run("space-1", item))
+                    .await
+                    .expect("create work run");
+                if let Some(policy) = policy {
+                    verdict_seal::freeze_format(
+                        &storage,
+                        "space-1",
+                        &run.base.id,
+                        crate::extraction::VerificationSnapshot::new(
+                            SupportEvidenceContext::Document,
+                            policy,
+                            false,
+                            None,
+                        ),
+                    )
+                    .await
+                    .expect("frozen");
+                }
+                let result = execute_extract_assertions(
+                    &storage,
+                    extractor,
+                    &node_id,
+                    &revision_id,
+                    &run.base.id,
+                    "space-1",
+                    "tester",
+                    None,
+                )
+                .await;
+                let validated = match &result {
+                    Ok(_) => validate_artifacts::execute(staged_commit, "space-1", &run.base.id)
+                        .await
+                        .expect("validation ran"),
+                    Err(_) => Vec::new(),
+                };
+                (run, result, validated)
+            }
+        };
+
+        for policy in [UnsupportedClaims::Drop, UnsupportedClaims::Reject] {
+            let (run, result, validated) = attempt(Some(policy)).await;
+            // The proposal is staged whole: the accepted claim is not
+            // published on its own while its sibling was never judged.
+            assert_eq!(result.expect("staged").assertions_extracted, 2);
+            assert_eq!(validated.len(), 1);
+            let rejected = &validated[0];
+            assert_eq!(rejected.status, ArtifactStatus::Rejected, "{policy:?}");
+            let records: Vec<crate::extraction::ClaimVerdictRecord> =
+                serde_json::from_value(rejected.data[CLAIM_VERDICTS_ARTIFACT_KEY].clone())
+                    .expect("records");
+            assert_eq!(records[0].disposition, ClaimDisposition::Accepted);
+            assert_eq!(records[1].disposition, ClaimDisposition::InvalidEvidence);
+            assert_eq!(records[1].supported, None, "never shown to the verifier");
+            assert!(records[1].evidence_shown.is_none());
+            let sealed = run_repo
+                .get("space-1", &run.base.id)
+                .await
+                .expect("run")
+                .expect("run");
+            assert_eq!(
+                sealed.metrics.custom[verdict_seal::VERDICT_SEALS_KEY]
+                    [rejected.base.id.to_string()]["outcome"],
+                "rejected_proposal"
+            );
+
+            // The repair gate: exactly the claim without valid evidence.
+            assert_eq!(
+                validate_artifacts::unsupported_proposal_indices(
+                    &staged_commit,
+                    "space-1",
+                    rejected
+                )
+                .await
+                .expect("gate"),
+                Some(vec![1]),
+                "{policy:?}"
+            );
+
+            // Integrity stays terminal: records edited so that the claim
+            // reads as refused by the verifier are an error, not input.
+            let mut edited = rejected.clone();
+            edited.data[CLAIM_VERDICTS_ARTIFACT_KEY][1]["disposition"] =
+                serde_json::json!("refused_by_verifier");
+            let error = validate_artifacts::unsupported_proposal_indices(
+                &staged_commit,
+                "space-1",
+                &edited,
+            )
+            .await
+            .expect_err("an edited proposal is not repair input");
+            assert!(verdict_seal::is_integrity_failure(&error), "{error}");
+
+            // Authority stays terminal: the artifact under another
+            // authorization than its source is not repair input.
+            let mut escalated = rejected.clone();
+            escalated.base.security.level += 1;
+            assert_eq!(
+                validate_artifacts::unsupported_proposal_indices(
+                    &staged_commit,
+                    "space-1",
+                    &escalated
+                )
+                .await
+                .expect("gate"),
+                None
+            );
+
+            // The tolerance is for the recorded claim only: evidence
+            // removed from the ACCEPTED claim is caught by the seal.
+            let mut stripped = rejected.clone();
+            stripped.data["assertions"][0]["quote_hash"] = serde_json::Value::Null;
+            assert!(validate_artifacts::unsupported_proposal_indices(
+                &staged_commit,
+                "space-1",
+                &stripped
+            )
+            .await
+            .is_err());
+        }
+
+        // With every setting at its default nothing is frozen, the
+        // extractor's records are not staged and the behaviour is what it
+        // was: a proposal with a malformed quote is not repair input.
+        let (run, result, validated) = attempt(None).await;
+        assert_eq!(result.expect("staged").assertions_extracted, 2);
+        assert_eq!(validated[0].status, ArtifactStatus::Rejected);
+        assert!(validated[0].data.get(CLAIM_VERDICTS_ARTIFACT_KEY).is_none());
+        let unsealed = run_repo
+            .get("space-1", &run.base.id)
+            .await
+            .expect("run")
+            .expect("run");
+        assert!(!unsealed
+            .metrics
+            .custom
+            .contains_key(verdict_seal::VERDICT_SEALS_KEY));
+        assert_eq!(
+            validate_artifacts::unsupported_proposal_indices(
+                &staged_commit,
+                "space-1",
+                &validated[0]
+            )
+            .await
+            .expect("gate"),
+            None
         );
     }
 }

@@ -383,11 +383,20 @@ the id, with an id that is not a string, or with the id of another request
 is a protocol failure (`support_protocol_failure:`): the verification stops
 there. The request is not sent again, none of its decisions is applied, no
 receipt is minted, nothing is staged, and neither a grounding repair nor a
-fresh extraction is requested; the attempt fails terminally. The output
-schema therefore lists `request_id` without requiring or typing it, so a
-missing id is not treated as invalid structured output, and the correlated
-schema is not sent in the provider's strict mode. Output that is malformed
-for another reason keeps the usual structured-output handling. An original request and a repair request never share an id, also
+fresh extraction is requested; the attempt fails terminally. This holds
+whatever else the response contains, also when its decisions are malformed:
+the echo is the first thing checked. To make that possible the agent is
+given an output schema for a correlated request that only requires a JSON
+object and describes its `request_id` and `decisions` without constraining
+them (it is not sent in the provider's strict mode, and the exact shape is
+stated in the verifier's instructions), so every object the verifier returns
+reaches the echo check. After the echo is accepted the complete envelope is
+validated locally against the same shape the uncorrelated schema enforces.
+A response that echoes its id and has malformed decisions is invalid
+structured output and keeps that handling: the same request is sent again,
+three requests in all, then the attempt fails with
+`structured_output_invalid`. Output that is not a JSON object at all, and
+transport failures, are handled as for an uncorrelated request. An original request and a repair request never share an id, also
 when their batches are equal. Each record of a claim the verifier was asked
 about carries `verification_request`: the `id`, the `batch` position, the
 effective `evidence_context`, the `selected_window`, and `request_sha256`,

@@ -517,8 +517,92 @@ pub(crate) fn support_system_prompt(
         prompt.push_str(include_str!(
             "../../prompts/assertion_support_correlation.txt"
         ));
+        // The provider-facing schema of a correlated request only says that
+        // the response is an object (see `correlated_envelope_schema`), so
+        // the exact shape is stated here.
+        prompt.push('\n');
+        prompt.push_str(if occurrence {
+            CORRELATED_SHAPE_WITH_OCCURRENCE
+        } else {
+            CORRELATED_SHAPE
+        });
     }
     prompt
+}
+
+const CORRELATED_SHAPE: &str = "Respond with one JSON object of exactly this shape and nothing else: {\"request_id\": \"<the request_id of the input>\", \"decisions\": [{\"index\": <candidate index>, \"supported\": <true or false>}]}";
+const CORRELATED_SHAPE_WITH_OCCURRENCE: &str = "Respond with one JSON object of exactly this shape and nothing else: {\"request_id\": \"<the request_id of the input>\", \"decisions\": [{\"index\": <candidate index>, \"supported\": <true or false>, \"occurrence\": <true or false>}]}";
+
+/// The output schema handed to the agent for a CORRELATED request. It only
+/// requires a JSON object and describes its two members without constraining
+/// them. Any object the verifier returns is a verdict envelope that reaches
+/// the echo check; a schema that validated the id or the decisions would let
+/// the agent ask the verifier again before the echo was looked at. The
+/// complete shape is validated afterwards by
+/// [`validate_correlated_envelope`].
+pub(crate) fn correlated_envelope_schema(occurrence: bool) -> Value {
+    let decision = if occurrence {
+        "{\"index\": integer, \"supported\": boolean, \"occurrence\": boolean}"
+    } else {
+        "{\"index\": integer, \"supported\": boolean}"
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "request_id": {
+                "description": "The request_id of the input, copied exactly."
+            },
+            "decisions": {
+                "description": format!("Array with exactly one object per candidate: {decision}")
+            }
+        }
+    })
+}
+
+/// Validate a correlated verdict envelope completely, after its echo was
+/// accepted: the same shape the uncorrelated strict schema enforces, plus
+/// the id. The reason names the rule that failed and never a value.
+///
+/// # Errors
+///
+/// The first rule the envelope breaks.
+pub(crate) fn validate_correlated_envelope(
+    envelope: &Value,
+    occurrence: bool,
+) -> Result<(), String> {
+    let object = envelope
+        .as_object()
+        .ok_or("the response is not an object")?;
+    if object
+        .keys()
+        .any(|key| key != "request_id" && key != "decisions")
+    {
+        return Err("the response has an unknown property".into());
+    }
+    let decisions = object
+        .get("decisions")
+        .ok_or("\"decisions\" is a required property")?
+        .as_array()
+        .ok_or("\"decisions\" is not an array")?;
+    for decision in decisions {
+        let decision = decision.as_object().ok_or("a decision is not an object")?;
+        if decision
+            .keys()
+            .any(|key| key != "index" && key != "supported" && !(occurrence && key == "occurrence"))
+        {
+            return Err("a decision has an unknown property".into());
+        }
+        if !decision.get("index").is_some_and(Value::is_u64) {
+            return Err("a decision has no non-negative integer \"index\"".into());
+        }
+        if !decision.get("supported").is_some_and(Value::is_boolean) {
+            return Err("a decision has no boolean \"supported\"".into());
+        }
+        if occurrence && !decision.get("occurrence").is_some_and(Value::is_boolean) {
+            return Err("a decision has no boolean \"occurrence\"".into());
+        }
+    }
+    Ok(())
 }
 
 /// Label of the request correlation contract inside a request binding.
@@ -1779,9 +1863,14 @@ mod tests {
         for (context, occurrence) in [(quote, false), (quote, true), (context, false)] {
             let plain = support_system_prompt(context, occurrence, false);
             assert!(!plain.contains("request_id"));
+            let correlated = support_system_prompt(context, occurrence, true);
+            assert!(correlated.starts_with(&format!("{plain}\n{section}\n")));
+            // The exact response shape is stated, with the occurrence
+            // member only under the occurrence rule.
+            assert!(correlated.contains("\"decisions\": [{\"index\""));
             assert_eq!(
-                support_system_prompt(context, occurrence, true),
-                format!("{plain}\n{section}")
+                correlated.contains("\"occurrence\": <true or false>"),
+                occurrence
             );
         }
     }
@@ -1804,6 +1893,73 @@ mod tests {
             assert!(new_verification_contract(context, policy, occurrence_rule));
         }
         assert!(!VerifierSettings::default().new_contract);
+    }
+
+    #[test]
+    fn the_correlated_schema_accepts_any_object_and_the_envelope_is_validated_after_the_echo() {
+        // The provider-facing schema requires an object and nothing else.
+        for occurrence in [false, true] {
+            let schema = correlated_envelope_schema(occurrence);
+            assert_eq!(schema["type"], "object");
+            assert!(schema.get("required").is_none());
+            assert!(schema.get("additionalProperties").is_none());
+            for member in ["request_id", "decisions"] {
+                let described = schema["properties"][member].as_object().unwrap();
+                assert_eq!(
+                    described.keys().collect::<Vec<_>>(),
+                    ["description"],
+                    "{member} is described, not constrained"
+                );
+            }
+        }
+        // The complete shape, checked locally.
+        let valid = json!({"request_id": "x", "decisions": [{"index": 0, "supported": true}]});
+        assert_eq!(validate_correlated_envelope(&valid, false), Ok(()));
+        let with_occurrence = json!({"request_id": "x", "decisions": [
+            {"index": 0, "supported": true, "occurrence": false}]});
+        assert_eq!(validate_correlated_envelope(&with_occurrence, true), Ok(()));
+        assert_eq!(
+            validate_correlated_envelope(&json!({"decisions": []}), false),
+            Ok(())
+        );
+        for (envelope, occurrence) in [
+            (json!([]), false),
+            (json!({"request_id": "x"}), false),
+            (json!({"request_id": "x", "decisions": {}}), false),
+            (
+                json!({"request_id": "x", "decisions": [], "note": 1}),
+                false,
+            ),
+            (json!({"decisions": [7]}), false),
+            (json!({"decisions": [{"index": 0}]}), false),
+            (json!({"decisions": [{"supported": true}]}), false),
+            (
+                json!({"decisions": [{"index": -1, "supported": true}]}),
+                false,
+            ),
+            (
+                json!({"decisions": [{"index": "0", "supported": true}]}),
+                false,
+            ),
+            (
+                json!({"decisions": [{"index": 0, "supported": "yes"}]}),
+                false,
+            ),
+            (
+                json!({"decisions": [{"index": 0, "supported": true, "why": "x"}]}),
+                false,
+            ),
+            // The occurrence member belongs to the occurrence rule only.
+            (with_occurrence.clone(), false),
+            (valid.clone(), true),
+            (
+                json!({"decisions": [{"index": 0, "supported": true, "occurrence": 1}]}),
+                true,
+            ),
+        ] {
+            let reason = validate_correlated_envelope(&envelope, occurrence).unwrap_err();
+            assert!(!reason.is_empty());
+        }
     }
 
     #[test]

@@ -103,6 +103,12 @@ pub struct PromotionOptions {
     /// establish an occurrence. `None` reads
     /// `EVENT_PROJECTION_REQUIRE_EVIDENCE` (on unless turned off).
     pub event_projection_requires_evidence: Option<bool>,
+    /// Whether an existing entity id on a supported claim is the extractor's
+    /// DECLARATION of which entity the mention is, honoured for any written
+    /// form, instead of a hint that counts only when the written form is
+    /// already a stored name. `None` reads `PIPELINE_EXTRACTOR_ENTITY_IDS`
+    /// (`declared`; anything else, or unset, is `hint`).
+    pub declared_entity_ids: Option<bool>,
 }
 
 /// Promotes a batch of extracted assertions with default options
@@ -377,6 +383,12 @@ async fn prepare_group(
     let event_projection_requires_evidence = options
         .event_projection_requires_evidence
         .unwrap_or_else(event_projection_requires_evidence);
+    let declared_entity_ids = options
+        .declared_entity_ids
+        .unwrap_or_else(declared_entity_ids);
+    // Occurrence rows this promotion linked to a declared entity, by target.
+    let mut declared_rows: std::collections::HashMap<String, RecordId> =
+        std::collections::HashMap::new();
 
     let lineage = Box::pin(load_grounding_lineage(
         storage,
@@ -457,6 +469,8 @@ async fn prepare_group(
             &entity_repo,
             space_id,
             raw.subject_entity_id.as_deref(),
+            declared_entity_ids,
+            &mut declared_rows,
             &raw.subject_text,
             raw.subject_entity_type.as_deref(),
             &context_snippet,
@@ -480,6 +494,8 @@ async fn prepare_group(
                         &entity_repo,
                         space_id,
                         raw.object_entity_id.as_deref(),
+                        declared_entity_ids,
+                        &mut declared_rows,
                         object_text,
                         raw.object_entity_type.as_deref(),
                         &context_snippet,
@@ -940,6 +956,8 @@ async fn resolve_or_create_entity(
     entity_repo: &PlannedEntities,
     space_id: &str,
     entity_id: Option<&str>,
+    declared_entity_ids: bool,
+    declared_rows: &mut std::collections::HashMap<String, RecordId>,
     display_name: &str,
     entity_type_str: Option<&str>,
     context_snippet: &str,
@@ -977,6 +995,39 @@ async fn resolve_or_create_entity(
                     outbox_records,
                 )
                 .await;
+            }
+        }
+    }
+
+    // The extractor declared which existing entity this mention is, and the
+    // claim was independently supported with that declaration in view. The
+    // declaration is recorded for any written form. A missing, deleted or
+    // type-incompatible target is not honoured: resolution continues by
+    // name below, exactly as without an id.
+    if declared_entity_ids {
+        if let Some(record_id) = entity_id.and_then(|id| RecordId::from_str(id).ok()) {
+            if let Some(found) = entity_repo
+                .get(space_id, &record_id)
+                .await
+                .map_err(PipelineError::StorageError)?
+            {
+                let declared = follow_entity_redirect(entity_repo, space_id, found).await?;
+                if declared_entity_is_usable(&declared, &entity_type) {
+                    return resolve_declared_entity(
+                        entity_repo,
+                        space_id,
+                        declared,
+                        display_name,
+                        &entity_type,
+                        doc_protectees,
+                        lineage,
+                        actor,
+                        declared_rows,
+                        result,
+                        outbox_records,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1047,6 +1098,223 @@ async fn resolve_or_create_entity(
         op: EventOperation::Create,
     });
     Ok(Link::new(entity_id))
+}
+
+/// Metadata key on a source's own entity row: the extractor's declaration,
+/// accepted with the claim's independent support verdict, that this
+/// occurrence is an entity supported by another source.
+pub(crate) const DECLARED_IDENTITY_METADATA_KEY: &str = "declared_identity";
+
+/// Version of the declared-identity link stored under
+/// [`DECLARED_IDENTITY_METADATA_KEY`].
+pub(crate) const DECLARED_IDENTITY_CONTRACT: &str = "extractor-declared-identity-v1";
+
+/// Environment variable that selects how an existing entity id supplied by
+/// the extractor is treated: `hint` (default; also unset or any other value)
+/// or `declared`.
+const EXTRACTOR_ENTITY_IDS_ENV: &str = "PIPELINE_EXTRACTOR_ENTITY_IDS";
+
+fn declared_entity_ids() -> bool {
+    declared_entity_ids_from(std::env::var(EXTRACTOR_ENTITY_IDS_ENV).ok().as_deref())
+}
+
+/// Only the exact value `declared` selects the declaration contract; a
+/// misspelt value keeps the narrower hint behaviour.
+fn declared_entity_ids_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| value.trim().eq_ignore_ascii_case("declared"))
+}
+
+/// Whether a declared target can stand for the mention: a live record that
+/// is not itself merged away, with a type compatible with the claim's.
+fn declared_entity_is_usable(declared: &Entity, incoming_type: &EntityType) -> bool {
+    !declared.base.is_deleted()
+        && declared.status == EntityStatus::Active
+        && !declared.display_name.trim().is_empty()
+        && entity_types_compatible(&declared.entity_type, incoming_type)
+}
+
+/// The link stored on the occurrence row. It names the target and the
+/// incarnation of it that was declared (its update time), and the revision
+/// whose claim made the declaration. Nothing of the target's content (names,
+/// keys, type, facts) is copied: a reader of the occurrence alone learns that
+/// a link exists, not what the target says.
+fn declared_identity_link(declared: &Entity, lineage: &GroundingLineage) -> serde_json::Value {
+    serde_json::json!({
+        "contract": DECLARED_IDENTITY_CONTRACT,
+        "entity": declared.base.id.to_string(),
+        "entity_updated_at": declared.base.updated_at.to_rfc3339(),
+        "revision": lineage.revision.base.id.to_string(),
+    })
+}
+
+/// The id of the entity an occurrence row is declared to be, if any.
+fn declared_identity_target(entity: &Entity) -> Option<&str> {
+    entity
+        .metadata
+        .get(DECLARED_IDENTITY_METADATA_KEY)?
+        .get("entity")?
+        .as_str()
+}
+
+/// Attach a mention to the entity the extractor declared for it.
+///
+/// - The declared entity is supported by the same source revision as the
+///   claim: the mention is attached to that row and the written form is
+///   recorded as one of its names.
+/// - The declared entity is supported by another source. Entity rows are
+///   exclusive to the source that supports them, so the claim stays on its
+///   own source's occurrence row, named as its own document writes it, and
+///   that row carries a declared-identity link to the target. Mentions of
+///   one promotion that declare the same target share one occurrence row;
+///   a row already linked to a different target is never reused, so two
+///   namesakes written identically stay two rows.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_declared_entity(
+    entity_repo: &PlannedEntities,
+    space_id: &str,
+    declared: Entity,
+    display_name: &str,
+    incoming_type: &EntityType,
+    doc_protectees: &[String],
+    lineage: &GroundingLineage,
+    actor: &str,
+    declared_rows: &mut std::collections::HashMap<String, RecordId>,
+    result: &mut PromotionResult,
+    outbox_records: &mut Vec<RecordRef>,
+) -> Result<Link<Entity>, PipelineError> {
+    let own_base = lineage_entity_base(lineage);
+    if same_support_partition(&declared.base, &own_base) {
+        return reuse_entity_for_display_name(
+            entity_repo,
+            space_id,
+            declared,
+            display_name,
+            Some(incoming_type),
+            doc_protectees,
+            outbox_records,
+        )
+        .await;
+    }
+
+    let declared_id = declared.base.id.to_string();
+    // An occurrence row this promotion already linked to the same target.
+    if let Some(row_id) = declared_rows.get(&declared_id) {
+        if let Some(row) = entity_repo
+            .get(space_id, row_id)
+            .await
+            .map_err(PipelineError::StorageError)?
+        {
+            return reuse_entity_for_display_name(
+                entity_repo,
+                space_id,
+                row,
+                display_name,
+                Some(incoming_type),
+                doc_protectees,
+                outbox_records,
+            )
+            .await;
+        }
+    }
+
+    // This source's rows under the written name: one already linked to the
+    // same target, else one that carries no link yet.
+    let written_key = display_name.to_lowercase();
+    let own_rows = entity_repo
+        .find_by_identity_key_all(space_id, &written_key)
+        .await
+        .map_err(PipelineError::StorageError)?
+        .into_iter()
+        .filter(|entity| {
+            entity.status == EntityStatus::Active
+                && same_support_partition(&entity.base, &own_base)
+                && entity_types_compatible(&entity.entity_type, incoming_type)
+        })
+        .collect::<Vec<_>>();
+    let linked = own_rows
+        .iter()
+        .find(|entity| declared_identity_target(entity) == Some(declared_id.as_str()))
+        .cloned();
+    let unlinked = own_rows
+        .into_iter()
+        .find(|entity| declared_identity_target(entity).is_none());
+
+    let link = if let Some(row) = linked {
+        reuse_entity_for_display_name(
+            entity_repo,
+            space_id,
+            row,
+            display_name,
+            Some(incoming_type),
+            doc_protectees,
+            outbox_records,
+        )
+        .await?
+    } else if let Some(mut row) = unlinked {
+        let row_id = row.base.id.clone();
+        if !row.metadata.is_object() {
+            row.metadata = serde_json::Value::Object(serde_json::Map::new());
+        }
+        row.metadata[DECLARED_IDENTITY_METADATA_KEY] = declared_identity_link(&declared, lineage);
+        entity_repo
+            .update(space_id, &row_id, row.clone())
+            .await
+            .map_err(PipelineError::StorageError)?;
+        outbox_records.push(RecordRef {
+            id: row_id,
+            table: "entity".to_string(),
+            op: EventOperation::Update,
+        });
+        reuse_entity_for_display_name(
+            entity_repo,
+            space_id,
+            row,
+            display_name,
+            Some(incoming_type),
+            doc_protectees,
+            outbox_records,
+        )
+        .await?
+    } else {
+        let entity_id = RecordId::new_v4(TableName::Entity);
+        let mut base = BaseFields::new(entity_id.clone(), space_id.to_string(), actor.to_string());
+        lineage.inherit(&mut base);
+        let mut metadata = serde_json::json!({
+            DECLARED_IDENTITY_METADATA_KEY: declared_identity_link(&declared, lineage),
+        });
+        union_angel_protectees_into_metadata(&mut metadata, doc_protectees);
+        let now = Utc::now();
+        let entity = Entity {
+            base,
+            entity_type: incoming_type.clone(),
+            display_name: display_name.to_string(),
+            aliases: vec![],
+            summary: None,
+            handles: vec![],
+            identity_keys: vec![written_key],
+            risk_level: None,
+            trust_level: None,
+            known_safe: false,
+            first_seen: Some(now),
+            last_seen: Some(now),
+            status: EntityStatus::Active,
+            redirect_to: None,
+            metadata,
+        };
+        entity_repo
+            .create(entity)
+            .await
+            .map_err(PipelineError::StorageError)?;
+        result.entities_created += 1;
+        outbox_records.push(RecordRef {
+            id: entity_id.clone(),
+            table: "entity".to_string(),
+            op: EventOperation::Create,
+        });
+        Link::new(entity_id)
+    };
+    declared_rows.insert(declared_id, link.id().clone());
+    Ok(link)
 }
 
 /// Applies the type-compatibility guard to identity-key matches.

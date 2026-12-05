@@ -2294,3 +2294,247 @@ fn event_projection_rule_is_on_unless_explicitly_turned_off() {
         assert!(!event_projection_requires_evidence_from(Some(off)), "{off}");
     }
 }
+
+// ── Extractor-declared entity ids ───────────────────────────────────────────
+
+/// A stored entity supported by ANOTHER source than the fixture document:
+/// the situation of every entity the extractor finds in the knowledge base.
+async fn stored_entity(fixture: &Fixture, name: &str, entity_type: &str) -> Entity {
+    let entity = Entity {
+        base: BaseFields::new(
+            RecordId::new_v4(TableName::Entity),
+            SPACE.into(),
+            "fixture".into(),
+        ),
+        entity_type: EntityType::new(entity_type),
+        display_name: name.into(),
+        aliases: vec![],
+        summary: None,
+        handles: vec![],
+        identity_keys: vec![name.to_lowercase()],
+        risk_level: None,
+        trust_level: None,
+        known_safe: false,
+        first_seen: None,
+        last_seen: None,
+        status: EntityStatus::Active,
+        redirect_to: None,
+        metadata: serde_json::json!({}),
+    };
+    EntityRepository::new(fixture.storage.clone())
+        .create(entity.clone())
+        .await
+        .expect("stored entity");
+    entity
+}
+
+/// The fixture claim ("Åsa" works_at "Northstar") pointing at `entity_id`
+/// under the written form `written`, supported by a fixed positive verdict.
+async fn declared_claim(fixture: &Fixture, written: &str, entity_id: &str) -> RawAssertion {
+    let mut raw = fixture.raw.clone();
+    raw.subject_text = written.into();
+    raw.subject_entity_id = Some(entity_id.into());
+    verify_assertion_support(
+        std::slice::from_mut(&mut raw),
+        TEXT,
+        &FixedVerdicts(vec![(0, true)]),
+    )
+    .await
+    .expect("fixed verdict");
+    raw
+}
+
+async fn promote_with_entity_ids(
+    fixture: &Fixture,
+    raw: &[RawAssertion],
+    declared: bool,
+) -> PreparedPromotion {
+    prepare_assertions_inline_with_options(
+        &fixture.storage,
+        SPACE,
+        raw,
+        &fixture.run,
+        &fixture.lineage.node.base.id,
+        &fixture.lineage.revision.base.id,
+        "fixture",
+        &PromotionOptions {
+            event_projection_requires_evidence: Some(false),
+            declared_entity_ids: Some(declared),
+            ..PromotionOptions::default()
+        },
+    )
+    .await
+    .expect("promotion plan")
+}
+
+fn planned_people(prepared: &PreparedPromotion) -> Vec<Entity> {
+    prepared
+        .plan
+        .effects
+        .iter()
+        .filter_map(|effect| match effect.after.as_ref() {
+            Some(CanonicalRecord::Entity(entity)) if entity.entity_type.as_str() == "person" => {
+                Some((**entity).clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn planned_subjects(prepared: &PreparedPromotion) -> Vec<RecordId> {
+    prepared
+        .plan
+        .effects
+        .iter()
+        .filter_map(|effect| match effect.after.as_ref() {
+            Some(CanonicalRecord::Assertion(assertion)) => assertion
+                .subject_entity
+                .as_ref()
+                .map(|link| link.id().clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn extractor_entity_ids_setting_is_declared_only_for_that_exact_value() {
+    assert!(!declared_entity_ids_from(None));
+    for hint in ["", "hint", "true", "declare", "declared ids"] {
+        assert!(!declared_entity_ids_from(Some(hint)), "{hint}");
+    }
+    assert!(declared_entity_ids_from(Some("declared")));
+    assert!(declared_entity_ids_from(Some(" Declared ")));
+}
+
+fn link_target(entity: &Entity) -> Option<String> {
+    entity.metadata[DECLARED_IDENTITY_METADATA_KEY]["entity"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The last planned state of each person row.
+fn final_people(prepared: &PreparedPromotion) -> Vec<Entity> {
+    let mut people = planned_people(prepared);
+    people.reverse();
+    let mut seen = std::collections::HashSet::new();
+    people.retain(|entity| seen.insert(entity.base.id.clone()));
+    people.reverse();
+    people
+}
+
+#[tokio::test]
+async fn a_declared_entity_id_links_the_occurrence_without_copying_the_target() {
+    let fixture = Fixture::new().await;
+    let stored = stored_entity(&fixture, "Åsa Lindqvist", "person").await;
+    let raw = declared_claim(&fixture, "Åsa", &stored.base.id.to_string()).await;
+
+    // Hint (default): the id counts only for a name the entity already has.
+    // The short form becomes an unlinked entity of its own.
+    let hinted = promote_with_entity_ids(&fixture, std::slice::from_ref(&raw), false).await;
+    let people = final_people(&hinted);
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].display_name, "Åsa");
+    assert_eq!(link_target(&people[0]), None);
+
+    // Declared: the fact stays on the document's own occurrence row, named
+    // as the document writes it, and that row carries the link.
+    let declared = promote_with_entity_ids(&fixture, std::slice::from_ref(&raw), true).await;
+    let people = final_people(&declared);
+    assert_eq!(people.len(), 1, "one occurrence row");
+    let own = &people[0];
+    assert_eq!(link_target(own), Some(stored.base.id.to_string()));
+    let link = &own.metadata[DECLARED_IDENTITY_METADATA_KEY];
+    assert_eq!(link["contract"], DECLARED_IDENTITY_CONTRACT);
+    // Bound to the target incarnation and to the declaring revision.
+    assert_eq!(
+        link["entity_updated_at"],
+        stored.base.updated_at.to_rfc3339()
+    );
+    assert_eq!(
+        link["revision"],
+        fixture.lineage.revision.base.id.to_string()
+    );
+    assert_eq!(planned_subjects(&declared), [own.base.id.clone()]);
+    // Nothing of the target is copied: a reader of this source alone sees
+    // its own wording and learns no name, key or type of the target.
+    assert_eq!(own.display_name, "Åsa");
+    assert!(own.aliases.is_empty());
+    assert_eq!(own.identity_keys, ["åsa"]);
+    assert!(!serde_json::to_string(own).unwrap().contains("Lindqvist"));
+    // Rows stay exclusive to their source: the target row is neither reused
+    // nor changed, and the occurrence inherits its own source restrictions.
+    assert_ne!(own.base.id, stored.base.id);
+    assert_eq!(own.base.security, fixture.lineage.source.base.security);
+    assert!(declared
+        .plan
+        .effects
+        .iter()
+        .filter_map(|effect| effect.after.as_ref())
+        .all(|record| record.base().id != stored.base.id));
+}
+
+#[tokio::test]
+async fn identically_written_namesakes_declared_as_different_entities_stay_two_rows() {
+    let fixture = Fixture::new().await;
+    let first = stored_entity(&fixture, "Åsa Lindqvist", "person").await;
+    let second = stored_entity(&fixture, "Åsa Berg", "person").await;
+    let one = declared_claim(&fixture, "Åsa", &first.base.id.to_string()).await;
+    let mut other = declared_claim(&fixture, "Åsa", &second.base.id.to_string()).await;
+    // A distinct claim about the second person over the same quote.
+    other.predicate_text = "employed_by".into();
+    verify_assertion_support(
+        std::slice::from_mut(&mut other),
+        TEXT,
+        &FixedVerdicts(vec![(0, true)]),
+    )
+    .await
+    .unwrap();
+    let prepared = promote_with_entity_ids(&fixture, &[one, other], true).await;
+    let people = final_people(&prepared);
+    assert_eq!(people.len(), 2, "one occurrence row per declared entity");
+    assert!(people.iter().all(|entity| entity.display_name == "Åsa"));
+    let mut targets: Vec<_> = people.iter().filter_map(link_target).collect();
+    targets.sort();
+    let mut expected = vec![first.base.id.to_string(), second.base.id.to_string()];
+    expected.sort();
+    assert_eq!(targets, expected);
+    let subjects = planned_subjects(&prepared);
+    assert_eq!(subjects.len(), 2);
+    assert_ne!(subjects[0], subjects[1]);
+}
+
+#[tokio::test]
+async fn mentions_declaring_the_same_entity_share_one_occurrence_row() {
+    let fixture = Fixture::new().await;
+    let stored = stored_entity(&fixture, "Åsa Lindqvist", "person").await;
+    let id = stored.base.id.to_string();
+    let short = declared_claim(&fixture, "Åsa", &id).await;
+    let initial = declared_claim(&fixture, "Å. L.", &id).await;
+    let prepared = promote_with_entity_ids(&fixture, &[short, initial], true).await;
+    let people = final_people(&prepared);
+    assert_eq!(people.len(), 1, "one row, however the document writes it");
+    // Both wordings are this document's own.
+    assert_eq!(people[0].display_name, "Åsa");
+    assert_eq!(people[0].aliases, ["Å. L."]);
+    assert_eq!(link_target(&people[0]), Some(id));
+    let subjects = planned_subjects(&prepared);
+    assert_eq!(subjects.len(), 2);
+    assert!(subjects.iter().all(|subject| subject == &people[0].base.id));
+}
+
+#[tokio::test]
+async fn an_unusable_declared_entity_id_is_not_honoured() {
+    let fixture = Fixture::new().await;
+    // An id that names no record, and an id of a record of another kind.
+    let missing = RecordId::new_v4(TableName::Entity).to_string();
+    let company = stored_entity(&fixture, "Åsa Lindqvist AB", "org").await;
+    for id in [missing, company.base.id.to_string()] {
+        let raw = declared_claim(&fixture, "Åsa", &id).await;
+        let prepared = promote_with_entity_ids(&fixture, &[raw], true).await;
+        let people = final_people(&prepared);
+        // Resolution falls back to the written name, as without an id.
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].display_name, "Åsa");
+        assert_eq!(link_target(&people[0]), None);
+    }
+}

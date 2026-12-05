@@ -582,6 +582,13 @@ async fn mixed_opt_in(restart: bool) {
         kept.len()
     );
     assert_verdict_records(&gauge, &candidate);
+    // What was staged is sealed in the run that owns it.
+    assert!(attempt
+        .run(&fixture)
+        .await
+        .metrics
+        .custom
+        .contains_key("extraction_verdict_seals"));
     assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
     assert!(published(&fixture).await.is_empty());
 
@@ -691,6 +698,19 @@ fn mixed_gauge_with_every_setting_off_is_rejected_whole_and_repaired_once_as_on_
             rejected.data["assertions"].as_array().expect("whole").len(),
             gauge.claims().len(),
             "nothing is dropped from the proposal"
+        );
+        assert!(
+            verdict_records(&rejected).is_empty(),
+            "every setting off: the staged artifact has main's shape"
+        );
+        assert!(
+            !first
+                .run(&fixture)
+                .await
+                .metrics
+                .custom
+                .contains_key("extraction_verdict_seals"),
+            "every setting off: no seal, validation as on main"
         );
         let support = provider.calls_of(Role::Support);
         assert!(
@@ -802,10 +822,16 @@ async fn all_negative(values: &'static [(&'static str, &'static str)]) -> String
         "the proposal reaches the repair intact"
     );
     let records = verdict_records(&rejected);
-    assert_eq!(records.len(), 2);
-    assert!(records.iter().all(
-        |record| record["supported"] == false && record["disposition"] == "refused_by_verifier"
-    ));
+    if values.is_empty() {
+        // Every setting off: the staged artifact has main's shape.
+        assert!(records.is_empty(), "{records:?}");
+    } else {
+        assert_eq!(records.len(), 2);
+        assert!(records
+            .iter()
+            .all(|record| record["supported"] == false
+                && record["disposition"] == "refused_by_verifier"));
+    }
     assert_eq!(
         Box::pin(first.settle(&fixture, result)).await,
         Err(FailureClass::Transient)
@@ -1882,4 +1908,171 @@ fn a_repair_is_handed_only_the_tokens_the_first_attempt_left() {
 fn a_repair_is_handed_only_the_tokens_the_first_attempt_left_with_every_setting_off() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| Box::pin(repair_gets_the_remainder(&GATES_OFF)));
+}
+
+// Two different ends of a replacement. A legitimate terminal grounding
+// outcome withholds the node and COMPLETES the replacement (the all-negative
+// cases above). An integrity rejection completes nothing: the staged
+// artifact disagrees with what its run sealed, and the prior publication
+// keeps serving.
+
+#[test]
+fn an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication_keeps_serving() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let gauge = Gauge::synthetic();
+        let dated = Gauge::dated();
+        let kept = gauge.supported();
+        let Run {
+            mut fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start(
+            memory(true).await,
+            true,
+            &gauge,
+            vec![Reply::Output(gauge.proposal.clone())],
+            vec![verdicts(&gauge.decisions, true)],
+        ))
+        .await;
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
+        Box::pin(fixture.finish_publication()).await;
+        let prior = published(&fixture).await;
+        assert_published(&gauge, &kept, &prior);
+        let prior_ids = sorted_ids(&prior);
+        let prior_revision = operation(&fixture).await.published_revision;
+
+        // The replacement is verified and staged like the mixed case.
+        Box::pin(fixture.replace_text(DATED_TEXT, "kiln-v2")).await;
+        provider.push_extraction(vec![Reply::Output(dated.proposal.clone())]);
+        provider.push_support(vec![Reply::occurrence_decisions(&DATED_OCCURRENCE)]);
+        let item = Box::pin(fixture.advance_replacement_to(EXTRACT_ASSERTIONS_KIND))
+            .await
+            .base
+            .id;
+        let second = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(second.execute(&fixture, &extractor)).await;
+        assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+        let mut staged = second.candidate(&fixture).await;
+        assert_eq!(staged.status, ArtifactStatus::Validated);
+        assert_verdict_records(&dated, &staged);
+
+        // The staged accepted set is edited after verification: a claim the
+        // verifier refused is added, wearing an accepted claim's receipt.
+        let mut smuggled = staged.data["assertions"][0].clone();
+        smuggled["predicate_text"] = dated.claims()[0]["predicate_text"].clone();
+        staged.data["assertions"]
+            .as_array_mut()
+            .expect("staged claims")
+            .push(smuggled);
+        let staged_id = staged.base.id.clone();
+        WorkArtifactRepository::new(fixture.storage.clone())
+            .update(fixture.space(), &staged_id, staged)
+            .await
+            .expect("edited staged artifact");
+
+        // Validation refuses the artifact as a whole, as an integrity failure.
+        let mut refusal = None;
+        for _ in 0..4 {
+            for queued in runnable(&fixture).await {
+                let failed = Box::pin(fixture.run_one(&queued)).await;
+                if queued.kind == VALIDATE_ARTIFACTS_KIND {
+                    refusal = failed;
+                }
+            }
+        }
+        let (class, reason) = refusal.expect("validation refused the edited artifact");
+        assert_eq!(class, FailureClass::Terminal);
+        assert!(reason.contains("extraction_integrity:"), "{reason}");
+
+        // No new completion, no bundle, and the prior publication serves on.
+        let pending = operation(&fixture).await;
+        assert_ne!(pending.state, OperationState::Completed);
+        assert_eq!(pending.published_revision, prior_revision);
+        assert!(WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&second.run_id)
+            .await
+            .expect("replacement run artifacts")
+            .iter()
+            .all(|artifact| artifact.artifact_type != COMMIT_BUNDLE_ARTIFACT_TYPE));
+        let serving = published(&fixture).await;
+        assert_eq!(sorted_ids(&serving), prior_ids);
+        assert_published(&gauge, &kept, &serving);
+        assert_eq!(provider.counts(), (2, 2), "the refusal asks no model");
+    });
+}
+
+/// The opt-in set with every value changed that can change.
+const OTHER_DEFAULTS: [(&str, &str); 4] = [
+    ("PIPELINE_SUPPORT_EVIDENCE_CONTEXT", "quote"),
+    ("PIPELINE_UNSUPPORTED_CLAIMS", "reject"),
+    ("EVENT_PROJECTION_REQUIRE_EVIDENCE", "1"),
+    ("PIPELINE_SOURCE_LOCAL_TIMEZONE", "UTC"),
+];
+
+/// A bundle that was validated but not yet committed when the process
+/// stopped is committed after a restart under other process defaults: the
+/// sealed set decides, the artifact stays eligible, no model is asked.
+#[test]
+fn a_validated_bundle_not_yet_committed_is_published_as_sealed_after_a_restart_with_other_defaults()
+{
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let gauge = Gauge::dated();
+        let kept = gauge.supported();
+        let root = tempfile::tempdir().expect("store directory");
+        let path = root.path().to_owned();
+        let Run {
+            fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start(
+            durable(&path).await,
+            true,
+            &gauge,
+            vec![Reply::Output(gauge.proposal.clone())],
+            vec![Reply::occurrence_decisions(&DATED_OCCURRENCE)],
+        ))
+        .await;
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
+        let run_id = attempt.run_id.clone();
+        drop(attempt);
+
+        // Run the tail up to, not including, the commit of the bundle.
+        let commit = Box::pin(fixture.advance_replacement_to(COMMIT_ARTIFACTS_KIND)).await;
+        assert_eq!(commit.status, WorkItemStatus::Runnable);
+        let bundles = |fixture: &Fixture| {
+            let storage = fixture.storage.clone();
+            let run_id = run_id.clone();
+            async move {
+                WorkArtifactRepository::new(storage)
+                    .find_by_work_run(&run_id)
+                    .await
+                    .expect("run artifacts")
+                    .into_iter()
+                    .filter(|artifact| artifact.artifact_type == COMMIT_BUNDLE_ARTIFACT_TYPE)
+                    .count()
+            }
+        };
+        assert_eq!(bundles(&fixture).await, 1, "validated, not committed");
+        assert!(published(&fixture).await.is_empty());
+
+        Settings::switch(&OTHER_DEFAULTS);
+        let fixture = Box::pin(fixture.restart(|| durable(&path))).await;
+        assert!(fixture.storage.recovery_status().ready);
+        assert_eq!(bundles(&fixture).await, 1);
+        assert!(published(&fixture).await.is_empty());
+        Box::pin(fixture.finish_publication()).await;
+
+        assert_published(&gauge, &kept, &published(&fixture).await);
+        assert_eq!(events(&fixture).await, VERIFIED_OCCURRENCE);
+        assert_eq!(provider.counts(), (1, 1));
+        assert_eq!(provider.remaining(), (0, 0));
+    });
 }

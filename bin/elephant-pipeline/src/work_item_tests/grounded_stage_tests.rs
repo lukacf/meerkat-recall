@@ -736,9 +736,8 @@ impl Fixture {
             }
             assert!(!runnable.is_empty(), "requested stage was never scheduled");
             for item in runnable {
-                Box::pin(self.dispatch(&item))
-                    .await
-                    .expect("stage before the requested one must complete");
+                // `None` is a stage deferred on a pending dependency.
+                let _completed_run = Box::pin(self.dispatch(&item)).await;
             }
         }
         panic!("bounded replacement stage traversal exhausted");
@@ -785,6 +784,27 @@ impl Fixture {
             }
         }
         panic!("bounded queue drain exhausted");
+    }
+
+    /// Run one runnable item; its failure class and full error text when it
+    /// failed.
+    pub(super) async fn run_one(&self, item: &WorkItem) -> Option<(FailureClass, String)> {
+        let extractor = GroundedExtractor(FixtureExtractor::new());
+        let run_id = RecordId::new_v4(TableName::WorkRun);
+        elephant_pipeline::provider_dispatch::with_dispatch_credentials(
+            std::sync::Arc::new(provider_spy::SpyCredentials),
+            Box::pin(dispatch_fixture_with_extractor(
+                item,
+                &run_id,
+                self.storage.clone(),
+                &self.config,
+                &TmContext::none(),
+                Some(&extractor),
+            )),
+        )
+        .await
+        .err()
+        .map(|error| (classify_failure(&error), format!("{error:#}")))
     }
 
     async fn omit_source_hint(&self, item: WorkItem) -> WorkItem {

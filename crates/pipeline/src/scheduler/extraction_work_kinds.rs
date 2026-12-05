@@ -1729,7 +1729,15 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_doc_id(doc.as_ref().map(|item| item.base.id.to_string()))
     .with_doc_title(doc.as_ref().map(|item| item.title.clone()))
     .with_sidecar_text(doc.as_ref().and_then(|item| item.sidecar_text.clone()))
-    .with_source_timestamp(source.as_ref().and_then(|item| item.timestamp))
+    // The document row links its source only on some ingestion paths. The
+    // grounded lineage always names the source that supports this revision,
+    // so its declared time is used when the document row gives none.
+    .with_source_timestamp(
+        source
+            .as_ref()
+            .and_then(|item| item.timestamp)
+            .or(lineage.source.timestamp),
+    )
     // The node is only a part of its revision: the rest (headings, date
     // lines, the sender) is context for the extractor and the verifier.
     .with_document_text((start > 0 || end < revision.text.len()).then(|| revision.text.clone()))

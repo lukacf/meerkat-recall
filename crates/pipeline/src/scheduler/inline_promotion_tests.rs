@@ -2454,7 +2454,10 @@ async fn a_declared_entity_id_links_the_occurrence_without_copying_the_target() 
         link["revision"],
         fixture.lineage.revision.base.id.to_string()
     );
-    assert_eq!(planned_subjects(&declared), std::slice::from_ref(&own.base.id));
+    assert_eq!(
+        planned_subjects(&declared),
+        std::slice::from_ref(&own.base.id)
+    );
     // Nothing of the target is copied: a reader of this source alone sees
     // its own wording and learns no name, key or type of the target.
     assert_eq!(own.display_name, "Åsa");

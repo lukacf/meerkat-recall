@@ -385,8 +385,9 @@ pub(crate) struct IdentityTally {
 /// as a claim about the document's own occurrence, under the document's own
 /// wording. That wording is the claim's name if the document contains it,
 /// else the wording the verifier returned, accepted only when it occurs in
-/// `document` exactly. When neither is in the document the claim cannot be
-/// published and its index is returned in `unsupportable`.
+/// `document` exactly and is a form of the claimed name (shares a name
+/// word with it). When no such wording is in the document the claim cannot
+/// be published and its index is returned in `unsupportable`.
 pub(crate) fn apply_identity_verdicts(
     assertions: &mut [super::RawAssertion],
     verdicts: &[ClaimIdentityVerdicts],
@@ -402,8 +403,26 @@ pub(crate) fn apply_identity_verdicts(
             .as_written
             .as_deref()
             .map(str::trim)
-            .filter(|written| !written.is_empty() && document.contains(written))
+            .filter(|written| {
+                !written.is_empty()
+                    && document.contains(written)
+                    && shares_a_name_word(claimed, written)
+            })
             .map(str::to_string)
+    }
+    /// Whether the document's wording is a form of the claimed name: they
+    /// share a word of at least three letters, compared without case. A
+    /// pronoun or a bare description ("you", "the sender") is not a name
+    /// under which a fact can be stored.
+    fn shares_a_name_word(claimed: &str, written: &str) -> bool {
+        let words = |text: &str| {
+            text.split(|ch: char| !ch.is_alphanumeric())
+                .filter(|word| word.chars().count() >= 3)
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        let claimed = words(claimed);
+        words(written).iter().any(|word| claimed.contains(word))
     }
     let mut tally = IdentityTally::default();
     for verdict in verdicts {
@@ -908,9 +927,17 @@ mod tests {
             assert_eq!(tally.reworded, 1);
             assert!(tally.unsupportable.is_empty());
         }
-        // A wording the document does not contain is not taken on trust, and
-        // a missing wording leaves nothing to publish under.
-        for as_written in [Some("Countess Ada"), Some(""), None] {
+        // A wording the document does not contain is not taken on trust, a
+        // wording that is no form of the claimed name ("it" is in the
+        // document) is not a name to store a fact under, and a missing
+        // wording leaves nothing to publish under.
+        for as_written in [
+            Some("Countess Ada"),
+            Some("it"),
+            Some("the board"),
+            Some(""),
+            None,
+        ] {
             let mut assertions = vec![fuller(Some("entity:a"))];
             let tally = apply_identity_verdicts(
                 &mut assertions,

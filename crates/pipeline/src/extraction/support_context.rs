@@ -89,6 +89,31 @@ pub fn configured_support_evidence_context() -> Result<SupportEvidenceContext, P
     parse_support_evidence_context(std::env::var(SUPPORT_EVIDENCE_CONTEXT_ENV))
 }
 
+/// The verifier settings of one extraction run. They are read once, so the
+/// verifier's prompt, response schema and response decoder, and what the
+/// extractor is told about verification, cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct VerifierSettings {
+    /// What the verifier may read besides each quote, as configured.
+    pub context: SupportEvidenceContext,
+    /// Whether the verifier is asked about occurrences.
+    pub occurrence_rule: bool,
+}
+
+impl VerifierSettings {
+    /// The settings of this process.
+    ///
+    /// # Errors
+    ///
+    /// See [`parse_support_evidence_context`].
+    pub(crate) fn from_env() -> Result<Self, PipelineError> {
+        Ok(Self {
+            context: configured_support_evidence_context()?,
+            occurrence_rule: super::support::occurrence_rule_enabled(),
+        })
+    }
+}
+
 /// The document a batch of candidates was quoted from, as the verifier may
 /// read it. Every field is source data or source-declared metadata.
 #[derive(Debug, Clone, Copy)]

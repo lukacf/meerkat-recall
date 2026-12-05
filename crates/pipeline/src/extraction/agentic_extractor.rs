@@ -974,6 +974,41 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
     }
 }
 
+/// Decode the verifier's structured response with the decoder that belongs
+/// to the occurrence rule, exactly as the prompt and the schema follow it.
+/// Off: the strict support-only response from before the rule, which refuses
+/// an `occurrence` field nobody asked for. On: the occurrence contract.
+fn decode_support_decisions(
+    output: Value,
+    occurrence_rule: bool,
+) -> Result<Vec<super::support::OccurrenceSupportVerdict>, PipelineError> {
+    use super::support::{OccurrenceSupportVerdict, SupportVerdict};
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Response {
+        decisions: Vec<SupportVerdict>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OccurrenceResponse {
+        decisions: Vec<OccurrenceSupportVerdict>,
+    }
+    let invalid = |error: serde_json::Error| {
+        PipelineError::ExtractionError(format!("Invalid support verification: {error}"))
+    };
+    if occurrence_rule {
+        return Ok(serde_json::from_value::<OccurrenceResponse>(output)
+            .map_err(invalid)?
+            .decisions);
+    }
+    Ok(serde_json::from_value::<Response>(output)
+        .map_err(invalid)?
+        .decisions
+        .iter()
+        .map(|verdict| OccurrenceSupportVerdict::from_support(verdict, None))
+        .collect())
+}
+
 const EXTRACTION_PROMPT_TEMPLATE: &str = include_str!("../../prompts/extraction.txt");
 const EVIDENCE_CONTEXT_GUIDANCE: &str = include_str!("../../prompts/evidence_context.txt");
 /// The same guidance when the verifier reads the document and the declared
@@ -2451,6 +2486,7 @@ impl AgenticExtractor {
         let proposed = super::support_context::ProposedClaim::snapshot(assertions);
         let mut records = Vec::new();
         self.verify_support_recorded(
+            super::support_context::VerifierSettings::from_env()?,
             assertions,
             &proposed,
             ctx,
@@ -2466,10 +2502,13 @@ impl AgenticExtractor {
     /// `records`: the claim as proposed, the verifier's decision and the
     /// claim's disposition. `proposed` is the snapshot of the extractor's
     /// output taken before evidence normalization, in the same order as
-    /// `assertions`.
+    /// `assertions`. `settings` are the verifier settings of this run: they
+    /// select the prompt, the response schema and the response decoder
+    /// together.
     #[allow(clippy::too_many_arguments)]
     async fn verify_support_recorded(
         &self,
+        settings: super::support_context::VerifierSettings,
         assertions: &mut [RawAssertion],
         proposed: &[super::support_context::ProposedClaim],
         ctx: &ExtractionContext,
@@ -2482,15 +2521,10 @@ impl AgenticExtractor {
             apply_occurrence_support_verdicts, support_candidates, OccurrenceSupportVerdict,
         };
         use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Response {
-            decisions: Vec<OccurrenceSupportVerdict>,
-        }
         let candidates = support_candidates(assertions, &ctx.node_text);
         // What the verifier may read besides each quote. An invalid setting
         // is an error here: verification fails, it never widens or approves.
-        let configured_context = super::support_context::configured_support_evidence_context()?;
+        let configured_context = settings.context;
         // The whole revision when the node is a part of it and it fits; every
         // quote is a slice of the node, which is a slice of the revision.
         let document_text = ctx
@@ -2519,7 +2553,7 @@ impl AgenticExtractor {
         // The occurrence rule decides whether the verifier is asked about
         // occurrences at all. Off: prompt, schema and receipts are what they
         // were before the rule.
-        let occurrence_rule = super::support::occurrence_rule_enabled();
+        let occurrence_rule = settings.occurrence_rule;
         let system_prompt =
             super::support_context::support_system_prompt(evidence_context, occurrence_rule);
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
@@ -2676,30 +2710,24 @@ impl AgenticExtractor {
                     "Independent support verification exceeded the extraction budget".into(),
                 ));
             }
-            let response: Response =
-                serde_json::from_value(result.structured_output.ok_or_else(|| {
-                    PipelineError::ExtractionError(
-                        "Support verifier omitted structured decisions".into(),
-                    )
-                })?)
-                .map_err(|error| {
-                    PipelineError::ExtractionError(format!("Invalid support verification: {error}"))
-                })?;
+            let output = result.structured_output.ok_or_else(|| {
+                PipelineError::ExtractionError(
+                    "Support verifier omitted structured decisions".into(),
+                )
+            })?;
+            let decisions = decode_support_decisions(output, occurrence_rule)?;
             // Validate each batch before accumulating; duplicate or cross-batch
             // indices cannot manufacture a complete set of supported claims.
             let expected: std::collections::BTreeSet<_> =
                 batch.iter().map(|candidate| candidate.index).collect();
-            let returned: std::collections::BTreeSet<_> = response
-                .decisions
-                .iter()
-                .map(|verdict| verdict.index)
-                .collect();
-            if expected != returned || batch.len() != response.decisions.len() {
+            let returned: std::collections::BTreeSet<_> =
+                decisions.iter().map(|verdict| verdict.index).collect();
+            if expected != returned || batch.len() != decisions.len() {
                 return Err(PipelineError::ValidationError(
                     "Incomplete support verification batch".into(),
                 ));
             }
-            verdicts.extend(response.decisions);
+            verdicts.extend(decisions);
         }
         let recorded_verifier = verification_identity.clone();
         if let Some(identity) = verification_identity {
@@ -2715,7 +2743,8 @@ impl AgenticExtractor {
                 )?;
             } else {
                 // The verifier was not asked about occurrences: receipts as
-                // before the rule. A decision it returned unasked is ignored.
+                // before the rule. The strict decoder above has already
+                // refused a response that carried an occurrence decision.
                 super::support::apply_support_verdicts_before_occurrence_contract(
                     assertions,
                     &candidates,
@@ -2794,6 +2823,10 @@ impl AgenticExtractor {
         use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};
         use meerkat_core::Config;
         use std::path::PathBuf;
+
+        // Read once: the verifier's prompt, schema and decoder, and what the
+        // extractor is told about verification, all follow the same settings.
+        let verifier_settings = super::support_context::VerifierSettings::from_env()?;
 
         let budget = resolve_budget(&self.config.budget, &ctx.budget);
         let overall_started = Instant::now();
@@ -2944,6 +2977,7 @@ impl AgenticExtractor {
             let mut claim_verdicts = Vec::new();
             let verification_tokens = boxed_extraction_phase(|| {
                 self.verify_support_recorded(
+                    verifier_settings,
                     &mut raw_assertions,
                     &proposed,
                     &ctx,
@@ -3230,6 +3264,7 @@ impl AgenticExtractor {
         // poll frame. Its original budget, approvals and observer stay intact.
         let verification_tokens = boxed_extraction_phase(|| {
             self.verify_support_recorded(
+                verifier_settings,
                 &mut raw_assertions,
                 &proposed,
                 &ctx,
@@ -5058,6 +5093,115 @@ mod tests {
                 0
             );
             assert_eq!(kept.len(), 5);
+        });
+    }
+
+    /// One normalized claim over the default test context, and a verifier
+    /// scripted to answer it with `decision`.
+    async fn verify_one_claim(
+        settings: crate::extraction::support_context::VerifierSettings,
+        decision: serde_json::Value,
+    ) -> (Result<u64, PipelineError>, Vec<RawAssertion>) {
+        // The agent retries a response its schema refuses once; the script
+        // gives the same answer again.
+        let answer = || scripted(json!({ "decisions": [decision] }).to_string());
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let ctx = make_context();
+        let parsed = parse_llm_output(
+            r#"{"assertions":[{
+                "subject_text":"Alice","predicate_text":"works at","object_text":"Acme Corp",
+                "object_literal":null,"evidence":{"start":0,"end":23,"quote":"Alice works at Acme Corp"},
+                "confidence":0.95,"subject_entity_type":"person","object_entity_type":"org"
+            }]}"#,
+        )
+        .expect("a valid proposal");
+        let proposed = crate::extraction::support_context::ProposedClaim::snapshot(&parsed);
+        let mut assertions = normalize_extracted_assertions(parsed, &ctx);
+        let llm = Arc::new(MockLlmClient::new(vec![answer(), answer()]));
+        let mut records = Vec::new();
+        let result = extractor
+            .verify_support_recorded(
+                settings,
+                &mut assertions,
+                &proposed,
+                &ctx,
+                0,
+                Instant::now(),
+                llm,
+                &mut records,
+            )
+            .await;
+        (result, assertions)
+    }
+
+    #[test]
+    fn verifier_response_decoder_follows_the_occurrence_rule() {
+        use crate::extraction::support_context::VerifierSettings;
+        run_factory_test(|| async {
+            let off = VerifierSettings::default();
+            assert!(!off.occurrence_rule);
+            let on = VerifierSettings {
+                occurrence_rule: true,
+                ..off
+            };
+            let unsolicited = json!({"index": 0, "supported": true, "occurrence": true});
+
+            // Rule off: the strict support-only decoder from before the
+            // rule refuses an occurrence decision nobody asked for; with the
+            // rule on the same response is the contract.
+            let response = json!({ "decisions": [unsolicited.clone()] });
+            let refused = decode_support_decisions(response.clone(), false);
+            assert!(
+                matches!(&refused, Err(PipelineError::ExtractionError(message))
+                    if message.starts_with("Invalid support verification:")
+                        && message.contains("occurrence")),
+                "an unsolicited occurrence field must be refused: {refused:?}"
+            );
+            let accepted = decode_support_decisions(response, true).expect("the contract");
+            assert_eq!(accepted[0].occurrence, Some(true));
+            let plain = json!({ "decisions": [decision(0, true)] });
+            let support_only = decode_support_decisions(plain.clone(), false).expect("as before");
+            assert_eq!(
+                (support_only[0].index, support_only[0].supported),
+                (0, true)
+            );
+            assert_eq!(support_only[0].occurrence, None);
+            // A missing decision under the rule stays a missing decision.
+            assert_eq!(
+                decode_support_decisions(plain, true).expect("lenient")[0].occurrence,
+                None
+            );
+
+            // The whole call, rule off: verification fails and no claim is
+            // approved, whichever layer refuses the response first.
+            let (result, assertions) = verify_one_claim(off, unsolicited.clone()).await;
+            assert!(
+                result.is_err(),
+                "an unsolicited occurrence field must be refused: {result:?}"
+            );
+            assert!(assertions[0].support_verification.is_none());
+            assert!(assertions[0].validate_support().is_err());
+
+            // Rule off, the response that was asked for: accepted, with a
+            // receipt that carries no occurrence decision.
+            let (result, assertions) = verify_one_claim(off, decision(0, true)).await;
+            result.expect("the support-only response");
+            assert!(assertions[0].validate_support().is_ok());
+            assert!(assertions[0]
+                .support_verification
+                .as_ref()
+                .is_some_and(|receipt| receipt.occurrence().is_none()));
+
+            // Rule on: the same response is the contract and is accepted.
+            let (result, assertions) = verify_one_claim(on, unsolicited).await;
+            result.expect("the occurrence response");
+            assert!(assertions[0].validate_support().is_ok());
+            assert!(assertions[0]
+                .support_verification
+                .as_ref()
+                .is_some_and(|receipt| receipt.occurrence().is_some()));
         });
     }
 

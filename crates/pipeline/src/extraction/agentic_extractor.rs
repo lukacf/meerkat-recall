@@ -259,7 +259,7 @@ struct LlmResponse {
 /// without a UTC offset. It suits an installation in which one zone describes
 /// every offset-less input; an explicit offset in the value always wins.
 /// Unset or empty: no zone is declared and such values are dropped (see
-/// [`parse_source_event_time_in_zone`]). A nonempty value that is not an IANA
+/// `parse_source_event_time_in_zone`). A nonempty value that is not an IANA
 /// zone name is a configuration error ([`parse_source_local_timezone_setting`]).
 pub const SOURCE_LOCAL_TIMEZONE_ENV: &str = "PIPELINE_SOURCE_LOCAL_TIMEZONE";
 

@@ -1717,14 +1717,12 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_doc_title(doc.as_ref().map(|item| item.title.clone()))
     .with_sidecar_text(doc.as_ref().and_then(|item| item.sidecar_text.clone()))
     // The source row's timestamp is filled in by ingest normalization,
-    // which need not have run when the revision is extracted. The source
-    // then still declares its time in its metadata.
-    .with_source_timestamp(
-        source
-            .as_ref()
-            .and_then(declared_source_time)
-            .or_else(|| declared_source_time(&lineage.source)),
-    )
+    // which need not have run when the revision is extracted; the source
+    // then still declares its time in its metadata. The time is taken from
+    // the lineage's source: that association was validated against this
+    // revision, while the document's source link is read again later and
+    // could name another source if the mapping changed in between.
+    .with_source_timestamp(declared_source_time(&lineage.source))
     .with_media_attachments(media_attachments);
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {
@@ -2571,6 +2569,40 @@ mod routing_tests {
             declared_source_time(&published),
             Some(at("2026-05-02T08:00:00Z"))
         );
+        // Several keys present: the first present key in normalization
+        // order decides, whatever the later ones say.
+        let conflicting = make_source(
+            "space-1",
+            SourceType::Web,
+            serde_json::json!({
+                "created_at": "2020-01-01T00:00:00Z",
+                "published_at": "2021-01-01T00:00:00Z",
+                "time": "2022-01-01T00:00:00Z",
+                "timestamp": "2026-11-13T15:49:20Z"
+            }),
+        );
+        assert_eq!(
+            declared_source_time(&conflicting),
+            Some(at("2026-11-13T15:49:20Z"))
+        );
+        // The first PRESENT key decides even when its value cannot be used:
+        // an invalid or null first key is not skipped in favour of a valid
+        // lower-priority key. This is ingest normalization's behaviour.
+        for first in [
+            serde_json::json!("13 November 2026"),
+            serde_json::Value::Null,
+            serde_json::json!(1_794_000_000),
+        ] {
+            let shadowed = make_source(
+                "space-1",
+                SourceType::Web,
+                serde_json::json!({
+                    "timestamp": first,
+                    "published_at": "2026-05-02T08:00:00Z"
+                }),
+            );
+            assert_eq!(declared_source_time(&shadowed), None);
+        }
         // No declared time, one that is not RFC 3339, or only the time the
         // source was observed: none, never a guess.
         for metadata in [

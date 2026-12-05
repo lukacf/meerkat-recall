@@ -4,31 +4,46 @@
   "source_repository": "https://github.com/lukacf/meerkat",
   "source_commit": "6bf88f7f4ad3069c2dbda7c9bd5f8646446b36fe",
   "license": "MIT OR Apache-2.0",
-  "replaces": "provider-http-backport.json (historical Recall 0.1.0 patched dependencies)",
+  "replaces": "provider-http-backport.json (historical Recall 0.1.0 patched dependencies; those 0.8.51 trees stay unused)",
   "packages": [
     {
       "name": "meerkat-llm-core",
       "version": "0.9.18",
       "registry_archive_sha256": "6ac53d4c0138bdca7986181d5e165bad63d506c68a145cd9e62731e45919ad45",
-      "source_path": "crates/meerkat-llm-core"
+      "source_path": "crates/meerkat-llm-core",
+      "modified": true,
+      "recall_copy": {
+        "path": "vendor/meerkat-llm-core-0.9.18",
+        "changed_files_sha256": {
+          "src/http.rs": "522e33ed7ce77a181387c0e48a255422aec0b412b51fe088acf8db11cbd480ec"
+        },
+        "patch": "vendor/meerkat-llm-core-0.9.18-backport.patch",
+        "patch_sha256": "91316e50bb6ca6e66fbb713491390eab47e04313df1d89bd0404ee05ab01739c",
+        "original_files_sha256": "vendor/meerkat-llm-core-0.9.18-upstream-sha256.json",
+        "description": "vendor/meerkat-llm-core-0.9.18-backport.md",
+        "change": "build_http_client_for_base_url also sets reqwest::retry::never() on native targets"
+      }
     },
     {
       "name": "meerkat-openai",
       "version": "0.9.18",
       "registry_archive_sha256": "298460aee3c054424d17e5bc8f119032aaf04aeacce6c47c16e50d5029b4a307",
-      "source_path": "crates/meerkat-openai"
+      "source_path": "crates/meerkat-openai",
+      "modified": false
     },
     {
       "name": "meerkat-gemini",
       "version": "0.9.18",
       "registry_archive_sha256": "a87c042184d07f07de5085edc97e635f7df5a10b0c1f8ac2ba4acce1e62bfc15",
-      "source_path": "crates/meerkat-gemini"
+      "source_path": "crates/meerkat-gemini",
+      "modified": false
     },
     {
       "name": "meerkat-copilot",
       "version": "0.9.18",
       "registry_archive_sha256": "82ea937efe1bc441b4b2d1716603809515ce5e17ae10b243c2c5a856758b2ee5",
-      "source_path": "crates/meerkat-copilot"
+      "source_path": "crates/meerkat-copilot",
+      "modified": false
     }
   ],
   "required_behavior": [
@@ -36,7 +51,7 @@
     "HTTP 3xx responses produce terminal InvalidConfig errors without exposing response bodies or Location.",
     "OpenAI, compatible OpenAI and Gemini retain HTTP construction failure and refuse requests instead of falling back to a default client."
   ],
-  "qualification": "This record identifies selected source and published package checksums. It does not establish runtime qualification for a Recall release.",
+  "qualification": "This record identifies selected source, published package checksums and Recall's one modified package. It does not establish runtime qualification for a Recall release.",
   "license_files": {
     "LICENSE-MIT": {
       "sha256": "b45d1f632f83aeb359da8e2b8716ad72591ec7267a489fdda39989c618d65a0f",
@@ -48,5 +63,8 @@
       "source": "meerkat-0.9.18/LICENSE-APACHE",
       "native_path": "licenses/meerkat-0.9.18/LICENSE-APACHE"
     }
-  }
+  },
+  "recall_required_behavior": [
+    "Native provider HTTP clients never resend a request transparently. Published meerkat-llm-core 0.9.18 does not provide this on its ordinary client; Recall builds against the modified copy recorded above."
+  ]
 }

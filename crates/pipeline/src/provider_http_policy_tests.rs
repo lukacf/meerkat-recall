@@ -97,13 +97,15 @@ async fn send_once(builder: Builder) -> (bool, usize) {
 
 /// Whether the SDK's ORDINARY provider client resends a refused request.
 ///
-/// It does today: the pinned SDK turns `reqwest`'s transparent retries off
-/// only on its checked client, and the ordinary one keeps the default
-/// policy, which resends an HTTP/2 request the peer refused. One authorized
-/// provider call can therefore be two physical requests. This constant
-/// records that; the fix makes it `false`, and the test below then holds
-/// both clients to a single request.
-const ORDINARY_CLIENT_RESENDS_A_REFUSED_REQUEST: bool = true;
+/// Upstream it does: the pinned SDK turns `reqwest`'s transparent retries
+/// off only on its checked client, and the ordinary one keeps the default
+/// policy, which resends an HTTP/2 request the peer refused, so one
+/// authorized provider call could be two physical requests. Recall builds
+/// against a copy of `meerkat-llm-core` whose ordinary builder disables
+/// them too (`vendor/meerkat-llm-core-0.9.18-backport.md`), and the test
+/// below holds both clients to a single request. With the unmodified
+/// registry crate this constant would have to be `true`.
+const ORDINARY_CLIENT_RESENDS_A_REFUSED_REQUEST: bool = false;
 
 #[tokio::test]
 async fn a_refused_http2_request_is_sent_once_by_the_checked_sdk_client() {

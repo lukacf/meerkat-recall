@@ -210,22 +210,126 @@ fn occurrence_sha256(assertion: &SerializedRawAssertion) -> Option<String> {
         .map(|value| canonical_sha256(&value))
 }
 
-/// Why a staged row is not the proposed claim of `record` as the verifier
-/// was asked about it: the same subject, predicate, object and literal, and
-/// for a claim that was asked about, the evidence span and quote shown.
+/// Whether a staged row is not the proposed claim of `record` as the
+/// verifier was asked about it.
+///
+/// Compared with the snapshot of the proposal: subject, predicate, object
+/// and literal; the entity types and entity ids; the event time, its
+/// precision and the event title; confidence and significance. All of them
+/// are part of the verified claim (the receipt binds them), and two rows can
+/// share triple and quote and differ only there. For a claim that was asked
+/// about, also the evidence span and quote shown.
 fn claim_mismatch(record: &ClaimVerdictRecord, assertion: &SerializedRawAssertion) -> bool {
-    let text = |key: &str| record.claim.get(key).and_then(Value::as_str);
-    let literal = serde_json::to_value(&assertion.typed_object_literal).unwrap_or(Value::Null);
-    let same_claim = text("subject") == Some(assertion.subject_text.as_str())
-        && text("predicate") == Some(assertion.predicate_text.as_str())
-        && text("object") == assertion.object_text.as_deref()
-        && record.claim.get("literal").unwrap_or(&Value::Null) == &literal;
+    let recorded = |key: &str| record.claim.get(key).unwrap_or(&Value::Null);
+    let staged = |value: Result<Value, serde_json::Error>| value.unwrap_or(Value::Null);
+    let same_claim = [
+        (
+            "subject",
+            staged(serde_json::to_value(&assertion.subject_text)),
+        ),
+        (
+            "predicate",
+            staged(serde_json::to_value(&assertion.predicate_text)),
+        ),
+        (
+            "object",
+            staged(serde_json::to_value(&assertion.object_text)),
+        ),
+        (
+            "literal",
+            staged(serde_json::to_value(&assertion.typed_object_literal)),
+        ),
+        (
+            "subject_type",
+            staged(serde_json::to_value(&assertion.subject_entity_type)),
+        ),
+        (
+            "object_type",
+            staged(serde_json::to_value(&assertion.object_entity_type)),
+        ),
+        (
+            "subject_entity",
+            staged(serde_json::to_value(&assertion.subject_entity_id)),
+        ),
+        (
+            "object_entity",
+            staged(serde_json::to_value(&assertion.object_entity_id)),
+        ),
+        (
+            "event_time",
+            staged(serde_json::to_value(assertion.source_event_time)),
+        ),
+        (
+            "event_precision",
+            staged(serde_json::to_value(assertion.source_event_time_precision)),
+        ),
+        (
+            "event_title",
+            staged(serde_json::to_value(&assertion.event_title)),
+        ),
+        (
+            "confidence",
+            staged(serde_json::to_value(assertion.confidence)),
+        ),
+        (
+            "significance",
+            staged(serde_json::to_value(&assertion.significance)),
+        ),
+    ]
+    .iter()
+    .all(|(key, value)| recorded(key) == value);
     let same_evidence = record.evidence_shown.as_ref().is_none_or(|shown| {
         shown.start == assertion.evidence_start
             && shown.end == assertion.evidence_end
             && Some(shown.quote_sha256.as_str()) == assertion.quote_hash.as_deref()
     });
     !(same_claim && same_evidence)
+}
+
+/// Why the occurrence decision a staged row carries is not the one the
+/// verifier gave under the frozen settings, if it is not.
+///
+/// The row's decision is read the way publication reads it: validated
+/// against the row's own receipt. With the occurrence rule on, an accepted
+/// claim carries exactly the verifier's decision, and none when the
+/// verifier gave none. With the rule off the verifier was not asked: the
+/// record holds no decision and the receipt is not one of the occurrence
+/// contract. A claim that was not accepted carries no decision at all.
+fn occurrence_disagreement(
+    record: &ClaimVerdictRecord,
+    assertion: &SerializedRawAssertion,
+    settings: &VerificationSnapshot,
+    revision_id: &str,
+    node_id: &str,
+) -> Option<&'static str> {
+    use crate::extraction::OccurrenceEvidence;
+    if record.disposition != ClaimDisposition::Accepted {
+        return assertion
+            .occurrence_verification
+            .is_some()
+            .then_some("a claim the verifier did not accept carries an occurrence decision");
+    }
+    let (Ok(revision), Ok(node)) = (revision_id.parse::<RecordId>(), node_id.parse::<RecordId>())
+    else {
+        return Some("the verified revision or node cannot be read");
+    };
+    let Ok(raw) = assertion.to_raw(&revision, &node) else {
+        return Some("an accepted claim cannot be read with its evidence");
+    };
+    let expected = if settings.occurrence_rule {
+        match record.occurrence {
+            Some(true) => OccurrenceEvidence::Occurrence,
+            Some(false) => OccurrenceEvidence::NotAnOccurrence,
+            None => OccurrenceEvidence::MissingDecision,
+        }
+    } else {
+        if record.occurrence.is_some() {
+            return Some("an occurrence decision is recorded although the rule was off");
+        }
+        OccurrenceEvidence::LegacyContract
+    };
+    (raw.occurrence_evidence() != expected)
+        .then_some("a staged claim does not carry the occurrence decision the verifier gave")
 }
 
 /// The proposal positions the verifier accepted, in order.
@@ -365,6 +469,17 @@ pub(crate) fn build_seal(
         let accepted_claim = record.disposition == ClaimDisposition::Accepted;
         if assertion.support_verification.is_some() != accepted_claim {
             return Err(refuse("a receipt and the verdict of its claim disagree"));
+        }
+        // The decision the row carries is the verifier's, under the frozen
+        // setting, before anything is sealed.
+        if let Some(reason) = occurrence_disagreement(
+            record,
+            assertion,
+            settings,
+            &revision_id.to_string(),
+            &node_id.to_string(),
+        ) {
+            return Err(refuse(reason));
         }
         staged.push(SealedClaim {
             proposal_index: *index,
@@ -779,6 +894,15 @@ fn run_provenance(
         if row_sha256(assertion)? != sealed_claim.row_sha256 {
             return Err("a staged claim differs from the sealed row".into());
         }
+        if let Some(reason) = occurrence_disagreement(
+            record,
+            assertion,
+            &seal.settings,
+            &seal.revision_id,
+            &seal.node_id,
+        ) {
+            return Err(reason.into());
+        }
     }
     Ok(Provenance::Sealed(Box::new(seal)))
 }
@@ -938,10 +1062,11 @@ mod tests {
         let mut proposal = vec![claim("The pump"), claim("The valve"), claim("The tank")];
         let proposed = ProposedClaim::snapshot(&proposal);
         for index in [0, 2] {
-            proposal[index].support_verification = Some(SupportVerification::verified(
-                &proposal[index],
-                "verifier-a",
-            ));
+            proposal[index].support_verification =
+                Some(SupportVerification::verified_before_occurrence_contract(
+                    &proposal[index],
+                    "verifier-a",
+                ));
         }
         let mut records = claim_verdict_records(
             &proposed,
@@ -1051,8 +1176,9 @@ mod tests {
         };
         let mut proposal = vec![claim("stopped"), claim("running")];
         let proposed = ProposedClaim::snapshot(&proposal);
-        proposal[1].support_verification =
-            Some(SupportVerification::verified(&proposal[1], "verifier-a"));
+        proposal[1].support_verification = Some(
+            SupportVerification::verified_before_occurrence_contract(&proposal[1], "verifier-a"),
+        );
         let mut records = claim_verdict_records(
             &proposed,
             &proposal,
@@ -1881,7 +2007,14 @@ mod tests {
     async fn the_occurrence_decision_is_sealed_beside_the_receipt() {
         let sealed = sealed_extraction(true).await;
         let run = new_run(&sealed.storage, None).await;
-        freeze_format(&sealed.storage, SPACE, &run.base.id, settings())
+        // Frozen with the occurrence rule on.
+        let ruled = VerificationSnapshot::new(
+            crate::extraction::SupportEvidenceContext::Document,
+            crate::extraction::UnsupportedClaims::Drop,
+            true,
+            None,
+        );
+        freeze_format(&sealed.storage, SPACE, &run.base.id, ruled.clone())
             .await
             .expect("frozen");
         let mut claim = sealed.proposal[0].clone();
@@ -1919,10 +2052,151 @@ mod tests {
             std::slice::from_ref(&row),
             &[0],
             false,
-            &settings(),
+            &ruled,
         )
         .expect("seal");
         assert!(seal.staged[0].occurrence_sha256.is_some());
+
+        // A disagreement that is already there BEFORE sealing: the row
+        // carries another decision than the verifier gave, each time with a
+        // receipt and a decision that validate on their own.
+        let revision: RecordId = payload.revision_id.parse().unwrap();
+        let node: RecordId = payload.node_id.parse().unwrap();
+        let mut bare = claim.clone();
+        bare.support_verification = None;
+        let minted = |occurrence: Option<bool>| {
+            let mut row = bare.clone();
+            row.support_verification =
+                Some(SupportVerification::verified_under_occurrence_contract(
+                    &row,
+                    "verifier-a",
+                    "verifier-a",
+                    occurrence,
+                ));
+            serialized(&row)
+        };
+        let before_contract = {
+            let mut row = bare.clone();
+            row.support_verification = Some(
+                SupportVerification::verified_before_occurrence_contract(&row, "verifier-a"),
+            );
+            serialized(&row)
+        };
+        let recorded = |decision: Option<bool>| {
+            let mut records = records.clone();
+            records[0].occurrence = decision;
+            records
+        };
+        for (name, verifier_said, row, rule, sealable) in [
+            (
+                "the verifier's decision",
+                Some(false),
+                minted(Some(false)),
+                true,
+                true,
+            ),
+            (
+                "the opposite decision",
+                Some(false),
+                minted(Some(true)),
+                true,
+                false,
+            ),
+            (
+                "a decision the verifier never gave",
+                None,
+                minted(Some(true)),
+                true,
+                false,
+            ),
+            (
+                "no decision where the verifier gave one",
+                Some(true),
+                minted(None),
+                true,
+                false,
+            ),
+            ("no decision and none given", None, minted(None), true, true),
+            (
+                "a receipt from before the contract, rule on",
+                Some(false),
+                before_contract.clone(),
+                true,
+                false,
+            ),
+            // Rule off: the verifier is not asked and no decision exists.
+            (
+                "a decision although the rule was off",
+                None,
+                minted(Some(false)),
+                false,
+                false,
+            ),
+            (
+                "a contract receipt although the rule was off",
+                None,
+                minted(None),
+                false,
+                false,
+            ),
+            (
+                "a recorded decision although the rule was off",
+                Some(false),
+                before_contract.clone(),
+                false,
+                false,
+            ),
+            (
+                "the receipt from before the contract, rule off",
+                None,
+                before_contract,
+                false,
+                true,
+            ),
+        ] {
+            let frozen = VerificationSnapshot::new(
+                crate::extraction::SupportEvidenceContext::Document,
+                crate::extraction::UnsupportedClaims::Drop,
+                rule,
+                None,
+            );
+            let sealed_row = build_seal(
+                &revision,
+                &node,
+                &recorded(verifier_said),
+                std::slice::from_ref(&row),
+                &[0],
+                false,
+                &frozen,
+            );
+            assert_eq!(
+                sealed_row.is_ok(),
+                sealable,
+                "{name}: {:?}",
+                sealed_row.err()
+            );
+        }
+        // A refused claim carries no decision of any kind.
+        let mut refused = recorded(Some(false));
+        refused[0].supported = Some(false);
+        refused[0].disposition = ClaimDisposition::RefusedByVerifier;
+        let mut smuggled = serialized(&bare);
+        smuggled.occurrence_verification = row.occurrence_verification.clone();
+        assert!(build_seal(
+            &revision,
+            &node,
+            &refused,
+            std::slice::from_ref(&smuggled),
+            &[0],
+            false,
+            &VerificationSnapshot::new(
+                crate::extraction::SupportEvidenceContext::Document,
+                crate::extraction::UnsupportedClaims::Reject,
+                true,
+                None,
+            ),
+        )
+        .is_err());
         let mut artifact = sealed.artifact.clone();
         artifact.base.id = RecordId::new_v4(TableName::WorkArtifact);
         artifact.work_run = Link::new(run.base.id.clone());
@@ -1959,6 +2233,90 @@ mod tests {
                 .unwrap()
                 .unwrap_or_default();
             assert!(reason.contains("occurrence decision"), "{name}: {reason}");
+        }
+    }
+
+    /// Two proposed claims can share subject, predicate, object, literal
+    /// and quote and differ only in what else was verified: the entity type
+    /// or id, the event time, its precision or title.
+    #[tokio::test]
+    async fn the_whole_verified_claim_is_compared_not_only_triple_and_quote() {
+        use elephant_types::records::TimePrecision;
+        let sealed = sealed_extraction(true).await;
+        let payload: ExtractionArtifactData =
+            serde_json::from_value(sealed.artifact.data.clone()).unwrap();
+        let revision: RecordId = payload.revision_id.parse().unwrap();
+        let node: RecordId = payload.node_id.parse().unwrap();
+        let mut bare = sealed.proposal[0].clone();
+        bare.support_verification = None;
+        bare.source_event_time = Some(chrono::DateTime::UNIX_EPOCH);
+        bare.source_event_time_precision = Some(TimePrecision::Day);
+        bare.event_title = Some("Pump inspection".into());
+        bare.subject_entity_type = Some("equipment".into());
+        bare.subject_entity_id = Some("entity:pump".into());
+        let receipted = |claim: &RawAssertion| {
+            let mut claim = claim.clone();
+            claim.support_verification = Some(
+                SupportVerification::verified_before_occurrence_contract(&claim, "verifier-a"),
+            );
+            claim
+        };
+        let verified = receipted(&bare);
+        let proposed = ProposedClaim::snapshot(std::slice::from_ref(&bare));
+        let mut records = claim_verdict_records(
+            &proposed,
+            std::slice::from_ref(&verified),
+            &[0],
+            &[(0, true, None)],
+            Some("digest"),
+            Some("verifier-a"),
+        );
+        crate::extraction::support_context::correlate_for_test(&mut records);
+        let seal = |row: &RawAssertion| {
+            build_seal(
+                &revision,
+                &node,
+                &records,
+                &[serialized(row)],
+                &[0],
+                false,
+                &settings(),
+            )
+        };
+        seal(&verified).expect("the verified claim");
+        // Each variant holds a valid receipt of its own for what it says.
+        type Change = fn(&mut RawAssertion);
+        let changes: [(&str, Change); 7] = [
+            ("event time", |claim| {
+                claim.source_event_time =
+                    Some(chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(1));
+            }),
+            ("event precision", |claim| {
+                claim.source_event_time_precision = Some(TimePrecision::Month);
+            }),
+            ("event title", |claim| {
+                claim.event_title = Some("Pump replaced".into());
+            }),
+            ("subject type", |claim| {
+                claim.subject_entity_type = Some("person".into());
+            }),
+            ("subject entity", |claim| {
+                claim.subject_entity_id = Some("entity:another-pump".into());
+            }),
+            ("object entity", |claim| {
+                claim.object_entity_id = Some("entity:added".into());
+            }),
+            ("significance", |claim| {
+                claim.significance = Some("high".into());
+            }),
+        ];
+        for (name, change) in changes {
+            let mut other = bare.clone();
+            change(&mut other);
+            assert!(
+                seal(&receipted(&other)).is_err(),
+                "another {name} is another claim"
+            );
         }
     }
 

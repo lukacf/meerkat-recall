@@ -4061,7 +4061,10 @@ mod routing_tests {
             let proposed = ProposedClaim::snapshot(&proposal);
             // As normalized: the malformed evidence is cleared.
             let mut after = vec![proposal[0].clone(), claim("Claude", None, (0, 0))];
-            let receipt = SupportVerification::verified(&after[0], "fixture-verifier");
+            let receipt = SupportVerification::verified_before_occurrence_contract(
+                &after[0],
+                "fixture-verifier",
+            );
             let verifier = receipt.verifier_identity().to_string();
             after[0].support_verification = Some(receipt);
             let mut records = claim_verdict_records(

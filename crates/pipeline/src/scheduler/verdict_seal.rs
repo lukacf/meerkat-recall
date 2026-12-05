@@ -151,9 +151,9 @@ pub struct VerdictSeal {
 }
 
 /// SHA-256 over a canonical rendering of `value`: object keys sorted, no
-/// insignificant whitespace, non-integer numbers at twelve significant
-/// digits. Independent of the key order a store returns and of the last
-/// digits of a float a store may round.
+/// insignificant whitespace, every number written losslessly. Independent
+/// of the key order a store returns. Nothing is rounded: a factual value
+/// that differs in its last digit has another digest.
 #[must_use]
 pub fn canonical_sha256(value: &Value) -> String {
     fn write(value: &Value, out: &mut String) {
@@ -182,12 +182,10 @@ pub fn canonical_sha256(value: &Value) -> String {
                 }
                 out.push(']');
             }
-            Value::Number(number) if !number.is_i64() && !number.is_u64() => {
-                match number.as_f64() {
-                    Some(float) => out.push_str(&format!("{float:.11e}")),
-                    None => out.push_str(&number.to_string()),
-                }
-            }
+            // Numbers are written losslessly. An integer is its decimal
+            // digits. Any other number is the shortest decimal text that
+            // reads back as exactly the same 64-bit float, so two different
+            // floats never share a rendering and one float has only one.
             other => out.push_str(&other.to_string()),
         }
     }
@@ -920,6 +918,99 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    /// Numeric literals that differ in the last digits are different facts.
+    /// The digest tells them apart and survives both stores unchanged.
+    #[tokio::test]
+    async fn close_numeric_literals_have_distinct_digests_that_survive_the_store() {
+        use elephant_storage::work_artifact_repository::WorkArtifactRepository;
+        let literals = [
+            1.000_000_000_001_f64,
+            1.000_000_000_002,
+            0.1 + 0.2,
+            0.3,
+            0.9,
+            2.0,
+            1e-7,
+            123_456_789.123_456_79,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            -0.5,
+        ];
+        let digest = |value: f64| {
+            canonical_sha256(&json!({"claim": {"literal": {"type": "float", "value": value}}}))
+        };
+        // No two of them share a digest; before this they did when they
+        // agreed in twelve significant digits.
+        for (position, one) in literals.iter().enumerate() {
+            for other in &literals[position + 1..] {
+                assert_ne!(digest(*one), digest(*other), "{one} and {other}");
+            }
+        }
+        assert_ne!(
+            canonical_sha256(&json!(1.000_000_000_001_f64)),
+            canonical_sha256(&json!(1.000_000_000_002_f64))
+        );
+        // An integer and the float of the same value are not the same
+        // staged value either.
+        assert_ne!(canonical_sha256(&json!(2)), canonical_sha256(&json!(2.0)));
+
+        // A refused numeric claim has no receipt to bind its value; its
+        // record is all there is. Stored and read back on both backends the
+        // records keep their digest, value by value.
+        let data = json!({
+            "assertions": [],
+            CLAIM_VERDICTS_ARTIFACT_KEY: literals
+                .iter()
+                .map(|value| json!({
+                    "claim": {"literal": {"type": "float", "value": value}, "confidence": value},
+                    "disposition": "refused_by_verifier",
+                }))
+                .collect::<Vec<_>>(),
+        });
+        for storage in [
+            StorageClient::new_memory().await.expect("storage"),
+            StorageClient::new_embedded().await.expect("storage"),
+        ] {
+            let repo = WorkArtifactRepository::new(storage);
+            let artifact = WorkArtifact {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkArtifact),
+                    SPACE.into(),
+                    "test".into(),
+                ),
+                work_run: Link::new(RecordId::new_v4(TableName::WorkRun)),
+                artifact_type: "knowledge_candidates".into(),
+                data: data.clone(),
+                status: ArtifactStatus::Draft,
+                validation_errors: None,
+                validated_at: None,
+                committed_at: None,
+            };
+            let id = artifact.base.id.clone();
+            repo.create(artifact).await.expect("stored");
+            let read = repo.get(SPACE, &id).await.expect("read").expect("artifact");
+            let stored = &read.data[CLAIM_VERDICTS_ARTIFACT_KEY];
+            assert_eq!(
+                canonical_sha256(stored),
+                canonical_sha256(&data[CLAIM_VERDICTS_ARTIFACT_KEY])
+            );
+            for (position, value) in literals.iter().enumerate() {
+                assert_eq!(
+                    stored[position]["claim"]["literal"]["value"].as_f64(),
+                    Some(*value),
+                    "{value} is read back exactly"
+                );
+                assert_eq!(
+                    canonical_sha256(&stored[position]),
+                    canonical_sha256(&data[CLAIM_VERDICTS_ARTIFACT_KEY][position]),
+                    "{value}"
+                );
+            }
+            // The close pair is still two different records after the store.
+            assert_ne!(canonical_sha256(&stored[0]), canonical_sha256(&stored[1]));
+        }
+    }
 
     #[test]
     fn canonical_digest_ignores_key_order_and_sees_every_value() {

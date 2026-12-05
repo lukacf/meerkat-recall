@@ -65,17 +65,16 @@ impl Settings {
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
             .collect();
-        let settings = Self {
+        Self::switch(values);
+        Self {
             _serial: serial,
             previous,
-        };
-        settings.change(values);
-        settings
+        }
     }
 
     /// Replace the whole setting set, as a restart with other settings does.
-    #[allow(clippy::unused_self)]
-    fn change(&self, values: &[(&'static str, &str)]) {
+    /// Only for a test that holds a [`Settings`].
+    fn switch(values: &[(&'static str, &str)]) {
         for name in GATES {
             std::env::remove_var(name);
         }
@@ -997,5 +996,300 @@ fn expected_failure_a_verifier_response_made_for_another_request_cannot_be_rejec
             .keys()
             .any(|key| key.contains("request"));
         assert!(identity, "no request identity in the verifier protocol");
+    });
+}
+
+// Restart under changed settings. A dated variant of the fixture: the two
+// readings carry the day of the firing, so the occurrence rule has something
+// to decide. The verifier calls the first reading an occurrence and the
+// second a standing measurement.
+const DATED_TEXT: &str = "Kiln log for 3 November 2026. During the evening firing on 3 November 2026, the upper shelf reached 1040 degrees and the lower shelf reached 980 degrees. No glaze test was fired.";
+const DATED_QUOTE: &str = "During the evening firing on 3 November 2026, the upper shelf reached 1040 degrees and the lower shelf reached 980 degrees.";
+
+impl Gauge {
+    fn dated() -> Self {
+        let mut gauge = Self::synthetic();
+        gauge.text = DATED_TEXT.into();
+        let start = DATED_TEXT.find(DATED_QUOTE).expect("quote in text");
+        for (index, claim) in gauge.proposal["assertions"]
+            .as_array_mut()
+            .expect("claims")
+            .iter_mut()
+            .enumerate()
+        {
+            claim["evidence"] =
+                json!({"start": start, "end": start + DATED_QUOTE.len(), "quote": DATED_QUOTE});
+            if [1, 3].contains(&index) {
+                claim["source_event_time"] = json!("2026-11-03T00:00:00Z");
+                claim["source_event_time_precision"] = json!("day");
+                claim["event_title"] = json!(format!(
+                    "Evening firing reading of the {}",
+                    claim["subject_text"].as_str().expect("subject")
+                ));
+            }
+        }
+        gauge
+    }
+}
+
+/// Decisions of the dated fixture under the occurrence rule.
+const DATED_OCCURRENCE: [(usize, bool, bool); 5] = [
+    (0, false, false),
+    (1, true, true),
+    (2, false, false),
+    (3, true, false),
+    (4, false, false),
+];
+
+async fn events(fixture: &Fixture) -> Vec<String> {
+    let mut titles: Vec<_> = EventRepository::new(fixture.storage.clone())
+        .list_recent(fixture.space(), 20)
+        .await
+        .expect("events")
+        .into_iter()
+        .map(|event| event.title)
+        .collect();
+    titles.sort();
+    titles
+}
+
+/// Stage under the opt-in settings, restart the store under `after`, then
+/// promote. Returns the event titles the reader then sees.
+async fn promote_after_restart(after: &'static [(&'static str, &'static str)]) -> Vec<String> {
+    let gauge = Gauge::dated();
+    let kept = gauge.supported();
+    let root = tempfile::tempdir().expect("store directory");
+    let path = root.path().to_owned();
+    let Run {
+        fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start(
+        durable(&path).await,
+        true,
+        &gauge,
+        vec![Reply::Output(gauge.proposal.clone())],
+        vec![Reply::occurrence_decisions(&DATED_OCCURRENCE)],
+    ))
+    .await;
+    let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+    assert!(result.is_ok(), "mixed proposal stages: {result:?}");
+    let staged = attempt.candidate(&fixture).await;
+    assert_eq!(staged.status, ArtifactStatus::Validated);
+    assert_verdict_records(&gauge, &staged);
+    assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
+    assert!(published(&fixture).await.is_empty());
+    drop(attempt);
+
+    Settings::switch(after);
+    let fixture = Box::pin(fixture.restart(|| durable(&path))).await;
+    assert!(fixture.storage.recovery_status().ready);
+    Box::pin(fixture.finish_publication()).await;
+
+    // The set accepted at verification time decides: the two supported
+    // claims and nothing else, without asking any model again.
+    assert_published(&gauge, &kept, &published(&fixture).await);
+    assert_eq!(provider.counts(), (1, 1));
+    assert_eq!(provider.remaining(), (0, 0));
+    events(&fixture).await
+}
+
+/// The opt-in set with the quote-only evidence context.
+const QUOTE_CONTEXT: [(&str, &str); 4] = [
+    ("PIPELINE_SUPPORT_EVIDENCE_CONTEXT", "quote"),
+    ("PIPELINE_UNSUPPORTED_CLAIMS", "drop"),
+    ("EVENT_PROJECTION_REQUIRE_EVIDENCE", "1"),
+    ("PIPELINE_SOURCE_LOCAL_TIMEZONE", "Europe/Stockholm"),
+];
+/// The opt-in set with the rejecting policy.
+const REJECT_POLICY: [(&str, &str); 4] = [
+    ("PIPELINE_SUPPORT_EVIDENCE_CONTEXT", "document"),
+    ("PIPELINE_UNSUPPORTED_CLAIMS", "reject"),
+    ("EVENT_PROJECTION_REQUIRE_EVIDENCE", "1"),
+    ("PIPELINE_SOURCE_LOCAL_TIMEZONE", "Europe/Stockholm"),
+];
+/// The one event the verification of the dated fixture establishes.
+const VERIFIED_OCCURRENCE: [&str; 1] = ["Evening firing reading of the upper shelf"];
+
+#[test]
+fn staged_claims_are_promoted_as_recorded_after_a_restart_with_the_same_settings() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        assert_eq!(
+            Box::pin(promote_after_restart(&OPT_IN)).await,
+            VERIFIED_OCCURRENCE
+        );
+    });
+}
+
+#[test]
+fn claims_staged_under_drop_are_promoted_as_recorded_after_a_restart_with_the_rejecting_policy() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        // Rejecting would have refused the whole five-claim proposal. The
+        // staged artifact holds what verification accepted, and that is
+        // what is promoted: no claim is re-judged under the new policy.
+        assert_eq!(
+            Box::pin(promote_after_restart(&REJECT_POLICY)).await,
+            VERIFIED_OCCURRENCE
+        );
+    });
+}
+
+#[test]
+fn claims_verified_with_the_document_are_promoted_as_recorded_after_a_restart_with_the_quote_context(
+) {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        assert_eq!(
+            Box::pin(promote_after_restart(&QUOTE_CONTEXT)).await,
+            VERIFIED_OCCURRENCE
+        );
+    });
+}
+
+#[test]
+fn claims_staged_under_the_opt_in_settings_are_promoted_as_recorded_after_a_restart_with_every_setting_off(
+) {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        // The facts are asserted inside; the timeline is the next test.
+        let _events = Box::pin(promote_after_restart(&GATES_OFF)).await;
+    });
+}
+
+/// EXPECTED FAILURE, kept as a marker. Verification under the occurrence
+/// rule recorded that the second reading is NOT an occurrence. Promotion
+/// after a restart with the rule off reads the rule from the process
+/// (`inline_promotion.rs`, `event_projection_requires_evidence`) and creates
+/// an event for it all the same: the timeline of already verified work
+/// changes with a setting that changed after verification. The facts do
+/// not. When promotion lets the recorded decision decide (or refuses the
+/// artifact), this test stops panicking, fails, and is to be turned into
+/// the plain assertion.
+#[test]
+#[should_panic(expected = "the occurrence decision recorded at verification decides")]
+fn expected_failure_an_occurrence_refusal_recorded_at_verification_is_overridden_when_the_rule_is_off_at_promotion(
+) {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let events = Box::pin(promote_after_restart(&GATES_OFF)).await;
+        assert_eq!(
+            events, VERIFIED_OCCURRENCE,
+            "the occurrence decision recorded at verification decides"
+        );
+    });
+}
+
+/// The other direction: a proposal rejected whole under main's settings,
+/// then a restart with the dropping policy. The rejected proposal holds two
+/// receipts; it must stay rejected history. The supported claims are
+/// published only through the one repair, verified again under the settings
+/// then in force.
+#[test]
+fn a_proposal_rejected_under_main_settings_is_repaired_not_republished_after_a_restart_with_dropping(
+) {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| async {
+        let gauge = Gauge::dated();
+        let kept = gauge.supported();
+        let root = tempfile::tempdir().expect("store directory");
+        let path = root.path().to_owned();
+        let Run {
+            fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start(
+            durable(&path).await,
+            true,
+            &gauge,
+            vec![
+                Reply::Output(gauge.proposal.clone()),
+                Reply::Output(gauge.proposal.clone()),
+            ],
+            vec![
+                verdicts(&gauge.decisions, false),
+                Reply::occurrence_decisions(&DATED_OCCURRENCE),
+            ],
+        ))
+        .await;
+        let first = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(first.execute(&fixture, &extractor)).await;
+        assert_eq!(
+            classify_failure(result.as_ref().expect_err("whole proposal rejected")),
+            FailureClass::Transient
+        );
+        let rejected = first.candidate(&fixture).await;
+        assert_eq!(rejected.status, ArtifactStatus::Rejected);
+        let claims = rejected.data["assertions"].as_array().expect("whole");
+        assert_eq!(claims.len(), gauge.claims().len());
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|claim| claim["support_verification"].is_object())
+                .count(),
+            kept.len(),
+            "the rejected proposal holds receipts for its supported claims"
+        );
+        let snapshot = json!(rejected);
+        assert_eq!(
+            Box::pin(first.settle(&fixture, result)).await,
+            Err(FailureClass::Transient)
+        );
+        let first_run = first.run_id.clone();
+        drop(first);
+
+        Settings::switch(&OPT_IN);
+        let fixture = Box::pin(fixture.restart(|| durable(&path))).await;
+        assert!(fixture.storage.recovery_status().ready);
+        assert!(published(&fixture).await.is_empty());
+        assert_eq!(provider.counts(), (1, 1));
+
+        let second = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(second.execute(&fixture, &extractor)).await;
+        assert!(result.is_ok(), "repair under dropping stages: {result:?}");
+        assert_eq!(
+            provider.counts(),
+            (2, 2),
+            "the repair asks both models again"
+        );
+        let staged = second.candidate(&fixture).await;
+        assert_eq!(staged.status, ArtifactStatus::Validated);
+        assert_eq!(
+            staged.data["assertions"].as_array().expect("staged").len(),
+            kept.len()
+        );
+        assert_verdict_records(&gauge, &staged);
+        // Verified under the settings in force at the repair.
+        let repair = &provider.calls_of(Role::Support)[1];
+        assert!(repair.support_input.is_some(), "document context");
+        assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+
+        // The rejected proposal is unchanged history and never promoted.
+        let history = WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&first_run)
+            .await
+            .expect("rejected run artifacts");
+        assert!(history.iter().any(|artifact| json!(artifact) == snapshot));
+        assert!(history
+            .iter()
+            .all(|artifact| artifact.artifact_type != COMMIT_BUNDLE_ARTIFACT_TYPE));
+
+        Box::pin(fixture.finish_publication()).await;
+        let facts = published(&fixture).await;
+        assert_published(&gauge, &kept, &facts);
+        let repair_run = second.run_id.to_string();
+        assert!(
+            facts
+                .iter()
+                .all(|fact| json!(fact)["provenance"]["work_run_id"] == repair_run.as_str()),
+            "every published fact comes from the repair run"
+        );
+        assert_eq!(events(&fixture).await, VERIFIED_OCCURRENCE);
+        assert_eq!(provider.counts(), (2, 2));
+        assert_eq!(provider.remaining(), (0, 0));
     });
 }

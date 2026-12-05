@@ -564,6 +564,13 @@ async fn mixed_opt_in(restart: bool) {
         .as_str()
         .is_some_and(|text| text.contains(&gauge.text)));
     assert_eq!(input["document"]["local_timezone"], "Europe/Stockholm");
+    // The request is correlated: it carries an id the answer must echo.
+    assert_eq!(
+        input["request_id"].as_str(),
+        support[0].request_id.as_deref()
+    );
+    assert!(support[0].request_id.is_some());
+    assert!(provider_script::names_field(&support[0].body, "request_id"));
     // The occurrence rule is on: the verifier is asked for it.
     assert!(provider_script::contains_text(
         &support[0].body,
@@ -717,6 +724,11 @@ fn mixed_gauge_with_every_setting_off_is_rejected_whole_and_repaired_once_as_on_
             support[0].support_input.is_none(),
             "quote-only: the bare candidate list"
         );
+        assert!(support[0].request_id.is_none());
+        assert!(
+            !provider_script::names_field(&support[0].body, "request_id"),
+            "every setting off: no request id in the request, prompt or schema"
+        );
         assert!(!provider_script::contains_text(
             &support[0].body,
             "Also decide occurrence"
@@ -787,6 +799,8 @@ async fn all_negative(values: &'static [(&'static str, &'static str)]) -> String
     let prior = published(&fixture).await;
     assert_published(&gauge, &kept, &prior);
     let prior_ids = sorted_ids(&prior);
+    let prior_revision = operation(&fixture).await.published_revision;
+    assert!(prior_revision.is_some());
     assert_eq!(provider.counts(), (1, 1));
 
     Box::pin(fixture.replace_text(EMPTY_TEXT, "kiln-v2")).await;
@@ -837,11 +851,16 @@ async fn all_negative(values: &'static [(&'static str, &'static str)]) -> String
         Err(FailureClass::Transient)
     );
     // The earlier revision's facts stay readable while the repair is owed.
+    let owed = operation(&fixture).await;
+    assert_eq!(owed.state, OperationState::FailedRetryable);
+    assert_eq!(owed.desired_revision.as_deref(), Some("kiln-v2"));
     assert_eq!(
-        operation(&fixture).await.state,
-        OperationState::FailedRetryable
+        owed.published_revision, prior_revision,
+        "the earlier revision still serves"
     );
-    assert_eq!(sorted_ids(&published(&fixture).await), prior_ids);
+    let serving = published(&fixture).await;
+    assert_eq!(sorted_ids(&serving), prior_ids);
+    assert_published(&gauge, &kept, &serving);
     assert_eq!(provider.counts(), (2, 2));
 
     // The one bounded repair: asked once, refused again, node withheld.
@@ -860,12 +879,28 @@ async fn all_negative(values: &'static [(&'static str, &'static str)]) -> String
     assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
     assert_eq!(provider.counts(), (3, 3), "no third proposal is requested");
     assert_eq!(sorted_ids(&published(&fixture).await), prior_ids);
+    assert_eq!(
+        operation(&fixture).await.published_revision,
+        prior_revision,
+        "withheld, not yet finalized: the earlier revision still serves"
+    );
 
     // The replacement completes with nothing from the withheld node: the
     // facts of the text it replaced go, and no refused claim appears.
     Box::pin(fixture.finish_publication()).await;
-    assert_eq!(operation(&fixture).await.state, OperationState::Completed);
-    assert!(published(&fixture).await.is_empty());
+    let completed = operation(&fixture).await;
+    assert_eq!(completed.state, OperationState::Completed);
+    assert_eq!(
+        completed.published_revision.as_deref(),
+        Some("kiln-v2"),
+        "the new revision is current"
+    );
+    assert!(
+        published(&fixture).await.is_empty(),
+        "support held only by the earlier revision retires"
+    );
+    assert_eq!(entities(&fixture).await, 0);
+    assert!(events(&fixture).await.is_empty());
     assert_eq!(provider.counts(), (3, 3));
     assert_eq!(provider.remaining(), (0, 0));
     reason
@@ -982,22 +1017,57 @@ fn duplicate_foreign_or_missing_verifier_index_publishes_nothing_with_every_sett
     scenario(|| Box::pin(inconsistent_indices(&GATES_OFF)));
 }
 
-/// EXPECTED FAILURE, kept as a marker. The conformance control "a response
-/// made for another request is rejected" needs a request identity that the
-/// verifier request carries and the response must echo. The verifier
-/// protocol has none: the request is the document and the candidates, the
-/// response is the decisions, and a well-formed answer to another request
-/// with the same indices cannot be told apart. This test asserts the
-/// identity is present and is expected to panic; when the protocol gains
-/// one, it stops panicking, fails, and is to be replaced by the real
-/// control (answer with another request's identity, expect zero facts).
+// Request identity. Under the opt-in settings every verifier request
+// carries a fresh `request_id` and the response must echo exactly that id.
+// A well-formed response with the same valid indices and every claim
+// supported is still refused when it was not made for this request.
+
+const BOTH_SUPPORTED: [(usize, bool); 2] = [(0, true), (1, true)];
+
+/// The decisions of [`BOTH_SUPPORTED`] as the verifier's answer, sent as
+/// written: without a request id, or with `request_id`.
+fn uncorrelated_answer(request_id: Option<&str>) -> Reply {
+    let Reply::Output(mut answer) = verdicts(&BOTH_SUPPORTED, true) else {
+        unreachable!("verdicts are an output");
+    };
+    if let Some(id) = request_id {
+        answer["request_id"] = json!(id);
+    }
+    Reply::Verbatim(answer)
+}
+
+/// Nothing of a refused verifier response is kept by its run: no staged
+/// claims, no rejected proposal to repair, no seal, no fact, no entity.
+async fn assert_nothing_applied(fixture: &Fixture, attempt: &StageAttempt) {
+    assert!(
+        WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&attempt.run_id)
+            .await
+            .expect("run artifacts")
+            .iter()
+            .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE),
+        "nothing is staged"
+    );
+    let custom = attempt.run(fixture).await.metrics.custom;
+    assert!(
+        !custom.contains_key("grounded_extraction_rejection_v1"),
+        "no rejected proposal: no grounding repair is owed"
+    );
+    assert!(!custom.contains_key("extraction_verdict_seals"));
+    assert!(published(fixture).await.is_empty());
+    assert_eq!(entities(fixture).await, 0);
+}
+
+/// A response that carries the id issued for ANOTHER request is a protocol
+/// failure. The extraction fails terminally after its one verification
+/// call; nothing is staged or published and nothing is retried or repaired.
 #[test]
-#[should_panic(expected = "no request identity in the verifier protocol")]
-fn expected_failure_a_verifier_response_made_for_another_request_cannot_be_rejected_without_a_request_identity(
-) {
+fn a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_nothing() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let gauge = Gauge::synthetic();
+        let kept = gauge.supported();
+        // A real request, answered for itself: its id was issued and used.
         let Run {
             fixture,
             provider,
@@ -1007,21 +1077,167 @@ fn expected_failure_a_verifier_response_made_for_another_request_cannot_be_rejec
             memory(true).await,
             true,
             &gauge,
-            vec![Reply::Output(gauge.proposal.clone())],
-            vec![verdicts(&gauge.decisions, true)],
+            vec![Reply::Output(gauge.proposal_of(&kept))],
+            vec![verdicts(&BOTH_SUPPORTED, true)],
         ))
         .await;
         let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
         let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
-        assert!(result.is_ok(), "mixed proposal stages: {result:?}");
-        let support = provider.calls_of(Role::Support);
-        let input = support[0].support_input.as_ref().expect("document input");
-        let identity = input
-            .as_object()
-            .expect("verifier input object")
-            .keys()
-            .any(|key| key.contains("request"));
-        assert!(identity, "no request identity in the verifier protocol");
+        assert!(result.is_ok(), "the echoed id is accepted: {result:?}");
+        let other = provider.calls_of(Role::Support)[0]
+            .request_id
+            .clone()
+            .expect("a correlated request");
+
+        // The same document and proposal again; the verifier answers with
+        // the id of the request above.
+        let Run {
+            fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start(
+            memory(true).await,
+            true,
+            &gauge,
+            vec![Reply::Output(gauge.proposal_of(&kept))],
+            vec![uncorrelated_answer(Some(&other))],
+        ))
+        .await;
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        let error = result.as_ref().expect_err("foreign answer refused");
+        assert!(
+            format!("{error:#}").contains(
+                "support_protocol_failure: the verifier response carries the id of another request"
+            ),
+            "{error:#}"
+        );
+        assert_eq!(classify_failure(error), FailureClass::Terminal);
+        assert_eq!(provider.counts(), (1, 1), "asked once");
+        let asked = &provider.calls_of(Role::Support)[0];
+        assert_eq!(asked.candidates.as_ref().expect("candidates").len(), 2);
+        assert_ne!(
+            asked.request_id.as_ref().expect("a correlated request"),
+            &other,
+            "every request has its own id"
+        );
+        Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
+        assert_eq!(
+            Box::pin(attempt.settle(&fixture, result)).await,
+            Err(FailureClass::Terminal)
+        );
+        assert_eq!(
+            operation(&fixture).await.state,
+            OperationState::FailedTerminal
+        );
+        assert_eq!(
+            WorkItemRepository::new(fixture.storage.clone())
+                .get(fixture.space(), &item)
+                .await
+                .expect("queue lookup")
+                .expect("extraction work retained")
+                .status,
+            WorkItemStatus::Failed,
+            "no retry and no repair"
+        );
+        assert!(published(&fixture).await.is_empty());
+        assert_eq!(provider.counts(), (1, 1));
+        assert_eq!(extractor.contexts().len(), 1);
+    });
+}
+
+/// A response WITHOUT the request id never reaches the decisions either:
+/// the verifier's response schema requires the id, so the answer is
+/// invalid structured output. The same request (same id) is asked again
+/// inside the attempt, and when every answer lacks the id the attempt fails
+/// as invalid verifier output does on main: nothing is staged, no rejected
+/// proposal is recorded, and the node gets one fresh extraction. That fresh
+/// attempt is a first proposal, not a repair; it asks under a new id, and
+/// the answer made for THAT request publishes.
+#[test]
+fn a_verifier_response_without_its_request_id_is_refused_and_the_fresh_attempt_asks_under_a_new_id()
+{
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let gauge = Gauge::synthetic();
+        let kept = gauge.supported();
+        // Calls of one verification whose every answer lacks the id: the
+        // request and its structured-output retries.
+        const ASKED: usize = 3;
+        let mut support = vec![uncorrelated_answer(None); ASKED];
+        support.push(verdicts(&BOTH_SUPPORTED, true));
+        let Run {
+            fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start(
+            memory(true).await,
+            true,
+            &gauge,
+            vec![
+                Reply::Output(gauge.proposal_of(&kept)),
+                Reply::Output(gauge.proposal_of(&kept)),
+            ],
+            support,
+        ))
+        .await;
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        let error = result.as_ref().expect_err("id-less answers refused");
+        assert_eq!(classify_failure(error), FailureClass::Transient);
+        assert_eq!(provider.counts(), (1, ASKED));
+        let asked = provider.calls_of(Role::Support);
+        let sent = asked[0].request_id.clone().expect("a correlated request");
+        assert!(
+            asked
+                .iter()
+                .all(|call| call.request_id.as_ref() == Some(&sent)),
+            "the same request is asked again, never a new one answered by the old reply"
+        );
+        Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
+        assert_eq!(
+            Box::pin(attempt.settle(&fixture, result)).await,
+            Err(FailureClass::Transient)
+        );
+        assert_eq!(
+            operation(&fixture).await.state,
+            OperationState::FailedRetryable
+        );
+
+        let fresh = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(fresh.execute(&fixture, &extractor)).await;
+        assert!(result.is_ok(), "the fresh attempt stages: {result:?}");
+        assert_eq!(
+            extractor
+                .contexts()
+                .iter()
+                .map(|(_, repair)| *repair)
+                .collect::<Vec<_>>(),
+            [false, false],
+            "a fresh first proposal: no grounding repair is requested"
+        );
+        assert_eq!(provider.counts(), (2, ASKED + 1));
+        let again = provider.calls_of(Role::Support)[ASKED]
+            .request_id
+            .clone()
+            .expect("a correlated request");
+        assert_ne!(again, sent, "the fresh attempt has its own id");
+        assert_eq!(Box::pin(fresh.settle(&fixture, result)).await, Ok(()));
+        Box::pin(fixture.finish_publication()).await;
+        assert_eq!(operation(&fixture).await.state, OperationState::Completed);
+        let facts = published(&fixture).await;
+        assert_published(&gauge, &kept, &facts);
+        let run = fresh.run_id.to_string();
+        assert!(
+            facts
+                .iter()
+                .all(|fact| json!(fact)["provenance"]["work_run_id"] == run.as_str()),
+            "every fact comes from the run whose request was answered"
+        );
+        assert_eq!(provider.counts(), (2, ASKED + 1));
+        assert_eq!(provider.remaining(), (0, 0));
     });
 }
 
@@ -1186,19 +1402,14 @@ fn claims_staged_under_the_opt_in_settings_are_promoted_as_recorded_after_a_rest
     });
 }
 
-/// EXPECTED FAILURE, kept as a marker. Verification under the occurrence
-/// rule recorded that the second reading is NOT an occurrence. Promotion
-/// after a restart with the rule off reads the rule from the process
-/// (`inline_promotion.rs`, `event_projection_requires_evidence`) and creates
-/// an event for it all the same: the timeline of already verified work
-/// changes with a setting that changed after verification. The facts do
-/// not. When promotion lets the recorded decision decide (or refuses the
-/// artifact), this test stops panicking, fails, and is to be turned into
-/// the plain assertion.
+/// Verification under the occurrence rule recorded that the second reading
+/// is NOT an occurrence. Publication after a restart with the rule off
+/// follows the settings sealed with the verification, not the process: one
+/// event, the one the verifier called an occurrence. The timeline of
+/// already verified work does not change with a setting that changed after
+/// verification.
 #[test]
-#[should_panic(expected = "the occurrence decision recorded at verification decides")]
-fn expected_failure_an_occurrence_refusal_recorded_at_verification_is_overridden_when_the_rule_is_off_at_promotion(
-) {
+fn an_occurrence_refusal_recorded_at_verification_holds_when_the_rule_is_off_at_publication() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let events = Box::pin(promote_after_restart(&GATES_OFF)).await;
@@ -1210,12 +1421,15 @@ fn expected_failure_an_occurrence_refusal_recorded_at_verification_is_overridden
 }
 
 /// The other direction: a proposal rejected whole under main's settings,
-/// then a restart with the dropping policy. The rejected proposal holds two
-/// receipts; it must stay rejected history. The supported claims are
-/// published only through the one repair, verified again under the settings
-/// then in force.
+/// then a restart with the opt-in settings. The one repair belongs to the
+/// attempt that produced the rejected proposal and runs under ITS settings,
+/// whatever the process settings are now: the verifier gets the bare
+/// candidate list without a request id and is not asked about occurrences,
+/// and a repair proposal with an unsupported claim is refused whole, as on
+/// main, where dropping would have published its two supported claims.
+/// The rejected proposal stays unchanged history.
 #[test]
-fn a_proposal_rejected_under_main_settings_is_repaired_not_republished_after_a_restart_with_dropping(
+fn a_proposal_rejected_under_main_settings_is_repaired_under_main_settings_after_a_restart_with_dropping(
 ) {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
@@ -1238,7 +1452,7 @@ fn a_proposal_rejected_under_main_settings_is_repaired_not_republished_after_a_r
             ],
             vec![
                 verdicts(&gauge.decisions, false),
-                Reply::occurrence_decisions(&DATED_OCCURRENCE),
+                verdicts(&gauge.decisions, false),
             ],
         ))
         .await;
@@ -1276,22 +1490,35 @@ fn a_proposal_rejected_under_main_settings_is_repaired_not_republished_after_a_r
 
         let second = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
         let result = Box::pin(second.execute(&fixture, &extractor)).await;
-        assert!(result.is_ok(), "repair under dropping stages: {result:?}");
+        assert!(result.is_ok(), "the exhausted repair withholds: {result:?}");
         assert_eq!(
             provider.counts(),
             (2, 2),
-            "the repair asks both models again"
+            "the repair asks both models once more"
         );
-        let staged = second.candidate(&fixture).await;
-        assert_eq!(staged.status, ArtifactStatus::Validated);
-        assert_eq!(
-            staged.data["assertions"].as_array().expect("staged").len(),
-            kept.len()
-        );
-        assert_verdict_records(&gauge, &staged);
-        // Verified under the settings in force at the repair.
+        // Verified under the settings of the rejected proposal, not those
+        // of the restarted process.
         let repair = &provider.calls_of(Role::Support)[1];
-        assert!(repair.support_input.is_some(), "document context");
+        assert!(repair.request_id.is_none(), "not correlated");
+        assert!(repair.support_input.is_none(), "the bare candidate list");
+        assert!(!provider_script::names_field(&repair.body, "request_id"));
+        assert!(!provider_script::names_field(&repair.body, "occurrence"));
+        assert!(!provider_script::contains_text(
+            &repair.body,
+            "Also decide occurrence"
+        ));
+        let run = second.run(&fixture).await;
+        assert!(!run.metrics.custom.contains_key("extraction_verdict_seals"));
+        // Main's policy: one unsupported claim refuses the repair whole.
+        let withheld = second.withheld(&fixture).await;
+        assert_eq!(
+            withheld.data["assertions"].as_array().expect("none").len(),
+            0
+        );
+        assert_eq!(
+            withheld.data["withheld"]["reason"],
+            "grounding_repair_exhausted"
+        );
         assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
 
         // The rejected proposal is unchanged history and never promoted.
@@ -1305,15 +1532,97 @@ fn a_proposal_rejected_under_main_settings_is_repaired_not_republished_after_a_r
             .all(|artifact| artifact.artifact_type != COMMIT_BUNDLE_ARTIFACT_TYPE));
 
         Box::pin(fixture.finish_publication()).await;
-        let facts = published(&fixture).await;
-        assert_published(&gauge, &kept, &facts);
-        let repair_run = second.run_id.to_string();
+        assert_eq!(operation(&fixture).await.state, OperationState::Completed);
         assert!(
-            facts
-                .iter()
-                .all(|fact| json!(fact)["provenance"]["work_run_id"] == repair_run.as_str()),
-            "every published fact comes from the repair run"
+            published(&fixture).await.is_empty(),
+            "nothing is dropped into publication under a policy the attempt never had"
         );
+        assert!(events(&fixture).await.is_empty());
+        assert_eq!(provider.counts(), (2, 2));
+        assert_eq!(provider.remaining(), (0, 0));
+    });
+}
+
+/// A repair owed under the opt-in settings runs under them after a restart
+/// with every setting off: the request is correlated, has the document and
+/// asks about occurrences, the dropping policy keeps the supported claims
+/// of the repair proposal, and they are published with the one verified
+/// occurrence.
+#[test]
+fn a_repair_owed_under_the_opt_in_settings_runs_under_them_after_a_restart_with_every_setting_off()
+{
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let gauge = Gauge::dated();
+        let kept = gauge.supported();
+        let root = tempfile::tempdir().expect("store directory");
+        let path = root.path().to_owned();
+        let Run {
+            fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start(
+            durable(&path).await,
+            true,
+            &gauge,
+            vec![
+                Reply::Output(gauge.proposal_of(&[0, 2])),
+                Reply::Output(gauge.proposal.clone()),
+            ],
+            vec![
+                verdicts(&[(0, false), (1, false)], true),
+                Reply::occurrence_decisions(&DATED_OCCURRENCE),
+            ],
+        ))
+        .await;
+        // Every claim of the first proposal is refused: rejected whole,
+        // never an accepted empty set.
+        let first = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(first.execute(&fixture, &extractor)).await;
+        assert_eq!(
+            classify_failure(result.as_ref().expect_err("all-negative proposal rejected")),
+            FailureClass::Transient
+        );
+        assert_eq!(
+            first.candidate(&fixture).await.status,
+            ArtifactStatus::Rejected
+        );
+        assert_eq!(
+            Box::pin(first.settle(&fixture, result)).await,
+            Err(FailureClass::Transient)
+        );
+        drop(first);
+
+        Settings::switch(&GATES_OFF);
+        let fixture = Box::pin(fixture.restart(|| durable(&path))).await;
+        assert!(fixture.storage.recovery_status().ready);
+
+        let second = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(second.execute(&fixture, &extractor)).await;
+        assert!(result.is_ok(), "the repair stages: {result:?}");
+        assert_eq!(provider.counts(), (2, 2));
+        let repair = &provider.calls_of(Role::Support)[1];
+        assert!(repair.request_id.is_some(), "correlated");
+        let input = repair.support_input.as_ref().expect("document input");
+        assert!(input["document"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(&gauge.text)));
+        assert!(provider_script::contains_text(
+            &repair.body,
+            "Also decide occurrence"
+        ));
+        let staged = second.candidate(&fixture).await;
+        assert_eq!(staged.status, ArtifactStatus::Validated);
+        assert_eq!(
+            staged.data["assertions"].as_array().expect("staged").len(),
+            kept.len()
+        );
+        assert_verdict_records(&gauge, &staged);
+        assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+        Box::pin(fixture.finish_publication()).await;
+        assert_eq!(operation(&fixture).await.state, OperationState::Completed);
+        assert_published(&gauge, &kept, &published(&fixture).await);
         assert_eq!(events(&fixture).await, VERIFIED_OCCURRENCE);
         assert_eq!(provider.counts(), (2, 2));
         assert_eq!(provider.remaining(), (0, 0));
@@ -1991,92 +2300,154 @@ fn an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminal
 // artifact disagrees with what its run sealed, and the prior publication
 // keeps serving.
 
+/// A replacement revision is verified and staged like the mixed case, then
+/// its staged candidate is changed by `damage` before validation. The
+/// candidate must be refused as a whole with an error that starts with
+/// `extraction_integrity:`; the replacement completes nothing and the
+/// earlier revision keeps serving.
+async fn integrity_rejected_replacement(damage: impl FnOnce(&mut WorkArtifact, &Gauge)) {
+    let gauge = Gauge::synthetic();
+    let dated = Gauge::dated();
+    let kept = gauge.supported();
+    let Run {
+        mut fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start(
+        memory(true).await,
+        true,
+        &gauge,
+        vec![Reply::Output(gauge.proposal.clone())],
+        vec![verdicts(&gauge.decisions, true)],
+    ))
+    .await;
+    let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+    assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
+    Box::pin(fixture.finish_publication()).await;
+    let prior = published(&fixture).await;
+    assert_published(&gauge, &kept, &prior);
+    let prior_ids = sorted_ids(&prior);
+    let prior_revision = operation(&fixture).await.published_revision;
+    assert!(prior_revision.is_some());
+
+    // The replacement is verified and staged like the mixed case.
+    Box::pin(fixture.replace_text(DATED_TEXT, "kiln-v2")).await;
+    provider.push_extraction(vec![Reply::Output(dated.proposal.clone())]);
+    provider.push_support(vec![Reply::occurrence_decisions(&DATED_OCCURRENCE)]);
+    let item = Box::pin(fixture.advance_replacement_to(EXTRACT_ASSERTIONS_KIND))
+        .await
+        .base
+        .id;
+    let second = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let result = Box::pin(second.execute(&fixture, &extractor)).await;
+    assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+    let mut staged = second.candidate(&fixture).await;
+    assert_eq!(staged.status, ArtifactStatus::Validated);
+    assert_verdict_records(&dated, &staged);
+    assert_eq!(staged.data["assertions"].as_array().map(Vec::len), Some(2));
+
+    let untouched = staged.data.clone();
+    damage(&mut staged, &dated);
+    assert_ne!(staged.data, untouched, "the candidate was changed");
+    let staged_id = staged.base.id.clone();
+    WorkArtifactRepository::new(fixture.storage.clone())
+        .update(fixture.space(), &staged_id, staged)
+        .await
+        .expect("edited staged artifact");
+
+    // Validation refuses the artifact as a whole, as an integrity failure.
+    let mut refusal = None;
+    for _ in 0..4 {
+        for queued in runnable(&fixture).await {
+            let failed = Box::pin(fixture.run_one(&queued)).await;
+            if queued.kind == VALIDATE_ARTIFACTS_KIND {
+                refusal = failed;
+            }
+        }
+    }
+    let (class, reason) = refusal.expect("validation refused the edited artifact");
+    assert_eq!(class, FailureClass::Terminal);
+    // The stage's error, after the name of the failed stage and the kind
+    // of error, starts with the integrity prefix.
+    assert!(
+        reason
+            .strip_prefix("validate_artifacts failed: Validation error: ")
+            .is_some_and(|text| text.starts_with("extraction_integrity:")),
+        "{reason}"
+    );
+
+    // No new completion, no bundle, and the prior publication serves on.
+    let pending = operation(&fixture).await;
+    assert_ne!(pending.state, OperationState::Completed);
+    assert_eq!(pending.desired_revision.as_deref(), Some("kiln-v2"));
+    assert_eq!(pending.published_revision, prior_revision);
+    assert!(pending.completed_at.is_none());
+    assert!(WorkArtifactRepository::new(fixture.storage.clone())
+        .find_by_work_run(&second.run_id)
+        .await
+        .expect("replacement run artifacts")
+        .iter()
+        .all(|artifact| artifact.artifact_type != COMMIT_BUNDLE_ARTIFACT_TYPE));
+    let serving = published(&fixture).await;
+    assert_eq!(sorted_ids(&serving), prior_ids);
+    assert_published(&gauge, &kept, &serving);
+    assert!(
+        events(&fixture).await.is_empty(),
+        "no event of the refused revision"
+    );
+    assert_eq!(provider.counts(), (2, 2), "the refusal asks no model");
+}
+
+/// The staged accepted set is edited after verification: a claim the
+/// verifier refused is added, wearing an accepted claim's receipt.
 #[test]
 fn an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication_keeps_serving() {
     let _settings = Settings::apply(&OPT_IN);
-    scenario(|| async {
-        let gauge = Gauge::synthetic();
-        let dated = Gauge::dated();
-        let kept = gauge.supported();
-        let Run {
-            mut fixture,
-            provider,
-            extractor,
-            item,
-        } = Box::pin(start(
-            memory(true).await,
-            true,
-            &gauge,
-            vec![Reply::Output(gauge.proposal.clone())],
-            vec![verdicts(&gauge.decisions, true)],
-        ))
-        .await;
-        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
-        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
-        assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
-        Box::pin(fixture.finish_publication()).await;
-        let prior = published(&fixture).await;
-        assert_published(&gauge, &kept, &prior);
-        let prior_ids = sorted_ids(&prior);
-        let prior_revision = operation(&fixture).await.published_revision;
+    scenario(|| {
+        Box::pin(integrity_rejected_replacement(|staged, dated| {
+            let mut smuggled = staged.data["assertions"][0].clone();
+            smuggled["predicate_text"] = dated.claims()[0]["predicate_text"].clone();
+            staged.data["assertions"]
+                .as_array_mut()
+                .expect("staged claims")
+                .push(smuggled);
+        }))
+    });
+}
 
-        // The replacement is verified and staged like the mixed case.
-        Box::pin(fixture.replace_text(DATED_TEXT, "kiln-v2")).await;
-        provider.push_extraction(vec![Reply::Output(dated.proposal.clone())]);
-        provider.push_support(vec![Reply::occurrence_decisions(&DATED_OCCURRENCE)]);
-        let item = Box::pin(fixture.advance_replacement_to(EXTRACT_ASSERTIONS_KIND))
-            .await
-            .base
-            .id;
-        let second = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
-        let result = Box::pin(second.execute(&fixture, &extractor)).await;
-        assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
-        let mut staged = second.candidate(&fixture).await;
-        assert_eq!(staged.status, ArtifactStatus::Validated);
-        assert_verdict_records(&dated, &staged);
+/// The verdict records are removed from the candidate, which would make it
+/// look like a candidate staged with every setting off.
+#[test]
+fn a_replacement_whose_verdict_records_were_stripped_completes_nothing_and_the_prior_publication_keeps_serving(
+) {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| {
+        Box::pin(integrity_rejected_replacement(|staged, _| {
+            staged
+                .data
+                .as_object_mut()
+                .expect("candidate payload")
+                .remove("_claim_verdicts")
+                .expect("verdict records");
+        }))
+    });
+}
 
-        // The staged accepted set is edited after verification: a claim the
-        // verifier refused is added, wearing an accepted claim's receipt.
-        let mut smuggled = staged.data["assertions"][0].clone();
-        smuggled["predicate_text"] = dated.claims()[0]["predicate_text"].clone();
-        staged.data["assertions"]
-            .as_array_mut()
-            .expect("staged claims")
-            .push(smuggled);
-        let staged_id = staged.base.id.clone();
-        WorkArtifactRepository::new(fixture.storage.clone())
-            .update(fixture.space(), &staged_id, staged)
-            .await
-            .expect("edited staged artifact");
-
-        // Validation refuses the artifact as a whole, as an integrity failure.
-        let mut refusal = None;
-        for _ in 0..4 {
-            for queued in runnable(&fixture).await {
-                let failed = Box::pin(fixture.run_one(&queued)).await;
-                if queued.kind == VALIDATE_ARTIFACTS_KIND {
-                    refusal = failed;
-                }
-            }
-        }
-        let (class, reason) = refusal.expect("validation refused the edited artifact");
-        assert_eq!(class, FailureClass::Terminal);
-        assert!(reason.contains("extraction_integrity:"), "{reason}");
-
-        // No new completion, no bundle, and the prior publication serves on.
-        let pending = operation(&fixture).await;
-        assert_ne!(pending.state, OperationState::Completed);
-        assert_eq!(pending.published_revision, prior_revision);
-        assert!(WorkArtifactRepository::new(fixture.storage.clone())
-            .find_by_work_run(&second.run_id)
-            .await
-            .expect("replacement run artifacts")
-            .iter()
-            .all(|artifact| artifact.artifact_type != COMMIT_BUNDLE_ARTIFACT_TYPE));
-        let serving = published(&fixture).await;
-        assert_eq!(sorted_ids(&serving), prior_ids);
-        assert_published(&gauge, &kept, &serving);
-        assert_eq!(provider.counts(), (2, 2), "the refusal asks no model");
+/// One accepted row is edited before finalization: the reading it states
+/// is no longer the reading the verifier accepted.
+#[test]
+fn a_replacement_with_a_row_edited_after_verification_completes_nothing_and_the_prior_publication_keeps_serving(
+) {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| {
+        Box::pin(integrity_rejected_replacement(|staged, _| {
+            let row = &mut staged.data["assertions"][0];
+            assert_eq!(row["object_literal"], "1040 degrees");
+            row["object_literal"] = json!("1140 degrees");
+            row["typed_object_literal"]["value"] = json!("1140 degrees");
+        }))
     });
 }
 
@@ -2149,5 +2520,365 @@ fn a_validated_bundle_not_yet_committed_is_published_as_sealed_after_a_restart_w
         assert_eq!(events(&fixture).await, VERIFIED_OCCURRENCE);
         assert_eq!(provider.counts(), (1, 1));
         assert_eq!(provider.remaining(), (0, 0));
+    });
+}
+
+// A malformed original quote. The proposal has one valid, supported claim
+// and one claim whose quote is not in the text. The extractor clears that
+// claim's span; the verifier is never asked about it and its verdict record
+// says invalid evidence. With the opt-in settings the proposal is rejected
+// and gets the ONE charged repair; an artifact that fails integrity or
+// carries other damage stays terminal and is never repaired.
+
+fn malformed_mixed(gauge: &Gauge) -> Value {
+    let mut proposal = gauge.proposal_of(&gauge.supported());
+    proposal["assertions"][1]["evidence"]["quote"] =
+        json!("The lower shelf reached 980 degrees at dawn.");
+    proposal
+}
+
+struct Malformed {
+    fixture: Fixture,
+    provider: ScriptedProvider,
+    extractor: GovernedExtractor,
+    item: RecordId,
+    gauge: Gauge,
+    first: StageAttempt,
+}
+
+/// Stage the mixed proposal with the malformed quote under the opt-in
+/// settings; `repair` is the extractor's answer to the repair request.
+async fn malformed_first_proposal(repair: Vec<Reply>, support: Vec<Reply>) -> Malformed {
+    let gauge = Gauge::synthetic();
+    let mut verifier = vec![verdicts(&[(0, true)], true)];
+    verifier.extend(support);
+    let mut extraction = vec![Reply::Output(malformed_mixed(&gauge))];
+    extraction.extend(repair);
+    let Run {
+        fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start(
+        memory(true).await,
+        true,
+        &gauge,
+        extraction,
+        verifier,
+    ))
+    .await;
+    let first = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let result = Box::pin(first.execute(&fixture, &extractor)).await;
+    // Rejected for repair, not exhausted.
+    assert_eq!(
+        classify_failure(result.as_ref().expect_err("proposal rejected for repair")),
+        FailureClass::Transient,
+        "{result:?}"
+    );
+    // The verifier was asked about the valid claim only.
+    let asked = provider.calls_of(Role::Support);
+    assert_eq!(asked[0].candidates.as_ref().expect("candidates").len(), 1);
+    let rejected = first.candidate(&fixture).await;
+    assert_eq!(rejected.status, ArtifactStatus::Rejected);
+    let claims = rejected.data["assertions"].as_array().expect("whole");
+    assert_eq!(claims.len(), 2, "the proposal reaches the repair whole");
+    assert!(claims[0]["support_verification"].is_object());
+    assert!(claims[1]["support_verification"].is_null());
+    let records = verdict_records(&rejected);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["disposition"], "accepted");
+    assert_eq!(records[1]["disposition"], "invalid_evidence");
+    assert_eq!(records[1]["evidence_valid"], false);
+    assert!(
+        records[1]["supported"].is_null(),
+        "no verdict, not a refusal"
+    );
+    assert_eq!(
+        Box::pin(first.settle(&fixture, result)).await,
+        Err(FailureClass::Transient)
+    );
+    assert_eq!(
+        operation(&fixture).await.state,
+        OperationState::FailedRetryable
+    );
+    assert!(published(&fixture).await.is_empty());
+    assert_eq!(provider.counts(), (1, 1));
+    Malformed {
+        fixture,
+        provider,
+        extractor,
+        item,
+        gauge,
+        first,
+    }
+}
+
+/// Run the one repair and publish. Returns the published facts.
+async fn repair_and_publish(case: &Malformed) -> Vec<elephant_types::records::Assertion> {
+    let Malformed {
+        fixture,
+        provider,
+        extractor,
+        item,
+        ..
+    } = case;
+    let second = Box::pin(StageAttempt::claim(fixture, item, 90)).await;
+    assert_eq!(second.item.attempts, 2);
+    let result = Box::pin(second.execute(fixture, extractor)).await;
+    assert!(result.is_ok(), "the repair stages: {result:?}");
+    // One repair, charged against the first attempt's use.
+    let contexts = extractor.contexts();
+    assert_eq!(
+        contexts
+            .iter()
+            .map(|(_, repair)| *repair)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert_eq!(
+        u64::from(contexts[1].0.max_tokens),
+        u64::from(budget().max_tokens) - 2 * provider_script::TOKENS_PER_CALL
+    );
+    assert_eq!(Box::pin(second.settle(fixture, result)).await, Ok(()));
+    assert_eq!(provider.counts(), (2, 2), "exactly one repair request");
+    assert_eq!(provider.remaining(), (0, 0));
+    let queued = WorkItemRepository::new(fixture.storage.clone())
+        .get(fixture.space(), item)
+        .await
+        .expect("queue lookup")
+        .expect("extraction work retained");
+    assert_eq!(queued.status, WorkItemStatus::Done);
+    assert_eq!(queued.attempts, 2);
+    Box::pin(fixture.finish_publication()).await;
+    assert_eq!(operation(fixture).await.state, OperationState::Completed);
+    let facts = published(fixture).await;
+    let repair_run = second.run_id.to_string();
+    assert!(
+        facts
+            .iter()
+            .all(|fact| json!(fact)["provenance"]["work_run_id"] == repair_run.as_str()),
+        "nothing is published from the rejected first proposal"
+    );
+    assert_eq!(provider.counts(), (2, 2));
+    facts
+}
+
+#[test]
+fn a_malformed_original_quote_gets_the_one_charged_repair_and_a_corrected_repair_publishes_both_claims(
+) {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let gauge = Gauge::synthetic();
+        // The repair proposal quotes the text exactly; both claims are
+        // verified and supported.
+        let case = Box::pin(malformed_first_proposal(
+            vec![Reply::Output(gauge.proposal_of(&gauge.supported()))],
+            vec![verdicts(&[(0, true), (1, true)], true)],
+        ))
+        .await;
+        let facts = Box::pin(repair_and_publish(&case)).await;
+        assert_published(&case.gauge, &case.gauge.supported(), &facts);
+    });
+}
+
+#[test]
+fn a_quote_still_malformed_in_the_repair_is_dropped_and_only_the_valid_claim_is_published() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let gauge = Gauge::synthetic();
+        // The repair proposal repeats the malformed quote. Under the
+        // dropping policy the repair keeps only claims with a receipt.
+        let case = Box::pin(malformed_first_proposal(
+            vec![Reply::Output(malformed_mixed(&gauge))],
+            vec![verdicts(&[(0, true)], true)],
+        ))
+        .await;
+        let facts = Box::pin(repair_and_publish(&case)).await;
+        let valid = case.gauge.supported()[0];
+        assert_eq!(facts.len(), 1, "nothing of the malformed claim: {facts:?}");
+        let claim = &case.gauge.claims()[valid];
+        assert_eq!(claim["subject_text"], facts[0].subject_text.as_str());
+        assert_eq!(
+            Some(&claim["object_literal"]["value"]),
+            facts[0].object_literal.as_ref()
+        );
+        let (start, end) = span(claim);
+        assert_eq!(
+            usize::try_from(facts[0].evidence.start).expect("offset"),
+            start
+        );
+        assert_eq!(usize::try_from(facts[0].evidence.end).expect("offset"), end);
+    });
+}
+
+/// After the rejection, the rejected artifact is damaged in `damage`. The
+/// next attempt must fail terminally without asking any model.
+///
+/// A run records a fingerprint of the proposal it rejected, and a changed
+/// rejected proposal is refused on that fingerprint before anything else
+/// (`grounding_repair_exhausted`). With `refresh_rejection` the recorded
+/// fingerprint is rewritten to match the damaged artifact, so that the
+/// check behind it decides.
+async fn damaged_rejection_is_terminal(
+    damage: impl FnOnce(&mut WorkArtifact),
+    refresh_rejection: bool,
+    expected_reason: &str,
+) {
+    let case = Box::pin(malformed_first_proposal(Vec::new(), Vec::new())).await;
+    let mut rejected = case.first.candidate(&case.fixture).await;
+    damage(&mut rejected);
+    if refresh_rejection {
+        let runs = WorkRunRepository::new(case.fixture.storage.clone());
+        let mut run = case.first.run(&case.fixture).await;
+        let fingerprint = AssertionValidator::hash_quote(
+            &serde_json::to_string(&(
+                &rejected.base.id,
+                &rejected.work_run,
+                &rejected.data,
+                &rejected.validation_errors,
+            ))
+            .expect("rejection fingerprint input"),
+        );
+        let recorded = run
+            .metrics
+            .custom
+            .get_mut("grounded_extraction_rejection_v1")
+            .expect("recorded rejection");
+        assert_ne!(recorded["fingerprint"], fingerprint.as_str());
+        recorded["fingerprint"] = json!(fingerprint);
+        runs.update(case.fixture.space(), &case.first.run_id, run)
+            .await
+            .expect("rewritten rejection reference");
+    }
+    let id = rejected.base.id.clone();
+    WorkArtifactRepository::new(case.fixture.storage.clone())
+        .update(case.fixture.space(), &id, rejected)
+        .await
+        .expect("damaged rejected artifact");
+    let second = Box::pin(StageAttempt::claim(&case.fixture, &case.item, 90)).await;
+    let result = Box::pin(second.execute(&case.fixture, &case.extractor)).await;
+    let error = result
+        .as_ref()
+        .expect_err("no repair from a damaged artifact");
+    assert_eq!(classify_failure(error), FailureClass::Terminal, "{error:#}");
+    assert!(format!("{error:#}").contains(expected_reason), "{error:#}");
+    assert_eq!(
+        case.provider.counts(),
+        (1, 1),
+        "the repair is never requested"
+    );
+    assert_eq!(
+        case.extractor.contexts().len(),
+        1,
+        "the extractor is not entered again"
+    );
+    assert_eq!(
+        Box::pin(second.settle(&case.fixture, result)).await,
+        Err(FailureClass::Terminal)
+    );
+    assert_eq!(
+        operation(&case.fixture).await.state,
+        OperationState::FailedTerminal
+    );
+    assert!(published(&case.fixture).await.is_empty());
+    assert_eq!(entities(&case.fixture).await, 0);
+}
+
+#[test]
+fn an_integrity_error_on_the_rejected_proposal_stays_terminal_and_is_never_repaired() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        // The verdict record of the valid claim is rewritten to say invalid
+        // evidence too: the payload no longer agrees with the seal.
+        Box::pin(damaged_rejection_is_terminal(
+            |artifact| {
+                artifact.data["_claim_verdicts"][0]["disposition"] = json!("invalid_evidence");
+                artifact.data["_claim_verdicts"][0]["evidence_valid"] = json!(false);
+                artifact.data["_claim_verdicts"][0]["supported"] = Value::Null;
+            },
+            true,
+            "extraction_integrity:",
+        ))
+        .await;
+    });
+}
+
+#[test]
+fn damage_outside_the_recorded_invalid_claim_stays_terminal_and_is_never_repaired() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        // The valid claim's span is moved: its record says its evidence was
+        // valid, so the exception for invalid evidence does not cover it,
+        // and the row is no longer the claim sealed at its position.
+        Box::pin(damaged_rejection_is_terminal(
+            |artifact| {
+                artifact.data["assertions"][0]["evidence_end"] = json!(12);
+            },
+            true,
+            "extraction_integrity:",
+        ))
+        .await;
+    });
+}
+
+#[test]
+fn an_authorization_change_on_the_rejected_proposal_stays_terminal_and_is_never_repaired() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        // The artifact leaves its source's authorization partition.
+        Box::pin(damaged_rejection_is_terminal(
+            |artifact| {
+                artifact.base.security.level += 1;
+            },
+            false,
+            "grounding_repair_exhausted",
+        ))
+        .await;
+    });
+}
+
+/// Main's behaviour, every setting off: no verdict record exists to vouch
+/// for the cleared span, the proposal is not repair input, the first
+/// attempt fails terminally and nothing is published.
+#[test]
+fn a_malformed_original_quote_with_every_setting_off_fails_terminally_without_repair_as_on_main() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| async {
+        let gauge = Gauge::synthetic();
+        let Run {
+            fixture,
+            provider,
+            extractor,
+            item,
+        } = Box::pin(start(
+            memory(true).await,
+            true,
+            &gauge,
+            vec![Reply::Output(malformed_mixed(&gauge))],
+            vec![verdicts(&[(0, true)], false)],
+        ))
+        .await;
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        let error = result.as_ref().expect_err("not repair input on main");
+        assert_eq!(classify_failure(error), FailureClass::Terminal);
+        assert!(
+            format!("{error:#}").contains("grounding_repair_exhausted"),
+            "{error:#}"
+        );
+        let rejected = attempt.candidate(&fixture).await;
+        assert_eq!(rejected.status, ArtifactStatus::Rejected);
+        assert!(verdict_records(&rejected).is_empty());
+        assert_eq!(
+            Box::pin(attempt.settle(&fixture, result)).await,
+            Err(FailureClass::Terminal)
+        );
+        assert_eq!(
+            operation(&fixture).await.state,
+            OperationState::FailedTerminal
+        );
+        assert!(published(&fixture).await.is_empty());
+        assert_eq!(provider.counts(), (1, 1));
+        assert_eq!(extractor.contexts().len(), 1);
     });
 }

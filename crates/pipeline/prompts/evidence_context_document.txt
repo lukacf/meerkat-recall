@@ -1,6 +1,6 @@
 Each publishable assertion needs one exact, contiguous quote from the Source Text, with matching UTF-8 byte offsets: the passage the claim comes from. Preserve every intervening byte; do not concatenate separated excerpts, paraphrase or add ellipses. A quote that does not occur at its offsets cannot be published.
 
-An independent verifier then judges whether the claim is true of this document. It reads your quote in the whole document (headings, record headers, date lines, salutations, signatures, earlier sentences), it knows the source timestamp and the declared time zone, and it is given the purpose and extraction strategy you were given. It does not see your reasoning or your tool results.
+An independent verifier then judges whether the claim is true of this document. It reads your quote in the whole document (headings, record headers, date lines, salutations, signatures, earlier sentences), it knows the source timestamp and the declared time zone, and it is given the purpose and extraction strategy you were given. It is shown where your quote lies in the document: when the same words occur more than once, quote the occurrence your claim is about. It does not see your reasoning or your tool results.
 
 Choose the quote that best locates the fact. It does not have to contain the name or the date when the document gives them elsewhere: state who and when as you have resolved them from the document.
 

@@ -1129,6 +1129,26 @@ fn choose_with_trace<const N: usize>(
     None
 }
 
+/// The revision text and the exact byte window of the extracted node in it,
+/// for the document evidence context. `None` when the node is the whole
+/// revision (the node text is then the document), when the context is not
+/// `document`, or when the revision is too large to be shown.
+fn revision_context_for_window(
+    revision_text: &str,
+    start: usize,
+    end: usize,
+    document_context: bool,
+) -> (Option<String>, Option<(usize, usize)>) {
+    if document_context
+        && (start > 0 || end < revision_text.len())
+        && revision_text.len() <= crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
+    {
+        (Some(revision_text.to_string()), Some((start, end)))
+    } else {
+        (None, None)
+    }
+}
+
 fn resolve_extraction_guidance(
     space_config: Option<&SpaceConfig>,
     doc: Option<&Doc>,
@@ -1720,6 +1740,21 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         .map(|item| resolve_media_attachments_for_span(item, &revision, start as u32, end as u32))
         .unwrap_or_default();
 
+    // The node is only a part of its revision: the rest (headings, date
+    // lines, the sender) is context for the extractor and the verifier. The
+    // revision is copied only in the document evidence context and only
+    // when it is small enough to be used there, together with the exact
+    // window the node text was sliced from.
+    let (document_text, document_window) = revision_context_for_window(
+        &revision.text,
+        start,
+        end,
+        matches!(
+            crate::extraction::configured_support_evidence_context(),
+            Ok(crate::extraction::SupportEvidenceContext::Document)
+        ),
+    );
+
     // Create extraction context
     let mut ctx = ExtractionContext::new(
         node_id.clone(),
@@ -1742,19 +1777,8 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     // revision, while the document's source link is read again later and
     // could name another source if the mapping changed in between.
     .with_source_timestamp(declared_source_time(&lineage.source))
-    // The node is only a part of its revision: the rest (headings, date
-    // lines, the sender) is context for the extractor and the verifier. The
-    // revision is copied only in the document evidence context and only
-    // when it is small enough to be used there.
-    .with_document_text(
-        ((start > 0 || end < revision.text.len())
-            && revision.text.len() <= crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
-            && matches!(
-                crate::extraction::configured_support_evidence_context(),
-                Ok(crate::extraction::SupportEvidenceContext::Document)
-            ))
-        .then(|| revision.text.clone()),
-    )
+    .with_document_text(document_text)
+    .with_document_window(document_window)
     .with_media_attachments(media_attachments);
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {
@@ -3650,6 +3674,34 @@ mod routing_tests {
                 start_ms: Some(0),
                 end_ms: Some(24_000),
             })
+        );
+    }
+
+    #[test]
+    fn revision_context_carries_the_exact_window_of_the_node() {
+        // The same line under two headings; the node is the second one.
+        let revision = "# Ada\nMoves on Friday.\n# Bo\nMoves on Friday.\n";
+        let start = revision.rfind("Moves on Friday.").expect("second line");
+        let end = start + "Moves on Friday.".len();
+        assert_ne!(revision.find("Moves on Friday."), Some(start));
+        let (text, window) = revision_context_for_window(revision, start, end, true);
+        assert_eq!(text.as_deref(), Some(revision));
+        assert_eq!(window, Some((start, end)));
+        // Quote context: nothing is copied.
+        assert_eq!(
+            revision_context_for_window(revision, start, end, false),
+            (None, None)
+        );
+        // The node is the whole revision: the node text is the document.
+        assert_eq!(
+            revision_context_for_window(revision, 0, revision.len(), true),
+            (None, None)
+        );
+        // A revision too large to be shown is not copied.
+        let large = "x".repeat(crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES + 1);
+        assert_eq!(
+            revision_context_for_window(&large, 1, 5, true),
+            (None, None)
         );
     }
 

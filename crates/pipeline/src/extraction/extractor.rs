@@ -171,6 +171,11 @@ pub struct ExtractionContext {
     /// Context for the extractor and the verifier; evidence spans always
     /// refer to `node_text`.
     pub document_text: Option<String>,
+    /// Byte window (start, end) of `node_text` inside `document_text`. The
+    /// verifier reads the revision only when slicing `document_text` by this
+    /// window yields `node_text` exactly; otherwise, or when it is absent,
+    /// verification narrows to the quote-only context.
+    pub document_window: Option<(usize, usize)>,
     /// Media attachments relevant to this node span.
     pub media_attachments: Vec<ExtractionMediaAttachment>,
     pub(crate) repair: Option<ExtractionRepairContext>,
@@ -211,6 +216,7 @@ impl ExtractionContext {
             sidecar_text: None,
             source_timestamp: None,
             document_text: None,
+            document_window: None,
             media_attachments: Vec::new(),
             repair: None,
             work_run_id: None,
@@ -279,9 +285,19 @@ impl ExtractionContext {
     }
 
     /// Sets the complete revision text when the node is only a part of it.
+    /// Give the node's position with [`Self::with_document_window`]: a
+    /// revision without it is not shown to the verifier.
     #[must_use]
     pub fn with_document_text(mut self, document_text: Option<String>) -> Self {
         self.document_text = document_text;
+        self
+    }
+
+    /// Sets the exact byte window (start, end) of the node text inside the
+    /// revision text given to [`Self::with_document_text`].
+    #[must_use]
+    pub fn with_document_window(mut self, document_window: Option<(usize, usize)>) -> Self {
+        self.document_window = document_window;
         self
     }
 

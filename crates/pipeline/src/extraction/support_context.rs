@@ -14,11 +14,19 @@
 //! the document does not establish stays unsupported, and the exact check
 //! that every quote is a slice of the revision is unchanged.
 //!
+//! The quote is anchored in the text the verifier reads. The extracted node
+//! is one byte window of the revision; the request names that window and,
+//! for every claim, the position of its quote in the revision, so the same
+//! words under two headings are two different places. The revision is shown
+//! only when slicing it by the window yields the node text exactly;
+//! otherwise verification narrows to the quote-only context.
+//!
 //! Nothing is added to a claim, its evidence span or its receipt format. The
 //! verifier identity bound into every receipt carries the composed prompt's
 //! hash, the context contract and a digest of the evidence that was shown
-//! (revision text, declared time and zone, guidance), so a receipt names the
-//! contract and the evidence that minted it.
+//! (revision text, the node's window, every quote position, declared time
+//! and zone, guidance), so a receipt names the contract and the evidence
+//! that minted it.
 //!
 //! This module also defines the per-claim verdict record.
 
@@ -120,6 +128,10 @@ impl VerifierSettings {
 pub(crate) struct SupportDocument<'a> {
     /// Selected text of the immutable revision; every quote is a slice of it.
     pub text: &'a str,
+    /// Byte offset in `text` where the extracted node begins.
+    pub window_start: usize,
+    /// Byte offset in `text` where the extracted node ends.
+    pub window_end: usize,
     /// Time the source declares for the document, if any.
     pub source_time: Option<DateTime<Utc>>,
     /// Zone declared for the source's offset-less clock times, if any.
@@ -161,20 +173,149 @@ impl SupportGuidance<'_> {
     }
 }
 
+/// The text the verifier reads in one verification and where the extracted
+/// node lies in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EvidenceWindow<'a> {
+    /// The revision text, or the node text when the node is all there is.
+    pub text: &'a str,
+    /// Byte offset in `text` where the node begins.
+    pub start: usize,
+    /// Byte offset in `text` where the node ends.
+    pub end: usize,
+}
+
+/// The context that applies to one extraction and the text it is judged in.
+///
+/// `document_text` is the revision when the node is only a part of it and
+/// `document_window` the byte window the node was sliced from. The revision
+/// is used only when slicing it by that window yields `node_text` exactly;
+/// a search for the node text is never used, because the same text can occur
+/// more than once. The configured context is narrowed to quote-only when the
+/// window is absent or does not yield the node, or when the text is empty or
+/// larger than [`SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES`]. Narrowing is always
+/// toward the stricter contract, and the extractor's instructions follow the
+/// same result.
+pub(crate) fn resolve_evidence_window<'a>(
+    configured: SupportEvidenceContext,
+    node_text: &'a str,
+    document_text: Option<&'a str>,
+    document_window: Option<(usize, usize)>,
+) -> (SupportEvidenceContext, EvidenceWindow<'a>) {
+    let node_only = EvidenceWindow {
+        text: node_text,
+        start: 0,
+        end: node_text.len(),
+    };
+    if configured != SupportEvidenceContext::Document {
+        return (SupportEvidenceContext::Quote, node_only);
+    }
+    let selected = match document_text {
+        None => Some(node_only),
+        // `get` is `None` for a reversed or out-of-range window and for one
+        // that splits a character.
+        Some(document) => document_window
+            .filter(|(start, end)| document.get(*start..*end) == Some(node_text))
+            .map(|(start, end)| EvidenceWindow {
+                text: document,
+                start,
+                end,
+            }),
+    };
+    match selected {
+        Some(window)
+            if !window.text.is_empty()
+                && window.text.len() <= SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES =>
+        {
+            (SupportEvidenceContext::Document, window)
+        }
+        _ => (SupportEvidenceContext::Quote, node_only),
+    }
+}
+
+/// Where one candidate's quote lies in the text shown to the verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QuotePosition {
+    /// The candidate's proposal index.
+    pub index: usize,
+    /// Byte offset of the quote in [`SupportDocument::text`].
+    pub start: usize,
+    /// Byte offset of the quote's end in [`SupportDocument::text`].
+    pub end: usize,
+}
+
+/// The position of every candidate's quote in the text shown to the
+/// verifier: the claim's span, which is relative to the node, moved by the
+/// node's window start. Empty for quote-only.
+///
+/// # Errors
+///
+/// `PipelineError::ValidationError` when a quote is not found at its
+/// position. Verification then fails as a whole; it never approves a claim
+/// whose quote cannot be placed.
+pub(crate) fn quote_positions(
+    context: SupportEvidenceContext,
+    candidates: &[SupportCandidate],
+    assertions: &[super::RawAssertion],
+    document: &SupportDocument<'_>,
+) -> Result<Vec<QuotePosition>, PipelineError> {
+    if context == SupportEvidenceContext::Quote {
+        return Ok(Vec::new());
+    }
+    let misplaced = || {
+        PipelineError::ValidationError(
+            "support_quote_position_mismatch: a quote is not at its position in the text shown to the verifier".into(),
+        )
+    };
+    candidates
+        .iter()
+        .map(|candidate| {
+            let span = &assertions
+                .get(candidate.index)
+                .ok_or_else(misplaced)?
+                .evidence_span;
+            let offset = |relative: u32| {
+                usize::try_from(relative)
+                    .ok()
+                    .and_then(|relative| document.window_start.checked_add(relative))
+                    .ok_or_else(misplaced)
+            };
+            let (start, end) = (offset(span.start)?, offset(span.end)?);
+            if end > document.window_end
+                || document.text.get(start..end) != Some(candidate.quote.as_str())
+            {
+                return Err(misplaced());
+            }
+            Ok(QuotePosition {
+                index: candidate.index,
+                start,
+                end,
+            })
+        })
+        .collect()
+}
+
 /// Digest of everything besides the claims that the verifier is shown in
 /// `context`: `None` for quote-only. It goes into the verifier identity, so
-/// a receipt is bound to the revision text, the declared time and zone and
-/// the exact entity records (with their update times) used for the verdict.
+/// a receipt is bound to the revision text, the node's window in it, the
+/// position of every quote of this verification, the declared time and zone
+/// and the guidance.
 pub(crate) fn evidence_digest(
     context: SupportEvidenceContext,
     document: &SupportDocument<'_>,
+    positions: &[QuotePosition],
 ) -> Option<String> {
     if context == SupportEvidenceContext::Quote {
         return None;
     }
+    let positions: Vec<[usize; 3]> = positions
+        .iter()
+        .map(|position| [position.index, position.start, position.end])
+        .collect();
     let mut digest = Sha256::new();
     digest.update(DOCUMENT_CONTEXT_CONTRACT.as_bytes());
     digest.update(document_value(document).to_string().as_bytes());
+    digest.update(json!(positions).to_string().as_bytes());
     Some(hex::encode(digest.finalize()))
 }
 
@@ -182,29 +323,15 @@ fn document_value(document: &SupportDocument<'_>) -> Value {
     json!({
         "document": {
             "text": document.text,
+            "selected_window": {
+                "start": document.window_start,
+                "end": document.window_end,
+            },
             "source_time": document.source_time.map(|time| time.to_rfc3339()),
             "local_timezone": document.local_timezone.map(|zone| zone.name()),
         },
         "guidance": document.guidance.value(),
     })
-}
-
-/// The context that applies to one verification call: the configured one,
-/// narrowed to quote-only when the selected text is empty or too large to
-/// hand to the verifier. Narrowing is always toward the stricter contract.
-pub(crate) fn effective_context(
-    configured: SupportEvidenceContext,
-    document: &SupportDocument<'_>,
-) -> SupportEvidenceContext {
-    match configured {
-        SupportEvidenceContext::Document
-            if !document.text.is_empty()
-                && document.text.len() <= SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES =>
-        {
-            SupportEvidenceContext::Document
-        }
-        _ => SupportEvidenceContext::Quote,
-    }
 }
 
 /// System prompt of the verifier for `context`. Quote-only without the
@@ -261,17 +388,46 @@ fn event_time_reading(claim: &Value, zone: Option<chrono_tz::Tz>) -> Option<Stri
     }
 }
 
+/// Most occurrences of one quote that are counted to tell the verifier
+/// which occurrence a quote is. Beyond it only the byte position is given.
+const QUOTE_OCCURRENCE_SCAN_MAX: usize = 256;
+
+/// Which occurrence of its own words a quote at `start` is, and how many
+/// there are, counted from the start of `text` (overlapping occurrences
+/// included). `None` when there are more than
+/// [`QUOTE_OCCURRENCE_SCAN_MAX`] or the quote is not at `start`.
+fn quote_occurrence(text: &str, quote: &str, start: usize) -> Option<(usize, usize)> {
+    let step = quote.chars().next()?.len_utf8();
+    let (mut from, mut count, mut number) = (0_usize, 0_usize, None);
+    while let Some(found) = text.get(from..).and_then(|rest| rest.find(quote)) {
+        let at = from + found;
+        count += 1;
+        if count > QUOTE_OCCURRENCE_SCAN_MAX {
+            return None;
+        }
+        if at == start {
+            number = Some(count);
+        }
+        from = at + step;
+    }
+    number.map(|number| (number, count))
+}
+
 /// The verifier's input for one batch. Quote-only: the bare candidate list,
 /// byte for byte as before. Document: one object with the document and the
-/// candidates, each claim's time restated for comparison.
+/// candidates, each with the position of its quote in the document and its
+/// time restated for comparison. `positions` are those of
+/// [`quote_positions`].
 ///
 /// # Errors
 ///
-/// `PipelineError::ConfigError` when the input cannot be serialized.
+/// `PipelineError::ConfigError` when the input cannot be serialized;
+/// `PipelineError::ValidationError` when a candidate has no position.
 pub(crate) fn support_batch_input(
     context: SupportEvidenceContext,
     batch: &[SupportCandidate],
     document: &SupportDocument<'_>,
+    positions: &[QuotePosition],
 ) -> Result<String, PipelineError> {
     let config = |error: serde_json::Error| PipelineError::ConfigError(error.to_string());
     if context == SupportEvidenceContext::Quote {
@@ -280,6 +436,26 @@ pub(crate) fn support_batch_input(
     let mut candidates = Vec::with_capacity(batch.len());
     for candidate in batch {
         let mut value = serde_json::to_value(candidate).map_err(config)?;
+        let position = positions
+            .iter()
+            .find(|position| position.index == candidate.index)
+            .ok_or_else(|| {
+                PipelineError::ValidationError(
+                    "support_quote_position_mismatch: a candidate has no position in the text shown to the verifier".into(),
+                )
+            })?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("quote_start".into(), json!(position.start));
+            object.insert("quote_end".into(), json!(position.end));
+            if let Some((number, of)) =
+                quote_occurrence(document.text, &candidate.quote, position.start)
+            {
+                object.insert(
+                    "quote_occurrence".into(),
+                    json!({ "number": number, "of": of }),
+                );
+            }
+        }
         if let (Some(reading), Some(object)) = (
             event_time_reading(&candidate.claim, document.local_timezone),
             value.as_object_mut(),
@@ -469,9 +645,21 @@ mod tests {
         }
     }
 
+    /// Where the quote of [`candidate`] lies in [`TEXT`].
+    fn positions() -> [QuotePosition; 1] {
+        let start = TEXT.find("Thursday:").unwrap();
+        [QuotePosition {
+            index: 3,
+            start,
+            end: TEXT.len(),
+        }]
+    }
+
     fn document(zone: Option<chrono_tz::Tz>) -> SupportDocument<'static> {
         SupportDocument {
             text: TEXT,
+            window_start: 0,
+            window_end: TEXT.len(),
             source_time: Some("2026-11-13T09:00:00Z".parse().unwrap()),
             local_timezone: zone,
             guidance: SupportGuidance::default(),
@@ -493,6 +681,7 @@ mod tests {
                 SupportEvidenceContext::Document,
                 &[candidate(None, None)],
                 &guided,
+                &positions(),
             )
             .unwrap(),
         )
@@ -507,8 +696,12 @@ mod tests {
         assert_eq!(input["document"]["text"], TEXT);
         // The verdict is bound to the guidance that was shown.
         assert_ne!(
-            evidence_digest(SupportEvidenceContext::Document, &guided),
-            evidence_digest(SupportEvidenceContext::Document, &document(None))
+            evidence_digest(SupportEvidenceContext::Document, &guided, &positions()),
+            evidence_digest(
+                SupportEvidenceContext::Document,
+                &document(None),
+                &positions()
+            )
         );
         // Absent or oversized guidance is null, never truncated.
         let large = "x".repeat(SUPPORT_GUIDANCE_MAX_BYTES + 1);
@@ -525,6 +718,7 @@ mod tests {
                 SupportEvidenceContext::Document,
                 &[candidate(None, None)],
                 &oversized,
+                &positions(),
             )
             .unwrap(),
         )
@@ -573,7 +767,8 @@ mod tests {
             support_batch_input(
                 SupportEvidenceContext::Quote,
                 &batch,
-                &document(Some(chrono_tz::Europe::Stockholm))
+                &document(Some(chrono_tz::Europe::Stockholm)),
+                &[],
             )
             .unwrap(),
             serde_json::to_string(&batch).unwrap()
@@ -589,6 +784,7 @@ mod tests {
                 SupportEvidenceContext::Document,
                 &batch,
                 &document(Some(chrono_tz::Europe::Stockholm)),
+                &positions(),
             )
             .unwrap(),
         )
@@ -678,41 +874,312 @@ mod tests {
     }
 
     #[test]
-    fn document_context_narrows_to_quote_for_an_empty_or_oversized_selection() {
+    fn document_context_narrows_to_quote_for_an_empty_oversized_or_unplaced_selection() {
         let configured = SupportEvidenceContext::Document;
+        let resolve = resolve_evidence_window;
+        // The node is the whole document: it is its own window.
         assert_eq!(
-            effective_context(configured, &document(None)),
-            SupportEvidenceContext::Document
+            resolve(configured, TEXT, None, None),
+            (
+                SupportEvidenceContext::Document,
+                EvidenceWindow {
+                    text: TEXT,
+                    start: 0,
+                    end: TEXT.len()
+                }
+            )
         );
-        let empty = SupportDocument {
-            text: "",
-            ..document(None)
-        };
         assert_eq!(
-            effective_context(configured, &empty),
+            resolve(configured, "", None, None).0,
             SupportEvidenceContext::Quote
         );
         let large = "x".repeat(SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES + 1);
-        let oversized = SupportDocument {
-            text: &large,
-            ..document(None)
-        };
         assert_eq!(
-            effective_context(configured, &oversized),
+            resolve(configured, &large, None, None).0,
             SupportEvidenceContext::Quote
         );
-        let limit = SupportDocument {
-            text: &large[1..],
-            ..document(None)
-        };
         assert_eq!(
-            effective_context(configured, &limit),
+            resolve(configured, &large[1..], None, None).0,
             SupportEvidenceContext::Document
+        );
+        // A small node in a revision that is too large: quote-only, and the
+        // text is the node, never the oversized revision.
+        let narrowed = resolve(configured, &large[..4], Some(&large), Some((0, 4)));
+        assert_eq!(narrowed.0, SupportEvidenceContext::Quote);
+        assert_eq!(narrowed.1.text, &large[..4]);
+        assert_eq!(
+            resolve(configured, &large[..4], Some(&large[1..]), Some((0, 4))).0,
+            SupportEvidenceContext::Document
+        );
+        // A revision without the node's window is not shown.
+        assert_eq!(
+            resolve(configured, "library", Some(TEXT), None).0,
+            SupportEvidenceContext::Quote
         );
         // Quote-only is never widened.
         assert_eq!(
-            effective_context(SupportEvidenceContext::Quote, &document(None)),
+            resolve(
+                SupportEvidenceContext::Quote,
+                TEXT,
+                Some(TEXT),
+                Some((0, TEXT.len()))
+            )
+            .0,
             SupportEvidenceContext::Quote
+        );
+    }
+
+    /// The same line under two headings.
+    const REPEATED: &str = "# Ada\nMoves on Friday.\n\n# Bo\nMoves on Friday.\n";
+    const LINE: &str = "Moves on Friday.";
+
+    fn windowed(text: &str, start: usize, end: usize) -> SupportDocument<'_> {
+        SupportDocument {
+            text,
+            window_start: start,
+            window_end: end,
+            source_time: None,
+            local_timezone: None,
+            guidance: SupportGuidance::default(),
+        }
+    }
+
+    /// A claim whose span is relative to its node, as extraction leaves it.
+    fn node_claim(subject: &str, start: usize, quote: &str) -> super::super::RawAssertion {
+        use elephant_types::records::assertion::EvidenceSpan;
+        use elephant_types::{Link, RecordId, TableName};
+        super::super::RawAssertion {
+            support_verification: None,
+            subject_text: subject.into(),
+            predicate_text: "moves_on".into(),
+            object_text: None,
+            object_literal: None,
+            evidence_span: EvidenceSpan {
+                revision: Link::new(RecordId::new_v4(TableName::DocRevision)),
+                node: Some(Link::new(RecordId::new_v4(TableName::DocNode))),
+                start: u32::try_from(start).unwrap(),
+                end: u32::try_from(start + quote.len()).unwrap(),
+                quote_hash: crate::extraction::AssertionValidator::hash_quote(quote),
+            },
+            confidence: 0.9,
+            quote: Some(quote.into()),
+            source_event_time: None,
+            source_event_time_precision: None,
+            event_title: None,
+            event_lineage_key: None,
+            subject_entity_id: None,
+            subject_entity_type: None,
+            object_entity_id: None,
+            object_entity_type: None,
+            significance: None,
+        }
+    }
+
+    fn quoting(claim: &super::super::RawAssertion) -> SupportCandidate {
+        SupportCandidate {
+            index: 0,
+            claim: json!({
+                "subject": claim.subject_text,
+                "start": claim.evidence_span.start,
+                "end": claim.evidence_span.end,
+            }),
+            quote: claim.quote.clone().unwrap(),
+            predicate_truth: None,
+        }
+    }
+
+    #[test]
+    fn a_repeated_line_is_anchored_at_the_occurrence_its_node_was_cut_from() {
+        let context = SupportEvidenceContext::Document;
+        let first = REPEATED.find(LINE).unwrap();
+        let second = REPEATED.rfind(LINE).unwrap();
+        assert_ne!(first, second);
+        // The node is the second line alone. Its text cannot tell the two
+        // places apart; only its window can.
+        let (effective, window) = resolve_evidence_window(
+            context,
+            LINE,
+            Some(REPEATED),
+            Some((second, second + LINE.len())),
+        );
+        assert_eq!(effective, context);
+        assert_eq!(
+            window,
+            EvidenceWindow {
+                text: REPEATED,
+                start: second,
+                end: second + LINE.len()
+            }
+        );
+        let document = windowed(window.text, window.start, window.end);
+        let claims = [node_claim("Bo", 0, LINE)];
+        let batch = [quoting(&claims[0])];
+        let positions = quote_positions(context, &batch, &claims, &document).unwrap();
+        assert_eq!(
+            positions,
+            [QuotePosition {
+                index: 0,
+                start: second,
+                end: second + LINE.len()
+            }]
+        );
+        // The verifier request shows that position.
+        let input: Value = serde_json::from_str(
+            &support_batch_input(context, &batch, &document, &positions).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(input["document"]["text"], REPEATED);
+        assert_eq!(
+            input["document"]["selected_window"],
+            json!({"start": second, "end": second + LINE.len()})
+        );
+        let sent = &input["candidates"][0];
+        assert_eq!(sent["quote"], LINE);
+        assert_eq!(sent["quote_start"], json!(second));
+        assert_eq!(sent["quote_end"], json!(second + LINE.len()));
+        assert_eq!(sent["quote_occurrence"], json!({"number": 2, "of": 2}));
+        // The claim itself is unchanged: its span stays relative to the node.
+        assert_eq!(sent["claim"], batch[0].claim);
+        assert_eq!(sent["claim"]["start"], 0);
+        // What governs that position is the second heading.
+        assert!(REPEATED[..second].ends_with("# Bo\n"));
+
+        // The same words cut from the first section are another place and
+        // another evidence digest.
+        let first_document = windowed(REPEATED, first, first + LINE.len());
+        let first_positions = quote_positions(context, &batch, &claims, &first_document).unwrap();
+        assert_eq!(first_positions[0].start, first);
+        let first_input: Value = serde_json::from_str(
+            &support_batch_input(context, &batch, &first_document, &first_positions).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            first_input["candidates"][0]["quote_occurrence"],
+            json!({"number": 1, "of": 2})
+        );
+        assert_ne!(
+            evidence_digest(context, &document, &positions),
+            evidence_digest(context, &first_document, &first_positions)
+        );
+        // The digest also binds each quote position inside one window.
+        let moved = [QuotePosition {
+            start: positions[0].start + 1,
+            ..positions[0]
+        }];
+        assert_ne!(
+            evidence_digest(context, &document, &positions),
+            evidence_digest(context, &document, &moved)
+        );
+
+        // Quote-only carries no positions and no digest.
+        let quote_only = SupportEvidenceContext::Quote;
+        assert!(quote_positions(quote_only, &batch, &claims, &document)
+            .unwrap()
+            .is_empty());
+        assert_eq!(evidence_digest(quote_only, &document, &[]), None);
+        // A document request without a position for a candidate is refused.
+        assert!(support_batch_input(context, &batch, &document, &[]).is_err());
+    }
+
+    #[test]
+    fn multibyte_text_before_the_node_keeps_byte_offsets_exact() {
+        let context = SupportEvidenceContext::Document;
+        // Two, three and four byte characters precede the node.
+        const DOCUMENT: &str =
+            "\u{c5}sa, Zo\u{eb}, \u{6771}\u{4eac} \u{1d11e}\n\u{d6}ppet p\u{e5} fredag.\n";
+        const NODE: &str = "\u{d6}ppet p\u{e5} fredag.";
+        const QUOTE: &str = "p\u{e5} fredag";
+        let start = DOCUMENT.find(NODE).unwrap();
+        let end = start + NODE.len();
+        assert!(start > DOCUMENT[..start].chars().count());
+        let (effective, window) =
+            resolve_evidence_window(context, NODE, Some(DOCUMENT), Some((start, end)));
+        assert_eq!(effective, context);
+        assert_eq!((window.start, window.end), (start, end));
+        let document = windowed(window.text, window.start, window.end);
+        let in_node = NODE.find(QUOTE).unwrap();
+        let claims = [node_claim("Butiken", in_node, QUOTE)];
+        let batch = [quoting(&claims[0])];
+        let positions = quote_positions(context, &batch, &claims, &document).unwrap();
+        assert_eq!(positions[0].start, start + in_node);
+        assert_eq!(&DOCUMENT[positions[0].start..positions[0].end], QUOTE);
+        let input: Value = serde_json::from_str(
+            &support_batch_input(context, &batch, &document, &positions).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            input["candidates"][0]["quote_start"],
+            json!(start + in_node)
+        );
+        assert_eq!(
+            input["candidates"][0]["quote_occurrence"],
+            json!({"number": 1, "of": 1})
+        );
+
+        // A window that splits a character, is reversed, is out of range or
+        // yields other text never panics and never shows the revision.
+        let node_only = EvidenceWindow {
+            text: NODE,
+            start: 0,
+            end: NODE.len(),
+        };
+        for unplaced in [
+            (start + 1, end),
+            (start, end - 2),
+            (1, end),
+            (end, start),
+            (start, DOCUMENT.len() + 4),
+            (0, NODE.len()),
+            (start - 1, end - 1),
+        ] {
+            assert_eq!(
+                resolve_evidence_window(context, NODE, Some(DOCUMENT), Some(unplaced)),
+                (SupportEvidenceContext::Quote, node_only),
+                "window {unplaced:?}"
+            );
+        }
+
+        // A quote that is not at its position fails verification; nothing
+        // is approved from a misplaced quote.
+        let mut misplaced = claims.clone();
+        misplaced[0].evidence_span.start += 1;
+        misplaced[0].evidence_span.end += 1;
+        for wrong in [
+            quote_positions(context, &batch, &misplaced, &document),
+            // The span runs past the node's window.
+            quote_positions(
+                context,
+                &batch,
+                &claims,
+                &windowed(DOCUMENT, start, start + in_node),
+            ),
+            // No claim at the candidate's index.
+            quote_positions(context, &batch, &[], &document),
+        ] {
+            let error = wrong.unwrap_err().to_string();
+            assert!(error.contains("support_quote_position_mismatch"), "{error}");
+        }
+    }
+
+    #[test]
+    fn quote_occurrence_counts_from_the_start_and_is_bounded() {
+        assert_eq!(quote_occurrence("abc abc abc", "abc", 4), Some((2, 3)));
+        // Overlapping occurrences are separate places.
+        assert_eq!(quote_occurrence("aaa", "aa", 1), Some((2, 2)));
+        // Not an occurrence at that position.
+        assert_eq!(quote_occurrence("abc abc", "abc", 1), None);
+        assert_eq!(quote_occurrence("abc", "", 0), None);
+        // Multibyte text.
+        assert_eq!(
+            quote_occurrence("\u{e5}\u{e5}\u{e5}", "\u{e5}\u{e5}", 2),
+            Some((2, 2))
+        );
+        // Beyond the bound only the byte position is given.
+        let many = "a".repeat(QUOTE_OCCURRENCE_SCAN_MAX + 1);
+        assert_eq!(quote_occurrence(&many, "a", 0), None);
+        assert_eq!(
+            quote_occurrence(&many[1..], "a", 0),
+            Some((1, QUOTE_OCCURRENCE_SCAN_MAX))
         );
     }
 

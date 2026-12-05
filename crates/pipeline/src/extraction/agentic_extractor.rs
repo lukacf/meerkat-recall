@@ -1016,15 +1016,36 @@ const EVIDENCE_CONTEXT_GUIDANCE: &str = include_str!("../../prompts/evidence_con
 const EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE: &str =
     include_str!("../../prompts/evidence_context_document.txt");
 
+/// The evidence context that applies to this extraction and the text the
+/// verifier will judge it in. One resolution serves the verifier and what
+/// the extractor is told about it.
+fn evidence_window(
+    configured: super::support_context::SupportEvidenceContext,
+    ctx: &ExtractionContext,
+) -> (
+    super::support_context::SupportEvidenceContext,
+    super::support_context::EvidenceWindow<'_>,
+) {
+    super::support_context::resolve_evidence_window(
+        configured,
+        &ctx.node_text,
+        ctx.document_text.as_deref(),
+        ctx.document_window,
+    )
+}
+
 /// Adapt a built extraction prompt to the `document` evidence context: the
 /// extractor is told what the verifier will read, is given its own document
 /// id for the document tools, and, when its text is only a part of the
-/// revision, the whole revision as context. Quote-only: unchanged.
+/// revision, the whole revision as context. The EFFECTIVE context decides:
+/// when verification of this extraction narrows to quote-only, the prompt is
+/// the quote-only prompt, unchanged.
 fn apply_document_context(
     prompt: &mut String,
-    context: super::support_context::SupportEvidenceContext,
+    configured: super::support_context::SupportEvidenceContext,
     ctx: &ExtractionContext,
 ) {
+    let (context, window) = evidence_window(configured, ctx);
     if context != super::support_context::SupportEvidenceContext::Document {
         return;
     }
@@ -1037,21 +1058,68 @@ fn apply_document_context(
         prompt.push_str("\n\nThis document's id (for the document tools):\n");
         prompt.push_str(doc_id.trim());
     }
-    if let Some(document) = ctx.document_text.as_deref().filter(|document| {
-        !document.is_empty()
-            && document.len() <= super::support_context::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
-    }) {
-        prompt.push_str(
-            "\n\nWhole document (context only). The Source Text above is one part of this \
-             document. Use the rest to understand who and when; evidence quotes and their \
-             byte offsets must come from the Source Text.\n---\n",
-        );
-        prompt.push_str(document);
+    // The revision, exactly as the verifier will read it, and where the
+    // Source Text lies in it.
+    if ctx.document_text.is_some() {
+        prompt.push_str(&format!(
+            "\n\nWhole document (context only). The Source Text above is the part of this \
+             document at UTF-8 bytes {} to {}. Use the rest to understand who and when; \
+             evidence quotes and their byte offsets must come from the Source Text.\n---\n",
+            window.start, window.end
+        ));
+        prompt.push_str(window.text);
         prompt.push_str("\n---\n");
     }
 }
 const AGENTIC_EXTRACTION_PROMPT_TEMPLATE: &str =
     include_str!("../../prompts/agentic_extraction.txt");
+
+/// The complete prompt of the agentic extraction run. `configured` is the
+/// configured evidence context; what the extractor is told follows the
+/// context that is effective for this extraction.
+fn agentic_prompt_for(
+    ctx: &ExtractionContext,
+    configured: super::support_context::SupportEvidenceContext,
+) -> Result<String, PipelineError> {
+    let mut prompt = build_agentic_extraction_prompt(AgenticPromptInput {
+        text: &ctx.node_text,
+        doc_id: ctx.doc_id.as_deref(),
+        doc_title: ctx.doc_title.as_deref(),
+        purpose: ctx.purpose.as_deref(),
+        skill_body: ctx.skill_body.as_deref(),
+        known_entities: &ctx.known_entities,
+        sidecar_text: ctx.sidecar_text.as_deref(),
+        source_timestamp: ctx.source_timestamp.as_ref(),
+        media_attachments: &ctx.media_attachments,
+        // The investigation workflow belongs to the document context as it
+        // applies to this extraction.
+        investigate: evidence_window(configured, ctx).0
+            == super::support_context::SupportEvidenceContext::Document,
+    });
+    append_repair_context(&mut prompt, ctx)?;
+    apply_document_context(&mut prompt, configured, ctx);
+    append_action_disposition_guidance(&mut prompt);
+    Ok(prompt)
+}
+
+/// The complete prompt of the direct structured extraction, used for a
+/// large text span and as the fallback after an empty agentic output.
+fn direct_prompt_for(
+    ctx: &ExtractionContext,
+    configured: super::support_context::SupportEvidenceContext,
+) -> Result<String, PipelineError> {
+    let mut prompt = build_extraction_prompt(
+        &ctx.node_text,
+        ctx.purpose.as_deref(),
+        ctx.skill_body.as_deref(),
+        &ctx.known_entities,
+    );
+    append_source_timestamp(&mut prompt, ctx.source_timestamp.as_ref());
+    append_repair_context(&mut prompt, ctx)?;
+    apply_document_context(&mut prompt, configured, ctx);
+    append_action_disposition_guidance(&mut prompt);
+    Ok(prompt)
+}
 
 /// JSON Schema for the expected LLM output structure.
 ///
@@ -2517,26 +2585,18 @@ impl AgenticExtractor {
         #[allow(unused_variables)] llm: Arc<dyn AgentLlmClient>,
         records: &mut Vec<super::ClaimVerdictRecord>,
     ) -> Result<u64, PipelineError> {
-        use super::support::{
-            apply_occurrence_support_verdicts, support_candidates, OccurrenceSupportVerdict,
-        };
+        use super::support::{apply_occurrence_support_verdicts, support_candidates};
         use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};
         let candidates = support_candidates(assertions, &ctx.node_text);
-        // What the verifier may read besides each quote. An invalid setting
-        // is an error here: verification fails, it never widens or approves.
-        let configured_context = settings.context;
-        // The whole revision when the node is a part of it and it fits; every
-        // quote is a slice of the node, which is a slice of the revision.
-        let document_text = ctx
-            .document_text
-            .as_deref()
-            .filter(|document| {
-                document.len() <= super::support_context::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES
-                    && document.contains(ctx.node_text.as_str())
-            })
-            .unwrap_or(&ctx.node_text);
+        // What the verifier may read besides each quote, and the text it is
+        // read in: the whole revision when the node is a part of it, it fits
+        // and slicing it by the node's exact window yields the node text.
+        // Anything else narrows to quote-only.
+        let (evidence_context, window) = evidence_window(settings.context, ctx);
         let document = super::support_context::SupportDocument {
-            text: document_text,
+            text: window.text,
+            window_start: window.start,
+            window_end: window.end,
             source_time: ctx.source_timestamp,
             local_timezone: declared_source_timezone(),
             // What the extractor was told: the verifier judges with the
@@ -2547,9 +2607,16 @@ impl AgenticExtractor {
                 title: ctx.doc_title.as_deref(),
             },
         };
-        let evidence_context =
-            super::support_context::effective_context(configured_context, &document);
-        let evidence_digest = super::support_context::evidence_digest(evidence_context, &document);
+        // Every quote at its position in that text. A quote that cannot be
+        // placed fails verification as a whole.
+        let positions = super::support_context::quote_positions(
+            evidence_context,
+            &candidates,
+            assertions,
+            &document,
+        )?;
+        let evidence_digest =
+            super::support_context::evidence_digest(evidence_context, &document, &positions);
         // The occurrence rule decides whether the verifier is asked about
         // occurrences at all. Off: prompt, schema and receipts are what they
         // were before the rule.
@@ -2627,8 +2694,9 @@ impl AgenticExtractor {
                     identity.as_object_mut(),
                 ) {
                     fields.insert("evidence_context".into(), json!(contract));
-                    // Binds the verdict to the revision text, the declared
-                    // time and zone and the entity record versions shown.
+                    // Binds the verdict to the revision text, the node's
+                    // window, every quote position, the declared time and
+                    // zone and the guidance shown.
                     fields.insert("evidence".into(), json!(evidence_digest));
                 }
                 serde_json::to_string(&identity)
@@ -2685,8 +2753,12 @@ impl AgenticExtractor {
                         )
                     })?
             };
-            let prompt =
-                super::support_context::support_batch_input(evidence_context, batch, &document)?;
+            let prompt = super::support_context::support_batch_input(
+                evidence_context,
+                batch,
+                &document,
+                &positions,
+            )?;
             let result = boxed_extraction_phase(|| agent.run(ContentInput::Text(prompt)))
                 .await
                 .map_err(|error| {
@@ -2832,26 +2904,7 @@ impl AgenticExtractor {
         let overall_started = Instant::now();
 
         let prompt_started = Instant::now();
-        let mut prompt = build_agentic_extraction_prompt(AgenticPromptInput {
-            text: &ctx.node_text,
-            doc_id: ctx.doc_id.as_deref(),
-            doc_title: ctx.doc_title.as_deref(),
-            purpose: ctx.purpose.as_deref(),
-            skill_body: ctx.skill_body.as_deref(),
-            known_entities: &ctx.known_entities,
-            sidecar_text: ctx.sidecar_text.as_deref(),
-            source_timestamp: ctx.source_timestamp.as_ref(),
-            media_attachments: &ctx.media_attachments,
-            investigate: super::support_context::configured_support_evidence_context()?
-                == super::support_context::SupportEvidenceContext::Document,
-        });
-        append_repair_context(&mut prompt, &ctx)?;
-        apply_document_context(
-            &mut prompt,
-            super::support_context::configured_support_evidence_context()?,
-            &ctx,
-        );
-        append_action_disposition_guidance(&mut prompt);
+        let prompt = agentic_prompt_for(&ctx, verifier_settings.context)?;
         let prompt_ms = prompt_started.elapsed().as_millis();
 
         // Wrap the dispatcher with a ReadTextRange tool for evidence verification
@@ -2883,20 +2936,7 @@ impl AgenticExtractor {
                 direct_threshold_tokens,
                 "Using direct structured extraction for large text span"
             );
-            let mut direct_prompt = build_extraction_prompt(
-                &ctx.node_text,
-                ctx.purpose.as_deref(),
-                ctx.skill_body.as_deref(),
-                &ctx.known_entities,
-            );
-            append_source_timestamp(&mut direct_prompt, ctx.source_timestamp.as_ref());
-            append_repair_context(&mut direct_prompt, &ctx)?;
-            apply_document_context(
-                &mut direct_prompt,
-                super::support_context::configured_support_evidence_context()?,
-                &ctx,
-            );
-            append_action_disposition_guidance(&mut direct_prompt);
+            let direct_prompt = direct_prompt_for(&ctx, verifier_settings.context)?;
             let mut direct_build = AgentBuildConfig::new(self.config.model.clone());
             #[cfg(test)]
             {
@@ -3144,20 +3184,7 @@ impl AgenticExtractor {
                     model = %self.config.model,
                     "Agentic extraction returned empty structured/text output; retrying once with direct structured extraction prompt"
                 );
-                let mut fallback_prompt = build_extraction_prompt(
-                    &ctx.node_text,
-                    ctx.purpose.as_deref(),
-                    ctx.skill_body.as_deref(),
-                    &ctx.known_entities,
-                );
-                append_source_timestamp(&mut fallback_prompt, ctx.source_timestamp.as_ref());
-                append_repair_context(&mut fallback_prompt, &ctx)?;
-                apply_document_context(
-                    &mut fallback_prompt,
-                    super::support_context::configured_support_evidence_context()?,
-                    &ctx,
-                );
-                append_action_disposition_guidance(&mut fallback_prompt);
+                let fallback_prompt = direct_prompt_for(&ctx, verifier_settings.context)?;
                 let mut fallback_build = AgentBuildConfig::new(self.config.model.clone());
                 #[cfg(test)]
                 {
@@ -5203,6 +5230,252 @@ mod tests {
                 .as_ref()
                 .is_some_and(|receipt| receipt.occurrence().is_some()));
         });
+    }
+
+    /// Scripted answers, and every text that was sent with each request.
+    struct RecordingLlmClient {
+        scripted: MockLlmClient,
+        requests: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl RecordingLlmClient {
+        fn new(responses: Vec<LlmStreamResult>) -> Self {
+            Self {
+                scripted: MockLlmClient::new(responses),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The texts of the system and user messages of request `index`.
+        fn request(&self, index: usize) -> Vec<String> {
+            self.requests.lock().expect("requests lock")[index].clone()
+        }
+    }
+
+    fn string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text.clone()),
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| string_leaves(item, out));
+            }
+            serde_json::Value::Object(fields) => {
+                fields.values().for_each(|item| string_leaves(item, out));
+            }
+            _ => {}
+        }
+    }
+
+    #[async_trait]
+    impl AgentLlmClient for RecordingLlmClient {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            provider_params: Option<&ProviderParamsOverride>,
+        ) -> Result<LlmStreamResult, AgentError> {
+            let mut texts = Vec::new();
+            for message in messages {
+                let value = match message {
+                    Message::System(system) => serde_json::to_value(system).ok(),
+                    Message::User(user) => serde_json::to_value(user).ok(),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    string_leaves(&value, &mut texts);
+                }
+            }
+            self.requests.lock().expect("requests lock").push(texts);
+            self.scripted
+                .stream_response(messages, tools, max_tokens, temperature, provider_params)
+                .await
+        }
+
+        fn provider(&self) -> meerkat::Provider {
+            self.scripted.provider()
+        }
+
+        fn model(&self) -> &str {
+            self.scripted.model()
+        }
+    }
+
+    /// The same line under two headings.
+    const REPEATED_TEXT: &str = "# Ada\nMoves on Friday.\n\n# Bo\nMoves on Friday.\n";
+    const REPEATED_LINE: &str = "Moves on Friday.";
+
+    /// A context whose node is the repeated line alone, cut from `window`
+    /// of the revision.
+    fn repeated_line_context(window: Option<(usize, usize)>) -> ExtractionContext {
+        let mut ctx = make_context()
+            .with_document_text(Some(REPEATED_TEXT.to_string()))
+            .with_document_window(window)
+            .with_doc_id(Some("doc:fixture".into()));
+        ctx.node_text = REPEATED_LINE.to_string();
+        ctx
+    }
+
+    /// Verify one claim about the repeated line and return the verifier
+    /// request (its texts) and the verdict records.
+    async fn verify_repeated_line(
+        ctx: &ExtractionContext,
+    ) -> (Vec<String>, Vec<crate::extraction::ClaimVerdictRecord>) {
+        use crate::extraction::support_context::{
+            ProposedClaim, SupportEvidenceContext, VerifierSettings,
+        };
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let parsed = parse_llm_output(
+            &json!({"assertions": [{
+                "subject_text": "Bo", "predicate_text": "moves_on", "object_text": null,
+                "object_literal": {"type": "string", "value": "Friday"},
+                "evidence": {"start": 0, "end": REPEATED_LINE.len(), "quote": REPEATED_LINE},
+                "confidence": 0.9, "subject_entity_type": "person", "object_entity_type": null
+            }]})
+            .to_string(),
+        )
+        .expect("a valid proposal");
+        let proposed = ProposedClaim::snapshot(&parsed);
+        let mut assertions = normalize_extracted_assertions(parsed, ctx);
+        let llm = Arc::new(RecordingLlmClient::new(vec![scripted(
+            json!({ "decisions": [decision(0, true)] }).to_string(),
+        )]));
+        let mut records = Vec::new();
+        extractor
+            .verify_support_recorded(
+                VerifierSettings {
+                    context: SupportEvidenceContext::Document,
+                    occurrence_rule: false,
+                },
+                &mut assertions,
+                &proposed,
+                ctx,
+                0,
+                Instant::now(),
+                llm.clone(),
+                &mut records,
+            )
+            .await
+            .expect("verification");
+        assert!(assertions[0].validate_support().is_ok());
+        (llm.request(0), records)
+    }
+
+    #[test]
+    fn verifier_request_anchors_a_repeated_line_at_the_window_of_its_node() {
+        run_factory_test(|| async {
+            let document_section = include_str!("../../prompts/assertion_support_document.txt");
+            let first = REPEATED_TEXT.find(REPEATED_LINE).expect("first line");
+            let second = REPEATED_TEXT.rfind(REPEATED_LINE).expect("second line");
+            let end = second + REPEATED_LINE.len();
+            assert_ne!(first, second);
+
+            // The node was cut from the second section.
+            let (request, records) =
+                verify_repeated_line(&repeated_line_context(Some((second, end)))).await;
+            assert!(request.iter().any(|text| text.contains(document_section)));
+            let input: serde_json::Value = request
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.get("candidates").is_some())
+                .expect("the document request");
+            assert_eq!(input["document"]["text"], REPEATED_TEXT);
+            assert_eq!(
+                input["document"]["selected_window"],
+                json!({"start": second, "end": end})
+            );
+            let sent = &input["candidates"][0];
+            assert_eq!(sent["quote"], REPEATED_LINE);
+            assert_eq!(sent["quote_start"], json!(second));
+            assert_eq!(sent["quote_end"], json!(end));
+            assert_eq!(sent["quote_occurrence"], json!({"number": 2, "of": 2}));
+            let second_digest = records[0].evidence_digest.clone().expect("a digest");
+
+            // The same node text cut from the first section is another
+            // position and another evidence digest.
+            let (request, records) = verify_repeated_line(&repeated_line_context(Some((
+                first,
+                first + REPEATED_LINE.len(),
+            ))))
+            .await;
+            let input: serde_json::Value = request
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.get("candidates").is_some())
+                .expect("the document request");
+            assert_eq!(input["candidates"][0]["quote_start"], json!(first));
+            assert_eq!(
+                input["candidates"][0]["quote_occurrence"],
+                json!({"number": 1, "of": 2})
+            );
+            assert_ne!(records[0].evidence_digest.as_ref(), Some(&second_digest));
+
+            // A window that does not yield the node, or no window at all:
+            // the revision is not shown. The request is the quote-only
+            // request under the quote-only prompt, with no evidence digest.
+            for unplaced in [Some((second + 1, end + 1)), Some((end, second)), None] {
+                let (request, records) =
+                    verify_repeated_line(&repeated_line_context(unplaced)).await;
+                assert!(
+                    !request.iter().any(|text| text.contains(document_section)),
+                    "window {unplaced:?}"
+                );
+                assert!(!request.iter().any(|text| text.contains("# Ada")));
+                let bare = request
+                    .iter()
+                    .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .find(serde_json::Value::is_array)
+                    .expect("the quote-only request");
+                assert_eq!(bare[0]["quote"], REPEATED_LINE);
+                assert!(bare[0].get("quote_start").is_none());
+                assert_eq!(records[0].evidence_digest, None);
+            }
+        });
+    }
+
+    #[test]
+    fn extractor_instructions_follow_the_effective_evidence_context() {
+        use crate::extraction::support_context::SupportEvidenceContext::{Document, Quote};
+        let second = REPEATED_TEXT.rfind(REPEATED_LINE).expect("second line");
+        let end = second + REPEATED_LINE.len();
+
+        // Document context in effect: the extractor is told that the
+        // verifier reads the document, and is given the revision with the
+        // position of its own text in it.
+        let placed = repeated_line_context(Some((second, end)));
+        assert_eq!(evidence_window(Document, &placed).0, Document);
+        let prompt = agentic_prompt_for(&placed, Document).expect("prompt");
+        assert!(prompt.contains(EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE));
+        assert!(!prompt.contains(EVIDENCE_CONTEXT_GUIDANCE));
+        assert!(prompt.contains(&format!("at UTF-8 bytes {second} to {end}.")));
+        assert!(prompt.contains(REPEATED_TEXT));
+        assert_ne!(
+            direct_prompt_for(&placed, Document).expect("prompt"),
+            direct_prompt_for(&placed, Quote).expect("prompt")
+        );
+
+        // Verification narrows to quote-only: an unplaced window, a
+        // revision without a window, a text too large to be shown. The
+        // extractor then gets exactly the quote-only instructions.
+        let mut oversized = make_context();
+        oversized.node_text = "x".repeat(crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES + 1);
+        for narrowed in [
+            repeated_line_context(Some((second + 1, end + 1))),
+            repeated_line_context(None),
+            oversized,
+        ] {
+            assert_eq!(evidence_window(Document, &narrowed).0, Quote);
+            let told = agentic_prompt_for(&narrowed, Document).expect("prompt");
+            assert_eq!(told, agentic_prompt_for(&narrowed, Quote).expect("prompt"));
+            assert!(told.contains(EVIDENCE_CONTEXT_GUIDANCE));
+            assert!(!told.contains("# Ada"));
+            assert_eq!(
+                direct_prompt_for(&narrowed, Document).expect("prompt"),
+                direct_prompt_for(&narrowed, Quote).expect("prompt")
+            );
+        }
     }
 
     #[test]

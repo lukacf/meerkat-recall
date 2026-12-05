@@ -178,6 +178,98 @@ pub fn classify_failure(error: &anyhow::Error) -> FailureClass {
     classify_untyped(&error.to_string())
 }
 
+/// The durable, content-free code of an extraction integrity failure in
+/// `error`, if it is one.
+///
+/// The reason text of an integrity failure is nested under the stage that
+/// met it (for example `validate_artifacts failed`), and only the outermost
+/// text of an error is kept on a failed work item. This code is what is
+/// kept beside the stage, so that the failure is still recognizable after a
+/// restart. It comes from a fixed vocabulary and never carries document
+/// text, claim text or identifiers:
+///
+/// - `returned_metrics`: metrics returned by the handler would change, add
+///   or introduce a frozen extraction value or a seal;
+/// - `run_update`: a work run update would change a seal or the format;
+/// - `seal_write`: the paired seal and artifact write was refused;
+/// - `seal_missing`: the run requires a seal and holds none, or sealed none;
+/// - `provenance_unreadable`: the run, its format or its seal cannot be
+///   read or does not belong to the artifact;
+/// - `records_differ`: the staged verdict records or their requests are
+///   not the sealed ones;
+/// - `claims_differ`: the staged claims, receipts or occurrence decisions
+///   are not the sealed ones;
+/// - `candidate_differs`: any other disagreement of the candidate with its
+///   seal.
+#[must_use]
+pub fn integrity_reason_code(error: &anyhow::Error) -> Option<&'static str> {
+    let reason = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<PipelineError>()
+            .filter(|error| crate::scheduler::verdict_seal::is_integrity_failure(error))
+            .map(ToString::to_string)
+    })?;
+    let has = |words: &[&str]| words.iter().any(|word| reason.contains(word));
+    Some(if has(&["returned metrics"]) {
+        "returned_metrics"
+    } else if has(&["work run update"]) {
+        "run_update"
+    } else if has(&["cannot seal this artifact"]) {
+        "seal_write"
+    } else if has(&["sealed none", "holds none"]) {
+        "seal_missing"
+    } else if has(&[
+        "unreadable",
+        "unknown contract",
+        "cannot be found",
+        "another space",
+        "without a frozen",
+        "not one this build seals",
+        "frozen settings",
+    ]) {
+        "provenance_unreadable"
+    } else if has(&["records", "requests"]) {
+        "records_differ"
+    } else if has(&["claim", "receipt", "row", "occurrence"]) {
+        "claims_differ"
+    } else {
+        "candidate_differs"
+    })
+}
+
+/// The text kept on a failed work item and its run for `error`.
+///
+/// An extraction integrity failure is kept as the stage that met it, if the
+/// error names one, followed by `extraction_integrity:` and the
+/// [`integrity_reason_code`], for example
+/// `validate_artifacts failed: extraction_integrity:records_differ`. The
+/// stage is bounded to [`DURABLE_STAGE_LEN`] characters. Every other error
+/// is kept as its outermost text, as before.
+#[must_use]
+pub fn durable_failure_text(error: &anyhow::Error) -> String {
+    let Some(code) = integrity_reason_code(error) else {
+        return error.to_string();
+    };
+    let prefix = crate::scheduler::verdict_seal::INTEGRITY_FAILURE_PREFIX;
+    // The outermost text is a stage only when something wrapped the
+    // integrity failure; otherwise it is the failure's own sentence.
+    let outermost = error.to_string();
+    let outermost_is_stage = !error.chain().any(|cause| {
+        cause
+            .downcast_ref::<PipelineError>()
+            .is_some_and(|inner| inner.to_string() == outermost)
+    });
+    if outermost_is_stage {
+        let stage: String = outermost.chars().take(DURABLE_STAGE_LEN).collect();
+        format!("{stage}: {prefix}{code}")
+    } else {
+        format!("{prefix}{code}")
+    }
+}
+
+/// Longest stage context kept in [`durable_failure_text`].
+pub const DURABLE_STAGE_LEN: usize = 80;
+
 /// The retry class a typed extraction cause decides by itself. A provider
 /// overload, server error, reset, incomplete response, stalled stream or rate
 /// limit is transient; a network or call deadline is a timeout; rejected
@@ -444,6 +536,88 @@ impl AttemptUsage {
 mod tests {
     #![allow(clippy::expect_used, clippy::float_cmp)]
     use super::*;
+
+    #[test]
+    fn an_integrity_failure_is_kept_as_its_stage_and_a_content_free_code() {
+        use crate::scheduler::verdict_seal::integrity_error;
+        let nested = |reason: &str| {
+            anyhow::Error::new(integrity_error(reason.to_string()))
+                .context("validate_artifacts failed")
+        };
+        for (reason, code) in [
+            (
+                "returned metrics changed the frozen verification format",
+                "returned_metrics",
+            ),
+            (
+                "a work run update would add or change a sealed extraction reference (x)",
+                "run_update",
+            ),
+            (
+                "the producing run cannot seal this artifact (work_run_seal_conflict)",
+                "seal_write",
+            ),
+            (
+                "the run requires a seal and holds none for the artifact",
+                "seal_missing",
+            ),
+            (
+                "verdict records are present but the producing run sealed none",
+                "seal_missing",
+            ),
+            (
+                "the run's verdict seal is unreadable",
+                "provenance_unreadable",
+            ),
+            (
+                "the producing run of the artifact cannot be found",
+                "provenance_unreadable",
+            ),
+            (
+                "the staged verdict records differ from the sealed ones",
+                "records_differ",
+            ),
+            (
+                "a staged claim does not hold the sealed receipt",
+                "claims_differ",
+            ),
+            (
+                "the sealed outcome is not the one the frozen policy requires",
+                "candidate_differs",
+            ),
+        ] {
+            let error = nested(reason);
+            assert_eq!(integrity_reason_code(&error), Some(code), "{reason}");
+            assert_eq!(
+                durable_failure_text(&error),
+                format!("validate_artifacts failed: extraction_integrity:{code}")
+            );
+            // Without a stage only the code is kept; the sentence is not.
+            let bare = anyhow::Error::new(integrity_error(reason.to_string()));
+            assert_eq!(
+                durable_failure_text(&bare),
+                format!("extraction_integrity:{code}")
+            );
+        }
+        // Whatever the nested reason says, nothing of it is kept, and a long
+        // stage is cut.
+        let secret = "the staged claim \"Alice owes Bob 100\" differs from the sealed row";
+        let error = anyhow::Error::new(integrity_error(secret.into())).context("s".repeat(500));
+        let kept = durable_failure_text(&error);
+        assert!(!kept.contains("Alice"), "{kept}");
+        assert_eq!(
+            kept,
+            format!(
+                "{}: extraction_integrity:claims_differ",
+                "s".repeat(DURABLE_STAGE_LEN)
+            )
+        );
+        // Other errors are kept as before.
+        let other = anyhow::Error::new(PipelineError::ValidationError("plain".into()))
+            .context("validate_artifacts failed");
+        assert_eq!(integrity_reason_code(&other), None);
+        assert_eq!(durable_failure_text(&other), "validate_artifacts failed");
+    }
 
     #[test]
     fn a_refused_seal_or_format_update_is_terminal_and_other_conflicts_stay_transient() {

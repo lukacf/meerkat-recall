@@ -702,13 +702,12 @@ async fn an_integrity_refusal_at_settlement_fails_the_original_attempt_once_and_
             .expect("run");
         assert_eq!(recorded.completed_at, Some(completed_at), "{name}");
         assert!(!recorded.success, "{name}");
-        assert!(
-            recorded
-                .error
-                .as_deref()
-                .is_some_and(|reason| reason.contains("extraction_integrity:")),
-            "{name}: {:?}",
-            recorded.error
+        // The durable reason, read back from the store: the content-free
+        // code on the settled run and on the failed work item.
+        assert_eq!(
+            recorded.error.as_deref(),
+            Some("extraction_integrity:returned_metrics"),
+            "{name}"
         );
         assert_eq!(
             recorded.metrics.custom["failure_class"],
@@ -752,6 +751,11 @@ async fn an_integrity_refusal_at_settlement_fails_the_original_attempt_once_and_
         assert_eq!(items.len(), 1, "{name}");
         assert_eq!(items[0].base.id, original.base.id, "{name}");
         assert_eq!(items[0].status, WorkItemStatus::Failed, "{name}");
+        assert_eq!(
+            items[0].last_error.as_deref(),
+            Some("extraction_integrity:returned_metrics"),
+            "{name}"
+        );
         assert!(items[0].run_after.is_none(), "{name}");
         let total = CostLedgerDailyRepository::new(storage)
             .get("settlement", &ledger)
@@ -761,4 +765,111 @@ async fn an_integrity_refusal_at_settlement_fails_the_original_attempt_once_and_
         assert_eq!(total.total_runs, 1, "{name}");
         assert_eq!(total.total_failures, 1, "{name}");
     }
+}
+
+/// An integrity rejection met inside a stage (the candidate disagrees with
+/// its seal at validation) keeps a bounded, content-free reason on the
+/// settled original attempt: the stage as context and the reason code. The
+/// nested sentence is not stored. Read back from the store after settlement.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep fixture storage and repository owners alive through the settlement and final assertions"
+)]
+async fn an_integrity_rejection_keeps_its_stage_and_reason_code_on_the_settled_attempt() {
+    use elephant_pipeline::scheduler::execution_contract::RetryAction;
+    use elephant_pipeline::scheduler::BudgetEnforcer;
+    use elephant_storage::WorkRunRepository;
+    use elephant_types::records::ingest::{Budget, IngestMode};
+    use elephant_types::records::{WorkRun, WorkRunMetrics};
+    use elephant_types::Link;
+
+    let storage = StorageClient::new_embedded()
+        .await
+        .expect("embedded fixture");
+    let original = claimed(&storage).await;
+    let ledger = BudgetEnforcer::new(storage.clone(), Budget::default(), "settlement".into())
+        .reserve_cost(IngestMode::Metadata, "ingest_metadata", 0.0)
+        .await
+        .expect("reservation");
+    let run_id = RecordId::new_v4(TableName::WorkRun);
+    let mut metrics = WorkRunMetrics::default();
+    let usage = AttemptUsage::reserved(0, 0.0);
+    usage.write_metrics(&mut metrics).expect("usage");
+    metrics.custom.insert(
+        "attempt_fence".into(),
+        original.payload["_attempt_fence"].clone(),
+    );
+    metrics.custom.insert(
+        "cost_ledger_id".into(),
+        serde_json::json!(ledger.to_string()),
+    );
+    let completed_at = Utc::now();
+    let runs = WorkRunRepository::new(storage.clone());
+    runs.create(WorkRun {
+        base: BaseFields::new(run_id.clone(), "settlement".into(), "oracle".into()),
+        work_item: Link::new(original.base.id.clone()),
+        attempt: original.attempts,
+        started_at: completed_at,
+        completed_at: None,
+        success: false,
+        error: None,
+        metrics,
+        worker_id: "original".into(),
+        worker_version: "oracle".into(),
+        model_version: None,
+        prompt_id: None,
+        config_hash: None,
+    })
+    .await
+    .expect("original run");
+
+    // The error as the worker sees it: the integrity reason nested under
+    // the stage, as main.rs wraps a validate_artifacts failure.
+    let error = anyhow::Error::new(elephant_pipeline::error::PipelineError::ValidationError(
+        "extraction_integrity: the staged verdict records differ from the sealed ones".into(),
+    ))
+    .context("validate_artifacts failed");
+    assert_eq!(error.to_string(), "validate_artifacts failed");
+
+    let config = super::super::config::WorkQueueWorkerConfig::default();
+    let continuation = AttemptSettlement::new(&storage, &original).expect("continuation");
+    let (class, action) = continuation
+        .persist("record_failed_outcome_and_usage", || {
+            super::super::source_runtime::record_failed_execution(
+                &storage,
+                &original,
+                &run_id,
+                &error,
+                &usage,
+                completed_at,
+                123,
+                &config,
+            )
+        })
+        .await
+        .expect("failed outcome");
+    assert_eq!((class, action), (FailureClass::Terminal, RetryAction::Fail));
+    super::super::source_runtime::apply_failed_disposition(
+        &storage, &original, &error, class, action,
+    )
+    .await
+    .expect("original queue disposition");
+
+    let kept = "validate_artifacts failed: extraction_integrity:records_differ";
+    let item = WorkItemRepository::new(storage.clone())
+        .get("settlement", &original.base.id)
+        .await
+        .expect("queue")
+        .expect("item");
+    assert_eq!(item.status, WorkItemStatus::Failed);
+    assert_eq!(item.last_error.as_deref(), Some(kept));
+    let run = runs
+        .get("settlement", &run_id)
+        .await
+        .expect("receipt")
+        .expect("run");
+    assert_eq!(run.error.as_deref(), Some(kept));
+    assert!(!run.success);
+    assert_eq!(run.completed_at, Some(completed_at));
 }

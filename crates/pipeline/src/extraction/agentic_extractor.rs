@@ -2514,6 +2514,13 @@ impl AgenticExtractor {
             source_time: ctx.source_timestamp,
             local_timezone: declared_source_timezone(),
             entities: &entities,
+            // What the extractor was told: the verifier judges with the
+            // same operator context, which is never source evidence.
+            guidance: super::support_context::SupportGuidance {
+                purpose: ctx.purpose.as_deref(),
+                strategy: ctx.skill_body.as_deref(),
+                title: ctx.doc_title.as_deref(),
+            },
         };
         let evidence_context =
             super::support_context::effective_context(configured_context, &document);

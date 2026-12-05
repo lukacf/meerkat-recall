@@ -139,6 +139,41 @@ pub(crate) struct SupportDocument<'a> {
     pub local_timezone: Option<chrono_tz::Tz>,
     /// Stored records of the entities the claims point to.
     pub entities: &'a [SupportEntity],
+    /// The operator's extraction guidance the extractor was given (space
+    /// purpose and extraction strategy) and the document title. Trusted
+    /// operator context, never source evidence.
+    pub guidance: SupportGuidance<'a>,
+}
+
+/// Largest guidance text, in bytes, handed to the verifier; a longer one is
+/// left out.
+pub(crate) const SUPPORT_GUIDANCE_MAX_BYTES: usize = 65_536;
+
+/// What the extractor was told besides the document, as the verifier may
+/// read it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SupportGuidance<'a> {
+    /// Purpose of the knowledge space.
+    pub purpose: Option<&'a str>,
+    /// Extraction strategy (skill) text.
+    pub strategy: Option<&'a str>,
+    /// Title of the document.
+    pub title: Option<&'a str>,
+}
+
+impl SupportGuidance<'_> {
+    fn value(&self) -> Value {
+        let bounded = |text: Option<&str>| {
+            text.map(str::trim)
+                .filter(|text| !text.is_empty() && text.len() <= SUPPORT_GUIDANCE_MAX_BYTES)
+                .map(str::to_string)
+        };
+        json!({
+            "purpose": bounded(self.purpose),
+            "strategy": bounded(self.strategy),
+            "document_title": bounded(self.title),
+        })
+    }
 }
 
 /// Digest of everything besides the claims that the verifier is shown in
@@ -166,6 +201,7 @@ fn document_value(document: &SupportDocument<'_>) -> Value {
             "local_timezone": document.local_timezone.map(|zone| zone.name()),
         },
         "entities": document.entities,
+        "guidance": document.guidance.value(),
     })
 }
 
@@ -373,7 +409,64 @@ mod tests {
             source_time: Some("2026-11-13T09:00:00Z".parse().unwrap()),
             local_timezone: zone,
             entities: &[],
+            guidance: SupportGuidance::default(),
         }
+    }
+
+    #[test]
+    fn operator_guidance_reaches_the_verifier_as_context_and_is_bound() {
+        let guided = SupportDocument {
+            guidance: SupportGuidance {
+                purpose: Some("Library operations"),
+                strategy: Some(" A week-only item is dated on its Monday. "),
+                title: Some("Weekly letter"),
+            },
+            ..document(None)
+        };
+        let input: Value = serde_json::from_str(
+            &support_batch_input(
+                SupportEvidenceContext::Document,
+                &[candidate(None, None)],
+                &guided,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(input["guidance"]["purpose"], "Library operations");
+        assert_eq!(
+            input["guidance"]["strategy"],
+            "A week-only item is dated on its Monday."
+        );
+        assert_eq!(input["guidance"]["document_title"], "Weekly letter");
+        // Guidance is not part of the document text.
+        assert_eq!(input["document"]["text"], TEXT);
+        // The verdict is bound to the guidance that was shown.
+        assert_ne!(
+            evidence_digest(SupportEvidenceContext::Document, &guided),
+            evidence_digest(SupportEvidenceContext::Document, &document(None))
+        );
+        // Absent or oversized guidance is null, never truncated.
+        let large = "x".repeat(SUPPORT_GUIDANCE_MAX_BYTES + 1);
+        let oversized = SupportDocument {
+            guidance: SupportGuidance {
+                purpose: None,
+                strategy: Some(&large),
+                title: Some("  "),
+            },
+            ..document(None)
+        };
+        let input: Value = serde_json::from_str(
+            &support_batch_input(
+                SupportEvidenceContext::Document,
+                &[candidate(None, None)],
+                &oversized,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(input["guidance"]["purpose"].is_null());
+        assert!(input["guidance"]["strategy"].is_null());
+        assert!(input["guidance"]["document_title"].is_null());
     }
 
     fn entity(id: &str, updated_at: &str) -> SupportEntity {

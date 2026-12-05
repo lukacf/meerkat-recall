@@ -1777,6 +1777,65 @@ async fn fresh_support_only_receipt_gets_no_event_while_a_genuinely_earlier_rece
     fixture.no_live_effects().await;
 }
 
+/// A restart can change the process setting between verification and
+/// publication. The rule sealed by the attempt that verified a node's
+/// claims decides, in both directions.
+#[tokio::test]
+async fn the_sealed_occurrence_rule_decides_before_the_publishing_process() {
+    let fixture = Fixture::new().await;
+    let standing = contract_claim(&fixture, QUOTE, "works_at", |raw| {
+        raw.source_event_time = Some(march_third());
+        raw.source_event_time_precision = Some(TimePrecision::Day);
+    })
+    .await;
+    assert_eq!(
+        standing.occurrence_evidence(),
+        OccurrenceEvidence::NotAnOccurrence
+    );
+    let node = fixture.lineage.node.base.id.to_string();
+    for (process, sealed, events) in [
+        // Verified with the rule on, published by a process that has it
+        // off: the standing fact still gains no event.
+        (false, Some(true), 0),
+        // Verified with the rule off, published by a process that has it
+        // on: projection as it was when the claim was verified.
+        (true, Some(false), 1),
+        // Unsealed work follows the publishing process, as before.
+        (false, None, 1),
+        (true, None, 0),
+    ] {
+        let mut options = PromotionOptions {
+            event_projection_requires_evidence: Some(process),
+            ..PromotionOptions::default()
+        };
+        if let Some(rule) = sealed {
+            options.sealed_event_projection.insert(node.clone(), rule);
+        }
+        // A seal of another node decides nothing here.
+        options
+            .sealed_event_projection
+            .insert("doc_node:another".into(), !process);
+        let prepared = prepare_assertions_inline_with_options(
+            &fixture.storage,
+            SPACE,
+            std::slice::from_ref(&standing),
+            &fixture.run,
+            &fixture.lineage.node.base.id,
+            &fixture.lineage.revision.base.id,
+            "fixture",
+            &options,
+        )
+        .await
+        .expect("prepare");
+        assert_eq!(
+            prepared.result.events_created, events,
+            "process {process}, sealed {sealed:?}"
+        );
+        assert_eq!(prepared.result.rels_created, 1, "the fact is promoted");
+    }
+    fixture.no_live_effects().await;
+}
+
 #[tokio::test]
 async fn one_quote_yields_a_standing_role_without_event_and_an_action_with_event() {
     let fixture = Fixture::new().await;

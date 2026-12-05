@@ -103,6 +103,12 @@ pub struct PromotionOptions {
     /// establish an occurrence. `None` reads
     /// `EVENT_PROJECTION_REQUIRE_EVIDENCE` (off unless turned on).
     pub event_projection_requires_evidence: Option<bool>,
+    /// The occurrence rule sealed by the attempt that verified a node's
+    /// claims, by node id. It decides for that node's group before
+    /// `event_projection_requires_evidence` and before the process setting:
+    /// claims verified with the rule on never gain an event from a process
+    /// that has it off, and the reverse.
+    pub sealed_event_projection: std::collections::BTreeMap<String, bool>,
 }
 
 /// Promotes a batch of extracted assertions with default options
@@ -375,7 +381,10 @@ async fn prepare_group(
     let mut outbox_records: Vec<RecordRef> = Vec::new();
     let event_auto_approve_threshold = event_auto_approve_threshold();
     let event_projection_requires_evidence = options
-        .event_projection_requires_evidence
+        .sealed_event_projection
+        .get(&doc_node_id.to_string())
+        .copied()
+        .or(options.event_projection_requires_evidence)
         .unwrap_or_else(event_projection_requires_evidence);
 
     let lineage = Box::pin(load_grounding_lineage(

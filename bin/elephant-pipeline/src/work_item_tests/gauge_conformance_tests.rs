@@ -4042,36 +4042,48 @@ fn a_valid_verifier_reply_commits_after_one_request_and_after_an_empty_reply_aft
     });
 }
 
-/// An empty verifier response inside the allowance. The script is [not a
-/// verdict envelope (an array), a matching echo with malformed decisions,
-/// an EMPTY response, a valid matching verdict]: the empty third response
-/// spends the third and last request of the batch, so the valid fourth
-/// reply must never be requested and nothing may be accepted. With
-/// `accepted_third` the script is [an array, an empty response, a valid
-/// matching verdict] instead: the valid reply is the third request and is
-/// accepted. On both provider bindings and in both occurrence settings.
-async fn an_empty_response_counts_against_the_allowance(accepted_third: bool) {
+/// Scripts with an empty verifier response inside the allowance of three
+/// physical requests per batch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EmptyScript {
+    /// [an array, an empty response, a valid matching verdict]: accepted
+    /// on the third request.
+    AcceptedThird,
+    /// [an array, a matching echo with malformed decisions, an empty
+    /// response, a valid matching verdict]: the empty third response
+    /// spends the last request after malformed output.
+    AfterMalformed,
+    /// [empty, empty, empty, a valid matching verdict]: the provider never
+    /// answers within the allowance.
+    OnlyEmpty,
+}
+
+/// Run `script` on both provider bindings and in both occurrence settings
+/// and count the actual sends: never more than three, one usage entry per
+/// send, all under one request id. A valid reply that would be the fourth
+/// request is never requested and nothing of the batch is accepted.
+async fn an_empty_response_counts_against_the_allowance(script: EmptyScript) {
     for (values, embedded) in governed_cases() {
         Settings::switch(values);
         let rule = occurrence_rule(values);
-        let name = format!("embedded {embedded}, occurrence rule {rule}");
+        let name = format!("{script:?}, embedded {embedded}, occurrence rule {rule}");
         let gauge = Gauge::synthetic();
         let kept = gauge.supported();
         let Reply::Output(valid) = verdicts(&BOTH_SUPPORTED, rule) else {
             unreachable!("verdicts are an output");
         };
         let array = Reply::Verbatim(valid["decisions"].clone());
-        let empty = Reply::Text(String::new());
-        let support = if accepted_third {
-            vec![array, empty, Reply::Output(valid)]
-        } else {
-            vec![
+        let empty = || Reply::Text(String::new());
+        let support = match script {
+            EmptyScript::AcceptedThird => vec![array, empty(), Reply::Output(valid)],
+            EmptyScript::AfterMalformed => vec![
                 array,
                 // `Reply::Output` echoes the id of the request it answers.
                 Reply::Output(json!({"decisions": [{"index": 0}]})),
-                empty,
+                empty(),
                 Reply::Output(valid),
-            ]
+            ],
+            EmptyScript::OnlyEmpty => vec![empty(), empty(), empty(), Reply::Output(valid)],
         };
         let Run {
             fixture,
@@ -4082,7 +4094,10 @@ async fn an_empty_response_counts_against_the_allowance(accepted_third: bool) {
             memory(embedded).await,
             embedded,
             &gauge,
-            vec![Reply::Output(gauge.proposal_of(&kept))],
+            vec![
+                Reply::Output(gauge.proposal_of(&kept)),
+                Reply::Output(gauge.proposal_of(&kept)),
+            ],
             support,
         ))
         .await;
@@ -4100,9 +4115,9 @@ async fn an_empty_response_counts_against_the_allowance(accepted_third: bool) {
             assert_eq!(call.request_id, asked[0].request_id, "{name}: one request");
         }
         Box::pin(assert_verification_accounting(&fixture, &attempt.run_id, 3)).await;
-        if accepted_third {
+        if script == EmptyScript::AcceptedThird {
             assert!(result.is_ok(), "{name}: accepted on the third: {result:?}");
-            assert_eq!(provider.remaining(), (0, 0), "{name}");
+            assert_eq!(provider.remaining(), (1, 0), "{name}");
             assert_eq!(
                 attempt.candidate(&fixture).await.status,
                 ArtifactStatus::Validated,
@@ -4121,7 +4136,7 @@ async fn an_empty_response_counts_against_the_allowance(accepted_third: bool) {
         }
         assert_eq!(
             provider.remaining(),
-            (0, 1),
+            (1, 1),
             "{name}: the valid fourth reply is never requested"
         );
         let error = result.as_ref().expect_err("the allowance is spent");
@@ -4147,29 +4162,138 @@ async fn an_empty_response_counts_against_the_allowance(accepted_third: bool) {
         );
         assert!(published(&fixture).await.is_empty(), "{name}");
         assert_eq!(provider.counts(), (1, 3), "{name}");
+        match script {
+            EmptyScript::AfterMalformed => {
+                // An empty response that ends the allowance after
+                // malformed output on the batch is invalid structured
+                // output: the node gets the one fresh extraction.
+                assert_eq!(classify_failure(error), FailureClass::Transient, "{name}");
+                assert_eq!(
+                    custom["grounded_extraction_node_failure_v1"]["code"],
+                    "structured_output_invalid",
+                    "{name}"
+                );
+                assert_eq!(
+                    Box::pin(attempt.settle(&fixture, result)).await,
+                    Err(FailureClass::Transient),
+                    "{name}"
+                );
+                assert_eq!(
+                    operation(&fixture).await.state,
+                    OperationState::FailedRetryable,
+                    "{name}"
+                );
+                let fresh = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+                let result = Box::pin(fresh.execute(&fixture, &extractor)).await;
+                assert!(
+                    result.is_ok(),
+                    "{name}: the fresh attempt stages: {result:?}"
+                );
+                assert_eq!(
+                    extractor
+                        .contexts()
+                        .iter()
+                        .map(|(_, repair)| *repair)
+                        .collect::<Vec<_>>(),
+                    [false, false],
+                    "{name}: a fresh first proposal, not a repair"
+                );
+                assert_eq!(provider.counts(), (2, 4), "{name}");
+                assert_ne!(
+                    provider.calls_of(Role::Support)[3].request_id,
+                    asked[0].request_id,
+                    "{name}: the valid reply answers another request, of another batch"
+                );
+                Box::pin(assert_verification_accounting(&fixture, &fresh.run_id, 1)).await;
+                assert_eq!(Box::pin(fresh.settle(&fixture, result)).await, Ok(()));
+                Box::pin(fixture.finish_publication()).await;
+                assert_eq!(
+                    operation(&fixture).await.state,
+                    OperationState::Completed,
+                    "{name}"
+                );
+                let facts = published(&fixture).await;
+                assert_published(&gauge, &kept, &facts);
+                let run = fresh.run_id.to_string();
+                assert!(
+                    facts
+                        .iter()
+                        .all(|fact| json!(fact)["provenance"]["work_run_id"] == run.as_str()),
+                    "{name}: nothing is published from the spent batch"
+                );
+                assert_eq!(provider.remaining(), (0, 0), "{name}");
+            }
+            EmptyScript::OnlyEmpty => {
+                // The provider never answered: a provider failure, not a
+                // failure of the node's content.
+                let diagnostic =
+                    crate::runtime::failure_diagnostic::FailureDiagnostic::from_error(error);
+                assert_eq!(
+                    (diagnostic.stage, diagnostic.code),
+                    ("support_agent_run", "provider_retries_exhausted"),
+                    "{name}"
+                );
+                assert_eq!(classify_failure(error), FailureClass::Terminal, "{name}");
+                assert!(
+                    !custom.contains_key("grounded_extraction_node_failure_v1"),
+                    "{name}"
+                );
+                assert_eq!(
+                    Box::pin(attempt.settle(&fixture, result)).await,
+                    Err(FailureClass::Terminal),
+                    "{name}"
+                );
+                assert_eq!(
+                    operation(&fixture).await.state,
+                    OperationState::FailedTerminal,
+                    "{name}"
+                );
+                assert_eq!(extractor.contexts().len(), 1, "{name}");
+                assert_eq!(provider.counts(), (1, 3), "{name}");
+                assert_eq!(provider.remaining(), (1, 1), "{name}");
+            }
+            EmptyScript::AcceptedThird => unreachable!("handled above"),
+        }
     }
 }
 
-/// Companion: [an array, an empty response, a valid matching verdict] is
-/// accepted on the third request.
+/// [an array, an empty response, a valid matching verdict]: accepted on
+/// the third request and committed.
 #[test]
 fn a_valid_verdict_after_an_array_and_an_empty_response_is_accepted_on_the_third_request() {
     let _settings = Settings::apply(&OPT_IN);
-    scenario(|| Box::pin(an_empty_response_counts_against_the_allowance(true)));
+    scenario(|| {
+        Box::pin(an_empty_response_counts_against_the_allowance(
+            EmptyScript::AcceptedThird,
+        ))
+    });
 }
 
-/// EXPECTED FAILURE, temporary: prepared for the cap on the retries inside
-/// one run to the slots the batch has left. Today the client repeats the
-/// empty third response inside the run, the valid fourth reply is
-/// requested and accepted: four sends. This test panics on its first
-/// assertion, the number of sends, in its first case. When the cap lands
-/// it stops panicking and fails: remove `should_panic` and settle the
-/// outcome of the spent allowance (class, node-failure record) against the
-/// fixed head.
+/// [an array, a matching echo with malformed decisions, an empty response,
+/// a valid matching verdict]: exactly three sends. With one request left
+/// the client may not repeat the empty response, so the valid fourth reply
+/// is never requested by this batch and nothing of it is accepted. The
+/// spent allowance is `structured_output_invalid`; the node's one fresh
+/// extraction then asks under a new id and publishes.
 #[test]
-#[should_panic(expected = "at most three verification requests")]
-fn expected_failure_an_empty_third_response_spends_the_allowance_and_the_valid_fourth_reply_is_never_requested(
-) {
+fn an_empty_third_response_spends_the_allowance_and_the_valid_fourth_reply_is_never_requested() {
     let _settings = Settings::apply(&OPT_IN);
-    scenario(|| Box::pin(an_empty_response_counts_against_the_allowance(false)));
+    scenario(|| {
+        Box::pin(an_empty_response_counts_against_the_allowance(
+            EmptyScript::AfterMalformed,
+        ))
+    });
+}
+
+/// [empty, empty, empty, a valid matching verdict]: exactly three sends,
+/// the fourth reply unused, and a terminal provider failure
+/// (`provider_retries_exhausted`), not a failure of the node's content.
+#[test]
+fn three_empty_verifier_responses_spend_the_allowance_as_a_provider_failure() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| {
+        Box::pin(an_empty_response_counts_against_the_allowance(
+            EmptyScript::OnlyEmpty,
+        ))
+    });
 }

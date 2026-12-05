@@ -2257,6 +2257,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "chrono-tz",
  "elephant-auth",
  "elephant-embeddings",
  "elephant-extensions",

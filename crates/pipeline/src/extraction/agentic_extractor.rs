@@ -254,7 +254,255 @@ struct LlmResponse {
     assertions: Vec<LlmAssertion>,
 }
 
+/// Environment variable naming the IANA time zone (for example
+/// `Europe/Stockholm`) that is the FALLBACK for a `source_event_time` written
+/// without a UTC offset. It suits an installation in which one zone describes
+/// every offset-less input; an explicit offset in the value always wins.
+/// Unset or empty: no zone is declared and such values are dropped (see
+/// [`parse_source_event_time_in_zone`]). A nonempty value that is not an IANA
+/// zone name is a configuration error ([`parse_source_local_timezone_setting`]).
+pub const SOURCE_LOCAL_TIMEZONE_ENV: &str = "PIPELINE_SOURCE_LOCAL_TIMEZONE";
+
+/// Stable reasons for a dropped `source_event_time` (log field `reason`).
+const SOURCE_EVENT_TIME_DROP_NO_ZONE: &str = "offset_less_local_time_without_declared_zone";
+const SOURCE_EVENT_TIME_DROP_UNRESOLVABLE: &str = "local_time_not_resolvable_in_declared_zone";
+const SOURCE_EVENT_TIME_DROP_UNPARSEABLE: &str = "unparseable";
+
+/// Number of `source_event_time` values dropped by this process since start.
+static SOURCE_EVENT_TIME_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The fallback zone of this process, fixed once: by
+/// [`validate_agentic_extraction_settings`] when a worker starts or an
+/// extractor is initialized, otherwise by the first parse.
+static SOURCE_LOCAL_TIMEZONE: std::sync::OnceLock<Option<chrono_tz::Tz>> =
+    std::sync::OnceLock::new();
+
+/// How many `source_event_time` values this process has dropped since it
+/// started, for whatever reason. Exposed so a host can publish it as a metric.
+#[must_use]
+pub fn source_event_time_drop_count() -> u64 {
+    SOURCE_EVENT_TIME_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count a dropped value and log its stable reason. The value itself is not
+/// logged: it is model output derived from source text.
+fn record_source_event_time_drop(reason: &'static str) {
+    SOURCE_EVENT_TIME_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(
+        reason,
+        "source_event_time_dropped: the assertion keeps no event time"
+    );
+}
+
+/// Read the setting of [`SOURCE_LOCAL_TIMEZONE_ENV`].
+///
+/// - `None`, empty or blank: no zone is declared (a supported configuration).
+/// - An IANA zone name: that zone.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError` for a nonempty value that is not an IANA time
+/// zone name. The value is not echoed.
+pub fn parse_source_local_timezone_setting(
+    raw: Option<&str>,
+) -> Result<Option<chrono_tz::Tz>, PipelineError> {
+    let Some(name) = raw.map(str::trim).filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    name.parse::<chrono_tz::Tz>().map(Some).map_err(|_| {
+        PipelineError::ConfigError(format!(
+            "source_local_timezone_invalid: {SOURCE_LOCAL_TIMEZONE_ENV} is set but is not an IANA time zone name (for example Europe/Stockholm or Etc/UTC)"
+        ))
+    })
+}
+
+/// Fix the fallback zone held by `cell` to `setting`, or confirm that it is
+/// already fixed to the same setting.
+///
+/// A process has ONE fallback zone, decided by whoever fixes it first: an
+/// initialized extractor, a worker start, or a parse that ran before either.
+/// Fixing the same setting again succeeds. A different setting is refused,
+/// so a caller is never told that a zone took effect when the parser keeps
+/// using another one.
+///
+/// Settings are compared as parsed IANA zone names, exactly. Two names with
+/// the same current offset are different settings: after `UTC` was fixed,
+/// `Etc/UTC` is refused. Changing the name is a settings change and needs a
+/// restart like any other.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError`, without echoing either setting, when
+/// `setting` is not blank and not an IANA zone name
+/// (`source_local_timezone_invalid`), or when the cell is already fixed to a
+/// different setting (`source_local_timezone_conflict`).
+fn fix_source_local_timezone_in(
+    cell: &std::sync::OnceLock<Option<chrono_tz::Tz>>,
+    setting: Option<&str>,
+) -> Result<Option<chrono_tz::Tz>, PipelineError> {
+    let zone = parse_source_local_timezone_setting(setting)?;
+    let fixed = *cell.get_or_init(|| zone);
+    if fixed != zone {
+        return Err(PipelineError::ConfigError(format!(
+            "source_local_timezone_conflict: {SOURCE_LOCAL_TIMEZONE_ENV} differs from the source-local time zone already fixed for this process; restart the process to change it"
+        )));
+    }
+    Ok(fixed)
+}
+
+/// The value of [`SOURCE_LOCAL_TIMEZONE_ENV`] as the environment holds it.
+///
+/// A variable that is not present is "no setting". A variable that is
+/// present but not valid Unicode is NOT "no setting": it is an invalid
+/// setting, so an operator's malformed value never silently disables the
+/// fallback.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError` (`source_local_timezone_invalid`) when the
+/// variable is present and is not valid Unicode. The value is not echoed.
+fn source_local_timezone_setting_from(
+    read: Result<String, std::env::VarError>,
+) -> Result<Option<String>, PipelineError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(PipelineError::ConfigError(format!(
+            "source_local_timezone_invalid: {SOURCE_LOCAL_TIMEZONE_ENV} is set but is not valid Unicode, so it cannot be an IANA time zone name"
+        ))),
+    }
+}
+
+/// The fallback zone held by `cell`. When nothing fixed it before the first
+/// parse, `setting` (the environment value) decides it now. A parse has no
+/// error channel: a value that is not valid Unicode or not an IANA zone name
+/// is reported once at warn and fixed as "not declared".
+fn declared_source_timezone_in(
+    cell: &std::sync::OnceLock<Option<chrono_tz::Tz>>,
+    setting: impl FnOnce() -> Result<String, std::env::VarError>,
+) -> Option<chrono_tz::Tz> {
+    *cell.get_or_init(|| {
+        match source_local_timezone_setting_from(setting())
+            .and_then(|raw| parse_source_local_timezone_setting(raw.as_deref()))
+        {
+            Ok(zone) => zone,
+            Err(_) => {
+                tracing::warn!(
+                    variable = SOURCE_LOCAL_TIMEZONE_ENV,
+                    "source_local_timezone_invalid: not valid Unicode or not an IANA time zone name; treated as not declared"
+                );
+                None
+            }
+        }
+    })
+}
+
+/// The fallback zone for offset-less source times, if one is declared.
+///
+/// Resolved once per process. When no extractor or worker validated the
+/// setting first (a direct parse outside managed extraction), an invalid
+/// value is reported once at warn and treated as not declared.
+fn declared_source_timezone() -> Option<chrono_tz::Tz> {
+    declared_source_timezone_in(&SOURCE_LOCAL_TIMEZONE, || {
+        std::env::var(SOURCE_LOCAL_TIMEZONE_ENV)
+    })
+}
+
+/// Validate the process settings that agentic extraction reads from the
+/// environment and fix them for this process.
+///
+/// This is the ONE validated configuration path of managed extraction: the
+/// worker calls it before it admits its first extraction work item, the
+/// readiness probe and the work-item factory reach it through
+/// [`AgenticExtractor::try_new`]. All three therefore agree on whether the
+/// configuration is usable.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError` when [`SOURCE_LOCAL_TIMEZONE_ENV`] is
+/// present but not valid Unicode, is not blank and not an IANA time zone
+/// name, or differs from the zone already fixed for this process.
+pub fn validate_agentic_extraction_settings() -> Result<(), PipelineError> {
+    validate_agentic_extraction_settings_in(
+        &SOURCE_LOCAL_TIMEZONE,
+        std::env::var(SOURCE_LOCAL_TIMEZONE_ENV),
+    )
+}
+
+fn validate_agentic_extraction_settings_in(
+    cell: &std::sync::OnceLock<Option<chrono_tz::Tz>>,
+    read: Result<String, std::env::VarError>,
+) -> Result<(), PipelineError> {
+    let raw = source_local_timezone_setting_from(read)?;
+    fix_source_local_timezone_in(cell, raw.as_deref()).map(|_| ())
+}
+
+/// An offset-less date-time, `T` or space separated, with optional seconds
+/// and fractional seconds.
+fn parse_offset_less_date_time(trimmed: &str) -> Option<chrono::NaiveDateTime> {
+    const FORMATS: [&str; 6] = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ];
+    FORMATS
+        .iter()
+        .find_map(|format| chrono::NaiveDateTime::parse_from_str(trimmed, format).ok())
+}
+
+/// The instant of a local wall-clock time in `zone`.
+///
+/// - One valid reading: that instant.
+/// - A repeated hour (clocks set back): the EARLIER instant, the first time
+///   the wall clock showed that reading.
+/// - A skipped hour (clocks set forward): the reading is taken with the
+///   offset in force before the change, so `02:30` on a spring-forward night
+///   is the instant one hour after `01:30` (shown as `03:30` afterwards).
+/// - No offset found within three hours before a skipped reading: `None`.
+///
+/// The repeated-hour and skipped-hour results are NORMALIZATION CHOICES of
+/// this parser. The source supplied no offset; neither result is evidence of
+/// one, and the stored instant must not be presented as source-stated.
+fn resolve_local_date_time(
+    naive: chrono::NaiveDateTime,
+    zone: chrono_tz::Tz,
+) -> Option<DateTime<Utc>> {
+    use chrono::{LocalResult, Offset, TimeZone};
+
+    match zone.from_local_datetime(&naive) {
+        LocalResult::Single(resolved) => Some(resolved.with_timezone(&Utc)),
+        LocalResult::Ambiguous(earlier, _later) => Some(earlier.with_timezone(&Utc)),
+        LocalResult::None => {
+            let before = naive.checked_sub_signed(chrono::Duration::hours(3))?;
+            let offset = zone.from_local_datetime(&before).earliest()?.offset().fix();
+            let utc_naive = naive.checked_sub_signed(chrono::Duration::seconds(i64::from(
+                offset.local_minus_utc(),
+            )))?;
+            Some(DateTime::<Utc>::from_naive_utc_and_offset(utc_naive, Utc))
+        }
+    }
+}
+
 fn parse_source_event_time(raw: Option<String>) -> Option<DateTime<Utc>> {
+    parse_source_event_time_in_zone(raw, declared_source_timezone())
+}
+
+/// Parse an extractor-supplied event time.
+///
+/// - A value with a UTC offset (RFC 3339) is that instant, whatever `zone` is.
+/// - A date, a month (`YYYY-MM`) or a year (`YYYY`) stays a calendar value
+///   stored at 00:00Z of its first day, whatever `zone` is.
+/// - An offset-less date-time (`T` or space separated) is a local wall-clock
+///   time. With a declared `zone` it is resolved there
+///   ([`resolve_local_date_time`]). With no declared zone it is dropped with
+///   a warning and counted: it is never read as UTC.
+fn parse_source_event_time_in_zone(
+    raw: Option<String>,
+    zone: Option<chrono_tz::Tz>,
+) -> Option<DateTime<Utc>> {
     let raw = raw?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -265,8 +513,16 @@ fn parse_source_event_time(raw: Option<String>) -> Option<DateTime<Utc>> {
         return Some(dt.with_timezone(&Utc));
     }
 
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+    if let Some(naive) = parse_offset_less_date_time(trimmed) {
+        let Some(zone) = zone else {
+            record_source_event_time_drop(SOURCE_EVENT_TIME_DROP_NO_ZONE);
+            return None;
+        };
+        let resolved = resolve_local_date_time(naive, zone);
+        if resolved.is_none() {
+            record_source_event_time_drop(SOURCE_EVENT_TIME_DROP_UNRESOLVABLE);
+        }
+        return resolved;
     }
 
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
@@ -297,7 +553,7 @@ fn parse_source_event_time(raw: Option<String>) -> Option<DateTime<Utc>> {
         }
     }
 
-    tracing::debug!("Ignoring non-parseable source_event_time: {trimmed}");
+    record_source_event_time_drop(SOURCE_EVENT_TIME_DROP_UNPARSEABLE);
     None
 }
 
@@ -1962,7 +2218,46 @@ pub struct AgenticExtractor {
 }
 
 impl AgenticExtractor {
+    /// Creates an agentic extractor after validating the process settings it
+    /// reads from the environment ([`validate_agentic_extraction_settings`]).
+    ///
+    /// The first validation fixes the fallback zone for this process. Unset
+    /// is a supported configuration.
+    ///
+    /// # Errors
+    ///
+    /// `PipelineError::ConfigError` when [`SOURCE_LOCAL_TIMEZONE_ENV`] is not
+    /// blank and is not an IANA time zone name, or differs from the zone
+    /// already fixed for this process.
+    pub fn try_new(config: AgenticExtractorConfig) -> Result<Self, PipelineError> {
+        validate_agentic_extraction_settings()?;
+        Ok(Self::new(config))
+    }
+
+    /// [`Self::try_new`] with the zone setting passed in instead of read from
+    /// the environment.
+    ///
+    /// Succeeds when the process has no fixed zone yet (this setting fixes
+    /// it) or is already fixed to the same setting.
+    ///
+    /// # Errors
+    ///
+    /// `PipelineError::ConfigError`, without echoing either setting, for a
+    /// `source_local_timezone` that is not blank and not an IANA time zone
+    /// name, or that differs from the zone already fixed for this process,
+    /// whether an earlier initialization or an earlier parse fixed it.
+    pub fn try_new_with_source_local_timezone_setting(
+        config: AgenticExtractorConfig,
+        source_local_timezone: Option<&str>,
+    ) -> Result<Self, PipelineError> {
+        fix_source_local_timezone_in(&SOURCE_LOCAL_TIMEZONE, source_local_timezone)?;
+        Ok(Self::new(config))
+    }
+
     /// Creates a new agentic extractor with the given configuration.
+    ///
+    /// Does not validate environment settings; a host should initialize its
+    /// extractor with [`Self::try_new`].
     #[must_use]
     pub fn new(config: AgenticExtractorConfig) -> Self {
         let manifest = PluginManifest {
@@ -4569,6 +4864,356 @@ mod tests {
         let a = &assertions[0];
         assert!(a.source_event_time.is_none());
         assert!(a.source_event_time_precision.is_none());
+    }
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, sec: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, sec).unwrap()
+    }
+
+    fn stockholm() -> Option<chrono_tz::Tz> {
+        Some(chrono_tz::Europe::Stockholm)
+    }
+
+    fn parse_in(raw: &str, zone: Option<chrono_tz::Tz>) -> Option<DateTime<Utc>> {
+        parse_source_event_time_in_zone(Some(raw.to_string()), zone)
+    }
+
+    #[test]
+    fn source_event_time_offset_less_local_time_resolves_in_declared_zone() {
+        // Winter: Europe/Stockholm is UTC+1.
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+        // Summer: UTC+2.
+        assert_eq!(
+            parse_in("2026-07-05T08:30:00", stockholm()),
+            Some(utc(2026, 7, 5, 6, 30, 0))
+        );
+        // The space separated form, minutes only and fractional seconds read the same way.
+        assert_eq!(
+            parse_in("2026-11-05 08:30:00", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+        assert_eq!(
+            parse_in("2026-11-05T08:30", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+        assert_eq!(
+            parse_in("2026-11-05 08:30", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00.250", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0) + chrono::Duration::milliseconds(250))
+        );
+    }
+
+    #[test]
+    fn source_event_time_with_offset_ignores_declared_zone() {
+        for zone in [None, stockholm(), Some(chrono_tz::America::New_York)] {
+            assert_eq!(
+                parse_in("2026-11-05T08:30:00+01:00", zone),
+                Some(utc(2026, 11, 5, 7, 30, 0))
+            );
+            assert_eq!(
+                parse_in("2026-11-05T08:30:00Z", zone),
+                Some(utc(2026, 11, 5, 8, 30, 0))
+            );
+        }
+    }
+
+    #[test]
+    fn source_event_time_calendar_values_ignore_declared_zone() {
+        for zone in [None, stockholm(), Some(chrono_tz::Pacific::Auckland)] {
+            assert_eq!(
+                parse_in("2026-11-05", zone),
+                Some(utc(2026, 11, 5, 0, 0, 0))
+            );
+            assert_eq!(parse_in("2026-11", zone), Some(utc(2026, 11, 1, 0, 0, 0)));
+            assert_eq!(parse_in("2026", zone), Some(utc(2026, 1, 1, 0, 0, 0)));
+        }
+    }
+
+    #[test]
+    fn source_event_time_repeated_hour_takes_the_earlier_instant() {
+        // 2026-10-25 03:00 CEST -> 02:00 CET: 02:30 happens twice.
+        assert_eq!(
+            parse_in("2026-10-25T02:30:00", stockholm()),
+            Some(utc(2026, 10, 25, 0, 30, 0))
+        );
+    }
+
+    #[test]
+    fn source_event_time_skipped_hour_uses_the_offset_before_the_change() {
+        // 2026-03-29 02:00 CET -> 03:00 CEST: 02:30 does not exist.
+        assert_eq!(
+            parse_in("2026-03-29T02:30:00", stockholm()),
+            Some(utc(2026, 3, 29, 1, 30, 0))
+        );
+    }
+
+    #[test]
+    fn source_event_time_offset_less_local_time_without_zone_is_dropped_and_counted() {
+        for raw in [
+            "2026-11-05T08:30:00",
+            "2026-11-05 08:30:00",
+            "2026-11-05T08:30",
+        ] {
+            let before = source_event_time_drop_count();
+            assert_eq!(parse_in(raw, None), None, "{raw} must not be read as UTC");
+            assert!(
+                source_event_time_drop_count() > before,
+                "{raw} drop is counted"
+            );
+        }
+    }
+
+    #[test]
+    fn source_event_time_unparseable_is_dropped_and_counted() {
+        let before = source_event_time_drop_count();
+        assert_eq!(parse_in("next Tuesday", stockholm()), None);
+        assert!(source_event_time_drop_count() > before);
+        // Empty and absent values are not drops.
+        let settled = source_event_time_drop_count();
+        assert_eq!(parse_in("   ", stockholm()), None);
+        assert_eq!(parse_source_event_time_in_zone(None, stockholm()), None);
+        // Other tests may drop concurrently, so only a lower bound is stable here.
+        assert!(source_event_time_drop_count() >= settled);
+    }
+
+    #[test]
+    fn source_local_timezone_setting_unset_or_blank_declares_no_zone() {
+        assert_eq!(parse_source_local_timezone_setting(None).unwrap(), None);
+        assert_eq!(parse_source_local_timezone_setting(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_source_local_timezone_setting(Some("   ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_source_local_timezone_setting(Some(" Europe/Stockholm ")).unwrap(),
+            stockholm()
+        );
+    }
+
+    #[test]
+    fn source_local_timezone_setting_invalid_is_a_configuration_error() {
+        for invalid in ["Europe/Atlantis", "+01:00", "CET+1", "stockholm time"] {
+            match parse_source_local_timezone_setting(Some(invalid)) {
+                Err(PipelineError::ConfigError(message)) => {
+                    assert!(message.starts_with("source_local_timezone_invalid"));
+                    assert!(message.contains(SOURCE_LOCAL_TIMEZONE_ENV));
+                    assert!(
+                        !message.contains(invalid),
+                        "the configured value is not echoed: {message}"
+                    );
+                }
+                other => panic!("{invalid} must be a configuration error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn extractor_initialization_rejects_an_invalid_source_local_timezone() {
+        let error = AgenticExtractor::try_new_with_source_local_timezone_setting(
+            make_config(),
+            Some("Europe/Atlantis"),
+        )
+        .expect_err("an invalid zone must fail initialization");
+        assert!(matches!(error, PipelineError::ConfigError(_)));
+
+        // Unset is a supported configuration.
+        let extractor =
+            AgenticExtractor::try_new_with_source_local_timezone_setting(make_config(), None)
+                .expect("no declared zone is supported");
+        assert_eq!(extractor.model(), "gpt-4o");
+    }
+
+    fn assert_content_free_conflict(result: Result<Option<chrono_tz::Tz>, PipelineError>) {
+        match result {
+            Err(PipelineError::ConfigError(message)) => {
+                assert!(message.starts_with("source_local_timezone_conflict"));
+                for zone in ["Stockholm", "Etc/UTC", "UTC", "Europe"] {
+                    assert!(
+                        !message.contains(zone),
+                        "neither setting is echoed: {message}"
+                    );
+                }
+            }
+            other => panic!("a different setting must be a configuration error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_local_timezone_same_setting_again_succeeds() {
+        let cell = std::sync::OnceLock::new();
+        assert_eq!(
+            fix_source_local_timezone_in(&cell, Some("Europe/Stockholm")).unwrap(),
+            stockholm()
+        );
+        assert_eq!(
+            fix_source_local_timezone_in(&cell, Some(" Europe/Stockholm ")).unwrap(),
+            stockholm()
+        );
+        // Unset fixed first, unset or blank again.
+        let unset = std::sync::OnceLock::new();
+        assert_eq!(fix_source_local_timezone_in(&unset, None).unwrap(), None);
+        assert_eq!(
+            fix_source_local_timezone_in(&unset, Some("  ")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn source_local_timezone_different_setting_after_fixing_is_refused() {
+        let cell = std::sync::OnceLock::new();
+        fix_source_local_timezone_in(&cell, Some("Europe/Stockholm")).unwrap();
+
+        assert_content_free_conflict(fix_source_local_timezone_in(&cell, Some("Etc/UTC")));
+        assert_content_free_conflict(fix_source_local_timezone_in(&cell, None));
+
+        // The refused setting did not take effect: the parser still reads the
+        // fixed zone (winter, UTC+1).
+        let zone = declared_source_timezone_in(&cell, || Ok("Etc/UTC".to_string()));
+        assert_eq!(zone, stockholm());
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00", zone),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+
+        // An invalid name is still reported as invalid, not as a conflict.
+        match fix_source_local_timezone_in(&cell, Some("Europe/Atlantis")) {
+            Err(PipelineError::ConfigError(message)) => {
+                assert!(message.starts_with("source_local_timezone_invalid"));
+            }
+            other => panic!("expected an invalid-name error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_local_timezone_fixed_by_a_lazy_parse_refuses_a_different_setting() {
+        // A parse ran before any initialization and fixed "not declared".
+        let unset_first = std::sync::OnceLock::new();
+        assert_eq!(
+            declared_source_timezone_in(&unset_first, || Err(std::env::VarError::NotPresent)),
+            None
+        );
+        assert_content_free_conflict(fix_source_local_timezone_in(
+            &unset_first,
+            Some("Europe/Stockholm"),
+        ));
+        assert_eq!(
+            fix_source_local_timezone_in(&unset_first, None).unwrap(),
+            None
+        );
+
+        // A parse fixed a declared zone from the environment value.
+        let zone_first = std::sync::OnceLock::new();
+        assert_eq!(
+            declared_source_timezone_in(&zone_first, || Ok("Europe/Stockholm".to_string())),
+            stockholm()
+        );
+        assert_eq!(
+            fix_source_local_timezone_in(&zone_first, Some("Europe/Stockholm")).unwrap(),
+            stockholm()
+        );
+        assert_content_free_conflict(fix_source_local_timezone_in(&zone_first, Some("Etc/UTC")));
+
+        // A parse met an invalid environment value and fixed "not declared".
+        let invalid_first = std::sync::OnceLock::new();
+        assert_eq!(
+            declared_source_timezone_in(&invalid_first, || Ok("Europe/Atlantis".to_string())),
+            None
+        );
+        assert_content_free_conflict(fix_source_local_timezone_in(
+            &invalid_first,
+            Some("Europe/Stockholm"),
+        ));
+    }
+
+    fn not_unicode() -> std::env::VarError {
+        // What std::env::var returns for a variable that is present but not
+        // valid Unicode. The carried value is never inspected or echoed.
+        std::env::VarError::NotUnicode(std::ffi::OsString::from("not-inspected"))
+    }
+
+    #[test]
+    fn source_local_timezone_present_but_not_unicode_is_invalid_not_unset() {
+        // Reading the variable: absent is "no setting", non-Unicode is an error.
+        assert_eq!(
+            source_local_timezone_setting_from(Err(std::env::VarError::NotPresent)).unwrap(),
+            None
+        );
+        assert_eq!(
+            source_local_timezone_setting_from(Ok("Europe/Stockholm".to_string())).unwrap(),
+            Some("Europe/Stockholm".to_string())
+        );
+        match source_local_timezone_setting_from(Err(not_unicode())) {
+            Err(PipelineError::ConfigError(message)) => {
+                assert!(message.starts_with("source_local_timezone_invalid"));
+                assert!(message.contains(SOURCE_LOCAL_TIMEZONE_ENV));
+                assert!(
+                    !message.contains("not-inspected"),
+                    "the value is not echoed"
+                );
+            }
+            other => panic!("a non-Unicode setting must be invalid, got {other:?}"),
+        }
+
+        // Managed validation refuses it and fixes nothing.
+        let cell = std::sync::OnceLock::new();
+        match validate_agentic_extraction_settings_in(&cell, Err(not_unicode())) {
+            Err(PipelineError::ConfigError(message)) => {
+                assert!(message.starts_with("source_local_timezone_invalid"));
+            }
+            other => panic!("managed validation must refuse it, got {other:?}"),
+        }
+        assert!(cell.get().is_none(), "a refused setting fixes no zone");
+        // Absent and valid settings still validate on the same path.
+        validate_agentic_extraction_settings_in(&cell, Err(std::env::VarError::NotPresent))
+            .unwrap();
+        assert_eq!(cell.get(), Some(&None));
+        let declared = std::sync::OnceLock::new();
+        validate_agentic_extraction_settings_in(&declared, Ok("Europe/Stockholm".to_string()))
+            .unwrap();
+        assert_eq!(declared.get(), Some(&stockholm()));
+
+        // A library parse has no error channel: it drops the fallback (one
+        // warning) and reads offset-less values as "no zone declared".
+        let lazy = std::sync::OnceLock::new();
+        let zone = declared_source_timezone_in(&lazy, || Err(not_unicode()));
+        assert_eq!(zone, None);
+        assert_eq!(parse_in("2026-11-05T08:30:00", zone), None);
+    }
+
+    #[test]
+    fn source_local_timezone_names_with_equal_offsets_are_different_settings() {
+        let cell = std::sync::OnceLock::new();
+        fix_source_local_timezone_in(&cell, Some("UTC")).unwrap();
+        fix_source_local_timezone_in(&cell, Some("UTC")).unwrap();
+        assert_content_free_conflict(fix_source_local_timezone_in(&cell, Some("Etc/UTC")));
+    }
+
+    #[test]
+    fn source_event_time_in_etc_utc_reproduces_the_earlier_utc_reading() {
+        // Before the declared-zone rule a space-separated value was read as
+        // UTC. A deployment that relied on that selects Etc/UTC.
+        let etc_utc = parse_source_local_timezone_setting(Some("Etc/UTC")).unwrap();
+        assert!(etc_utc.is_some());
+        assert_eq!(
+            parse_in("2026-11-05 08:30:00", etc_utc),
+            Some(utc(2026, 11, 5, 8, 30, 0))
+        );
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00", etc_utc),
+            Some(utc(2026, 11, 5, 8, 30, 0))
+        );
+        // An explicit source offset still wins over the fallback zone.
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00+01:00", etc_utc),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
     }
 
     #[test]

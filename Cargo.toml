@@ -111,6 +111,7 @@ uuid = { version = "1.11", features = ["v4", "v5", "v7", "serde", "js"] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 
 # Config
 config = "0.14"

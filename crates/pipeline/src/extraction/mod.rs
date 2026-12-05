@@ -26,8 +26,9 @@ pub(crate) use extractor::ExtractionRepairContext;
 pub use extractor::*;
 pub use plan::*;
 pub use support::{
-    verify_assertion_support, AssertionSupportVerifier, SupportCandidate, SupportVerdict,
-    SupportVerification, SUPPORT_VERIFIER_VERSION,
+    verify_assertion_support, AssertionSupportVerifier, OccurrenceEvidence,
+    OccurrenceSupportVerdict, OccurrenceVerification, SupportCandidate, SupportVerdict,
+    SupportVerification, OCCURRENCE_CONTRACT_VERSION, SUPPORT_VERIFIER_VERSION,
 };
 pub use validator::*;
 

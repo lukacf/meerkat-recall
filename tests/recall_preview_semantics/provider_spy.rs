@@ -475,7 +475,7 @@ async fn handle_request(
             .as_str()
             .is_some_and(|model| model.ends_with("-independent-support"))
         {
-            json!({"decisions":[{"index":0,"supported":false}]})
+            json!({"decisions":[{"index":0,"supported":false,"occurrence":false}]})
         } else {
             extraction
         };

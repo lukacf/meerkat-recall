@@ -19,6 +19,169 @@ use std::sync::Mutex;
 
 const SPACE: &str = "overlapping-graph-progress";
 const QUOTE: &str = "Aria works at Cedar.";
+/// A genuine action with the same two participants, for the event side of
+/// the same publication path.
+const ACTION_QUOTE: &str = "Aria joined Cedar.";
+
+/// What the three partitioned sources state, and what the publication must
+/// therefore contain.
+#[derive(Clone, Copy)]
+struct GraphScenario {
+    /// Complete text of every source document, and the exact evidence quote.
+    quote: &'static str,
+    /// Predicate of the single claim extracted from it.
+    predicate: &'static str,
+    /// Whether the claim is an occurrence: one timeline event per
+    /// publication. A standing fact publishes its relationship and no event.
+    occurrence: bool,
+}
+
+/// The shared contact fixture's standing fact, verified for support only.
+const STANDING_FACT: GraphScenario = GraphScenario {
+    quote: QUOTE,
+    predicate: "works_at",
+    occurrence: false,
+};
+
+/// An action, verified for support and decided as an occurrence for exactly
+/// this claim.
+const ACTION: GraphScenario = GraphScenario {
+    quote: ACTION_QUOTE,
+    predicate: "joined",
+    occurrence: true,
+};
+
+/// Fixed oracle for the action claim: it supports exactly "Aria joined
+/// Cedar" over exactly its quote, and decides that this claim is an
+/// occurrence. It answers nothing else, in particular not the standing
+/// `works_at` claim of the shared contact fixture.
+struct JoinedSupport;
+
+impl JoinedSupport {
+    fn supports(candidate: &elephant_pipeline::extraction::SupportCandidate) -> bool {
+        candidate.quote == ACTION_QUOTE
+            && candidate.claim["subject"] == "Aria"
+            && candidate.claim["predicate"] == "joined"
+            && candidate.claim["object"] == "Cedar"
+            && candidate.claim["literal"].is_null()
+            && candidate.claim["subject_type"] == "person"
+            && candidate.claim["object_type"] == "org"
+            && candidate.claim["subject_entity"].is_null()
+            && candidate.claim["object_entity"].is_null()
+            && candidate.claim["event_time"].is_null()
+            && candidate.claim["event_precision"].is_null()
+            && candidate.claim["event_title"].is_null()
+            && candidate.claim["event_lineage"].is_null()
+    }
+}
+
+#[async_trait::async_trait]
+impl elephant_pipeline::extraction::AssertionSupportVerifier for JoinedSupport {
+    #[expect(
+        clippy::unnecessary_literal_bound,
+        reason = "Keep this support verifier implementation aligned with the trait identity signature"
+    )]
+    fn identity(&self) -> &str {
+        "joined-graph-known-answer-v1"
+    }
+
+    async fn verify(
+        &self,
+        candidates: &[elephant_pipeline::extraction::SupportCandidate],
+    ) -> Result<Vec<elephant_pipeline::extraction::SupportVerdict>, PipelineError> {
+        Ok(candidates
+            .iter()
+            .map(|candidate| elephant_pipeline::extraction::SupportVerdict {
+                index: candidate.index,
+                supported: Self::supports(candidate),
+            })
+            .collect())
+    }
+
+    fn occurrence_identity(&self) -> Option<&str> {
+        Some("joined-graph-occurrence-known-answer-v1")
+    }
+
+    async fn verify_with_occurrence(
+        &self,
+        candidates: &[elephant_pipeline::extraction::SupportCandidate],
+    ) -> Result<Vec<elephant_pipeline::extraction::OccurrenceSupportVerdict>, PipelineError> {
+        Ok(candidates
+            .iter()
+            .map(|candidate| {
+                let supported = Self::supports(candidate);
+                elephant_pipeline::extraction::OccurrenceSupportVerdict {
+                    index: candidate.index,
+                    supported,
+                    // Joining is something that happened; the decision is
+                    // for this claim only.
+                    occurrence: Some(supported),
+                }
+            })
+            .collect())
+    }
+}
+
+/// Extracts the scenario's single claim. The standing fact goes through the
+/// shared contact extractor unchanged; the action is built and verified here.
+struct ScenarioExtractor<T> {
+    standing: T,
+    scenario: GraphScenario,
+}
+
+#[async_trait::async_trait]
+impl<T: Extractor> Extractor for ScenarioExtractor<T> {
+    fn manifest(&self) -> &elephant_types::records::work::PluginManifest {
+        self.standing.manifest()
+    }
+
+    async fn extract(&self, ctx: ExtractionContext) -> Result<ExtractionResult, PipelineError> {
+        if !self.scenario.occurrence {
+            return self.standing.extract(ctx).await;
+        }
+        let start = ctx.node_text.find(ACTION_QUOTE).ok_or_else(|| {
+            PipelineError::ExtractionError("known action Graph fixture quote missing".into())
+        })?;
+        let mut assertions = vec![elephant_pipeline::extraction::RawAssertion {
+            support_verification: None,
+            subject_text: "Aria".into(),
+            predicate_text: "joined".into(),
+            object_text: Some("Cedar".into()),
+            object_literal: None,
+            evidence_span: elephant_types::records::assertion::EvidenceSpan {
+                revision: Link::new(ctx.revision_id.clone()),
+                node: Some(Link::new(ctx.node_id.clone())),
+                start: u32::try_from(start).expect("bounded fixture"),
+                end: u32::try_from(start + ACTION_QUOTE.len()).expect("bounded fixture"),
+                quote_hash: elephant_pipeline::extraction::AssertionValidator::hash_quote(
+                    ACTION_QUOTE,
+                ),
+            },
+            confidence: 0.99,
+            quote: Some(ACTION_QUOTE.into()),
+            source_event_time: None,
+            source_event_time_precision: None,
+            event_title: None,
+            event_lineage_key: None,
+            subject_entity_id: None,
+            subject_entity_type: Some("person".into()),
+            object_entity_id: None,
+            object_entity_type: Some("org".into()),
+            significance: Some("high".into()),
+        }];
+        elephant_pipeline::extraction::verify_assertion_support(
+            &mut assertions,
+            &ctx.node_text,
+            &JoinedSupport,
+        )
+        .await?;
+        Ok(ExtractionResult::new(
+            assertions,
+            0,
+            "joined-graph-known-answer-v1".into(),
+        ))
+    }
+}
 const FINALIZE: &str = elephant_pipeline::source_finalization::FINALIZE_SOURCE_REVISION_KIND;
 
 /// Diagnostic observations never schedule work or change the original outcome.
@@ -254,7 +417,11 @@ impl<T: Extractor> Extractor for CountedExtractor<T> {
     }
 }
 
-async fn accept_graph(storage: &StorageClient, index: usize) -> PublicationFence {
+async fn accept_graph(
+    storage: &StorageClient,
+    index: usize,
+    scenario: GraphScenario,
+) -> PublicationFence {
     // An agent-authored manual document uses the same admitted source pipeline;
     // this fixture exercises the typed intake seam, not HTTP authentication.
     let actor = if index == 2 {
@@ -269,7 +436,7 @@ async fn accept_graph(storage: &StorageClient, index: usize) -> PublicationFence
             actor.into(),
         ),
         SourceType::Manual,
-        elephant_pipeline::extraction::AssertionValidator::hash_quote(QUOTE),
+        elephant_pipeline::extraction::AssertionValidator::hash_quote(scenario.quote),
     );
     source.external_id = Some(format!("overlap-source-{index}"));
     // Separate authorized envelopes make unrelated corpus inputs deterministic
@@ -279,7 +446,7 @@ async fn accept_graph(storage: &StorageClient, index: usize) -> PublicationFence
         .set_manual_doc_template(&ManualDocTemplate {
             doc_id: RecordId::new_v4(TableName::Doc).to_string(),
             title: format!("Overlapping Graph source {index}"),
-            text: QUOTE.into(),
+            text: scenario.quote.into(),
             sidecar_text: None,
             media_attachments: vec![],
             rendition_key: format!("overlap-source-{index}"),
@@ -355,7 +522,7 @@ async fn ready_to_prepare(storage: &StorageClient, item: &WorkItem) -> bool {
     clippy::future_not_send,
     reason = "The fixture deliberately polls boxed_local dispatch futures on one task; it never spawns or transfers this driver"
 )]
-async fn overlapping_graph_progress(backend: provider_spy::Backend) {
+async fn overlapping_graph_progress(backend: provider_spy::Backend, scenario: GraphScenario) {
     let storage = Box::pin(provider_spy::storage(backend)).await.unwrap();
     let spy = provider_spy::Spy::start().await.unwrap();
     Box::pin(provider_spy::configure(
@@ -367,11 +534,14 @@ async fn overlapping_graph_progress(backend: provider_spy::Backend) {
     .await
     .unwrap();
     let mut publications = vec![
-        Box::pin(accept_graph(&storage, 0)).await,
-        Box::pin(accept_graph(&storage, 1)).await,
+        Box::pin(accept_graph(&storage, 0, scenario)).await,
+        Box::pin(accept_graph(&storage, 1, scenario)).await,
     ];
     let extractor = Arc::new(CountedExtractor {
-        inner: known_graph_extractor(),
+        inner: ScenarioExtractor {
+            standing: known_graph_extractor(),
+            scenario,
+        },
         calls: AtomicUsize::new(0),
     });
     let items = WorkItemRepository::new(storage.clone());
@@ -432,7 +602,7 @@ async fn overlapping_graph_progress(backend: provider_spy::Backend) {
                     .published_revision
                     .is_none());
             }
-            publications.push(Box::pin(accept_graph(&storage, 2)).await);
+            publications.push(Box::pin(accept_graph(&storage, 2, scenario)).await);
             release.send(true).unwrap();
         }
         // Real worker batch selection enforces run_after and original leases;
@@ -574,7 +744,7 @@ async fn overlapping_graph_progress(backend: provider_spy::Backend) {
         3,
         "publication retries cannot replay successful extraction"
     );
-    verify_graph_receipts(&storage, &publications).await;
+    verify_graph_receipts(&storage, &publications, scenario).await;
     let requests = spy.requests().unwrap();
     assert_eq!(
         requests.len(),
@@ -619,7 +789,11 @@ async fn overlapping_graph_progress(backend: provider_spy::Backend) {
     clippy::suspicious_operation_groupings,
     reason = "Each support row must match both the source ID and that source publication's distinct revision ID"
 )]
-async fn verify_graph_receipts(storage: &StorageClient, publications: &[PublicationFence]) {
+async fn verify_graph_receipts(
+    storage: &StorageClient,
+    publications: &[PublicationFence],
+    scenario: GraphScenario,
+) {
     let sources = SourcePublicationRepository::new(storage.clone());
     let manifests = SourcePublicationManifestRepository::new(storage.clone());
     let canonical = CanonicalRepository::new(storage.clone());
@@ -646,7 +820,16 @@ async fn verify_graph_receipts(storage: &StorageClient, publications: &[Publicat
         "two entities per exact security partition"
     );
     assert_eq!(relationships.len(), 3);
-    assert_eq!(events.len(), 3);
+    if scenario.occurrence {
+        // One event per publication; which one belongs to which publication
+        // and what it carries is checked per partition below.
+        assert_eq!(events.len(), publications.len());
+    } else {
+        // A standing fact verified by a support-only oracle: the fact and its
+        // relationship are published, and the occurrence rule creates no
+        // timeline event for it.
+        assert!(events.is_empty());
+    }
     for publication in publications {
         let operation = sources
             .operation(SPACE, &publication.operation_id)
@@ -720,18 +903,12 @@ async fn verify_graph_receipts(storage: &StorageClient, publications: &[Publicat
             .collect::<Vec<_>>();
         assert_eq!(source_relationships.len(), 1);
         let relationship = source_relationships[0];
-        let source_events = events
-            .iter()
-            .filter(|row| row.base.provenance.sources.contains(&publication.source_id))
-            .collect::<Vec<_>>();
-        assert_eq!(source_events.len(), 1);
-        let event = source_events[0];
 
         // Expected identities come from the fixed extraction's names within this
         // exact source partition, not from the endpoints being checked.
         assert_eq!(assertion.subject_text, "Aria");
         assert_eq!(assertion.object_text.as_deref(), Some("Cedar"));
-        assert_eq!(assertion.predicate_id.as_deref(), Some("works_at"));
+        assert_eq!(assertion.predicate_id.as_deref(), Some(scenario.predicate));
         assert_eq!(
             assertion.subject_entity.as_ref().map(Link::id),
             Some(&aria.base.id)
@@ -742,18 +919,29 @@ async fn verify_graph_receipts(storage: &StorageClient, publications: &[Publicat
         );
         assert_eq!(relationship.subject.id(), &aria.base.id);
         assert_eq!(relationship.object.id(), &cedar.base.id);
-        assert_eq!(relationship.rel_type, "works_at");
+        assert_eq!(relationship.rel_type, scenario.predicate);
         assert_eq!(relationship.evidence.len(), 1);
         assert_eq!(relationship.evidence[0].assertion.id(), &assertion.base.id);
         assert_eq!(relationship.evidence[0].span, assertion.evidence);
-        assert_eq!(
-            event.assertion_refs,
-            vec![Link::new(assertion.base.id.clone())]
-        );
-        assert_eq!(
-            event.source_refs,
-            vec![Link::new(publication.source_id.clone())]
-        );
+
+        // Exactly one event for this publication when the claim is an
+        // occurrence, none when it is a standing fact.
+        let source_events = events
+            .iter()
+            .filter(|row| row.base.provenance.sources.contains(&publication.source_id))
+            .collect::<Vec<_>>();
+        assert_eq!(source_events.len(), usize::from(scenario.occurrence));
+        let event = source_events.first().copied();
+        if let Some(event) = event {
+            assert_eq!(
+                event.assertion_refs,
+                vec![Link::new(assertion.base.id.clone())]
+            );
+            assert_eq!(
+                event.source_refs,
+                vec![Link::new(publication.source_id.clone())]
+            );
+        }
 
         let aria_subjects = vec![Link::new(aria.base.id.clone())];
         let cedar_subjects = vec![Link::new(cedar.base.id.clone())];
@@ -764,8 +952,10 @@ async fn verify_graph_receipts(storage: &StorageClient, publications: &[Publicat
             (&cedar.base, &source.base.subjects),
             (&assertion.base, &aria_subjects),
             (&relationship.base, &aria_subjects),
-            (&event.base, &participants),
-        ] {
+        ]
+        .into_iter()
+        .chain(event.map(|event| (&event.base, &participants)))
+        {
             assert_eq!(base.security, source.base.security);
             assert_eq!(
                 &base.subjects, expected_subjects,
@@ -786,11 +976,10 @@ async fn verify_graph_receipts(storage: &StorageClient, publications: &[Publicat
         // different views. Preserve mandatory entity-self/endpoint subjects.
         assert_eq!(aria.subjects(), aria_subjects);
         assert_eq!(cedar.subjects(), cedar_subjects);
-        for mut effective in [
-            assertion.subjects(),
-            relationship.subjects(),
-            event.subjects(),
-        ] {
+        for mut effective in [assertion.subjects(), relationship.subjects()]
+            .into_iter()
+            .chain(event.map(HasSecurity::subjects))
+        {
             effective.sort_by_key(|subject| subject.id().to_string());
             assert_eq!(effective, participants);
         }
@@ -798,7 +987,43 @@ async fn verify_graph_receipts(storage: &StorageClient, publications: &[Publicat
         assert_eq!(cedar.subjects_state(), SubjectsState::Complete);
         assert_eq!(relationship.subjects_state(), SubjectsState::Complete);
         assert_eq!(assertion.subjects_state(), SubjectsState::Unknown);
-        assert_eq!(event.subjects_state(), SubjectsState::Unknown);
+        if let Some(event) = event {
+            assert_eq!(event.subjects_state(), SubjectsState::Unknown);
+            // No reference of this event leaves its partition: not to another
+            // publication's assertion, source or participants.
+            for other in publications {
+                if other.source_id == publication.source_id {
+                    continue;
+                }
+                assert!(!event.base.provenance.sources.contains(&other.source_id));
+                assert!(event
+                    .source_refs
+                    .iter()
+                    .all(|source| source.id() != &other.source_id));
+            }
+            let foreign_assertions = assertions
+                .iter()
+                .filter(|row| !row.base.provenance.sources.contains(&publication.source_id))
+                .map(|row| &row.base.id)
+                .collect::<Vec<_>>();
+            assert_eq!(foreign_assertions.len(), publications.len() - 1);
+            assert!(event
+                .assertion_refs
+                .iter()
+                .all(|reference| !foreign_assertions.contains(&reference.id())));
+            let foreign_entities = entities
+                .iter()
+                .filter(|row| !row.base.provenance.sources.contains(&publication.source_id))
+                .map(|row| &row.base.id)
+                .collect::<Vec<_>>();
+            assert_eq!(foreign_entities.len(), 2 * (publications.len() - 1));
+            assert!(event
+                .base
+                .subjects
+                .iter()
+                .chain(event.subjects().iter())
+                .all(|subject| !foreign_entities.contains(&subject.id())));
+        }
         assert_eq!(
             assertion.evidence.revision.id(),
             &manifest.bundles[0].revision_id
@@ -809,7 +1034,7 @@ async fn verify_graph_receipts(storage: &StorageClient, publications: &[Publicat
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(evidence.quote, QUOTE);
+        assert_eq!(evidence.quote, scenario.quote);
         let support = sources
             .support_for_record(SPACE, &assertion.base.id)
             .await
@@ -826,6 +1051,7 @@ async fn verify_graph_receipts(storage: &StorageClient, publications: &[Publicat
 async fn surreal_overlapping_graph_sources_and_later_agent_write_complete() {
     Box::pin(overlapping_graph_progress(
         provider_spy::Backend::SurrealMemory,
+        STANDING_FACT,
     ))
     .await;
 }
@@ -834,6 +1060,27 @@ async fn surreal_overlapping_graph_sources_and_later_agent_write_complete() {
 async fn embedded_overlapping_graph_sources_and_later_agent_write_complete() {
     Box::pin(overlapping_graph_progress(
         provider_spy::Backend::ElephantDb,
+        STANDING_FACT,
+    ))
+    .await;
+}
+
+/// The same publication path with an action instead of a standing fact: each
+/// publication gets exactly one timeline event, inside its own partition.
+#[tokio::test]
+async fn surreal_overlapping_action_sources_publish_one_partitioned_event_each() {
+    Box::pin(overlapping_graph_progress(
+        provider_spy::Backend::SurrealMemory,
+        ACTION,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn embedded_overlapping_action_sources_publish_one_partitioned_event_each() {
+    Box::pin(overlapping_graph_progress(
+        provider_spy::Backend::ElephantDb,
+        ACTION,
     ))
     .await;
 }

@@ -983,15 +983,27 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
 /// envelope that echoed its id and has malformed decisions.
 const SUPPORT_OUTPUT_DISPATCHES: u32 = 3;
 
-/// The agent's wording for a provider call that completed without output.
-/// Once its retries are spent the agent keeps only the text of the failed
-/// call, so the terminal form is recognized by this sentence; a test pins
-/// it to the agent's own constructor.
-const EMPTY_PROVIDER_RESPONSE: &str = "completed without user-visible text";
+/// The agent's complete cause for a provider call that completed without
+/// output: the whole message of its empty-response failure. A test pins it
+/// to the agent's own constructor.
+const EMPTY_PROVIDER_RESPONSE: &str =
+    "LLM completed without user-visible text, images, or tool calls";
+
+/// The heads under which the agent reports a failed provider call once the
+/// run has ended on it: retries spent, or a failure that was not retried.
+/// After the head comes "<provider>): <cause>".
+const TERMINAL_LLM_FAILURE_HEADS: [&str; 2] = [
+    "retry exhausted: LLM error (",
+    "LLM failure terminal turn: LLM error (",
+];
 
 /// Whether an agent failure is the provider completing without any output:
-/// the typed retryable incomplete response, or the terminal failure the
-/// agent reports when its retries for that response are spent.
+/// the typed retryable incomplete response with exactly the agent's cause,
+/// or the terminal failure the agent reports for it. Once a run has ended
+/// the agent keeps only the text of the failed call, so the terminal form is
+/// read at its fixed position: the agent's head, the provider, and then the
+/// COMPLETE cause and nothing else. A provider failure whose own diagnostic
+/// mentions an empty completion has another cause there and is not this.
 fn is_empty_provider_response(error: &AgentError) -> bool {
     use meerkat_core::turn_execution_authority::TurnTerminalCauseKind as Cause;
     match error.primary_error() {
@@ -1001,13 +1013,18 @@ fn is_empty_provider_response(error: &AgentError) -> bool {
             ..
         } => {
             provider.kind == LlmProviderErrorKind::IncompleteResponse
-                && message.contains(EMPTY_PROVIDER_RESPONSE)
+                && message == EMPTY_PROVIDER_RESPONSE
         }
         AgentError::TerminalFailure {
             cause_kind: Cause::RetryExhausted | Cause::LlmFailure,
             message,
             ..
-        } => message.contains(EMPTY_PROVIDER_RESPONSE),
+        } => TERMINAL_LLM_FAILURE_HEADS.iter().any(|head| {
+            message
+                .strip_prefix(head)
+                .and_then(|rest| rest.split_once("): "))
+                .is_some_and(|(_, cause)| cause == EMPTY_PROVIDER_RESPONSE)
+        }),
         _ => false,
     }
 }
@@ -7103,23 +7120,83 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_provider_response_is_recognized_in_the_agents_own_wording() {
-        // The agent's constructor for a response without output.
+    fn an_empty_provider_response_is_recognized_by_its_complete_cause_only() {
+        use meerkat_core::turn_execution_authority::TurnTerminalCauseKind as Cause;
+        // The agent's constructor for a response without output: its whole
+        // message is the cause that is matched.
         let empty = AgentError::llm_empty_response("other");
-        assert!(empty.to_string().contains(EMPTY_PROVIDER_RESPONSE));
-        assert!(is_empty_provider_response(&empty));
-        // Another retryable provider failure is not an empty response.
-        let overloaded = AgentError::llm(
-            "other",
-            LlmFailureReason::ProviderError(LlmProviderError::retryable(
-                LlmProviderErrorKind::ServerOverloaded,
-                json!({}),
-            )),
-            "scripted overload",
+        assert_eq!(
+            empty.to_string(),
+            format!("LLM error (other): {EMPTY_PROVIDER_RESPONSE}")
         );
-        assert!(!is_empty_provider_response(&overloaded));
+        assert!(is_empty_provider_response(&empty));
+        let terminal = |cause_kind, message: String| AgentError::TerminalFailure {
+            outcome: meerkat_core::turn_execution_authority::TurnTerminalOutcome::Failed,
+            cause_kind,
+            message,
+        };
+        // The two terminal forms: retries spent, and a failure not retried.
+        for (cause_kind, head) in [
+            (Cause::RetryExhausted, "retry exhausted: "),
+            (Cause::LlmFailure, "LLM failure terminal turn: "),
+        ] {
+            assert!(is_empty_provider_response(&terminal(
+                cause_kind,
+                format!("{head}{empty}")
+            )));
+            // A provider failure whose own diagnostic mentions an empty
+            // completion keeps its classification: the phrase is not at
+            // the position of the cause, or is not the whole cause.
+            for diagnostic in [
+                format!("Server error: upstream said: {EMPTY_PROVIDER_RESPONSE}"),
+                format!("Server overloaded ({EMPTY_PROVIDER_RESPONSE})"),
+                format!("{EMPTY_PROVIDER_RESPONSE}: and more"),
+                format!("Invalid request: LLM error (other): {EMPTY_PROVIDER_RESPONSE}"),
+            ] {
+                let wrapped =
+                    terminal(cause_kind, format!("{head}LLM error (other): {diagnostic}"));
+                assert!(!is_empty_provider_response(&wrapped), "{diagnostic}");
+            }
+            // The cause without the agent's head is not the terminal form.
+            assert!(!is_empty_provider_response(&terminal(
+                cause_kind,
+                EMPTY_PROVIDER_RESPONSE.to_string()
+            )));
+            assert!(!is_empty_provider_response(&terminal(
+                cause_kind,
+                format!("provider said: {head}{empty}")
+            )));
+        }
+        // Another terminal cause with the same text is not it either.
+        assert!(!is_empty_provider_response(&terminal(
+            Cause::FatalFailure,
+            format!("retry exhausted: {empty}")
+        )));
+        // A typed provider failure of another kind, or of the same kind with
+        // another message, is not an empty response.
+        for (kind, message) in [
+            (
+                LlmProviderErrorKind::ServerOverloaded,
+                EMPTY_PROVIDER_RESPONSE,
+            ),
+            (
+                LlmProviderErrorKind::IncompleteResponse,
+                "stream ended before the response completed",
+            ),
+            (
+                LlmProviderErrorKind::Unknown,
+                "the model completed without user-visible text",
+            ),
+        ] {
+            let other = AgentError::llm(
+                "other",
+                LlmFailureReason::ProviderError(LlmProviderError::retryable(kind, json!({}))),
+                message,
+            );
+            assert!(!is_empty_provider_response(&other), "{message}");
+        }
         assert!(!is_empty_provider_response(&AgentError::ConfigError(
-            "x".into()
+            EMPTY_PROVIDER_RESPONSE.into()
         )));
     }
 

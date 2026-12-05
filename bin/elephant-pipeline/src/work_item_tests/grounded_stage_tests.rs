@@ -130,9 +130,12 @@ async fn dispatch_grounded_step_with_config(
         operation.state,
         elephant_types::publication::OperationState::Processing
     );
-    assert!(
-        operation.published_revision.is_none(),
-        "deferred original source is not published"
+    // A first revision has nothing published yet; a replacement still shows
+    // the revision it replaces. Either way the deferred one is not published.
+    assert_ne!(
+        operation.published_revision.as_deref(),
+        Some(publication.revision_id.as_str()),
+        "deferred source revision is not published"
     );
     None
 }
@@ -236,6 +239,9 @@ impl Extractor for GroundedExtractor {
 pub(super) struct Fixture {
     pub(super) storage: StorageClient,
     pub(super) accepted: AcceptedSourceIntake,
+    /// The source operation exactly as it was submitted: the source input
+    /// and its intake control, for replaying the same operation.
+    pub(super) submitted: (Source, IntakeControl),
     spy: provider_spy::Spy,
     pub(super) config: WorkQueueWorkerConfig,
 }
@@ -269,6 +275,23 @@ impl Fixture {
         } else {
             StorageClient::new_memory().await.expect("native storage")
         };
+        Box::pin(Self::new_on_storage(
+            storage,
+            space,
+            text,
+            generation_endpoint,
+        ))
+        .await
+    }
+
+    /// The same fixture on storage the caller opened, for example a durable
+    /// store that a test closes and opens again.
+    pub(super) async fn new_on_storage(
+        storage: StorageClient,
+        space: &str,
+        text: &str,
+        generation_endpoint: Option<&str>,
+    ) -> Self {
         elephant_migrations::apply_schema(&storage)
             .await
             .expect("complete runtime schema");
@@ -425,17 +448,15 @@ impl Fixture {
             })
             .expect("immutable source template");
         source.set_requested_ingest_mode(IngestMode::Graph);
-        let prepared = Box::pin(PreparedSourceIntake::prepare(
-            &storage,
-            source,
-            IntakeControl {
-                revision_id: Some("employment-v1".into()),
-                idempotency_key: Some(format!("stage-oracle:{}", uuid::Uuid::new_v4())),
-                expected_generation: None,
-            },
-        ))
-        .await
-        .expect("prepare source");
+        let control = IntakeControl {
+            revision_id: Some("employment-v1".into()),
+            idempotency_key: Some(format!("stage-oracle:{}", uuid::Uuid::new_v4())),
+            expected_generation: None,
+        };
+        let submitted = (source.clone(), control.clone());
+        let prepared = Box::pin(PreparedSourceIntake::prepare(&storage, source, control))
+            .await
+            .expect("prepare source");
         let accepted = Box::pin(prepared.accept(&storage))
             .await
             .expect("accept source");
@@ -450,6 +471,7 @@ impl Fixture {
         Self {
             storage,
             accepted,
+            submitted,
             spy,
             config: WorkQueueWorkerConfig {
                 transient_retry_max_delay_secs: 30,
@@ -460,6 +482,73 @@ impl Fixture {
 
     pub(super) fn space(&self) -> &str {
         &self.accepted.source.base.space_id
+    }
+
+    /// Close this fixture's store and continue on the store `open` returns,
+    /// as a process restart does. The provider endpoints keep running: only
+    /// the store was closed.
+    pub(super) async fn restart<F, Fut>(self, open: F) -> Self
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = StorageClient>,
+    {
+        let Self {
+            storage,
+            accepted,
+            submitted,
+            spy,
+            config,
+        } = self;
+        drop(storage);
+        Self {
+            storage: open().await,
+            accepted,
+            submitted,
+            spy,
+            config,
+        }
+    }
+
+    /// Accept `text` as revision `revision` replacing this fixture's current
+    /// source revision, and queue it. The fixture then follows the new
+    /// operation.
+    pub(super) async fn replace_text(&mut self, text: &str, revision: &str) {
+        let mut changed = self.accepted.source.clone();
+        changed.hash = AssertionValidator::hash_quote(text);
+        let mut template = changed
+            .manual_doc_template()
+            .expect("source template")
+            .expect("manual source");
+        template.text = text.into();
+        changed
+            .set_manual_doc_template(&template)
+            .expect("replacement source input");
+        let control = IntakeControl {
+            revision_id: Some(revision.into()),
+            idempotency_key: Some(format!("stage-oracle:{}", uuid::Uuid::new_v4())),
+            expected_generation: Some(self.accepted.publication.generation.clone()),
+        };
+        let submitted = (changed.clone(), control.clone());
+        let prepared = Box::pin(PreparedSourceIntake::prepare(
+            &self.storage,
+            changed,
+            control,
+        ))
+        .await
+        .expect("prepare replacement");
+        let accepted = Box::pin(prepared.accept(&self.storage))
+            .await
+            .expect("accept replacement");
+        elephant_pipeline::source_queue::enqueue_accepted_source(
+            &self.storage,
+            &accepted.source,
+            &accepted.publication,
+            "stage-oracle",
+        )
+        .await
+        .expect("queue replacement");
+        self.accepted = accepted;
+        self.submitted = submitted;
     }
 
     async fn dispatch(&self, item: &WorkItem) -> Option<RecordId> {
@@ -610,6 +699,35 @@ impl Fixture {
             }
         }
         panic!("bounded accepted-source stage traversal exhausted");
+    }
+
+    /// The one runnable item of `kind` for a replacement revision, once the
+    /// stages before it have run. Unlike [`Self::advance_to`] this is used
+    /// after an earlier revision was published, so the embedding endpoint
+    /// has already been called.
+    pub(super) async fn advance_replacement_to(&self, kind: &str) -> WorkItem {
+        for _ in 0..12 {
+            let runnable = WorkItemRepository::new(self.storage.clone())
+                .find_by_status(self.space(), WorkItemStatus::Runnable)
+                .await
+                .expect("runnable items");
+            let mut matching: Vec<_> = runnable
+                .iter()
+                .filter(|item| item.kind == kind)
+                .cloned()
+                .collect();
+            if !matching.is_empty() {
+                assert_eq!(matching.len(), 1, "one small-document stage expected");
+                return matching.remove(0);
+            }
+            assert!(!runnable.is_empty(), "requested stage was never scheduled");
+            for item in runnable {
+                Box::pin(self.dispatch(&item))
+                    .await
+                    .expect("stage before the requested one must complete");
+            }
+        }
+        panic!("bounded replacement stage traversal exhausted");
     }
 
     async fn omit_source_hint(&self, item: WorkItem) -> WorkItem {

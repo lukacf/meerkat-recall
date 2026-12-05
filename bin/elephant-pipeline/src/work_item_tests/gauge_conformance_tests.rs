@@ -1262,6 +1262,109 @@ fn a_verifier_response_without_its_request_id_is_refused_and_the_fresh_attempt_a
     });
 }
 
+/// EXPECTED FAILURE, prepared for the request-correlation fix of the
+/// verifier (not final: to be completed on the head that carries the fix).
+/// The contract: a correlated verifier response whose `request_id` is
+/// missing or unusable stops on that FIRST response with
+/// `support_protocol_failure:`. Exactly one verifier dispatch, terminal
+/// settlement on the original attempt, no applied decision, receipt or
+/// artifact, no queued repair and no fresh first proposal.
+///
+/// Today the echo is checked after the generic structured-output retries
+/// (the passing test above pins that: three dispatches, then a fresh first
+/// proposal), so this test panics on its first assertion, the dispatch
+/// count, in its first case. Three id-less answers are scripted so that the
+/// old behaviour reaches that assertion and nothing else. When the fix
+/// lands this test stops panicking and fails: remove `should_panic`, check
+/// each unusable form against the fixed decoder, and delete the test above.
+///
+/// Controls that stay as they are: a matching echo passes (the mixed and
+/// restart tests, and the first half of the foreign-id test), and with
+/// every setting off the request and the response carry no id and equal
+/// main's (`with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains`).
+#[test]
+#[should_panic(expected = "exactly one verifier dispatch")]
+fn expected_failure_a_missing_or_unusable_request_id_stops_on_the_first_verifier_response() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let gauge = Gauge::synthetic();
+        let kept = gauge.supported();
+        let Reply::Output(decisions) = verdicts(&BOTH_SUPPORTED, true) else {
+            unreachable!("verdicts are an output");
+        };
+        for (name, request_id) in [
+            ("missing", None),
+            ("null", Some(Value::Null)),
+            ("empty", Some(json!(""))),
+            ("not a string", Some(json!(7))),
+        ] {
+            let mut answer = decisions.clone();
+            if let Some(id) = request_id {
+                answer["request_id"] = id;
+            }
+            let Run {
+                fixture,
+                provider,
+                extractor,
+                item,
+            } = Box::pin(start(
+                memory(true).await,
+                true,
+                &gauge,
+                vec![
+                    Reply::Output(gauge.proposal_of(&kept)),
+                    Reply::Output(gauge.proposal_of(&kept)),
+                ],
+                vec![Reply::Verbatim(answer); ASKED],
+            ))
+            .await;
+            let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+            let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+            assert_eq!(
+                provider.calls_of(Role::Support).len(),
+                1,
+                "{name}: exactly one verifier dispatch"
+            );
+            assert_eq!(provider.counts(), (1, 1), "{name}");
+            assert_eq!(provider.remaining(), (1, ASKED - 1), "{name}");
+            let error = result.as_ref().expect_err("unusable echo refused");
+            assert!(
+                format!("{error:#}").contains("support_protocol_failure:"),
+                "{name}: {error:#}"
+            );
+            assert_eq!(classify_failure(error), FailureClass::Terminal, "{name}");
+            Box::pin(assert_nothing_applied(&fixture, &attempt)).await;
+            assert_eq!(
+                Box::pin(attempt.settle(&fixture, result)).await,
+                Err(FailureClass::Terminal),
+                "{name}: settled on the original attempt"
+            );
+            assert_eq!(
+                operation(&fixture).await.state,
+                OperationState::FailedTerminal,
+                "{name}"
+            );
+            let settled = WorkItemRepository::new(fixture.storage.clone())
+                .get(fixture.space(), &item)
+                .await
+                .expect("queue lookup")
+                .expect("extraction work retained");
+            assert_eq!(settled.status, WorkItemStatus::Failed, "{name}");
+            assert_eq!(settled.attempts, 1, "{name}: no second attempt");
+            assert!(
+                runnable(&fixture)
+                    .await
+                    .iter()
+                    .all(|queued| queued.kind != EXTRACT_ASSERTIONS_KIND),
+                "{name}: no repair and no fresh first proposal is queued"
+            );
+            assert_eq!(extractor.contexts().len(), 1, "{name}");
+            assert!(published(&fixture).await.is_empty(), "{name}");
+            assert_eq!(provider.counts(), (1, 1), "{name}");
+        }
+    });
+}
+
 // Restart under changed settings. A dated variant of the fixture: the two
 // readings carry the day of the firing, so the occurrence rule has something
 // to decide. The verifier calls the first reading an occurrence and the
@@ -1813,7 +1916,15 @@ fn withdrawal_during_verification_publishes_nothing_with_every_setting_off() {
 /// (`scheduler/source_stage.rs`, "captured publication is stale"), and
 /// source recovery finds the operation's plan present and creates no work
 /// (`source_runtime.rs`, `recover_operation`). The source stays in
-/// `Processing` with no fact and no runnable work. When a restore or the
+/// `Processing` with no fact and no runnable work: a liveness defect.
+///
+/// This marker is only about that. That the withdrawn revision cannot
+/// publish, and that a restore resurrects nothing of the interrupted
+/// attempt, are the PASSING tests `withdrawal_during_verification_*`
+/// above; here those facts are preconditions (`withdrawn_during_verification`
+/// asserts them, and a failure there has another message, so it fails this
+/// test instead of satisfying it). The one expected panic is the missing
+/// extraction work of the restored source. When a restore or the
 /// recovery sweep queues the extraction again, this test stops panicking,
 /// fails, and is to be completed: run the queued extraction and expect the
 /// two facts.
@@ -3027,67 +3138,178 @@ fn the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the_agen
     });
 }
 
-/// EXPECTED FAILURE, kept as a marker; independent of the opt-in settings
-/// (run here with every setting off). The extractor has a fallback for an
-/// agentic run that ends without output: it asks once more with the direct
-/// prompt (`agentic_extractor.rs`, `is_empty_agent_output_error`, code
-/// `output_empty`), and that prompt states the source timestamp. Through
-/// the real provider client the fallback is never reached: an answer
-/// without text is an LLM error for the agent ("LLM completed without
-/// user-visible text, images, or tool calls"), the client repeats the same
-/// agentic request until its retries are exhausted (four paid calls), the
-/// run fails before `parse_agent_run_output` can report `output_empty`,
-/// and the extraction fails terminally. So the source timestamp on the
-/// empty-output fallback prompt cannot be observed end to end; the prompt
-/// builder is covered by the unit test
-/// `every_prompt_path_states_the_source_timestamp_the_same_way`. When an
-/// empty answer reaches the fallback, this test stops panicking as
-/// expected, fails, and is to be completed: one direct request after the
-/// empty answer, stating the time once, and the two claims published.
+// The blank-answer case. The extractor has a fallback for an agentic run
+// that ends without output: it asks once more with the direct prompt
+// (`agentic_extractor.rs`, `is_empty_agent_output_error`, code
+// `output_empty`), and that prompt states the source timestamp (the shared
+// builder `direct_prompt_for`, covered by the large-text test above and by
+// the unit test `every_prompt_path_states_the_source_timestamp_the_same_way`).
+//
+// What is established here is ONE case: every scripted answer of the
+// agentic request is empty. The provider client trims text when it
+// classifies visible output and also considers earlier output of the run,
+// so this says nothing about an empty answer after earlier turns that
+// produced output.
+
+/// Physical agentic requests of one extraction whose every answer is
+/// empty: the request and the client's retries.
+const EMPTY_ANSWERS: usize = 4;
+
+struct AllEmpty {
+    fixture: Fixture,
+    provider: ScriptedProvider,
+    attempt: StageAttempt,
+    result: anyhow::Result<WorkRunMetrics>,
+    gauge: Gauge,
+}
+
+/// One extraction of a dated source whose agentic request is answered
+/// [`EMPTY_ANSWERS`] times with an empty text; a valid proposal and its
+/// verdicts are scripted behind them for a direct request that could
+/// follow. Asserts exactly what was sent: [`EMPTY_ANSWERS`] extraction
+/// requests, every one the agentic request stating the source time, no
+/// direct request, no verifier request, and the run failed on the empty
+/// answer.
+async fn all_empty_agentic_answers() -> AllEmpty {
+    let gauge = Gauge::synthetic();
+    let mut extraction = vec![Reply::Text(String::new()); EMPTY_ANSWERS];
+    extraction.push(Reply::Output(gauge.proposal_of(&gauge.supported())));
+    let Run {
+        fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start_at(
+        memory(true).await,
+        true,
+        &gauge,
+        extraction,
+        vec![verdicts(&BOTH_SUPPORTED, false)],
+        Some(source_time()),
+    ))
+    .await;
+    let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+    assert_eq!(
+        provider.counts(),
+        (EMPTY_ANSWERS, 0),
+        "the empty answers and nothing else: no fifth extraction request, no verifier request"
+    );
+    assert_eq!(
+        provider.remaining(),
+        (1, 1),
+        "the scripted proposal and its verdicts were never asked for"
+    );
+    let asked = provider.calls_of(Role::Extraction);
+    for (number, call) in asked.iter().enumerate() {
+        assert!(
+            !is_direct(&call.body),
+            "request {number} is the agentic request"
+        );
+        assert_eq!(
+            call.body, asked[0].body,
+            "request {number} repeats the first request"
+        );
+        assert_eq!(
+            user_prompt(&call.body).matches(SOURCE_TIME_STATED).count(),
+            1,
+            "request {number} states the declared time once"
+        );
+    }
+    let error = result
+        .as_ref()
+        .expect_err("the run fails on the empty answer");
+    assert!(
+        format!("{error:#}")
+            .contains("LLM completed without user-visible text, images, or tool calls"),
+        "{error:#}"
+    );
+    assert_eq!(classify_failure(error), FailureClass::Terminal);
+    assert_eq!(extractor.contexts().len(), 1, "one extraction context");
+    AllEmpty {
+        fixture,
+        provider,
+        attempt,
+        result,
+        gauge,
+    }
+}
+
+/// Characterization, independent of the opt-in settings (run with every
+/// setting off): when all four answers to the agentic request are empty,
+/// the extraction stays on the agentic path and fails. Four identical
+/// agentic requests are sent and paid, NO direct request follows, the
+/// verifier is never asked, the attempt and the operation fail terminally
+/// and nothing is staged or published.
 #[test]
-#[should_panic(expected = "the empty-output fallback prompt is sent")]
-fn expected_failure_an_agentic_answer_without_output_never_reaches_the_fallback_prompt_that_states_the_source_timestamp(
-) {
+fn four_all_empty_answers_stay_on_the_agentic_path_and_fail_without_a_direct_request() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
-        let gauge = Gauge::synthetic();
-        let kept = gauge.supported();
-        let mut extraction = vec![Reply::Text(String::new()); 4];
-        extraction.push(Reply::Output(gauge.proposal_of(&kept)));
-        let Run {
+        let AllEmpty {
             fixture,
             provider,
-            extractor,
-            item,
-        } = Box::pin(start_at(
-            memory(true).await,
-            true,
-            &gauge,
-            extraction,
-            vec![verdicts(&BOTH_SUPPORTED, false)],
-            Some(source_time()),
-        ))
-        .await;
-        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
-        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
-        let asked = provider.calls_of(Role::Extraction);
-        // Every request that was sent states the declared time.
-        for call in &asked {
-            assert_eq!(
-                user_prompt(&call.body).matches(SOURCE_TIME_STATED).count(),
-                1
-            );
-        }
-        assert!(
-            asked.iter().any(|call| is_direct(&call.body)),
-            "the empty-output fallback prompt is sent: {} agentic requests, then {:?}",
-            asked.len(),
-            result.as_ref().err().map(|error| format!("{error:#}"))
+            attempt,
+            result,
+            ..
+        } = Box::pin(all_empty_agentic_answers()).await;
+        assert_eq!(
+            spent(&fixture, &attempt.run_id).await,
+            u64::try_from(EMPTY_ANSWERS).expect("small") * provider_script::TOKENS_PER_CALL,
+            "every empty answer is paid"
+        );
+        assert!(WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&attempt.run_id)
+            .await
+            .expect("run artifacts")
+            .iter()
+            .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE));
+        assert_eq!(
+            Box::pin(attempt.settle(&fixture, result)).await,
+            Err(FailureClass::Terminal)
+        );
+        assert_eq!(
+            operation(&fixture).await.state,
+            OperationState::FailedTerminal
+        );
+        assert!(published(&fixture).await.is_empty());
+        assert_eq!(provider.counts(), (EMPTY_ANSWERS, 0));
+    });
+}
+
+/// EXPECTED FAILURE, kept as a marker for the all-empty case only. The
+/// observation is asserted exactly first (`all_empty_agentic_answers`: four
+/// agentic requests, no direct request, the empty-answer error), so this
+/// test cannot pass by failing earlier or for another reason: any other
+/// panic has another message. Its one expected panic is the statement that
+/// the empty-output fallback sent its direct request. When four empty
+/// answers do reach the fallback, the exact observation fails first; the
+/// test is then to be rewritten: one direct request after the empty
+/// answers, stating the time once, and the two claims published.
+#[test]
+#[should_panic(expected = "after four empty agentic answers the fallback sends one direct request")]
+fn expected_failure_four_all_empty_agentic_answers_do_not_reach_the_empty_output_fallback_prompt() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| async {
+        let AllEmpty {
+            fixture,
+            provider,
+            attempt,
+            result,
+            gauge,
+        } = Box::pin(all_empty_agentic_answers()).await;
+        let direct = provider
+            .calls_of(Role::Extraction)
+            .iter()
+            .filter(|call| is_direct(&call.body))
+            .count();
+        assert_eq!(
+            direct, 1,
+            "after four empty agentic answers the fallback sends one direct request"
         );
         assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
         Box::pin(fixture.finish_publication()).await;
         assert_eq!(operation(&fixture).await.state, OperationState::Completed);
-        assert_published(&gauge, &kept, &published(&fixture).await);
+        assert_published(&gauge, &gauge.supported(), &published(&fixture).await);
     });
 }
 

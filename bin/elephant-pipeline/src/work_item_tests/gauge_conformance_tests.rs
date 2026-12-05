@@ -1293,3 +1293,307 @@ fn a_proposal_rejected_under_main_settings_is_repaired_not_republished_after_a_r
         assert_eq!(provider.remaining(), (0, 0));
     });
 }
+
+// Withdrawal or replacement while verification is in flight. The verifier
+// call is held open at the provider, the source changes, and the verifier
+// then answers that both claims are supported.
+
+struct InFlight {
+    fixture: Fixture,
+    provider: ScriptedProvider,
+    extractor: GovernedExtractor,
+    gauge: Gauge,
+}
+
+/// Withdraw the source while its verification call is open. Nothing of the
+/// attempt may be staged or published and the leftover work must refuse.
+async fn withdrawn_during_verification(
+    values: &'static [(&'static str, &'static str)],
+) -> InFlight {
+    let rule = occurrence_rule(values);
+    let gauge = Gauge::synthetic();
+    let kept = gauge.supported();
+    let Run {
+        fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start(
+        memory(true).await,
+        true,
+        &gauge,
+        vec![Reply::Output(gauge.proposal_of(&kept))],
+        vec![verdicts(&[(0, true), (1, true)], rule)],
+    ))
+    .await;
+    let hold = provider.hold_next_support();
+    let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let (result, withdrawn) = tokio::join!(
+        Box::pin(attempt.execute(&fixture, &extractor)),
+        Box::pin(async {
+            hold.entered().await;
+            let receipt = Box::pin(withdraw(&fixture, "gauge-withdrawal-in-flight")).await;
+            hold.release();
+            receipt
+        })
+    );
+    assert_eq!(withdrawn.state, OperationState::Retracted);
+    assert_eq!(provider.counts(), (1, 1), "the verifier did answer");
+    assert_eq!(
+        classify_failure(result.as_ref().expect_err("stale attempt refused")),
+        FailureClass::Terminal
+    );
+    let artifacts = WorkArtifactRepository::new(fixture.storage.clone())
+        .find_by_work_run(&attempt.run_id)
+        .await
+        .expect("run artifacts");
+    assert!(
+        artifacts.iter().all(|artifact| {
+            artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE
+                && artifact.artifact_type != COMMIT_BUNDLE_ARTIFACT_TYPE
+        }),
+        "the supported claims of a withdrawn source are not staged"
+    );
+    assert_eq!(
+        Box::pin(attempt.settle(&fixture, result)).await,
+        Err(FailureClass::Terminal)
+    );
+    // What the withdrawn operation left in the queue refuses its input.
+    let leftovers = Box::pin(fixture.drain_except(EXTRACT_ASSERTIONS_KIND)).await;
+    assert!(
+        leftovers
+            .iter()
+            .all(|(_, class)| *class == FailureClass::StaleInput),
+        "{leftovers:?}"
+    );
+    assert!(runnable(&fixture).await.is_empty());
+    assert!(published(&fixture).await.is_empty());
+    assert_eq!(entities(&fixture).await, 0);
+    assert!(events(&fixture).await.is_empty());
+    assert_eq!(operation(&fixture).await.state, OperationState::Superseded);
+    assert_eq!(provider.counts(), (1, 1));
+    assert_eq!(provider.remaining(), (0, 0));
+    InFlight {
+        fixture,
+        provider,
+        extractor,
+        gauge,
+    }
+}
+
+/// Restore the withdrawn source and run production source recovery.
+async fn restore_and_recover(fixture: &Fixture) {
+    use elephant_storage::source_intake::{IntakeControl, PreparedSourceRestore};
+    let head = elephant_storage::source_publication::SourcePublicationRepository::new(
+        fixture.storage.clone(),
+    )
+    .head(fixture.space(), &fixture.accepted.source.base.id)
+    .await
+    .expect("source head")
+    .expect("retracted head");
+    let current = SourceRepository::new(fixture.storage.clone())
+        .get_with_deleted(fixture.space(), &fixture.accepted.source.base.id)
+        .await
+        .expect("source row")
+        .expect("retracted source");
+    let restore = PreparedSourceRestore::prepare(
+        &fixture.storage,
+        &current,
+        &IntakeControl {
+            revision_id: None,
+            idempotency_key: Some("gauge-restore".into()),
+            expected_generation: Some(head.generation),
+        },
+        "gauge-oracle",
+    )
+    .await
+    .expect("restore preparation")
+    .expect("recorded retraction inverse");
+    let restored = Box::pin(restore.accept(&fixture.storage))
+        .await
+        .expect("restore");
+    // The restore puts the withdrawn operation itself back.
+    assert_eq!(restored.publication, fixture.accepted.publication);
+    Box::pin(source_runtime::recover_sources(&fixture.storage))
+        .await
+        .expect("source recovery sweep");
+}
+
+#[test]
+fn withdrawal_during_verification_publishes_nothing_and_a_restore_resurrects_nothing() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let InFlight {
+            fixture, provider, ..
+        } = Box::pin(withdrawn_during_verification(&OPT_IN)).await;
+        Box::pin(restore_and_recover(&fixture)).await;
+        // Nothing of the interrupted attempt comes back with the source.
+        assert!(published(&fixture).await.is_empty());
+        assert_eq!(entities(&fixture).await, 0);
+        assert!(events(&fixture).await.is_empty());
+        assert_eq!(provider.counts(), (1, 1));
+    });
+}
+
+#[test]
+fn withdrawal_during_verification_publishes_nothing_with_every_setting_off() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| async {
+        let InFlight {
+            fixture, provider, ..
+        } = Box::pin(withdrawn_during_verification(&GATES_OFF)).await;
+        Box::pin(restore_and_recover(&fixture)).await;
+        assert!(published(&fixture).await.is_empty());
+        assert_eq!(entities(&fixture).await, 0);
+        assert_eq!(provider.counts(), (1, 1));
+    });
+}
+
+/// EXPECTED FAILURE, kept as a marker; independent of the opt-in settings
+/// (run here with every setting off). A source withdrawn while its first
+/// extraction is in flight and restored afterwards is never processed
+/// again. The restore returns the withdrawn operation to `Processing`, its
+/// extraction work has already failed terminally as stale
+/// (`scheduler/source_stage.rs`, "captured publication is stale"), and
+/// source recovery finds the operation's plan present and creates no work
+/// (`source_runtime.rs`, `recover_operation`). The source stays in
+/// `Processing` with no fact and no runnable work. When a restore or the
+/// recovery sweep queues the extraction again, this test stops panicking,
+/// fails, and is to be completed: run the queued extraction and expect the
+/// two facts.
+#[test]
+#[should_panic(expected = "the restored source is extracted again")]
+fn expected_failure_a_source_withdrawn_during_verification_and_restored_is_never_extracted_again() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| async {
+        let InFlight {
+            fixture,
+            provider,
+            extractor,
+            gauge,
+        } = Box::pin(withdrawn_during_verification(&GATES_OFF)).await;
+        Box::pin(restore_and_recover(&fixture)).await;
+        provider.push_extraction(vec![Reply::Output(gauge.proposal_of(&gauge.supported()))]);
+        provider.push_support(vec![verdicts(&[(0, true), (1, true)], false)]);
+        let leftovers = Box::pin(fixture.drain_except(EXTRACT_ASSERTIONS_KIND)).await;
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_eq!(operation(&fixture).await.state, OperationState::Processing);
+        let queued = fixture.items(EXTRACT_ASSERTIONS_KIND).await;
+        assert_eq!(queued.len(), 1, "the restored source is extracted again");
+        let attempt = Box::pin(StageAttempt::claim(&fixture, &queued[0].base.id, 90)).await;
+        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+        assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
+        Box::pin(fixture.finish_publication()).await;
+        assert_published(&gauge, &gauge.supported(), &published(&fixture).await);
+    });
+}
+
+/// Replace the source while the verification of its first revision is
+/// open. Nothing of the first revision may publish; the replacement is
+/// extracted with its own calls and publishes its own claims.
+async fn replaced_during_verification(values: &'static [(&'static str, &'static str)]) {
+    let rule = occurrence_rule(values);
+    let gauge = Gauge::synthetic();
+    let dated = Gauge::dated();
+    let kept = gauge.supported();
+    let supported = verdicts(&[(0, true), (1, true)], rule);
+    let Run {
+        mut fixture,
+        provider,
+        extractor,
+        item,
+    } = Box::pin(start(
+        memory(true).await,
+        true,
+        &gauge,
+        vec![Reply::Output(gauge.proposal_of(&kept))],
+        vec![supported.clone()],
+    ))
+    .await;
+    let hold = provider.hold_next_support();
+    let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+    let (result, replacement) = tokio::join!(
+        Box::pin(attempt.execute(&fixture, &extractor)),
+        Box::pin(async {
+            hold.entered().await;
+            let replacement = Box::pin(Fixture::accept_replacement(
+                &fixture.storage,
+                &fixture.accepted,
+                DATED_TEXT,
+                "kiln-v2",
+            ))
+            .await;
+            hold.release();
+            replacement
+        })
+    );
+    assert_eq!(
+        classify_failure(result.as_ref().expect_err("stale attempt refused")),
+        FailureClass::Terminal
+    );
+    assert!(
+        WorkArtifactRepository::new(fixture.storage.clone())
+            .find_by_work_run(&attempt.run_id)
+            .await
+            .expect("run artifacts")
+            .iter()
+            .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE),
+        "the supported claims of a replaced revision are not staged"
+    );
+    assert_eq!(
+        Box::pin(attempt.settle(&fixture, result)).await,
+        Err(FailureClass::Terminal)
+    );
+    assert_eq!(operation(&fixture).await.state, OperationState::Superseded);
+    assert!(published(&fixture).await.is_empty());
+    assert_eq!(provider.counts(), (1, 1));
+
+    // The replacement runs on its own.
+    (fixture.accepted, fixture.submitted) = replacement;
+    provider.push_extraction(vec![Reply::Output(dated.proposal_of(&kept))]);
+    provider.push_support(vec![supported]);
+    let leftovers = Box::pin(fixture.drain_except(EXTRACT_ASSERTIONS_KIND)).await;
+    assert!(
+        leftovers
+            .iter()
+            .all(|(_, class)| *class == FailureClass::StaleInput),
+        "{leftovers:?}"
+    );
+    assert!(published(&fixture).await.is_empty());
+    let queued = fixture.items(EXTRACT_ASSERTIONS_KIND).await;
+    assert_eq!(queued.len(), 1, "one extraction for the replacement");
+    assert_ne!(queued[0].base.id, item);
+    let second = Box::pin(StageAttempt::claim(&fixture, &queued[0].base.id, 90)).await;
+    let result = Box::pin(second.execute(&fixture, &extractor)).await;
+    assert!(result.is_ok(), "replacement stages: {result:?}");
+    assert_eq!(Box::pin(second.settle(&fixture, result)).await, Ok(()));
+    // The failed work of the superseded operation stays behind as history.
+    let leftovers = Box::pin(fixture.drain_except(EXTRACT_ASSERTIONS_KIND)).await;
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let completed = operation(&fixture).await;
+    assert_eq!(completed.state, OperationState::Completed);
+    assert_eq!(completed.published_revision.as_deref(), Some("kiln-v2"));
+
+    // Only the replacement's text is evidence: offsets and quote hashes are
+    // those of the replacement, from the replacement's run.
+    let facts = published(&fixture).await;
+    assert_published(&dated, &kept, &facts);
+    let run = second.run_id.to_string();
+    assert!(facts
+        .iter()
+        .all(|fact| json!(fact)["provenance"]["work_run_id"] == run.as_str()));
+    assert_eq!(provider.counts(), (2, 2));
+    assert_eq!(provider.remaining(), (0, 0));
+}
+
+#[test]
+fn replacement_during_verification_publishes_only_the_replacement() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| Box::pin(replaced_during_verification(&OPT_IN)));
+}
+
+#[test]
+fn replacement_during_verification_publishes_only_the_replacement_with_every_setting_off() {
+    let _settings = Settings::apply(&GATES_OFF);
+    scenario(|| Box::pin(replaced_during_verification(&GATES_OFF)));
+}

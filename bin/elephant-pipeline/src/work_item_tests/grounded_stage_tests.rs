@@ -513,7 +513,26 @@ impl Fixture {
     /// source revision, and queue it. The fixture then follows the new
     /// operation.
     pub(super) async fn replace_text(&mut self, text: &str, revision: &str) {
-        let mut changed = self.accepted.source.clone();
+        let (accepted, submitted) = Box::pin(Self::accept_replacement(
+            &self.storage,
+            &self.accepted,
+            text,
+            revision,
+        ))
+        .await;
+        self.accepted = accepted;
+        self.submitted = submitted;
+    }
+
+    /// Accept and queue `text` as revision `revision` replacing `current`,
+    /// without a fixture borrow, so a test can do it while a stage runs.
+    pub(super) async fn accept_replacement(
+        storage: &StorageClient,
+        current: &AcceptedSourceIntake,
+        text: &str,
+        revision: &str,
+    ) -> (AcceptedSourceIntake, (Source, IntakeControl)) {
+        let mut changed = current.source.clone();
         changed.hash = AssertionValidator::hash_quote(text);
         let mut template = changed
             .manual_doc_template()
@@ -526,29 +545,24 @@ impl Fixture {
         let control = IntakeControl {
             revision_id: Some(revision.into()),
             idempotency_key: Some(format!("stage-oracle:{}", uuid::Uuid::new_v4())),
-            expected_generation: Some(self.accepted.publication.generation.clone()),
+            expected_generation: Some(current.publication.generation.clone()),
         };
         let submitted = (changed.clone(), control.clone());
-        let prepared = Box::pin(PreparedSourceIntake::prepare(
-            &self.storage,
-            changed,
-            control,
-        ))
-        .await
-        .expect("prepare replacement");
-        let accepted = Box::pin(prepared.accept(&self.storage))
+        let prepared = Box::pin(PreparedSourceIntake::prepare(storage, changed, control))
+            .await
+            .expect("prepare replacement");
+        let accepted = Box::pin(prepared.accept(storage))
             .await
             .expect("accept replacement");
         elephant_pipeline::source_queue::enqueue_accepted_source(
-            &self.storage,
+            storage,
             &accepted.source,
             &accepted.publication,
             "stage-oracle",
         )
         .await
         .expect("queue replacement");
-        self.accepted = accepted;
-        self.submitted = submitted;
+        (accepted, submitted)
     }
 
     async fn dispatch(&self, item: &WorkItem) -> Option<RecordId> {
@@ -728,6 +742,49 @@ impl Fixture {
             }
         }
         panic!("bounded replacement stage traversal exhausted");
+    }
+
+    /// Run the queue until nothing but `skip` work is runnable, tolerating
+    /// failed stages (for example the leftover work of a superseded
+    /// operation). Returns the kind and failure class of every run that
+    /// failed for another reason than a pending dependency.
+    pub(super) async fn drain_except(&self, skip: &str) -> Vec<(String, FailureClass)> {
+        let mut failed = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        for _ in 0..100 {
+            let runnable: Vec<_> =
+                Box::pin(ready_grounded_items(&self.storage, self.space(), deadline))
+                    .await
+                    .into_iter()
+                    .filter(|item| item.kind != skip)
+                    .collect();
+            if runnable.is_empty() {
+                return failed;
+            }
+            for item in runnable {
+                let extractor = GroundedExtractor(FixtureExtractor::new());
+                let run_id = RecordId::new_v4(TableName::WorkRun);
+                let result = elephant_pipeline::provider_dispatch::with_dispatch_credentials(
+                    std::sync::Arc::new(provider_spy::SpyCredentials),
+                    Box::pin(dispatch_fixture_with_extractor(
+                        &item,
+                        &run_id,
+                        self.storage.clone(),
+                        &self.config,
+                        &TmContext::none(),
+                        Some(&extractor),
+                    )),
+                )
+                .await;
+                if let Err(error) = result {
+                    let class = classify_failure(&error);
+                    if class != FailureClass::PendingDependencies {
+                        failed.push((item.kind.clone(), class));
+                    }
+                }
+            }
+        }
+        panic!("bounded queue drain exhausted");
     }
 
     async fn omit_source_hint(&self, item: WorkItem) -> WorkItem {

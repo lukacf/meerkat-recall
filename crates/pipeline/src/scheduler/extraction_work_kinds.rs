@@ -1716,7 +1716,13 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_doc_id(doc.as_ref().map(|item| item.base.id.to_string()))
     .with_doc_title(doc.as_ref().map(|item| item.title.clone()))
     .with_sidecar_text(doc.as_ref().and_then(|item| item.sidecar_text.clone()))
-    .with_source_timestamp(source.as_ref().and_then(|item| item.timestamp))
+    // The source row's timestamp is filled in by ingest normalization,
+    // which need not have run when the revision is extracted; the source
+    // then still declares its time in its metadata. The time is taken from
+    // the lineage's source: that association was validated against this
+    // revision, while the document's source link is read again later and
+    // could name another source if the mapping changed in between.
+    .with_source_timestamp(declared_source_time(&lineage.source))
     .with_media_attachments(media_attachments);
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {
@@ -2198,6 +2204,22 @@ async fn withhold_node(
     })
 }
 
+/// The time a source declares for its content: its timestamp, or, before
+/// ingest normalization has filled that in, the same metadata keys that
+/// normalization reads, in the same order, as RFC 3339.
+fn declared_source_time(
+    source: &elephant_types::records::source::Source,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    source.timestamp.or_else(|| {
+        ["timestamp", "time", "published_at", "created_at"]
+            .iter()
+            .find_map(|key| source.metadata.get(*key))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&chrono::Utc))
+    })
+}
+
 fn apply_revision_offsets(
     assertions: &mut [RawAssertion],
     node_span_start: u32,
@@ -2508,6 +2530,90 @@ mod routing_tests {
             media_attachments: Vec::new(),
             rendition_key: "rendition".to_string(),
             metadata,
+        }
+    }
+
+    #[test]
+    fn declared_source_time_reads_the_row_then_the_metadata_like_ingest_normalization() {
+        let at = |text: &str| {
+            chrono::DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        // Before normalization the row has no timestamp; the metadata does.
+        let source = make_source(
+            "space-1",
+            SourceType::Web,
+            serde_json::json!({"timestamp": "2026-11-13T16:49:20+01:00"}),
+        );
+        assert_eq!(source.timestamp, None);
+        assert_eq!(
+            declared_source_time(&source),
+            Some(at("2026-11-13T15:49:20Z"))
+        );
+        // The row's own timestamp wins once it is set.
+        let mut normalized = source.clone();
+        normalized.timestamp = Some(at("2026-01-01T00:00:00Z"));
+        assert_eq!(
+            declared_source_time(&normalized),
+            Some(at("2026-01-01T00:00:00Z"))
+        );
+        // Keys in normalization order; a later key is used when the earlier
+        // ones are absent.
+        let published = make_source(
+            "space-1",
+            SourceType::Web,
+            serde_json::json!({"published_at": "2026-05-02T08:00:00Z"}),
+        );
+        assert_eq!(
+            declared_source_time(&published),
+            Some(at("2026-05-02T08:00:00Z"))
+        );
+        // Several keys present: the first present key in normalization
+        // order decides, whatever the later ones say.
+        let conflicting = make_source(
+            "space-1",
+            SourceType::Web,
+            serde_json::json!({
+                "created_at": "2020-01-01T00:00:00Z",
+                "published_at": "2021-01-01T00:00:00Z",
+                "time": "2022-01-01T00:00:00Z",
+                "timestamp": "2026-11-13T15:49:20Z"
+            }),
+        );
+        assert_eq!(
+            declared_source_time(&conflicting),
+            Some(at("2026-11-13T15:49:20Z"))
+        );
+        // The first PRESENT key decides even when its value cannot be used:
+        // an invalid or null first key is not skipped in favour of a valid
+        // lower-priority key. This is ingest normalization's behaviour.
+        for first in [
+            serde_json::json!("13 November 2026"),
+            serde_json::Value::Null,
+            serde_json::json!(1_794_000_000),
+        ] {
+            let shadowed = make_source(
+                "space-1",
+                SourceType::Web,
+                serde_json::json!({
+                    "timestamp": first,
+                    "published_at": "2026-05-02T08:00:00Z"
+                }),
+            );
+            assert_eq!(declared_source_time(&shadowed), None);
+        }
+        // No declared time, one that is not RFC 3339, or only the time the
+        // source was observed: none, never a guess.
+        for metadata in [
+            serde_json::json!({}),
+            serde_json::json!({"timestamp": "13 November"}),
+            serde_json::json!({"observed_at": "2026-11-13T16:49:20+01:00"}),
+        ] {
+            assert_eq!(
+                declared_source_time(&make_source("space-1", SourceType::Web, metadata)),
+                None
+            );
         }
     }
 
@@ -3455,6 +3561,130 @@ mod routing_tests {
                 start_ms: Some(0),
                 end_ms: Some(24_000),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn extraction_context_carries_the_source_time_declared_before_normalization() {
+        use crate::renderer::multimodal::{FakeMediaRender, MultimodalRenderer};
+        use crate::renderer::RendererRegistry;
+        let storage = StorageClient::new_memory().await.expect("storage");
+        let doc_repo = DocRepository::new(storage.clone());
+        let revision_repo = DocRevisionRepository::new(storage.clone());
+        let node_repo = DocNodeRepository::new(storage.clone());
+        let work_item_repo = WorkItemRepository::new(storage.clone());
+        let work_run_repo = WorkRunRepository::new(storage.clone());
+
+        // An ingested source as the extraction stage meets it: its declared
+        // time is in its metadata and ingest normalization has not yet
+        // copied it to the row.
+        let mut declared = Source::new(
+            base(TableName::Source, "space-1"),
+            SourceType::Manual,
+            crate::extraction::AssertionValidator::hash_quote("original media fixture"),
+        );
+        declared.metadata = serde_json::json!({"timestamp": "2026-11-13T16:49:20+01:00"});
+        assert_eq!(declared.timestamp, None);
+        let source = elephant_storage::SourceRepository::new(storage.clone())
+            .create(declared)
+            .await
+            .expect("source");
+        let mut input = make_media_doc("space-1");
+        input.source = Some(Link::new(source.base.id));
+        input.media_attachments[1].duration_ms = Some(24_000);
+        let doc = doc_repo.create(input).await.expect("create doc");
+        let mut renderers = RendererRegistry::new();
+        renderers.register(Box::new(MultimodalRenderer::for_tests(vec![
+            FakeMediaRender {
+                attachment_id: "att-image".into(),
+                derived_text: "Frame details".into(),
+            },
+            FakeMediaRender {
+                attachment_id: "att-video".into(),
+                derived_text: "Alex works in Terminal. Claude reviews code.".into(),
+            },
+        ])));
+        let rendered = super::super::evidence_work_kinds::execute_render_doc(
+            &storage,
+            &renderers,
+            &doc,
+            Some("video/mp4"),
+        )
+        .await
+        .expect("render immutable media revision");
+        let revision = revision_repo
+            .get_by_id(&rendered.revision_id)
+            .await
+            .expect("load rendered revision")
+            .expect("revision");
+        let binding = revision
+            .manifest
+            .as_ref()
+            .expect("media manifest")
+            .span_bindings
+            .iter()
+            .find(|binding| binding.attachment_id == "att-video")
+            .expect("actual video span");
+        let mut node_base = revision.base.clone();
+        node_base.id = RecordId::new_v4(TableName::DocNode);
+        let node = node_repo
+            .create(DocNode {
+                base: node_base,
+                revision: Link::new(revision.base.id.clone()),
+                role: NodeRole::Chunk,
+                span: elephant_types::records::doc_node::TextSpan::new(
+                    binding.text_start,
+                    binding.text_end,
+                ),
+                node_key: "chunk-1".to_string(),
+                text: None,
+                parent: None,
+                position: 0,
+                depth: 1,
+                embedding_model: None,
+                collection: None,
+            })
+            .await
+            .expect("create node");
+        let work_item = work_item_repo
+            .create(make_work_item("space-1"))
+            .await
+            .expect("create work item");
+        let work_run = work_run_repo
+            .create(make_work_run("space-1", work_item.base.id.clone()))
+            .await
+            .expect("create work run");
+
+        let extractor = CapturingExtractor::new();
+        let seen = extractor.seen.clone();
+
+        let result = execute_extract_assertions(
+            &storage,
+            &extractor,
+            &node.base.id,
+            &revision.base.id,
+            &work_run.base.id,
+            "space-1",
+            "tester",
+            None,
+        )
+        .await
+        .expect("execute extraction");
+
+        assert_eq!(result.assertions_extracted, 0);
+        let captured = seen
+            .lock()
+            .expect("seen lock")
+            .clone()
+            .expect("captured context");
+        assert_eq!(
+            captured.source_timestamp,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-13T15:49:20Z")
+                    .expect("fixture time")
+                    .with_timezone(&chrono::Utc)
+            ),
+            "the extractor is given the source's declared time"
         );
     }
 }

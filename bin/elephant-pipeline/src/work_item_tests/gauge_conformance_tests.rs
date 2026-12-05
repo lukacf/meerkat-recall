@@ -1227,6 +1227,21 @@ fn unusable_ids() -> [(&'static str, Option<Value>, &'static str); 5] {
 /// terminal on attempt 1, nothing applied, no repair and no fresh first
 /// proposal. `rule` is whether the occurrence rule is on.
 async fn stops_on_the_first_response(name: &str, rule: bool, refused: Reply, reason: &str) {
+    Box::pin(stops_on_the_first_response_of(
+        name, rule, true, refused, reason,
+    ))
+    .await;
+}
+
+/// [`stops_on_the_first_response`] on the provider binding of `embedded`:
+/// the `OpenAI` wire (`true`) or the Anthropic wire (`false`).
+async fn stops_on_the_first_response_of(
+    name: &str,
+    rule: bool,
+    embedded: bool,
+    refused: Reply,
+    reason: &str,
+) {
     let gauge = Gauge::synthetic();
     let kept = gauge.supported();
     let Run {
@@ -1235,8 +1250,8 @@ async fn stops_on_the_first_response(name: &str, rule: bool, refused: Reply, rea
         extractor,
         item,
     } = Box::pin(start(
-        memory(true).await,
-        true,
+        memory(embedded).await,
+        embedded,
         &gauge,
         vec![
             Reply::Output(gauge.proposal_of(&kept)),
@@ -1260,12 +1275,13 @@ async fn stops_on_the_first_response(name: &str, rule: bool, refused: Reply, rea
         "{name}: the valid answer primed second is never requested"
     );
     let asked = &provider.calls_of(Role::Support)[0];
-    assert!(asked.request_id.is_some(), "{name}: a correlated request");
+    assert_verifier_wire(asked, true, embedded);
     assert_eq!(
         provider_script::contains_text(&asked.body, "Also decide occurrence"),
         rule,
         "{name}"
     );
+    Box::pin(assert_verification_accounting(&fixture, &attempt.run_id, 1)).await;
     let error = result.as_ref().expect_err("unusable echo refused");
     assert!(
         format!("{error:#}").ends_with(&format!(
@@ -3686,5 +3702,342 @@ fn with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_
             MAIN_GATES_OFF_OBSERVATION,
             "the gates-off observation differs from main's"
         );
+    });
+}
+
+// The governed provider boundary. The verifier is reached through the real
+// governed client of each provider binding: the `OpenAI` wire
+// (`/responses`, the embedded store's space) and the Anthropic wire
+// (`/messages`, the native store's space). A correlated verification
+// request carries no structured-output slot, so no adapter can validate or
+// repair the reply before the echo is checked, and one allowance of three
+// physical requests per batch covers every form of malformed output.
+
+/// The settings a correlated verification runs under, with and without the
+/// occurrence rule, and both provider bindings.
+fn governed_cases() -> [(&'static [(&'static str, &'static str)], bool); 4] {
+    [
+        (&OPT_IN, true),
+        (&OPT_IN, false),
+        (&NO_OCCURRENCE_RULE, true),
+        (&NO_OCCURRENCE_RULE, false),
+    ]
+}
+
+/// The verification request as it left the governed client. Correlated: it
+/// carries its `request_id` and no structured-output slot of either wire
+/// (`text.format`, `output_config`, `response_format`, a forced tool) and
+/// no schema section in the system text. All-default: no id, and the
+/// schema section the agent adds for a structured output.
+fn assert_verifier_wire(call: &provider_script::Call, correlated: bool, embedded: bool) {
+    assert_eq!(call.method, "POST");
+    assert!(
+        call.path
+            .ends_with(if embedded { "/responses" } else { "/messages" }),
+        "{}",
+        call.path
+    );
+    let body = &call.body;
+    assert!(body["text"].get("format").is_none(), "{body}");
+    for slot in ["output_config", "response_format", "tools", "tool_choice"] {
+        assert!(
+            body.get(slot).is_none(),
+            "{slot} in the verification request"
+        );
+    }
+    let schema_section = provider_script::contains_text(body, "<structured_output>");
+    if correlated {
+        assert!(call.request_id.is_some(), "the request carries its id");
+        assert!(provider_script::names_field(body, "request_id"));
+        assert!(!schema_section, "no output schema travels with the request");
+    } else {
+        assert!(call.request_id.is_none());
+        assert!(!provider_script::names_field(body, "request_id"));
+        assert!(schema_section, "the all-default request keeps its schema");
+    }
+}
+
+/// One usage ledger entry per physical verification request of `run`, each
+/// with its own call id, the authorization of the support verification
+/// binding it was sent under, and complete usage.
+async fn assert_verification_accounting(fixture: &Fixture, run: &RecordId, requests: usize) {
+    let receipts: Vec<Value> = ProviderUsageRepository::new(fixture.storage.clone())
+        .for_scope(fixture.space(), &run.to_string())
+        .await
+        .expect("provider call receipts")
+        .iter()
+        .map(|receipt| json!(receipt))
+        .filter(|receipt| receipt["provenance"]["operation"] == "support_verification")
+        .collect();
+    assert_eq!(receipts.len(), requests, "{receipts:?}");
+    let mut calls: Vec<_> = receipts
+        .iter()
+        .map(|receipt| receipt["call_id"].to_string())
+        .collect();
+    calls.sort();
+    calls.dedup();
+    assert_eq!(calls.len(), requests, "every request has its own entry");
+    for receipt in &receipts {
+        assert_eq!(receipt["scope_id"], run.to_string());
+        assert!(receipt["provenance"]["binding_id"]
+            .as_str()
+            .is_some_and(|binding| binding.ends_with("-SupportVerification")));
+        assert!(receipt["provenance"]["profile_id"].is_string());
+        assert!(receipt["attempt"]["lease_token"].is_string());
+        assert_eq!(receipt["usage_complete"], true);
+        assert_eq!(
+            receipt["input_tokens"],
+            provider_script::INPUT_TOKENS_PER_CALL
+        );
+        assert_eq!(
+            receipt["output_tokens"],
+            provider_script::OUTPUT_TOKENS_PER_CALL
+        );
+    }
+}
+
+/// Script 1. The first reply is a recognizable verdict envelope with the
+/// id of another request, malformed decisions and an extra member; a valid
+/// matching reply is queued second. On both provider bindings and in both
+/// occurrence settings: exactly one verification request, a terminal
+/// `support_protocol_failure` naming the id of another request on the
+/// original attempt, the second reply never requested, nothing applied.
+#[test]
+fn a_foreign_echo_with_an_extra_member_stops_on_the_first_response_behind_both_governed_clients() {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        for (values, embedded) in governed_cases() {
+            Settings::switch(values);
+            let rule = occurrence_rule(values);
+            Box::pin(stops_on_the_first_response_of(
+                &format!("embedded {embedded}, occurrence rule {rule}"),
+                rule,
+                embedded,
+                Reply::Verbatim(json!({
+                    "request_id": "other",
+                    "decisions": [{"index": 0}],
+                    "extra": true
+                })),
+                "the id of another request",
+            ))
+            .await;
+        }
+    });
+}
+
+/// Script 2. Malformed output of both forms shares ONE allowance of three
+/// physical requests per batch: [not a verdict envelope (an array), a
+/// matching echo with malformed decisions, an array again, a matching echo
+/// with malformed decisions, a matching echo with valid decisions]. On
+/// both provider bindings and in both occurrence settings: exactly three
+/// verification requests under the same id, three usage entries, then
+/// `structured_output_invalid`; replies four and five are not requested by
+/// this attempt, nothing is staged, and the node gets the one fresh
+/// extraction, which is a first proposal with its own id and allowance.
+#[test]
+fn both_forms_of_malformed_verifier_output_share_one_allowance_of_three_requests_behind_both_governed_clients(
+) {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        for (values, embedded) in governed_cases() {
+            Settings::switch(values);
+            let rule = occurrence_rule(values);
+            let name = format!("embedded {embedded}, occurrence rule {rule}");
+            let gauge = Gauge::synthetic();
+            let kept = gauge.supported();
+            let array = || {
+                let Reply::Output(valid) = verdicts(&BOTH_SUPPORTED, rule) else {
+                    unreachable!("verdicts are an output");
+                };
+                Reply::Verbatim(valid["decisions"].clone())
+            };
+            // `Reply::Output` echoes the id of the request it answers.
+            let malformed = || Reply::Output(json!({"decisions": [{"index": 0}]}));
+            let Run {
+                fixture,
+                provider,
+                extractor,
+                item,
+            } = Box::pin(start(
+                memory(embedded).await,
+                embedded,
+                &gauge,
+                vec![
+                    Reply::Output(gauge.proposal_of(&kept)),
+                    Reply::Output(gauge.proposal_of(&kept)),
+                ],
+                vec![
+                    array(),
+                    malformed(),
+                    array(),
+                    malformed(),
+                    verdicts(&BOTH_SUPPORTED, rule),
+                ],
+            ))
+            .await;
+            let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+            let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+            assert_eq!(
+                provider.calls_of(Role::Support).len(),
+                3,
+                "{name}: exactly three verification requests"
+            );
+            assert_eq!(provider.counts(), (1, 3), "{name}");
+            assert_eq!(
+                provider.remaining(),
+                (1, 2),
+                "{name}: replies four and five are not requested"
+            );
+            let asked = provider.calls_of(Role::Support);
+            let sent = asked[0].request_id.clone().expect("a correlated request");
+            for call in &asked {
+                assert_verifier_wire(call, true, embedded);
+                assert_eq!(call.request_id.as_ref(), Some(&sent), "{name}: one request");
+            }
+            Box::pin(assert_verification_accounting(&fixture, &attempt.run_id, 3)).await;
+            let error = result.as_ref().expect_err("the allowance is spent");
+            assert!(
+                !format!("{error:#}").contains("support_protocol_failure"),
+                "{name}: {error:#}"
+            );
+            assert_eq!(classify_failure(error), FailureClass::Transient, "{name}");
+            let custom = attempt.run(&fixture).await.metrics.custom;
+            assert_eq!(
+                custom["grounded_extraction_node_failure_v1"]["code"], "structured_output_invalid",
+                "{name}"
+            );
+            assert!(!custom.contains_key("grounded_extraction_rejection_v1"));
+            assert!(!custom.contains_key("extraction_verdict_seals"));
+            assert!(
+                WorkArtifactRepository::new(fixture.storage.clone())
+                    .find_by_work_run(&attempt.run_id)
+                    .await
+                    .expect("run artifacts")
+                    .iter()
+                    .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE),
+                "{name}: nothing is staged"
+            );
+            assert_eq!(
+                Box::pin(attempt.settle(&fixture, result)).await,
+                Err(FailureClass::Transient),
+                "{name}"
+            );
+            assert!(published(&fixture).await.is_empty(), "{name}");
+
+            // The one fresh extraction: a first proposal, its own id, its
+            // own allowance (one malformed reply, then the valid one).
+            let fresh = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+            assert_eq!(fresh.item.attempts, 2, "{name}");
+            let result = Box::pin(fresh.execute(&fixture, &extractor)).await;
+            assert!(
+                result.is_ok(),
+                "{name}: the fresh attempt stages: {result:?}"
+            );
+            assert_eq!(
+                extractor
+                    .contexts()
+                    .iter()
+                    .map(|(_, repair)| *repair)
+                    .collect::<Vec<_>>(),
+                [false, false],
+                "{name}: a fresh first proposal, not a repair"
+            );
+            assert_eq!(provider.counts(), (2, 5), "{name}");
+            let later = provider.calls_of(Role::Support);
+            assert_ne!(later[3].request_id.as_ref(), Some(&sent), "{name}");
+            assert_eq!(later[3].request_id, later[4].request_id, "{name}");
+            Box::pin(assert_verification_accounting(&fixture, &fresh.run_id, 2)).await;
+            assert_eq!(Box::pin(fresh.settle(&fixture, result)).await, Ok(()));
+            Box::pin(fixture.finish_publication()).await;
+            assert_eq!(
+                operation(&fixture).await.state,
+                OperationState::Completed,
+                "{name}"
+            );
+            assert_published(&gauge, &kept, &published(&fixture).await);
+            assert_eq!(provider.remaining(), (0, 0), "{name}");
+        }
+    });
+}
+
+/// Controls behind both governed clients. A matching echo with valid
+/// decisions is committed after one verification request. An empty reply
+/// followed by the valid one is committed after two, and that is the same
+/// with every setting off: the client's repeat of an empty call is one
+/// more physical request, with its own usage entry, in both modes. The
+/// all-default request keeps the bare candidate list, no id and its schema.
+#[test]
+fn a_valid_verifier_reply_commits_after_one_request_and_after_an_empty_reply_after_two_as_with_every_setting_off(
+) {
+    let _settings = Settings::apply(&OPT_IN);
+    scenario(|| async {
+        let mut cases: Vec<_> = governed_cases().into_iter().collect();
+        cases.push((&GATES_OFF, true));
+        cases.push((&GATES_OFF, false));
+        for (values, embedded) in cases {
+            for empty_first in [false, true] {
+                Settings::switch(values);
+                let rule = occurrence_rule(values);
+                let correlated = !values.is_empty();
+                let name = format!(
+                    "embedded {embedded}, correlated {correlated}, occurrence rule {rule}, empty first {empty_first}"
+                );
+                let requests = if empty_first { 2 } else { 1 };
+                let gauge = Gauge::synthetic();
+                let kept = gauge.supported();
+                let mut support = vec![verdicts(&BOTH_SUPPORTED, rule)];
+                if empty_first {
+                    support.insert(0, Reply::Text(String::new()));
+                }
+                let Run {
+                    fixture,
+                    provider,
+                    extractor,
+                    item,
+                } = Box::pin(start(
+                    memory(embedded).await,
+                    embedded,
+                    &gauge,
+                    vec![Reply::Output(gauge.proposal_of(&kept))],
+                    support,
+                ))
+                .await;
+                let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+                let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+                assert!(result.is_ok(), "{name}: {result:?}");
+                assert_eq!(provider.counts(), (1, requests), "{name}");
+                let asked = provider.calls_of(Role::Support);
+                for call in &asked {
+                    assert_verifier_wire(call, correlated, embedded);
+                    assert_eq!(call.request_id, asked[0].request_id, "{name}");
+                    assert_eq!(
+                        call.support_input.is_none(),
+                        !correlated,
+                        "{name}: the bare list only with every setting off"
+                    );
+                }
+                Box::pin(assert_verification_accounting(
+                    &fixture,
+                    &attempt.run_id,
+                    requests,
+                ))
+                .await;
+                assert_eq!(
+                    attempt.candidate(&fixture).await.status,
+                    ArtifactStatus::Validated,
+                    "{name}"
+                );
+                assert_eq!(Box::pin(attempt.settle(&fixture, result)).await, Ok(()));
+                Box::pin(fixture.finish_publication()).await;
+                assert_eq!(
+                    operation(&fixture).await.state,
+                    OperationState::Completed,
+                    "{name}"
+                );
+                assert_published(&gauge, &kept, &published(&fixture).await);
+                assert_eq!(provider.counts(), (1, requests), "{name}");
+                assert_eq!(provider.remaining(), (0, 0), "{name}");
+            }
+        }
     });
 }

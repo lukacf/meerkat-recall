@@ -2020,10 +2020,11 @@ mod tests {
         use elephant_types::records::{BaseFields, WorkRunMetrics};
         use elephant_types::{Link, RecordId, TableName};
 
-        for dst in [
+        let stores = [
             StorageClient::new_memory().await.unwrap(),
             StorageClient::new_embedded().await.unwrap(),
-        ] {
+        ];
+        for dst in stores {
             let mut metrics = WorkRunMetrics::default();
             metrics.custom.insert(
                 WRITE_ONCE_RUN_METRIC_MAPS[0].into(),

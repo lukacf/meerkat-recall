@@ -1170,6 +1170,40 @@ fn revision_context_for_window(
     }
 }
 
+/// The template the operator assigned to an input: the outcome of the
+/// skill cascade with document and source metadata omitted, when an
+/// operator-controlled level decides it. The levels keep their routing
+/// order: the space configuration, the operator's source-type map, the
+/// built-in default of the source type, the operator's default. Only the
+/// first level that has a value applies; a lower level is overridden for
+/// this input and assigns nothing to it. `None` when no operator level
+/// applies: nothing is configured, or the built-in source-type default is
+/// what the input would get.
+fn operator_skill_assignment(
+    space_skill: Option<String>,
+    source_type_map_skill: Option<String>,
+    has_source_type_default: bool,
+    default_skill: Option<String>,
+) -> Option<String> {
+    if let Some(assigned) = space_skill.or(source_type_map_skill) {
+        return Some(assigned);
+    }
+    if has_source_type_default {
+        // The built-in default precedes the operator's default in routing
+        // and is not an operator assignment.
+        return None;
+    }
+    default_skill
+}
+
+/// Whether `selected` is the template of the operator's `assignment` for
+/// the input, by template identity.
+fn skill_is_operator_assigned(selected: &str, assignment: Option<&str>) -> bool {
+    let selected = canonical_skill_id(selected);
+    !selected.is_empty()
+        && assignment.is_some_and(|assigned| canonical_skill_id(assigned) == selected)
+}
+
 fn resolve_extraction_guidance(
     space_config: Option<&SpaceConfig>,
     doc: Option<&Doc>,
@@ -1290,27 +1324,24 @@ fn resolve_extraction_guidance(
         true,
     );
 
-    // The templates that operator-controlled configuration binds to this
-    // space or input scope. Routing is unchanged: metadata may still select
-    // a template for the extractor. For the support verifier a template
-    // that only metadata selected has no authority over whom a document
-    // concerns, so the resolved template is compared with these.
-    let operator_bound_skills: Vec<String> = [
+    // Routing is unchanged: metadata may still select a template for the
+    // extractor. For the support verifier a template has authority over
+    // whom a document concerns only when it is the one the operator
+    // assigned to this input, so the selected template is compared with
+    // the operator's assignment, resolved with the metadata omitted.
+    let assignment = operator_skill_assignment(
         space_config
             .and_then(|cfg| cfg.skill.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string),
         source.and_then(|s| source_type_skill_from_env(s.type_)),
+        source.is_some(),
         std::env::var("PIPELINE_DEFAULT_EXTRACTION_SKILL").ok(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|configured| canonical_skill_id(&configured))
-    .filter(|configured| !configured.is_empty())
-    .collect();
-    let skill_operator_bound = skill.as_ref().is_some_and(|(selected, _)| {
-        let selected = canonical_skill_id(selected);
-        !selected.is_empty() && operator_bound_skills.contains(&selected)
-    });
+    );
+    let skill_operator_bound = skill
+        .as_ref()
+        .is_some_and(|(selected, _)| skill_is_operator_assigned(selected, assignment.as_deref()));
 
     ExtractionGuidance {
         skill_operator_bound,
@@ -3871,6 +3902,64 @@ mod routing_tests {
         assert!(!resolved.skill_operator_bound);
         // No space skill and metadata selection: nothing binds it.
         let resolved = resolve_extraction_guidance(Some(&unconfigured), Some(&same), None);
+        assert!(!resolved.skill_operator_bound);
+    }
+
+    #[test]
+    fn an_overridden_fallback_does_not_bind_a_metadata_selected_template() {
+        const A: &str = "extraction/fiction";
+        const B: &str = "extraction/technical-docs";
+        let some = |skill: &str| Some(skill.to_string());
+        // A space bound to A; the global fallback is B. The fallback is
+        // overridden for this input: the operator's assignment is A.
+        let assignment = operator_skill_assignment(some(A), None, true, some(B));
+        assert_eq!(assignment.as_deref(), Some(A));
+        // Metadata selecting B is source-selected guidance; metadata
+        // selecting A is the operator-bound template.
+        assert!(!skill_is_operator_assigned(B, assignment.as_deref()));
+        assert!(skill_is_operator_assigned(A, assignment.as_deref()));
+        assert!(skill_is_operator_assigned("fiction", assignment.as_deref()));
+        // The same with B also in the operator's source-type map: the
+        // space configuration still decides.
+        let assignment = operator_skill_assignment(some(A), some(B), true, some(B));
+        assert!(!skill_is_operator_assigned(B, assignment.as_deref()));
+        // No space skill: the source-type map assigns.
+        let assignment = operator_skill_assignment(None, some(B), true, some(A));
+        assert_eq!(assignment.as_deref(), Some(B));
+        assert!(skill_is_operator_assigned(B, assignment.as_deref()));
+        assert!(!skill_is_operator_assigned(A, assignment.as_deref()));
+        // Only the operator's default is set and the input has a source:
+        // routing gives the built-in source-type default, so the default
+        // assigns nothing to this input.
+        let assignment = operator_skill_assignment(None, None, true, some(B));
+        assert_eq!(assignment, None);
+        assert!(!skill_is_operator_assigned(B, assignment.as_deref()));
+        // Without a source the operator's default is what applies.
+        let assignment = operator_skill_assignment(None, None, false, some(B));
+        assert!(skill_is_operator_assigned(B, assignment.as_deref()));
+        // Nothing configured binds nothing.
+        assert!(!skill_is_operator_assigned(B, None));
+        assert!(!skill_is_operator_assigned("", some(A).as_deref()));
+
+        // Through the resolver, in a space bound to A: metadata B is
+        // routed to the extractor and is not operator-bound; metadata A is.
+        let space = make_space_config("space-1", None, Some(A));
+        let source = make_source("space-1", SourceType::Web, serde_json::json!({}));
+        let metadata_b = make_doc("space-1", serde_json::json!({ "extraction_skill": B }));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&metadata_b), Some(&source));
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert_eq!(resolved.skill_id.as_deref(), Some(B));
+        assert!(!resolved.skill_operator_bound);
+        let metadata_a = make_doc("space-1", serde_json::json!({ "extraction_skill": A }));
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&metadata_a), Some(&source));
+        assert_eq!(resolved.skill_source, "doc.metadata");
+        assert_eq!(resolved.skill_id.as_deref(), Some(A));
+        assert!(resolved.skill_operator_bound);
+        // The built-in default of the source type (B) does not bind B in a
+        // space without a skill.
+        let unconfigured = make_space_config("space-1", None, None);
+        let resolved =
+            resolve_extraction_guidance(Some(&unconfigured), Some(&metadata_b), Some(&source));
         assert!(!resolved.skill_operator_bound);
     }
 

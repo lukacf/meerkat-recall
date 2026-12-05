@@ -284,11 +284,16 @@ and the extraction strategy when operator configuration independently binds
 its template to the space or input scope. The strategy text is always read
 from the operator's skill directory, but that an operator wrote a template
 does not establish that its roster or conventions apply to a given document.
-A template is bound when the space configuration's `skill`,
+A template is bound when it is the template the operator assigned to the
+input: the outcome of the skill cascade with document and source metadata
+omitted, when the space configuration's `skill`,
 `PIPELINE_SKILL_BY_SOURCE_TYPE_JSON` for the source type or
-`PIPELINE_DEFAULT_EXTRACTION_SKILL` names the same template that was
-resolved, whatever level of the cascade selected it; document metadata that
-names the template the space is configured with is therefore bound. A
+`PIPELINE_DEFAULT_EXTRACTION_SKILL` decides it. Only the level that applies
+to the input counts: in a space configured with one template, an overridden
+lower default that names another template binds nothing, and the built-in
+default of a source type is not an operator assignment. Document metadata
+that names the template the space is configured with is therefore bound,
+whatever level of the cascade selected it for the extractor. A
 template that only document or source metadata selected (by name or by
 domain) still guides the extraction agent, and the verifier still honours
 its writing conventions, but it reaches the verifier as

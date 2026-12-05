@@ -2969,17 +2969,19 @@ impl ElephantDbState {
     where
         F: Fn(&mut UniqueIndexState) -> &mut HashMap<(String, String), RecordId>,
     {
-        let rows = self.tables.get(&table).cloned().unwrap_or_default();
         let index = index_map(&mut self.indexes.unique);
         index.clear();
+        let Some(rows) = self.tables.get(&table) else {
+            return Ok(());
+        };
         for (id, value) in rows {
-            if json_deleted(&value) {
+            if json_deleted(value) {
                 continue;
             }
-            let space_id = json_string_field(&value, "space_id").ok_or_else(|| {
+            let space_id = json_string_field(value, "space_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity(format!("{table} missing space_id"))
             })?;
-            let field_value = json_string_field(&value, field_name).ok_or_else(|| {
+            let field_value = json_string_field(value, field_name).ok_or_else(|| {
                 ElephantDbError::DataIntegrity(format!("{table} missing {field_name}"))
             })?;
             let key = (space_id.to_string(), field_value.to_string());
@@ -3001,17 +3003,19 @@ impl ElephantDbState {
     where
         F: Fn(&mut UniqueIndexState) -> &mut HashMap<(String, i64), RecordId>,
     {
-        let rows = self.tables.get(&table).cloned().unwrap_or_default();
         let index = index_map(&mut self.indexes.unique);
         index.clear();
+        let Some(rows) = self.tables.get(&table) else {
+            return Ok(());
+        };
         for (id, value) in rows {
-            if json_deleted(&value) {
+            if json_deleted(value) {
                 continue;
             }
-            let space_id = json_string_field(&value, "space_id").ok_or_else(|| {
+            let space_id = json_string_field(value, "space_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity(format!("{table} missing space_id"))
             })?;
-            let field_value = json_i64_field(&value, field_name).ok_or_else(|| {
+            let field_value = json_i64_field(value, field_name).ok_or_else(|| {
                 ElephantDbError::DataIntegrity(format!("{table} missing {field_name}"))
             })?;
             let key = (space_id.to_string(), field_value);
@@ -3025,23 +3029,21 @@ impl ElephantDbState {
     }
 
     fn rebuild_unique_id_map_index(&mut self) -> Result<()> {
-        let rows = self
-            .tables
-            .get(&TableName::IdMap)
-            .cloned()
-            .unwrap_or_default();
         self.indexes.unique.id_map_lookup.clear();
+        let Some(rows) = self.tables.get(&TableName::IdMap) else {
+            return Ok(());
+        };
         for (id, value) in rows {
-            if json_deleted(&value) {
+            if json_deleted(value) {
                 continue;
             }
-            let space_id = json_string_field(&value, "space_id").ok_or_else(|| {
+            let space_id = json_string_field(value, "space_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity("id_map missing space_id".to_string())
             })?;
-            let source_system = json_string_field(&value, "source_system").ok_or_else(|| {
+            let source_system = json_string_field(value, "source_system").ok_or_else(|| {
                 ElephantDbError::DataIntegrity("id_map missing source_system".to_string())
             })?;
-            let legacy_id = json_string_field(&value, "legacy_id").ok_or_else(|| {
+            let legacy_id = json_string_field(value, "legacy_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity("id_map missing legacy_id".to_string())
             })?;
             let key = (
@@ -3059,17 +3061,15 @@ impl ElephantDbState {
     }
 
     fn rebuild_unique_space_config_index(&mut self) -> Result<()> {
-        let rows = self
-            .tables
-            .get(&TableName::SpaceConfig)
-            .cloned()
-            .unwrap_or_default();
         self.indexes.unique.space_config.clear();
+        let Some(rows) = self.tables.get(&TableName::SpaceConfig) else {
+            return Ok(());
+        };
         for (id, value) in rows {
-            if json_deleted(&value) {
+            if json_deleted(value) {
                 continue;
             }
-            let space_id = json_string_field(&value, "space_id").ok_or_else(|| {
+            let space_id = json_string_field(value, "space_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity("space_config missing space_id".to_string())
             })?;
             if let Some(existing) = self
@@ -4323,6 +4323,97 @@ mod tests {
             .expect_err("missing space_id should be rejected");
         assert!(matches!(error, ElephantDbError::Snapshot(_)));
         assert!(error.to_string().contains("space_id"));
+    }
+
+    fn unique_index_rows() -> [(TableName, serde_json::Value); 4] {
+        use serde_json::json;
+        [
+            (
+                TableName::Assertion,
+                json!({"space_id": "a", "assertion_key": "claim"}),
+            ),
+            (TableName::SystemEvent, json!({"space_id": "a", "seq": 7})),
+            (
+                TableName::IdMap,
+                json!({"space_id": "a", "source_system": "crm", "legacy_id": "17"}),
+            ),
+            (TableName::SpaceConfig, json!({"space_id": "a"})),
+        ]
+    }
+
+    #[test]
+    fn dirty_unique_indexes_keep_live_rows_per_space_and_clear_removed_tables() {
+        let mut state = ElephantDbState::default();
+        let mut dirty = HashSet::new();
+        for (table, row) in unique_index_rows() {
+            dirty.insert(table);
+            let rows = state.tables.entry(table).or_default();
+            let mut other_space = row.clone();
+            other_space["space_id"] = "b".into();
+            let mut tombstone = row.clone();
+            tombstone["deleted_at"] = "2026-01-01T00:00:00Z".into();
+            for value in [row, other_space, tombstone] {
+                rows.insert(RecordId::new_v4(table), value);
+            }
+        }
+        state.rebuild_unique_indexes_for_tables(&dirty).unwrap();
+        let unique = &state.indexes.unique;
+        for space in ["a", "b"] {
+            let indexed = [
+                (
+                    TableName::Assertion,
+                    &unique.assertion_key[&(space.into(), "claim".into())],
+                ),
+                (
+                    TableName::SystemEvent,
+                    &unique.system_event_seq[&(space.into(), 7)],
+                ),
+                (
+                    TableName::IdMap,
+                    &unique.id_map_lookup[&(space.into(), "crm".into(), "17".into())],
+                ),
+                (TableName::SpaceConfig, &unique.space_config[space]),
+            ];
+            for (table, id) in indexed {
+                let row = &state.tables[&table][id];
+                assert_eq!(row["space_id"], space);
+                assert!(!json_deleted(row));
+            }
+        }
+        state.tables.clear();
+        state.rebuild_unique_indexes_for_tables(&dirty).unwrap();
+        let unique = &state.indexes.unique;
+        assert!(unique.assertion_key.is_empty());
+        assert!(unique.system_event_seq.is_empty());
+        assert!(unique.id_map_lookup.is_empty());
+        assert!(unique.space_config.is_empty());
+    }
+
+    #[test]
+    fn dirty_unique_index_rebuilds_reject_duplicate_and_malformed_live_rows() {
+        for (table, row) in unique_index_rows() {
+            let dirty = HashSet::from([table]);
+            let mut state = ElephantDbState::default();
+            let rows = state.tables.entry(table).or_default();
+            rows.insert(RecordId::new_v4(table), row.clone());
+            rows.insert(RecordId::new_v4(table), row.clone());
+            assert!(matches!(
+                state.rebuild_unique_indexes_for_tables(&dirty),
+                Err(ElephantDbError::Conflict(_))
+            ));
+
+            for field in row.as_object().unwrap().keys() {
+                let mut malformed = row.clone();
+                malformed[field] = serde_json::Value::Null;
+                state
+                    .tables
+                    .insert(table, HashMap::from([(RecordId::new_v4(table), malformed)]));
+                let error = state.rebuild_unique_indexes_for_tables(&dirty).unwrap_err();
+                assert!(
+                    matches!(error, ElephantDbError::DataIntegrity(message) if message.contains(field))
+                );
+            }
+        }
     }
 
     #[test]

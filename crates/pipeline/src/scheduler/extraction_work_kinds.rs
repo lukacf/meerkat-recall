@@ -1764,6 +1764,15 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         node.base.security.clone(),
     )
     .with_storage(Some(storage.clone()))
+    // The origin travels with the guidance: the support verifier treats
+    // only an operator setting as operator context. A purpose taken from
+    // document or source metadata is source metadata there.
+    .with_purpose_origin(crate::extraction::GuidanceOrigin::from_resolution_source(
+        guidance.purpose_source,
+    ))
+    .with_skill_origin(crate::extraction::GuidanceOrigin::from_resolution_source(
+        guidance.skill_source,
+    ))
     .with_purpose(guidance.purpose)
     .with_skill_body(skill_body)
     .with_known_entities(known_entities)
@@ -3674,6 +3683,61 @@ mod routing_tests {
                 start_ms: Some(0),
                 end_ms: Some(24_000),
             })
+        );
+    }
+
+    #[test]
+    fn resolved_guidance_names_an_origin_the_verifier_can_weigh() {
+        use crate::extraction::GuidanceOrigin;
+        let space = make_space_config("space-1", Some("space purpose"), Some("technical-docs"));
+        let origins = |guidance: &ExtractionGuidance| {
+            (
+                GuidanceOrigin::from_resolution_source(guidance.purpose_source),
+                GuidanceOrigin::from_resolution_source(guidance.skill_source),
+            )
+        };
+        // Set by the operator in the space configuration.
+        let resolved = resolve_extraction_guidance(Some(&space), None, None);
+        assert_eq!(
+            origins(&resolved),
+            (GuidanceOrigin::SpaceConfig, GuidanceOrigin::SpaceConfig)
+        );
+        assert!(origins(&resolved).0.is_operator_setting());
+        // Document metadata precedes the space configuration in the
+        // cascade. The purpose it supplies is not an operator setting.
+        let doc = make_doc(
+            "space-1",
+            serde_json::json!({"purpose": "doc purpose", "extraction_skill": "extraction/fiction"}),
+        );
+        let resolved = resolve_extraction_guidance(Some(&space), Some(&doc), None);
+        assert_eq!(resolved.purpose.as_deref(), Some("doc purpose"));
+        assert_eq!(
+            origins(&resolved),
+            (
+                GuidanceOrigin::DocumentMetadata,
+                GuidanceOrigin::DocumentMetadata
+            )
+        );
+        assert!(!origins(&resolved).0.is_operator_setting());
+        // Source metadata likewise.
+        let source = make_source(
+            "space-1",
+            SourceType::Web,
+            serde_json::json!({"purpose": "source purpose", "extraction_skill": "extraction/fiction"}),
+        );
+        let resolved = resolve_extraction_guidance(Some(&space), None, Some(&source));
+        assert_eq!(resolved.purpose.as_deref(), Some("source purpose"));
+        assert_eq!(
+            origins(&resolved),
+            (
+                GuidanceOrigin::SourceMetadata,
+                GuidanceOrigin::SourceMetadata
+            )
+        );
+        // Nothing resolved: no origin, which is never an operator setting.
+        assert_eq!(
+            GuidanceOrigin::from_resolution_source("none"),
+            GuidanceOrigin::Unspecified
         );
     }
 

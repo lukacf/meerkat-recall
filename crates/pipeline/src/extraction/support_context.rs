@@ -5,14 +5,19 @@
 //! the quote states the fact but the document names the subject in a heading
 //! or gives the date in a week heading or a date line. The `document` context
 //! gives the verifier what the extractor had: the text of the SAME immutable
-//! revision, the time and zone the source declares, and the operator
-//! guidance (space purpose, extraction strategy, document title). It then
-//! judges whether the claim is true of that document, with the quote as the
-//! pointer to where. The document must establish what is asserted and when;
-//! the guidance is trusted operator context that may settle whom a document
-//! concerns and which writing conventions apply, never evidence. Anything
-//! the document does not establish stays unsupported, and the exact check
-//! that every quote is a slice of the revision is unchanged.
+//! revision, the time and zone the source declares, and the guidance the
+//! extractor was given, each piece with its origin. It then judges whether
+//! the claim is true of that document, with the quote as the pointer to
+//! where. The document must establish what is asserted and when. Guidance
+//! is never evidence, and its origin decides its role: what an operator set
+//! independently of any document (the space configuration, a deployment
+//! default, the operator's extraction strategy) is trusted operator context
+//! that may settle whom a document concerns and which writing conventions
+//! apply; what arrived with the source (the document title, a purpose taken
+//! from document or source metadata) is source metadata, context about the
+//! source without authority. Anything the document does not establish stays
+//! unsupported, and the exact check that every quote is a slice of the
+//! revision is unchanged.
 //!
 //! The quote is anchored in the text the verifier reads. The extracted node
 //! is one byte window of the revision; the request names that window and,
@@ -136,9 +141,9 @@ pub(crate) struct SupportDocument<'a> {
     pub source_time: Option<DateTime<Utc>>,
     /// Zone declared for the source's offset-less clock times, if any.
     pub local_timezone: Option<chrono_tz::Tz>,
-    /// The operator's extraction guidance the extractor was given (space
-    /// purpose and extraction strategy) and the document title. Trusted
-    /// operator context, never source evidence.
+    /// The guidance the extractor was given (purpose, extraction strategy,
+    /// document title), each with its origin. Never source evidence; only
+    /// what an operator set has the role of trusted operator context.
     pub guidance: SupportGuidance<'a>,
 }
 
@@ -146,30 +151,111 @@ pub(crate) struct SupportDocument<'a> {
 /// left out.
 pub(crate) const SUPPORT_GUIDANCE_MAX_BYTES: usize = 65_536;
 
+/// Where a piece of extraction guidance came from. The origin decides the
+/// role the guidance has for the verifier: only what an operator set
+/// independently of any document is trusted operator context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuidanceOrigin {
+    /// The space configuration, written by an authorized operator of the
+    /// space.
+    SpaceConfig,
+    /// A default of the deployment (process environment or built-in).
+    DeploymentDefault,
+    /// Metadata of the document, supplied with the document.
+    DocumentMetadata,
+    /// Metadata of the source, supplied with the source.
+    SourceMetadata,
+    /// The caller did not state an origin. Never operator context.
+    #[default]
+    Unspecified,
+}
+
+impl GuidanceOrigin {
+    /// The origin for a source label of the guidance resolution cascade
+    /// (`space_config`, `doc.metadata`, `source.metadata`, `env.*`, ...).
+    /// An unknown label is [`Self::Unspecified`].
+    #[must_use]
+    pub fn from_resolution_source(source: &str) -> Self {
+        match source {
+            "space_config" => Self::SpaceConfig,
+            "env.default_purpose"
+            | "env.default_skill"
+            | "env.source_type_map"
+            | "source.type_default" => Self::DeploymentDefault,
+            "doc.metadata" | "doc.domain" => Self::DocumentMetadata,
+            "source.metadata" | "source.domain" => Self::SourceMetadata,
+            _ => Self::Unspecified,
+        }
+    }
+
+    /// The label carried in the verifier request.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SpaceConfig => "space_config",
+            Self::DeploymentDefault => "deployment_default",
+            Self::DocumentMetadata => "document_metadata",
+            Self::SourceMetadata => "source_metadata",
+            Self::Unspecified => "unspecified",
+        }
+    }
+
+    /// Whether an operator set this independently of any document. Only
+    /// then may the guidance have the role of trusted operator context.
+    #[must_use]
+    pub const fn is_operator_setting(self) -> bool {
+        matches!(self, Self::SpaceConfig | Self::DeploymentDefault)
+    }
+}
+
 /// What the extractor was told besides the document, as the verifier may
-/// read it.
+/// read it, with the origin of each piece.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SupportGuidance<'a> {
-    /// Purpose of the knowledge space.
+    /// Purpose the extractor was given.
     pub purpose: Option<&'a str>,
-    /// Extraction strategy (skill) text.
+    /// Where that purpose came from.
+    pub purpose_origin: GuidanceOrigin,
+    /// Extraction strategy (skill) text. It is always read from the
+    /// operator's skill directory, never from a source.
     pub strategy: Option<&'a str>,
-    /// Title of the document.
+    /// What selected that strategy among the operator's templates.
+    pub strategy_selected_by: GuidanceOrigin,
+    /// Title of the document: always metadata of the source.
     pub title: Option<&'a str>,
 }
 
 impl SupportGuidance<'_> {
-    fn value(&self) -> Value {
+    /// The two guidance objects of the verifier request: `operator_context`
+    /// (what an operator set) and `source_metadata` (what arrived with the
+    /// source). A purpose is operator context only when an operator set it;
+    /// a purpose from document or source metadata, or of unstated origin,
+    /// and the document title are source metadata.
+    fn values(&self) -> (Value, Value) {
         let bounded = |text: Option<&str>| {
             text.map(str::trim)
                 .filter(|text| !text.is_empty() && text.len() <= SUPPORT_GUIDANCE_MAX_BYTES)
                 .map(str::to_string)
         };
-        json!({
-            "purpose": bounded(self.purpose),
-            "strategy": bounded(self.strategy),
-            "document_title": bounded(self.title),
-        })
+        let purpose = bounded(self.purpose)
+            .map(|text| json!({ "text": text, "origin": self.purpose_origin.label() }));
+        let (operator_purpose, source_purpose) = if self.purpose_origin.is_operator_setting() {
+            (purpose, None)
+        } else {
+            (None, purpose)
+        };
+        let strategy = bounded(self.strategy).map(|text| {
+            json!({
+                "text": text,
+                "origin": "operator_template",
+                "selected_by": self.strategy_selected_by.label(),
+            })
+        });
+        let title = bounded(self.title).map(|text| json!({ "text": text, "origin": "document" }));
+        (
+            json!({ "purpose": operator_purpose, "strategy": strategy }),
+            json!({ "document_title": title, "purpose": source_purpose }),
+        )
     }
 }
 
@@ -320,6 +406,7 @@ pub(crate) fn evidence_digest(
 }
 
 fn document_value(document: &SupportDocument<'_>) -> Value {
+    let (operator_context, source_metadata) = document.guidance.values();
     json!({
         "document": {
             "text": document.text,
@@ -330,7 +417,8 @@ fn document_value(document: &SupportDocument<'_>) -> Value {
             "source_time": document.source_time.map(|time| time.to_rfc3339()),
             "local_timezone": document.local_timezone.map(|zone| zone.name()),
         },
-        "guidance": document.guidance.value(),
+        "operator_context": operator_context,
+        "source_metadata": source_metadata,
     })
 }
 
@@ -666,17 +754,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn operator_guidance_reaches_the_verifier_as_context_and_is_bound() {
+    fn guided_input(guidance: SupportGuidance<'_>) -> Value {
         let guided = SupportDocument {
-            guidance: SupportGuidance {
-                purpose: Some("Library operations"),
-                strategy: Some(" A week-only item is dated on its Monday. "),
-                title: Some("Weekly letter"),
-            },
+            guidance,
             ..document(None)
         };
-        let input: Value = serde_json::from_str(
+        serde_json::from_str(
             &support_batch_input(
                 SupportEvidenceContext::Document,
                 &[candidate(None, None)],
@@ -685,47 +768,151 @@ mod tests {
             )
             .unwrap(),
         )
-        .unwrap();
-        assert_eq!(input["guidance"]["purpose"], "Library operations");
+        .unwrap()
+    }
+
+    #[test]
+    fn guidance_reaches_the_verifier_with_its_origin_and_is_bound() {
+        let guidance = SupportGuidance {
+            purpose: Some("Library operations"),
+            purpose_origin: GuidanceOrigin::SpaceConfig,
+            strategy: Some(" A week-only item is dated on its Monday. "),
+            strategy_selected_by: GuidanceOrigin::DocumentMetadata,
+            title: Some("Weekly letter"),
+        };
+        let input = guided_input(guidance);
+        // An operator setting is operator context, labelled with its origin.
         assert_eq!(
-            input["guidance"]["strategy"],
-            "A week-only item is dated on its Monday."
+            input["operator_context"]["purpose"],
+            json!({"text": "Library operations", "origin": "space_config"})
         );
-        assert_eq!(input["guidance"]["document_title"], "Weekly letter");
+        // The strategy text is the operator's template; what selected it is
+        // carried beside it.
+        assert_eq!(
+            input["operator_context"]["strategy"],
+            json!({
+                "text": "A week-only item is dated on its Monday.",
+                "origin": "operator_template",
+                "selected_by": "document_metadata",
+            })
+        );
+        // The title arrived with the source: source metadata, never
+        // operator context.
+        assert_eq!(
+            input["source_metadata"]["document_title"],
+            json!({"text": "Weekly letter", "origin": "document"})
+        );
+        assert!(input["source_metadata"]["purpose"].is_null());
+        assert!(!input["operator_context"]
+            .to_string()
+            .contains("Weekly letter"));
+        // The request has no undifferentiated guidance object.
+        assert!(input.get("guidance").is_none());
         // Guidance is not part of the document text.
         assert_eq!(input["document"]["text"], TEXT);
-        // The verdict is bound to the guidance that was shown.
-        assert_ne!(
-            evidence_digest(SupportEvidenceContext::Document, &guided, &positions()),
+        // The verdict is bound to the guidance that was shown and to its
+        // origin: the same words in another role are other evidence.
+        let digest = |guidance| {
             evidence_digest(
                 SupportEvidenceContext::Document,
-                &document(None),
-                &positions()
+                &SupportDocument {
+                    guidance,
+                    ..document(None)
+                },
+                &positions(),
             )
+        };
+        assert_ne!(digest(guidance), digest(SupportGuidance::default()));
+        assert_ne!(
+            digest(guidance),
+            digest(SupportGuidance {
+                purpose_origin: GuidanceOrigin::DocumentMetadata,
+                ..guidance
+            })
         );
         // Absent or oversized guidance is null, never truncated.
         let large = "x".repeat(SUPPORT_GUIDANCE_MAX_BYTES + 1);
-        let oversized = SupportDocument {
-            guidance: SupportGuidance {
-                purpose: None,
-                strategy: Some(&large),
-                title: Some("  "),
-            },
-            ..document(None)
-        };
-        let input: Value = serde_json::from_str(
-            &support_batch_input(
-                SupportEvidenceContext::Document,
-                &[candidate(None, None)],
-                &oversized,
-                &positions(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(input["guidance"]["purpose"].is_null());
-        assert!(input["guidance"]["strategy"].is_null());
-        assert!(input["guidance"]["document_title"].is_null());
+        let input = guided_input(SupportGuidance {
+            purpose: None,
+            strategy: Some(&large),
+            title: Some("  "),
+            ..guidance
+        });
+        assert!(input["operator_context"]["purpose"].is_null());
+        assert!(input["operator_context"]["strategy"].is_null());
+        assert!(input["source_metadata"]["document_title"].is_null());
+        assert!(input["source_metadata"]["purpose"].is_null());
+    }
+
+    #[test]
+    fn only_an_operator_setting_is_operator_context() {
+        const PURPOSE: &str = "This space concerns Bo Ek.";
+        for (origin, label, operator) in [
+            (GuidanceOrigin::SpaceConfig, "space_config", true),
+            (
+                GuidanceOrigin::DeploymentDefault,
+                "deployment_default",
+                true,
+            ),
+            (GuidanceOrigin::DocumentMetadata, "document_metadata", false),
+            (GuidanceOrigin::SourceMetadata, "source_metadata", false),
+            // An origin nobody stated is never an operator setting.
+            (GuidanceOrigin::Unspecified, "unspecified", false),
+        ] {
+            assert_eq!(origin.is_operator_setting(), operator, "{label}");
+            let input = guided_input(SupportGuidance {
+                purpose: Some(PURPOSE),
+                purpose_origin: origin,
+                ..SupportGuidance::default()
+            });
+            let entry = json!({"text": PURPOSE, "origin": label});
+            let (holds, lacks) = if operator {
+                ("operator_context", "source_metadata")
+            } else {
+                ("source_metadata", "operator_context")
+            };
+            assert_eq!(input[holds]["purpose"], entry, "{label}");
+            assert!(input[lacks]["purpose"].is_null(), "{label}");
+            assert!(!input[lacks].to_string().contains("Bo Ek"), "{label}");
+        }
+        assert_eq!(GuidanceOrigin::default(), GuidanceOrigin::Unspecified);
+        // The labels of the resolution cascade.
+        let from = GuidanceOrigin::from_resolution_source;
+        assert_eq!(from("space_config"), GuidanceOrigin::SpaceConfig);
+        for deployment in [
+            "env.default_purpose",
+            "env.default_skill",
+            "env.source_type_map",
+            "source.type_default",
+        ] {
+            assert_eq!(from(deployment), GuidanceOrigin::DeploymentDefault);
+        }
+        for document in ["doc.metadata", "doc.domain"] {
+            assert_eq!(from(document), GuidanceOrigin::DocumentMetadata);
+        }
+        for source in ["source.metadata", "source.domain"] {
+            assert_eq!(from(source), GuidanceOrigin::SourceMetadata);
+        }
+        for unknown in ["none", "", "operator", "SPACE_CONFIG"] {
+            assert_eq!(from(unknown), GuidanceOrigin::Unspecified);
+        }
+    }
+
+    #[test]
+    fn the_document_prompt_gives_authority_to_operator_context_only() {
+        let prompt = include_str!("../../prompts/assertion_support_document.txt");
+        // The two roles are named as the request serializes them.
+        assert!(prompt.contains("- `operator_context`:"));
+        assert!(prompt.contains("- `source_metadata`:"));
+        assert!(!prompt.contains("`guidance`"));
+        assert!(prompt.contains("`operator_context` may settle it, and nothing else may"));
+        assert!(prompt.contains("`source_metadata` cannot settle it"));
+        assert!(prompt.contains("it has no authority"));
+        // No conventions of one application in the product prompt.
+        let lower = prompt.to_lowercase();
+        for word in ["household", "a child", "a pet", "week-only", "holiday"] {
+            assert!(!lower.contains(word), "{word}");
+        }
     }
 
     #[test]

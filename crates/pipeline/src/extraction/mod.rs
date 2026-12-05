@@ -38,7 +38,7 @@ pub use support::{
 };
 pub use support_context::{
     configured_support_evidence_context, parse_support_evidence_context, ClaimDisposition,
-    ClaimVerdictRecord, SupportEvidenceContext, CLAIM_VERDICT_CONTRACT,
+    ClaimVerdictRecord, GuidanceOrigin, SupportEvidenceContext, CLAIM_VERDICT_CONTRACT,
     SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES, SUPPORT_EVIDENCE_CONTEXT_ENV,
 };
 pub use unsupported_claims::{

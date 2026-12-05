@@ -271,13 +271,24 @@ line or a weekday.
 | Value | Verifier input |
 |-------|----------------|
 | `quote` (default; unset or blank) | Each claim and its quote. Unchanged. |
-| `document` | Also the text of the same immutable revision (the whole revision when the extracted node is a part of it), the time the source declares for the document, the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`, and the operator guidance the extractor was given (space purpose, extraction strategy, document title). |
+| `document` | Also the text of the same immutable revision (the whole revision when the extracted node is a part of it), the time the source declares for the document, the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`, and the guidance the extractor was given, each piece with its origin: `operator_context` (purpose and extraction strategy set by an operator) and `source_metadata` (the document title, and a purpose taken from document or source metadata). |
 
 In `document` mode the verifier judges whether the claim is true of the
 document, with the quote as the pointer to where. The document must establish
 what is asserted and when: predicate, value, attribution, modality and time.
-The guidance is trusted operator context, never evidence: it may settle whom
-a document concerns and which writing conventions apply. An entity id on a
+Guidance is never evidence, and its origin decides its role. Only what an
+operator set independently of any document is trusted operator context that
+may settle whom a document concerns and which writing conventions apply: the
+purpose of the space configuration or of `PIPELINE_DEFAULT_EXTRACTION_PURPOSE`,
+and the extraction strategy, which is always read from the operator's skill
+directory (the request also names what selected it). The document title and
+a purpose resolved from document or source metadata arrived with the source:
+the verifier gets them as source metadata, context about the source without
+authority. A name that appears only in a title or in a source-supplied
+purpose does not make a claim about that one supported. To let a purpose
+settle whom documents concern, set it in the space configuration. Conventions
+of an application (how its documents date or name things) belong in the
+operator's extraction skill, not in the verifier's prompt. An entity id on a
 claim stays a hint. The exact check that every quote is a slice of the
 revision is unchanged. An unknown value is a configuration error and never
 selects the wider context.

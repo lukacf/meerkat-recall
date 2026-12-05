@@ -2599,11 +2599,15 @@ impl AgenticExtractor {
             window_end: window.end,
             source_time: ctx.source_timestamp,
             local_timezone: declared_source_timezone(),
-            // What the extractor was told: the verifier judges with the
-            // same operator context, which is never source evidence.
+            // What the extractor was told, with the origin of each piece.
+            // None of it is source evidence, and only what an operator set
+            // reaches the verifier as operator context: the title and a
+            // purpose from document or source metadata are source metadata.
             guidance: super::support_context::SupportGuidance {
                 purpose: ctx.purpose.as_deref(),
+                purpose_origin: ctx.purpose_origin,
                 strategy: ctx.skill_body.as_deref(),
+                strategy_selected_by: ctx.skill_origin,
                 title: ctx.doc_title.as_deref(),
             },
         };
@@ -5432,6 +5436,198 @@ mod tests {
                 assert!(bare[0].get("quote_start").is_none());
                 assert_eq!(records[0].evidence_digest, None);
             }
+        });
+    }
+
+    /// A verifier that applies the stated rule for WHO mechanically, from
+    /// the request alone: a claim is supported only when its subject is
+    /// named in the document text or in `operator_context`. A name that
+    /// appears only in `source_metadata` supports nothing. It stands in for
+    /// a model that follows the prompt; it shows what the request lets a
+    /// verifier tell apart.
+    struct OriginRuleVerifier {
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait]
+    impl AgentLlmClient for OriginRuleVerifier {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            _tools: &[Arc<ToolDef>],
+            _max_tokens: u32,
+            _temperature: Option<f32>,
+            _provider_params: Option<&ProviderParamsOverride>,
+        ) -> Result<LlmStreamResult, AgentError> {
+            let mut texts = Vec::new();
+            for message in messages {
+                if let Message::User(user) = message {
+                    if let Ok(value) = serde_json::to_value(user) {
+                        string_leaves(&value, &mut texts);
+                    }
+                }
+            }
+            let input = texts
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.get("candidates").is_some())
+                .ok_or_else(|| AgentError::ConfigError("no document request".into()))?;
+            let established = format!(
+                "{}\n{}",
+                input["document"]["text"].as_str().unwrap_or_default(),
+                input["operator_context"]
+            );
+            let decisions: Vec<serde_json::Value> = input["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|candidate| {
+                    let subject = candidate["claim"]["subject"].as_str().unwrap_or_default();
+                    json!({
+                        "index": candidate["index"],
+                        "supported": !subject.is_empty() && established.contains(subject),
+                    })
+                })
+                .collect();
+            self.requests
+                .lock()
+                .map_err(|_| AgentError::ConfigError("requests lock".into()))?
+                .push(input);
+            let (blocks, stop_reason, usage) =
+                scripted(json!({ "decisions": decisions }).to_string()).into_parts();
+            let usage =
+                meerkat_core::TurnUsage::host_declared(self.provider(), self.model(), usage)
+                    .into_inner();
+            Ok(LlmStreamResult::new(blocks, stop_reason, usage))
+        }
+
+        fn provider(&self) -> meerkat::Provider {
+            meerkat::Provider::Other
+        }
+
+        fn model(&self) -> &str {
+            "mock-model"
+        }
+    }
+
+    /// A note that does not name whom it concerns, and a claim about Bo Ek.
+    /// Returns whether the claim was supported and the verifier request.
+    async fn verify_unnamed_note(ctx: ExtractionContext) -> (bool, serde_json::Value) {
+        use crate::extraction::support_context::{
+            ProposedClaim, SupportEvidenceContext, VerifierSettings,
+        };
+        const NOTE: &str = "The appointment is moved to Friday.";
+        let mut ctx = ctx;
+        ctx.node_text = NOTE.to_string();
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let parsed = parse_llm_output(
+            &json!({"assertions": [{
+                "subject_text": "Bo Ek", "predicate_text": "appointment_moved_to",
+                "object_text": null, "object_literal": {"type": "string", "value": "Friday"},
+                "evidence": {"start": 0, "end": NOTE.len(), "quote": NOTE},
+                "confidence": 0.9, "subject_entity_type": "person", "object_entity_type": null
+            }]})
+            .to_string(),
+        )
+        .expect("a valid proposal");
+        let proposed = ProposedClaim::snapshot(&parsed);
+        let mut assertions = normalize_extracted_assertions(parsed, &ctx);
+        let verifier = Arc::new(OriginRuleVerifier {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut records = Vec::new();
+        extractor
+            .verify_support_recorded(
+                VerifierSettings {
+                    context: SupportEvidenceContext::Document,
+                    occurrence_rule: false,
+                },
+                &mut assertions,
+                &proposed,
+                &ctx,
+                0,
+                Instant::now(),
+                verifier.clone(),
+                &mut records,
+            )
+            .await
+            .expect("verification");
+        let supported = assertions[0].validate_support().is_ok();
+        assert_eq!(records[0].supported, Some(supported));
+        let request = verifier.requests.lock().expect("requests lock")[0].clone();
+        (supported, request)
+    }
+
+    #[test]
+    fn a_name_in_source_metadata_supports_nothing_and_an_operator_setting_does() {
+        use crate::extraction::GuidanceOrigin;
+        const PURPOSE: &str = "Notes in this space concern Bo Ek.";
+        run_factory_test(|| async {
+            // The document title names the person: source metadata.
+            let (supported, request) =
+                verify_unnamed_note(make_context().with_doc_title(Some("Bo Ek: dentist".into())))
+                    .await;
+            assert!(!supported, "a title must not settle whom the note concerns");
+            assert_eq!(
+                request["source_metadata"]["document_title"],
+                json!({"text": "Bo Ek: dentist", "origin": "document"})
+            );
+            assert!(!request["operator_context"].to_string().contains("Bo Ek"));
+
+            // A purpose that came from document or source metadata, or
+            // whose origin nobody stated: source metadata.
+            for (origin, label) in [
+                (GuidanceOrigin::DocumentMetadata, "document_metadata"),
+                (GuidanceOrigin::SourceMetadata, "source_metadata"),
+                (GuidanceOrigin::Unspecified, "unspecified"),
+            ] {
+                let (supported, request) = verify_unnamed_note(
+                    make_context()
+                        .with_purpose(Some(PURPOSE.into()))
+                        .with_purpose_origin(origin),
+                )
+                .await;
+                assert!(!supported, "a {label} purpose must not settle it");
+                assert_eq!(
+                    request["source_metadata"]["purpose"],
+                    json!({"text": PURPOSE, "origin": label})
+                );
+                assert!(request["operator_context"]["purpose"].is_null());
+            }
+
+            // The same words set by an operator in the space configuration:
+            // operator context, which may settle it.
+            let (supported, request) = verify_unnamed_note(
+                make_context()
+                    .with_purpose(Some(PURPOSE.into()))
+                    .with_purpose_origin(GuidanceOrigin::SpaceConfig),
+            )
+            .await;
+            assert!(supported, "an operator setting settles whom it concerns");
+            assert_eq!(
+                request["operator_context"]["purpose"],
+                json!({"text": PURPOSE, "origin": "space_config"})
+            );
+            assert!(request["source_metadata"]["purpose"].is_null());
+
+            // The operator's template, with what selected it.
+            let (supported, request) = verify_unnamed_note(
+                make_context()
+                    .with_skill_body(Some("Notes here are about Bo Ek.".into()))
+                    .with_skill_origin(GuidanceOrigin::SpaceConfig),
+            )
+            .await;
+            assert!(supported);
+            assert_eq!(
+                request["operator_context"]["strategy"],
+                json!({
+                    "text": "Notes here are about Bo Ek.",
+                    "origin": "operator_template",
+                    "selected_by": "space_config",
+                })
+            );
         });
     }
 

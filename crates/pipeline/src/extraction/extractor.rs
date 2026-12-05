@@ -155,6 +155,13 @@ pub struct ExtractionContext {
     pub budget: ExtractionBudget,
     /// Optional space purpose to guide extraction relevance.
     pub purpose: Option<String>,
+    /// Where `purpose` came from. Only a purpose an operator set is trusted
+    /// operator context for the support verifier; any other, including one
+    /// of unstated origin, is presented to it as source metadata.
+    pub purpose_origin: super::GuidanceOrigin,
+    /// What selected the extraction skill behind `skill_body` among the
+    /// operator's templates. Carried to the support verifier as a label.
+    pub skill_origin: super::GuidanceOrigin,
     /// Entities already identified from earlier chunks of this document.
     pub known_entities: Vec<KnownEntity>,
     /// Optional extraction skill body (loaded from SKILL.md via FilesystemSkillSource).
@@ -209,6 +216,8 @@ impl ExtractionContext {
             security,
             budget: ExtractionBudget::default(),
             purpose: None,
+            purpose_origin: super::GuidanceOrigin::Unspecified,
+            skill_origin: super::GuidanceOrigin::Unspecified,
             known_entities: Vec::new(),
             skill_body: None,
             doc_id: None,
@@ -245,6 +254,21 @@ impl ExtractionContext {
     /// Sets the space purpose for this context.
     pub fn with_purpose(mut self, purpose: Option<String>) -> Self {
         self.purpose = purpose;
+        self
+    }
+
+    /// States where the purpose came from. Without it the purpose is not
+    /// operator context for the support verifier.
+    #[must_use]
+    pub fn with_purpose_origin(mut self, origin: super::GuidanceOrigin) -> Self {
+        self.purpose_origin = origin;
+        self
+    }
+
+    /// States what selected the extraction skill.
+    #[must_use]
+    pub fn with_skill_origin(mut self, origin: super::GuidanceOrigin) -> Self {
+        self.skill_origin = origin;
         self
     }
 

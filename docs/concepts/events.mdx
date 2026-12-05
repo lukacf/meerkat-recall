@@ -74,6 +74,55 @@ events as candidates. Truth maintenance can subsequently approve, supersede,
 or reject them. Direct-write surfaces can also supply an initial status, so
 inspect the record rather than assuming a common origin for every event.
 
+Inline promotion creates a NEW event only when the independent support
+verification of the assertion establishes that the claim describes an
+occurrence or a scheduled activity: something that happened, happens at a
+stated time or is planned. The verifier decides this in the same call in which
+it decides support. The decision is about the claim, not about whether its
+quote mentions any occurrence: from "Ada, the treasurer, opened the meeting",
+the claim that Ada is the treasurer is a standing fact and gets no event; the
+claim that Ada opened the meeting is an occurrence and gets one.
+
+| Verification of the assertion | New event |
+|-------------------------------|-----------|
+| Claim describes an occurrence, dated or not | Yes. An undated occurrence keeps unknown time. |
+| Claim states a standing fact (a role, a relationship, an attribute) | No. The supported fact is still recorded and promoted. |
+| Verified now by a verifier that decides support only | No. The supported fact is still recorded and promoted. |
+| Decision missing, stale, moved from another claim or altered | No. There is no fallback to the earlier rule. |
+| No support receipt | No. Normal promotion requires a receipt in any case. |
+| Receipt stored before this rule, replayed | As before the rule. |
+
+An event title, a time precision label or a time on the assertion is not
+evidence of an occurrence: none of them creates an event, and a standing fact
+with a title or an as-of date stays a fact. Confidence decides the approval of
+an event, not whether there is one.
+
+The decision is stored beside the support receipt on the staged assertion and
+is bound to it: to the claim, its quote, the revision and the coordinates.
+Every receipt minted from this release on records, in its fingerprinted
+verifier identity, that it was minted under the occurrence contract; the
+suffix ` [occurrence-contract:...]` is reserved and a verifier cannot use it
+in its own identity. Work minted under the contract whose decision is lost
+therefore gets no new event; it does not turn into earlier work. Already
+completed work is not verified again.
+
+The marker and the fingerprints are consistency and binding checks inside the
+trusted staging boundary. They detect a staged record that was edited,
+truncated, moved or combined with another one. They do not authenticate a
+writer: whoever can replace a staged record can recompute its hashes.
+
+An event that already exists for the same source revision and claim is still
+refined, whatever the decision. Set `EVENT_PROJECTION_REQUIRE_EVIDENCE=false`
+to restore the earlier projection, in which every promoted assertion created
+an event. The setting changes projection only: the verifier is still asked
+for the occurrence decision with the new schema and prompt, and receipts are
+still minted under the contract.
+
+**Rollback.** A release from before this rule decodes staged assertions that
+carry the decision (it ignores the field and drops it when it rewrites the
+assertion) and accepts their support receipts. It does not enforce the rule:
+while it runs, every promoted assertion creates an event again.
+
 Timeline queries exclude `candidate` by default. This filter does not mean
 "approved only". MCP search supports `statuses: ["approved"]` when your
 application requires approved events exclusively. The REST search request has

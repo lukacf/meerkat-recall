@@ -133,6 +133,12 @@ pub struct SerializedRawAssertion {
     /// Independent support verification, never an extractor confidence claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_verification: Option<crate::extraction::SupportVerification>,
+    /// Occurrence decision minted in the same verification call, a sibling
+    /// of the support receipt. A reader that does not know this field ignores
+    /// it and drops it when it rewrites the assertion; the receipt still
+    /// records the contract, so the claim then gets no new event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence_verification: Option<crate::extraction::OccurrenceVerification>,
     /// Raw subject mention text.
     pub subject_text: String,
     /// Raw predicate text.
@@ -201,6 +207,10 @@ impl SerializedRawAssertion {
 
         Ok(Self {
             support_verification: raw.support_verification.clone(),
+            occurrence_verification: raw
+                .support_verification
+                .as_ref()
+                .and_then(|receipt| receipt.occurrence().cloned()),
             subject_text: raw.subject_text.clone(),
             predicate_text: raw.predicate_text.clone(),
             object_text: raw.object_text.clone(),
@@ -246,7 +256,10 @@ impl SerializedRawAssertion {
             }
         }
         Ok(RawAssertion {
-            support_verification: self.support_verification.clone(),
+            support_verification: self
+                .support_verification
+                .clone()
+                .map(|receipt| receipt.with_occurrence(self.occurrence_verification.clone())),
             subject_text: self.subject_text.clone(),
             predicate_text: self.predicate_text.clone(),
             object_text: self.object_text.clone(),

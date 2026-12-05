@@ -483,6 +483,7 @@ pub(crate) async fn prepare<E: Extractor + ?Sized>(
                 for claim in proposal.as_array_mut().ok_or_else(exhausted)? {
                     let object = claim.as_object_mut().ok_or_else(exhausted)?;
                     object.remove("support_verification");
+                    object.remove("occurrence_verification");
                     for field in ["evidence_start", "evidence_end"] {
                         let value = object
                             .get(field)

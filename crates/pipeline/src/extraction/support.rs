@@ -13,25 +13,101 @@ use crate::error::PipelineError;
 /// Version of the independent extraction support-verification contract.
 pub const SUPPORT_VERIFIER_VERSION: &str = "recall-assertion-support-v2";
 
+/// Version of the occurrence contract: the same verification call that
+/// decides support also decides whether the CLAIM describes an occurrence or
+/// a scheduled activity that its quote establishes, as opposed to a standing
+/// fact.
+pub const OCCURRENCE_CONTRACT_VERSION: &str = "recall-occurrence-v1";
+
+/// Reserved text of the contract marker in a receipt's verifier identity. A
+/// verifier may not use it in its own identity.
+const OCCURRENCE_CONTRACT_RESERVED: &str = "[occurrence-contract:";
+
+/// Suffix of a support receipt's verifier identity when the receipt was
+/// minted by code that knows the occurrence contract. Every receipt this
+/// code mints carries it, whether or not the verifier gave an occurrence
+/// decision; only receipts stored before the contract lack it.
+///
+/// The identity is covered by the receipt's fingerprint, so the marker
+/// records WHICH contract minted the artifact independently of the optional
+/// [`OccurrenceVerification`] beside it: a lost decision never turns new
+/// work into earlier work.
+///
+/// The marker and the fingerprints are consistency and binding checks within
+/// the trusted staging boundary. They detect a record that was edited,
+/// truncated, moved or combined with another one. They do NOT authenticate a
+/// writer: whoever can replace the staged record can recompute the hashes.
+const OCCURRENCE_CONTRACT_MARKER: &str = " [occurrence-contract:recall-occurrence-v1]";
+
 /// Trusted verification receipt persisted with a staged interpretation.
+///
+/// The serialized form is the v2 receipt, unchanged. The occurrence decision
+/// is NOT part of it: it is persisted as a sibling of the receipt on the
+/// staged assertion and carried here only in memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SupportVerification {
     fingerprint: String,
     verifier_version: String,
     model: String,
+    /// Sibling occurrence decision, as loaded or minted. Never trusted
+    /// without [`OccurrenceVerification::validate`].
+    #[serde(skip)]
+    occurrence: Option<OccurrenceVerification>,
 }
 
 impl SupportVerification {
     /// Bind a successful independent support verdict to its complete input.
     /// Only trusted verifier implementations may call this; model output must
     /// first pass the complete, one-verdict-per-claim response validation.
+    ///
+    /// The receipt is marked as minted under the occurrence contract and has
+    /// no occurrence decision: a support-only verdict publishes the supported
+    /// fact and permits no new event.
     pub(crate) fn verified(assertion: &RawAssertion, model: &str) -> Self {
+        Self::bound(assertion, &format!("{model}{OCCURRENCE_CONTRACT_MARKER}"))
+    }
+
+    /// Bind a receipt to `assertion` under exactly `identity`, marked or not.
+    /// Used to mint, and to rebind an existing receipt after a checked
+    /// translation without changing which contract minted it.
+    fn bound(assertion: &RawAssertion, identity: &str) -> Self {
         Self {
-            fingerprint: support_fingerprint(assertion, model),
+            fingerprint: support_fingerprint(assertion, identity),
             verifier_version: SUPPORT_VERIFIER_VERSION.to_string(),
-            model: model.to_string(),
+            model: identity.to_string(),
+            occurrence: None,
         }
+    }
+
+    /// A receipt as code from before the occurrence contract minted it: the
+    /// verifier identity without the marker. Fixtures only; production code
+    /// meets such receipts only by reading earlier staged work.
+    #[cfg(test)]
+    pub(crate) fn verified_before_occurrence_contract(
+        assertion: &RawAssertion,
+        model: &str,
+    ) -> Self {
+        Self::bound(assertion, model)
+    }
+
+    /// Bind a successful support verdict minted under the occurrence
+    /// contract, together with the occurrence decision of the same call.
+    ///
+    /// `occurrence` is `None` when the verifier answered support but gave no
+    /// occurrence decision for this claim: the receipt still records the
+    /// contract, and the missing decision permits no new event.
+    pub(crate) fn verified_under_occurrence_contract(
+        assertion: &RawAssertion,
+        model: &str,
+        occurrence_identity: &str,
+        occurrence: Option<bool>,
+    ) -> Self {
+        let mut receipt = Self::verified(assertion, model);
+        receipt.occurrence = occurrence.map(|occurrence| {
+            OccurrenceVerification::minted(occurrence, occurrence_identity, &receipt.fingerprint)
+        });
+        receipt
     }
 
     /// Refuse a missing, obsolete, or altered support decision.
@@ -45,6 +121,151 @@ impl SupportVerification {
             ));
         }
         Ok(())
+    }
+
+    /// Whether this receipt was minted under the occurrence contract. Read
+    /// from the fingerprinted verifier identity, not from the presence of a
+    /// decision.
+    #[must_use]
+    pub fn minted_under_occurrence_contract(&self) -> bool {
+        self.model.ends_with(OCCURRENCE_CONTRACT_MARKER)
+    }
+
+    /// Whether the identity carries reserved contract text that is not the
+    /// marker of this contract version (a later or malformed marker). Such a
+    /// receipt is neither earlier work nor work this code can judge.
+    fn carries_unknown_contract_marker(&self) -> bool {
+        !self.minted_under_occurrence_contract()
+            && self.model.contains(OCCURRENCE_CONTRACT_RESERVED)
+    }
+
+    /// The sibling occurrence decision as stored, not yet validated.
+    #[must_use]
+    pub const fn occurrence(&self) -> Option<&OccurrenceVerification> {
+        self.occurrence.as_ref()
+    }
+
+    /// Attach the sibling occurrence decision read from a staged assertion.
+    /// Nothing is trusted here; [`RawAssertion::occurrence_evidence`] decides.
+    #[must_use]
+    pub fn with_occurrence(mut self, occurrence: Option<OccurrenceVerification>) -> Self {
+        self.occurrence = occurrence;
+        self
+    }
+}
+
+/// Refuse a verifier identity that uses the reserved contract text: the
+/// marker is appended by trusted code only.
+fn reject_reserved_identity(identity: &str) -> Result<(), PipelineError> {
+    if identity.contains(OCCURRENCE_CONTRACT_RESERVED) {
+        return Err(PipelineError::ValidationError(
+            "Support verifier identity uses the reserved occurrence contract marker".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Trusted decision whether a supported claim describes an occurrence or
+/// scheduled activity that its quote establishes, minted in the same
+/// verification call as the support receipt and persisted beside it on the
+/// staged assertion. It is a decision about THIS claim: two claims over the
+/// same quote can differ (a role stated in passing, and the action the
+/// sentence reports).
+///
+/// It binds the decision (true or false), the identity of the occurrence
+/// verifier and prompt, and the exact support fingerprint. Through that
+/// fingerprint it covers the claim, quote, revision and coordinates: a
+/// decision moved to another claim, quote or position does not validate.
+/// Like the receipt's fingerprint this is a binding check, not
+/// authentication of a writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OccurrenceVerification {
+    contract: String,
+    occurrence: bool,
+    identity: String,
+    support_fingerprint: String,
+    fingerprint: String,
+}
+
+impl OccurrenceVerification {
+    fn minted(occurrence: bool, identity: &str, support_fingerprint: &str) -> Self {
+        Self {
+            contract: OCCURRENCE_CONTRACT_VERSION.to_string(),
+            occurrence,
+            identity: identity.to_string(),
+            support_fingerprint: support_fingerprint.to_string(),
+            fingerprint: occurrence_fingerprint(occurrence, identity, support_fingerprint),
+        }
+    }
+
+    /// The decision, when this record is intact and bound to `receipt`.
+    fn decision_for(&self, receipt: &SupportVerification) -> Option<bool> {
+        (self.contract == OCCURRENCE_CONTRACT_VERSION
+            && !self.identity.trim().is_empty()
+            && self.support_fingerprint == receipt.fingerprint
+            && self.fingerprint
+                == occurrence_fingerprint(
+                    self.occurrence,
+                    &self.identity,
+                    &self.support_fingerprint,
+                ))
+        .then_some(self.occurrence)
+    }
+}
+
+fn occurrence_fingerprint(occurrence: bool, identity: &str, support_fingerprint: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(OCCURRENCE_CONTRACT_VERSION.as_bytes());
+    digest.update(
+        json!({
+            "occurrence": occurrence,
+            "identity": identity,
+            "support_fingerprint": support_fingerprint,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    hex::encode(digest.finalize())
+}
+
+/// What the verification of a claim says about a NEW timeline event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OccurrenceEvidence {
+    /// An unmarked v2 receipt: stored by code from before the occurrence
+    /// contract. Replaying such work follows the earlier rule. Nothing minted
+    /// now is in this state.
+    LegacyContract,
+    /// A valid decision: the claim describes an occurrence or scheduled
+    /// activity. A new event is permitted.
+    Occurrence,
+    /// A valid decision: the claim states a standing fact. The supported
+    /// fact is kept; no new event.
+    NotAnOccurrence,
+    /// Minted under the occurrence contract without a decision: the verifier
+    /// decided support only, or the decision was stripped by a reader that
+    /// does not know it. The supported fact is kept; no new event, and no
+    /// fallback to the earlier rule.
+    MissingDecision,
+    /// Minted under the occurrence contract, but the decision is stale,
+    /// swapped from another claim or altered, or the receipt names a contract
+    /// version this code does not know. No new event.
+    InvalidDecision,
+    /// The claim carries no support receipt. Normal promotion requires one;
+    /// where a permissive path keeps the fact, it gets no new event.
+    NoReceipt,
+    /// The receipt does not validate against the claim. No new event.
+    InvalidReceipt,
+}
+
+impl OccurrenceEvidence {
+    /// Whether a NEW event may be created when the occurrence rule is on:
+    /// only for a valid positive decision, or for replayed work that an
+    /// earlier contract verified. Nothing on the claim itself (title,
+    /// precision, time) and no absence of evidence substitutes for it.
+    #[must_use]
+    pub const fn permits_new_event(self) -> bool {
+        matches!(self, Self::LegacyContract | Self::Occurrence)
     }
 }
 
@@ -99,6 +320,14 @@ impl RawAssertion {
         if let Some(receipt) = &receipt {
             receipt.validate(self)?;
         }
+        // Both are validated at the old coordinates. Only a decision that
+        // was valid there is rebound; anything else is dropped, never
+        // repaired by the move.
+        let occurrence = receipt.as_ref().and_then(|receipt| {
+            let decision = receipt.occurrence()?;
+            let occurrence = decision.decision_for(receipt)?;
+            Some((occurrence, decision.identity.clone()))
+        });
         let start = self
             .evidence_span
             .start
@@ -117,9 +346,42 @@ impl RawAssertion {
         self.evidence_span.start = start;
         self.evidence_span.end = end;
         if let Some(receipt) = receipt {
-            self.support_verification = Some(SupportVerification::verified(self, &receipt.model));
+            // The exact identity is kept: translation never changes which
+            // contract minted the receipt.
+            let mut rebound = SupportVerification::bound(self, &receipt.model);
+            rebound.occurrence = occurrence.map(|(occurrence, identity)| {
+                OccurrenceVerification::minted(occurrence, &identity, &rebound.fingerprint)
+            });
+            self.support_verification = Some(rebound);
         }
         Ok(())
+    }
+
+    /// What this claim's verification says about a NEW timeline event. The
+    /// contract is read from the fingerprinted receipt; the decision counts
+    /// only when it validates against that exact receipt.
+    #[must_use]
+    pub fn occurrence_evidence(&self) -> OccurrenceEvidence {
+        let Some(receipt) = &self.support_verification else {
+            return OccurrenceEvidence::NoReceipt;
+        };
+        if receipt.validate(self).is_err() {
+            return OccurrenceEvidence::InvalidReceipt;
+        }
+        if receipt.carries_unknown_contract_marker() {
+            return OccurrenceEvidence::InvalidDecision;
+        }
+        if !receipt.minted_under_occurrence_contract() {
+            return OccurrenceEvidence::LegacyContract;
+        }
+        match receipt.occurrence() {
+            None => OccurrenceEvidence::MissingDecision,
+            Some(decision) => match decision.decision_for(receipt) {
+                Some(true) => OccurrenceEvidence::Occurrence,
+                Some(false) => OccurrenceEvidence::NotAnOccurrence,
+                None => OccurrenceEvidence::InvalidDecision,
+            },
+        }
     }
 
     /// Require an independent support decision before canonical promotion.
@@ -161,6 +423,39 @@ pub struct SupportVerdict {
     pub supported: bool,
 }
 
+/// Verifier decision under the occurrence contract: support and, in the same
+/// call, whether the quote itself describes an occurrence.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OccurrenceSupportVerdict {
+    /// Original candidate position.
+    pub index: usize,
+    /// Whether all claimed semantics follow from the quoted evidence alone.
+    pub supported: bool,
+    /// Whether THIS claim describes an occurrence or a scheduled activity
+    /// that the quote establishes (something that happened, happens at a time
+    /// or is planned), as opposed to a standing fact. It is not whether the
+    /// quote mentions any occurrence: a role stated in a sentence that
+    /// reports an action is still a standing fact. A title, a precision label
+    /// or a date on the claim does not make it an occurrence. `None`: the
+    /// verifier gave no decision; the claim then gets no new event.
+    #[serde(default)]
+    pub occurrence: Option<bool>,
+}
+
+impl OccurrenceSupportVerdict {
+    /// The support verdict of a verifier together with its occurrence
+    /// decision for the same claim.
+    #[must_use]
+    pub const fn from_support(verdict: &SupportVerdict, occurrence: Option<bool>) -> Self {
+        Self {
+            index: verdict.index,
+            supported: verdict.supported,
+            occurrence,
+        }
+    }
+}
+
 /// Pluggable, trusted verifier for source-supported extraction. Test verifiers
 /// should encode independently authored expectations, not mirror the extractor.
 #[async_trait::async_trait]
@@ -172,6 +467,25 @@ pub trait AssertionSupportVerifier: Send + Sync {
         &self,
         candidates: &[SupportCandidate],
     ) -> Result<Vec<SupportVerdict>, PipelineError>;
+    /// Identity of the occurrence classification this verifier performs in
+    /// the same call as support (verifier and prompt), when it implements the
+    /// occurrence contract. `None` (the default): support only. Its newly
+    /// supported facts are published, their receipts are new-format work
+    /// without an occurrence decision, and they get no new event while the
+    /// occurrence rule is on.
+    fn occurrence_identity(&self) -> Option<&str> {
+        None
+    }
+    /// Support and occurrence in one call. Called instead of [`Self::verify`]
+    /// when [`Self::occurrence_identity`] is `Some`.
+    async fn verify_with_occurrence(
+        &self,
+        _candidates: &[SupportCandidate],
+    ) -> Result<Vec<OccurrenceSupportVerdict>, PipelineError> {
+        Err(PipelineError::ConfigError(
+            "Support verifier declares an occurrence identity without implementing the occurrence contract".into(),
+        ))
+    }
 }
 
 /// Validate evidence, independently verify support, and bind successful decisions.
@@ -185,6 +499,16 @@ pub async fn verify_assertion_support(
     let candidates = support_candidates(assertions, text);
     if candidates.is_empty() {
         return Ok(());
+    }
+    if let Some(occurrence_identity) = verifier.occurrence_identity() {
+        let verdicts = verifier.verify_with_occurrence(&candidates).await?;
+        return apply_occurrence_support_verdicts(
+            assertions,
+            &candidates,
+            &verdicts,
+            verifier.identity(),
+            occurrence_identity,
+        );
     }
     let verdicts = verifier.verify(&candidates).await?;
     apply_support_verdicts(assertions, &candidates, &verdicts, verifier.identity())
@@ -237,12 +561,57 @@ pub(crate) fn apply_support_verdicts(
             "Support verifier must return exactly one decision for every candidate".into(),
         ));
     }
+    reject_reserved_identity(model)?;
     for verdict in verdicts {
         let assertion = assertions.get_mut(verdict.index).ok_or_else(|| {
             PipelineError::ValidationError("Support verifier returned an invalid index".into())
         })?;
         if verdict.supported {
+            // A support-only verdict: the receipt is new-format work without
+            // an occurrence decision.
             assertion.support_verification = Some(SupportVerification::verified(assertion, model));
+        }
+    }
+    Ok(())
+}
+
+/// Bind the decisions of one verification call made under the occurrence
+/// contract: a receipt for every supported claim, and beside it the
+/// occurrence decision of the same call.
+pub(crate) fn apply_occurrence_support_verdicts(
+    assertions: &mut [RawAssertion],
+    candidates: &[SupportCandidate],
+    verdicts: &[OccurrenceSupportVerdict],
+    model: &str,
+    occurrence_identity: &str,
+) -> Result<(), PipelineError> {
+    let expected: std::collections::BTreeSet<_> =
+        candidates.iter().map(|candidate| candidate.index).collect();
+    let returned: std::collections::BTreeSet<_> =
+        verdicts.iter().map(|verdict| verdict.index).collect();
+    if model.trim().is_empty()
+        || occurrence_identity.trim().is_empty()
+        || verdicts.len() != expected.len()
+        || returned != expected
+    {
+        return Err(PipelineError::ValidationError(
+            "Support verifier must return exactly one decision for every candidate".into(),
+        ));
+    }
+    reject_reserved_identity(model)?;
+    reject_reserved_identity(occurrence_identity)?;
+    for verdict in verdicts {
+        let assertion = assertions.get_mut(verdict.index).ok_or_else(|| {
+            PipelineError::ValidationError("Support verifier returned an invalid index".into())
+        })?;
+        if verdict.supported {
+            assertion.support_verification =
+                Some(SupportVerification::verified_under_occurrence_contract(
+                    assertion,
+                    model,
+                    occurrence_identity,
+                    verdict.occurrence,
+                ));
         }
     }
     Ok(())

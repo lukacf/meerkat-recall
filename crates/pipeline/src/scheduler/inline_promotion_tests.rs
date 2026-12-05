@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::extraction::{
-    verify_assertion_support, AssertionSupportVerifier, AssertionValidator, SupportCandidate,
-    SupportVerdict,
+    verify_assertion_support, AssertionSupportVerifier, AssertionValidator, OccurrenceEvidence,
+    OccurrenceSupportVerdict, SupportCandidate, SupportVerdict, SupportVerification,
 };
 use crate::renderer::{default::PassthroughRenderer, RendererRegistry};
 use elephant_storage::{
@@ -16,7 +16,7 @@ use elephant_types::records::doc_node::{DocNode, NodeRole, TextSpan};
 use elephant_types::records::source::{Source, SourceType};
 
 const SPACE: &str = "lab_notes";
-const TEXT: &str = "Åsa works at Northstar. Åsa has role engineer. The sensor records 17 degrees.";
+const TEXT: &str = "Åsa works at Northstar. Åsa has role engineer. The sensor records 17 degrees. Åsa joined Northstar on 3 March 2025. Åsa visited Northstar. Ada, the treasurer, opened the meeting.";
 const QUOTE: &str = "Åsa works at Northstar.";
 
 /// Fixed oracle for this fixture; does not accept arbitrary extractor output.
@@ -189,6 +189,10 @@ impl Fixture {
             run: RecordId::new_v4(TableName::WorkRun),
         }
     }
+    /// Plans with the occurrence rule OFF. The tests that use this cover
+    /// promotion and event mechanics that do not depend on the rule, with a
+    /// fixture verifier that decides support only. The rule itself is tested
+    /// below with the rule on (`prepare_with_rule`).
     async fn prepare(&self, raw: &[RawAssertion]) -> Result<PreparedPromotion, PipelineError> {
         prepare_assertions_inline_with_options(
             &self.storage,
@@ -198,7 +202,10 @@ impl Fixture {
             &self.lineage.node.base.id,
             &self.lineage.revision.base.id,
             "fixture",
-            &PromotionOptions::default(),
+            &PromotionOptions {
+                event_projection_requires_evidence: Some(false),
+                ..PromotionOptions::default()
+            },
         )
         .await
     }
@@ -1390,5 +1397,900 @@ async fn temporal_refinement_preserves_rejection_but_still_promotes_candidates()
         ));
         assert_eq!(event.status, expected);
         assert!((event.confidence - 0.97).abs() < f32::EPSILON);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Occurrence contract: a NEW timeline event needs the claim's verification to
+// establish an occurrence. Scripted verifier only; no model is involved.
+// ---------------------------------------------------------------------------
+
+const JOINED_QUOTE: &str = "Åsa joined Northstar on 3 March 2025.";
+const VISITED_QUOTE: &str = "Åsa visited Northstar.";
+const STANDING_TITLE: &str = "Åsa works at Northstar";
+const ADA_QUOTE: &str = "Ada, the treasurer, opened the meeting.";
+
+/// Independent oracle for the fixture text under the occurrence contract. It
+/// knows three quotes and what each one states; it never reads a claim's
+/// title, precision or time to decide occurrence.
+struct OccurrenceOracle;
+impl OccurrenceOracle {
+    fn decide(candidate: &SupportCandidate) -> (bool, Option<bool>) {
+        let claim = &candidate.claim;
+        let about = |predicate: &str| {
+            claim["subject"] == "Åsa"
+                && claim["predicate"] == predicate
+                && claim["object"] == "Northstar"
+        };
+        let title_restates =
+            |title: &str| claim["event_title"].is_null() || claim["event_title"] == title;
+        match candidate.quote.as_str() {
+            // A standing fact, whatever title or as-of time the claim carries.
+            QUOTE => (
+                about("works_at") && title_restates(STANDING_TITLE),
+                Some(false),
+            ),
+            // Something that happened on a stated day.
+            JOINED_QUOTE => (about("joined"), Some(true)),
+            // Something that happened; the quote gives no time.
+            VISITED_QUOTE => (
+                about("visited") && claim["event_time"].is_null(),
+                Some(true),
+            ),
+            // One quote, two claims. The role is a standing fact stated in
+            // passing; the opening is what the sentence reports.
+            ADA_QUOTE => {
+                let ada = |predicate: &str, value: &str| {
+                    claim["subject"] == "Ada"
+                        && claim["predicate"] == predicate
+                        && claim["literal"] == serde_json::json!({"type":"string","value":value})
+                };
+                if ada("has_role", "treasurer") {
+                    (true, Some(false))
+                } else if ada("opened", "the meeting") {
+                    (true, Some(true))
+                } else {
+                    (false, None)
+                }
+            }
+            _ => (false, None),
+        }
+    }
+}
+#[async_trait::async_trait]
+impl AssertionSupportVerifier for OccurrenceOracle {
+    fn identity(&self) -> &str {
+        "fixture-northstar-v2"
+    }
+    async fn verify(
+        &self,
+        _candidates: &[SupportCandidate],
+    ) -> Result<Vec<SupportVerdict>, PipelineError> {
+        panic!("a verifier with an occurrence identity is asked for both decisions in one call")
+    }
+    fn occurrence_identity(&self) -> Option<&str> {
+        Some("fixture-northstar-occurrence-oracle-v1")
+    }
+    async fn verify_with_occurrence(
+        &self,
+        candidates: &[SupportCandidate],
+    ) -> Result<Vec<OccurrenceSupportVerdict>, PipelineError> {
+        Ok(candidates
+            .iter()
+            .map(|candidate| {
+                let (supported, occurrence) = Self::decide(candidate);
+                OccurrenceSupportVerdict {
+                    index: candidate.index,
+                    supported,
+                    occurrence,
+                }
+            })
+            .collect())
+    }
+}
+
+/// The oracle's support decision without any occurrence decision: what a
+/// verifier under the contract leaves behind when it answers support only.
+struct SupportOnlyUnderContract;
+#[async_trait::async_trait]
+impl AssertionSupportVerifier for SupportOnlyUnderContract {
+    fn identity(&self) -> &str {
+        "fixture-northstar-v2"
+    }
+    async fn verify(
+        &self,
+        _candidates: &[SupportCandidate],
+    ) -> Result<Vec<SupportVerdict>, PipelineError> {
+        panic!("not called under the occurrence contract")
+    }
+    fn occurrence_identity(&self) -> Option<&str> {
+        Some("fixture-northstar-occurrence-oracle-v1")
+    }
+    async fn verify_with_occurrence(
+        &self,
+        candidates: &[SupportCandidate],
+    ) -> Result<Vec<OccurrenceSupportVerdict>, PipelineError> {
+        Ok(candidates
+            .iter()
+            .map(|candidate| OccurrenceSupportVerdict {
+                index: candidate.index,
+                supported: OccurrenceOracle::decide(candidate).0,
+                occurrence: None,
+            })
+            .collect())
+    }
+}
+
+/// A claim of the fixture text over `quote`, verified under the occurrence
+/// contract by `verifier`.
+async fn contract_claim_with(
+    fixture: &Fixture,
+    verifier: &dyn AssertionSupportVerifier,
+    quote: &str,
+    predicate: &str,
+    change: impl FnOnce(&mut RawAssertion),
+) -> RawAssertion {
+    let start = TEXT.find(quote).expect("quote is part of the fixture text");
+    let mut raw = fixture.raw.clone();
+    raw.support_verification = None;
+    raw.predicate_text = predicate.into();
+    raw.evidence_span.start = start as u32;
+    raw.evidence_span.end = (start + quote.len()) as u32;
+    raw.evidence_span.quote_hash = AssertionValidator::hash_quote(quote);
+    raw.quote = Some(quote.into());
+    change(&mut raw);
+    verify_assertion_support(std::slice::from_mut(&mut raw), TEXT, verifier)
+        .await
+        .expect("scripted verdict");
+    assert!(
+        raw.support_verification.is_some(),
+        "the oracle supports this claim"
+    );
+    assert!(raw
+        .support_verification
+        .as_ref()
+        .unwrap()
+        .minted_under_occurrence_contract());
+    raw
+}
+
+async fn contract_claim(
+    fixture: &Fixture,
+    quote: &str,
+    predicate: &str,
+    change: impl FnOnce(&mut RawAssertion),
+) -> RawAssertion {
+    contract_claim_with(fixture, &OccurrenceOracle, quote, predicate, change).await
+}
+
+fn march_third() -> chrono::DateTime<chrono::Utc> {
+    use chrono::TimeZone;
+    chrono::Utc.with_ymd_and_hms(2025, 3, 3, 0, 0, 0).unwrap()
+}
+
+async fn prepare_with_rule(
+    fixture: &Fixture,
+    raw: &RawAssertion,
+    rule: Option<bool>,
+) -> PreparedPromotion {
+    prepare_assertions_inline_with_options(
+        &fixture.storage,
+        SPACE,
+        std::slice::from_ref(raw),
+        &fixture.run,
+        &fixture.lineage.node.base.id,
+        &fixture.lineage.revision.base.id,
+        "fixture",
+        &PromotionOptions {
+            event_projection_requires_evidence: rule,
+            ..PromotionOptions::default()
+        },
+    )
+    .await
+    .expect("prepare")
+}
+
+/// The supported fact is promoted, and no event is planned.
+fn assert_fact_without_event(prepared: &PreparedPromotion) {
+    assert_eq!(prepared.result.assertions_recorded, 1);
+    assert_eq!(
+        prepared.result.rels_created, 1,
+        "the supported fact is still promoted"
+    );
+    assert_eq!(prepared.result.events_created, 0);
+    assert_eq!(
+        prepared.result.events_withheld_without_occurrence_evidence,
+        1
+    );
+    assert!(planned_events(prepared).is_empty());
+}
+
+#[tokio::test]
+async fn standing_fact_gets_no_event_whatever_title_date_or_precision_the_claim_carries() {
+    let fixture = Fixture::new().await;
+    let titled = contract_claim(&fixture, QUOTE, "works_at", |raw| {
+        raw.event_title = Some(STANDING_TITLE.into());
+    })
+    .await;
+    let as_of_date = contract_claim(&fixture, QUOTE, "works_at", |raw| {
+        raw.event_title = Some(STANDING_TITLE.into());
+        raw.source_event_time = Some(march_third());
+        raw.source_event_time_precision = Some(TimePrecision::Day);
+    })
+    .await;
+    // A precision label whose timestamp was dropped by the time parser.
+    let precision_only = contract_claim(&fixture, QUOTE, "works_at", |raw| {
+        raw.source_event_time_precision = Some(TimePrecision::Day);
+    })
+    .await;
+    for raw in [&titled, &as_of_date, &precision_only] {
+        assert_eq!(
+            raw.occurrence_evidence(),
+            OccurrenceEvidence::NotAnOccurrence
+        );
+        assert_fact_without_event(&prepare_with_rule(&fixture, raw, Some(true)).await);
+    }
+    fixture.no_live_effects().await;
+}
+
+#[tokio::test]
+async fn grounded_dated_occurrence_gets_an_event_with_its_time() {
+    let fixture = Fixture::new().await;
+    let raw = contract_claim(&fixture, JOINED_QUOTE, "joined", |raw| {
+        raw.source_event_time = Some(march_third());
+        raw.source_event_time_precision = Some(TimePrecision::Day);
+    })
+    .await;
+    assert_eq!(raw.occurrence_evidence(), OccurrenceEvidence::Occurrence);
+    let prepared = prepare_with_rule(&fixture, &raw, Some(true)).await;
+    assert_eq!(prepared.result.events_created, 1);
+    assert_eq!(
+        prepared.result.events_withheld_without_occurrence_evidence,
+        0
+    );
+    let events = planned_events(&prepared);
+    assert_eq!(events.len(), 1);
+    let (before, event) = &events[0];
+    assert!(before.is_none());
+    assert_eq!(event.time_start, Some(march_third()));
+    assert_eq!(event.time_precision, TimePrecision::Day);
+    fixture.no_live_effects().await;
+}
+
+#[tokio::test]
+async fn grounded_undated_occurrence_gets_an_event_at_unknown_time() {
+    let fixture = Fixture::new().await;
+    // No title, no precision, no time: the decision alone establishes it.
+    let raw = contract_claim(&fixture, VISITED_QUOTE, "visited", |_| {}).await;
+    assert_eq!(raw.occurrence_evidence(), OccurrenceEvidence::Occurrence);
+    let prepared = prepare_with_rule(&fixture, &raw, Some(true)).await;
+    assert_eq!(prepared.result.events_created, 1);
+    let events = planned_events(&prepared);
+    assert_eq!(events.len(), 1);
+    let (_, event) = &events[0];
+    assert_eq!(event.time_start, None);
+    assert_eq!(event.time_precision, TimePrecision::Unknown);
+    fixture.no_live_effects().await;
+}
+
+#[tokio::test]
+async fn existing_event_is_still_refined_by_a_standing_fact_under_the_contract() {
+    // An event stored by earlier processing of the same claim is neither
+    // deleted nor left behind: the standing fact refines its support and
+    // creates nothing.
+    let fixture = Fixture::new().await;
+    let stored = store_planned_event(&fixture, EventStatus::Approved, false).await;
+    let raw = contract_claim(&fixture, QUOTE, "works_at", |_| {}).await;
+    assert_eq!(
+        raw.occurrence_evidence(),
+        OccurrenceEvidence::NotAnOccurrence
+    );
+    let prepared = prepare_with_rule(&fixture, &raw, Some(true)).await;
+    assert_eq!(prepared.result.events_created, 0);
+    assert_eq!(
+        prepared.result.events_withheld_without_occurrence_evidence,
+        0
+    );
+    let events = planned_events(&prepared);
+    assert_eq!(events.len(), 1, "support of the existing event is refined");
+    let (before, after) = &events[0];
+    assert_eq!(
+        before.as_ref().map(|event| &event.base.id),
+        Some(&stored.base.id)
+    );
+    assert_eq!(after.base.id, stored.base.id);
+    assert_eq!(after.status, EventStatus::Approved);
+    assert_eq!(after.title, stored.title);
+}
+
+#[tokio::test]
+async fn fresh_support_only_receipt_gets_no_event_while_a_genuinely_earlier_receipt_replays_as_before(
+) {
+    let fixture = Fixture::new().await;
+
+    // FRESH: minted now by a verifier that decides support only. The receipt
+    // is new-format work without an occurrence decision. Its supported fact
+    // is published; the rule withholds a new event.
+    let fresh = &fixture.raw;
+    assert!(fresh
+        .support_verification
+        .as_ref()
+        .unwrap()
+        .minted_under_occurrence_contract());
+    assert!(fresh
+        .support_verification
+        .as_ref()
+        .unwrap()
+        .occurrence()
+        .is_none());
+    assert_eq!(
+        fresh.occurrence_evidence(),
+        OccurrenceEvidence::MissingDecision
+    );
+    assert_fact_without_event(&prepare_with_rule(&fixture, fresh, Some(true)).await);
+
+    // GENUINELY EARLIER: the same claim with the receipt that code from
+    // before the occurrence contract stored for it (no marker). Replaying it
+    // plans the event it always planned, with the rule on.
+    let mut earlier = fixture.raw.clone();
+    earlier.support_verification = Some(SupportVerification::verified_before_occurrence_contract(
+        &earlier,
+        "fixture-northstar-v1",
+    ));
+    earlier.validate_support().unwrap();
+    assert!(!earlier
+        .support_verification
+        .as_ref()
+        .unwrap()
+        .minted_under_occurrence_contract());
+    assert_eq!(
+        earlier.occurrence_evidence(),
+        OccurrenceEvidence::LegacyContract
+    );
+    let prepared = prepare_with_rule(&fixture, &earlier, Some(true)).await;
+    assert_eq!(prepared.result.events_created, 1);
+    assert_eq!(
+        prepared.result.events_withheld_without_occurrence_evidence,
+        0
+    );
+    // The two receipts differ only in the fingerprinted identity.
+    let fresh_receipt = serde_json::to_value(fresh.support_verification.as_ref().unwrap()).unwrap();
+    let earlier_receipt =
+        serde_json::to_value(earlier.support_verification.as_ref().unwrap()).unwrap();
+    assert_eq!(earlier_receipt["model"], "fixture-northstar-v1");
+    assert_eq!(
+        fresh_receipt["model"],
+        "fixture-northstar-v1 [occurrence-contract:recall-occurrence-v1]"
+    );
+    assert_ne!(fresh_receipt["fingerprint"], earlier_receipt["fingerprint"]);
+
+    // Rule off: projection as before the rule, for every kind of work.
+    let standing = contract_claim(&fixture, QUOTE, "works_at", |_| {}).await;
+    for raw in [fresh, &earlier, &standing] {
+        let prepared = prepare_with_rule(&fixture, raw, Some(false)).await;
+        assert_eq!(prepared.result.events_created, 1);
+        assert_eq!(
+            prepared.result.events_withheld_without_occurrence_evidence,
+            0
+        );
+    }
+    fixture.no_live_effects().await;
+}
+
+#[tokio::test]
+async fn one_quote_yields_a_standing_role_without_event_and_an_action_with_event() {
+    let fixture = Fixture::new().await;
+    let ada = |predicate: &'static str, value: &'static str| {
+        move |raw: &mut RawAssertion| {
+            raw.subject_text = "Ada".into();
+            raw.predicate_text = predicate.into();
+            raw.object_text = None;
+            raw.object_entity_type = None;
+            raw.object_literal = Some(elephant_types::records::attribute::Literal::String(
+                value.into(),
+            ));
+        }
+    };
+    // The same exact quote supports both claims.
+    let role = contract_claim(
+        &fixture,
+        ADA_QUOTE,
+        "has_role",
+        ada("has_role", "treasurer"),
+    )
+    .await;
+    let opening = contract_claim(&fixture, ADA_QUOTE, "opened", ada("opened", "the meeting")).await;
+    assert_eq!(role.evidence_span, opening.evidence_span);
+    assert_eq!(role.quote, opening.quote);
+
+    // The role is a standing fact although the sentence reports an action.
+    assert_eq!(
+        role.occurrence_evidence(),
+        OccurrenceEvidence::NotAnOccurrence
+    );
+    let prepared = prepare_with_rule(&fixture, &role, Some(true)).await;
+    assert_eq!(prepared.result.assertions_recorded, 1);
+    assert_eq!(prepared.result.events_created, 0);
+    assert_eq!(
+        prepared.result.events_withheld_without_occurrence_evidence,
+        1
+    );
+    assert!(planned_events(&prepared).is_empty());
+
+    // The opening is the occurrence.
+    assert_eq!(
+        opening.occurrence_evidence(),
+        OccurrenceEvidence::Occurrence
+    );
+    let prepared = prepare_with_rule(&fixture, &opening, Some(true)).await;
+    assert_eq!(prepared.result.assertions_recorded, 1);
+    assert_eq!(prepared.result.events_created, 1);
+    assert_eq!(planned_events(&prepared).len(), 1);
+
+    // Each decision is bound to its own claim: the positive one does not
+    // carry over to the role although the quote and coordinates are equal.
+    let positive = opening
+        .support_verification
+        .as_ref()
+        .unwrap()
+        .occurrence()
+        .cloned();
+    let mut borrowed = role.clone();
+    borrowed.support_verification = borrowed
+        .support_verification
+        .take()
+        .map(|receipt| receipt.with_occurrence(positive));
+    assert_eq!(
+        borrowed.occurrence_evidence(),
+        OccurrenceEvidence::InvalidDecision
+    );
+    fixture.no_live_effects().await;
+}
+
+#[tokio::test]
+async fn a_claim_without_a_receipt_is_no_evidence_for_an_event() {
+    let fixture = Fixture::new().await;
+    let mut unreceipted = fixture.raw.clone();
+    unreceipted.support_verification = None;
+    unreceipted.event_title = Some(STANDING_TITLE.into());
+    unreceipted.source_event_time = Some(march_third());
+    unreceipted.source_event_time_precision = Some(TimePrecision::Day);
+    assert_eq!(
+        unreceipted.occurrence_evidence(),
+        OccurrenceEvidence::NoReceipt
+    );
+    assert!(!unreceipted.occurrence_evidence().permits_new_event());
+    // Normal promotion still requires support, rule on or off.
+    for rule in [Some(true), Some(false)] {
+        assert!(prepare_assertions_inline_with_options(
+            &fixture.storage,
+            SPACE,
+            std::slice::from_ref(&unreceipted),
+            &fixture.run,
+            &fixture.lineage.node.base.id,
+            &fixture.lineage.revision.base.id,
+            "fixture",
+            &PromotionOptions {
+                event_projection_requires_evidence: rule,
+                ..PromotionOptions::default()
+            },
+        )
+        .await
+        .is_err());
+    }
+    fixture.no_live_effects().await;
+}
+
+/// A verifier that puts the reserved marker text into its own identity.
+struct ClaimsTheMarker(&'static str);
+#[async_trait::async_trait]
+impl AssertionSupportVerifier for ClaimsTheMarker {
+    fn identity(&self) -> &str {
+        self.0
+    }
+    async fn verify(
+        &self,
+        candidates: &[SupportCandidate],
+    ) -> Result<Vec<SupportVerdict>, PipelineError> {
+        Ok(candidates
+            .iter()
+            .map(|candidate| SupportVerdict {
+                index: candidate.index,
+                supported: true,
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn the_contract_marker_is_reserved_and_an_unknown_contract_version_grants_nothing() {
+    let fixture = Fixture::new().await;
+    // A verifier cannot name itself with the reserved text, in any version.
+    for identity in [
+        "impostor [occurrence-contract:recall-occurrence-v1]",
+        "impostor [occurrence-contract:recall-occurrence-v9]",
+    ] {
+        let mut raw = fixture.raw.clone();
+        raw.support_verification = None;
+        assert!(verify_assertion_support(
+            std::slice::from_mut(&mut raw),
+            TEXT,
+            &ClaimsTheMarker(identity)
+        )
+        .await
+        .is_err());
+        assert!(raw.support_verification.is_none());
+    }
+
+    // A stored receipt that names a contract version this code does not
+    // know is neither earlier work nor work it can judge: no new event.
+    let mut later = fixture.raw.clone();
+    later.support_verification = Some(SupportVerification::verified_before_occurrence_contract(
+        &later,
+        "fixture-northstar-v1 [occurrence-contract:recall-occurrence-v9]",
+    ));
+    later.validate_support().unwrap();
+    assert_eq!(
+        later.occurrence_evidence(),
+        OccurrenceEvidence::InvalidDecision
+    );
+    assert_fact_without_event(&prepare_with_rule(&fixture, &later, Some(true)).await);
+    fixture.no_live_effects().await;
+}
+
+#[tokio::test]
+async fn missing_swapped_or_altered_decision_never_falls_back_to_title_precision_or_legacy() {
+    let fixture = Fixture::new().await;
+    let event_like = |raw: &mut RawAssertion| {
+        raw.event_title = Some("Åsa joined Northstar".into());
+        raw.source_event_time = Some(march_third());
+        raw.source_event_time_precision = Some(TimePrecision::Day);
+    };
+
+    // The verifier answered support only.
+    let undecided = contract_claim_with(
+        &fixture,
+        &SupportOnlyUnderContract,
+        JOINED_QUOTE,
+        "joined",
+        event_like,
+    )
+    .await;
+    assert_eq!(
+        undecided.occurrence_evidence(),
+        OccurrenceEvidence::MissingDecision
+    );
+
+    // A positive decision minted for another claim, moved onto a standing fact.
+    let occurrence = contract_claim(&fixture, JOINED_QUOTE, "joined", event_like).await;
+    let positive = occurrence
+        .support_verification
+        .as_ref()
+        .unwrap()
+        .occurrence()
+        .cloned();
+    assert!(positive.is_some());
+    let mut swapped = contract_claim(&fixture, QUOTE, "works_at", |raw| {
+        raw.event_title = Some(STANDING_TITLE.into());
+    })
+    .await;
+    swapped.support_verification = swapped
+        .support_verification
+        .take()
+        .map(|receipt| receipt.with_occurrence(positive));
+    swapped
+        .validate_support()
+        .expect("the support receipt itself is untouched");
+    assert_eq!(
+        swapped.occurrence_evidence(),
+        OccurrenceEvidence::InvalidDecision
+    );
+
+    // A negative decision edited to positive without its fingerprint.
+    let standing = contract_claim(&fixture, QUOTE, "works_at", |raw| {
+        raw.event_title = Some(STANDING_TITLE.into());
+    })
+    .await;
+    let mut edited = serde_json::to_value(
+        standing
+            .support_verification
+            .as_ref()
+            .unwrap()
+            .occurrence()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(edited["occurrence"], false);
+    edited["occurrence"] = serde_json::json!(true);
+    let mut altered = standing.clone();
+    altered.support_verification = altered
+        .support_verification
+        .take()
+        .map(|receipt| receipt.with_occurrence(Some(serde_json::from_value(edited).unwrap())));
+    assert_eq!(
+        altered.occurrence_evidence(),
+        OccurrenceEvidence::InvalidDecision
+    );
+
+    // A decision of an unknown contract version.
+    let mut other_version = serde_json::to_value(
+        occurrence
+            .support_verification
+            .as_ref()
+            .unwrap()
+            .occurrence()
+            .unwrap(),
+    )
+    .unwrap();
+    other_version["contract"] = serde_json::json!("recall-occurrence-v0");
+    let mut stale = occurrence.clone();
+    stale.support_verification = stale.support_verification.take().map(|receipt| {
+        receipt.with_occurrence(Some(serde_json::from_value(other_version).unwrap()))
+    });
+    assert_eq!(
+        stale.occurrence_evidence(),
+        OccurrenceEvidence::InvalidDecision
+    );
+
+    for raw in [&undecided, &swapped, &altered, &stale] {
+        assert!(!raw.occurrence_evidence().permits_new_event());
+        assert_fact_without_event(&prepare_with_rule(&fixture, raw, Some(true)).await);
+    }
+    fixture.no_live_effects().await;
+}
+
+#[tokio::test]
+async fn contract_marker_is_part_of_the_fingerprinted_receipt_and_cannot_be_removed() {
+    let fixture = Fixture::new().await;
+    let raw = contract_claim(&fixture, JOINED_QUOTE, "joined", |_| {}).await;
+    let receipt = serde_json::to_value(raw.support_verification.as_ref().unwrap()).unwrap();
+    let identity = receipt["model"].as_str().unwrap();
+    assert!(identity.starts_with("fixture-northstar-v2"));
+    assert!(identity.ends_with("[occurrence-contract:recall-occurrence-v1]"));
+
+    // Removing the marker to pass the work off as legacy invalidates the
+    // receipt: the claim cannot be promoted at all, with or without an event.
+    let mut forged = receipt.clone();
+    forged["model"] = serde_json::json!("fixture-northstar-v2");
+    let mut as_legacy = raw.clone();
+    as_legacy.support_verification = Some(serde_json::from_value(forged).unwrap());
+    assert!(as_legacy.validate_support().is_err());
+    assert_eq!(
+        as_legacy.occurrence_evidence(),
+        OccurrenceEvidence::InvalidReceipt
+    );
+    assert!(fixture
+        .prepare(std::slice::from_ref(&as_legacy))
+        .await
+        .is_err());
+
+    // Adding the marker to a receipt stored before the contract does not
+    // validate either.
+    let mut earlier = fixture.raw.clone();
+    earlier.support_verification = Some(SupportVerification::verified_before_occurrence_contract(
+        &earlier,
+        "fixture-northstar-v1",
+    ));
+    let mut legacy = serde_json::to_value(earlier.support_verification.as_ref().unwrap()).unwrap();
+    let marked = format!(
+        "{} [occurrence-contract:recall-occurrence-v1]",
+        legacy["model"].as_str().unwrap()
+    );
+    legacy["model"] = serde_json::json!(marked);
+    let mut as_contract = earlier.clone();
+    as_contract.support_verification = Some(serde_json::from_value(legacy).unwrap());
+    assert!(as_contract.validate_support().is_err());
+    fixture.no_live_effects().await;
+}
+
+/// The staged assertion as a reader from before the occurrence contract
+/// declares it: the v2 receipt with exactly its three fields, and no sibling.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptBeforeTheContract {
+    fingerprint: String,
+    verifier_version: String,
+    model: String,
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+struct StagedAssertionBeforeTheContract {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    support_verification: Option<ReceiptBeforeTheContract>,
+    subject_text: String,
+    predicate_text: String,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
+}
+
+#[tokio::test]
+async fn staged_roundtrip_keeps_both_and_an_old_reader_decodes_but_strips_the_decision() {
+    let fixture = Fixture::new().await;
+    let raw = contract_claim(&fixture, JOINED_QUOTE, "joined", |_| {}).await;
+    let staged =
+        super::super::extraction_work_kinds::SerializedRawAssertion::from_raw(&raw).unwrap();
+    let json = serde_json::to_value(&staged).unwrap();
+
+    // The receipt bytes are the v2 receipt; the decision is its sibling.
+    let mut receipt_fields: Vec<_> = json["support_verification"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    receipt_fields.sort();
+    assert_eq!(receipt_fields, ["fingerprint", "model", "verifier_version"]);
+    assert_eq!(json["occurrence_verification"]["occurrence"], true);
+    assert_eq!(
+        json["occurrence_verification"]["contract"],
+        "recall-occurrence-v1"
+    );
+    assert_eq!(
+        json["occurrence_verification"]["support_fingerprint"],
+        json["support_verification"]["fingerprint"]
+    );
+
+    // A current reader gets both back, bound to each other.
+    let reread: super::super::extraction_work_kinds::SerializedRawAssertion =
+        serde_json::from_value(json.clone()).unwrap();
+    let restored = reread
+        .to_raw(
+            &fixture.lineage.revision.base.id,
+            &fixture.lineage.node.base.id,
+        )
+        .unwrap();
+    restored.validate_support().unwrap();
+    assert_eq!(
+        restored.occurrence_evidence(),
+        OccurrenceEvidence::Occurrence
+    );
+
+    // DECODE compatibility: a reader from before the contract decodes the
+    // staged assertion and its strict receipt, ignoring the sibling.
+    let old: StagedAssertionBeforeTheContract = serde_json::from_value(json).unwrap();
+    assert_eq!(old.predicate_text, "joined");
+    assert!(old.support_verification.is_some());
+
+    // When that reader rewrites the assertion the sibling is gone. (The
+    // stand-in keeps unknown fields so that the rest of the assertion can be
+    // read back here; dropping the sibling is what a real old reader does.)
+    let mut rewritten = serde_json::to_value(&old).unwrap();
+    rewritten
+        .as_object_mut()
+        .unwrap()
+        .remove("occurrence_verification");
+    assert!(rewritten.get("occurrence_verification").is_none());
+    let stripped: super::super::extraction_work_kinds::SerializedRawAssertion =
+        serde_json::from_value(rewritten).unwrap();
+    let stripped = stripped
+        .to_raw(
+            &fixture.lineage.revision.base.id,
+            &fixture.lineage.node.base.id,
+        )
+        .unwrap();
+
+    // ENFORCEMENT is a different matter. The receipt still says which
+    // contract minted the work, so a current promoter gives the stripped
+    // claim no new event; it does not become legacy work. (A promoter from
+    // before the contract enforces nothing and creates the event.)
+    stripped
+        .validate_support()
+        .expect("the receipt survives the old reader");
+    assert!(stripped
+        .support_verification
+        .as_ref()
+        .unwrap()
+        .minted_under_occurrence_contract());
+    assert_eq!(
+        stripped.occurrence_evidence(),
+        OccurrenceEvidence::MissingDecision
+    );
+    assert_fact_without_event(&prepare_with_rule(&fixture, &stripped, Some(true)).await);
+
+    // A sibling without a receipt is nothing: no receipt is invented.
+    let mut orphan = serde_json::to_value(&staged).unwrap();
+    orphan
+        .as_object_mut()
+        .unwrap()
+        .remove("support_verification");
+    let orphan: super::super::extraction_work_kinds::SerializedRawAssertion =
+        serde_json::from_value(orphan).unwrap();
+    let orphan = orphan
+        .to_raw(
+            &fixture.lineage.revision.base.id,
+            &fixture.lineage.node.base.id,
+        )
+        .unwrap();
+    assert!(orphan.support_verification.is_none());
+    assert!(orphan.validate_support().is_err());
+    fixture.no_live_effects().await;
+}
+
+#[tokio::test]
+async fn checked_translation_rebinds_receipt_and_decision_together_and_a_moved_quote_loses_both() {
+    let fixture = Fixture::new().await;
+    let raw = contract_claim(&fixture, JOINED_QUOTE, "joined", |_| {}).await;
+    let before = raw.support_verification.clone().unwrap();
+
+    // Trusted translation: both are validated at the old coordinates and
+    // minted again at the new ones.
+    let mut translated = raw.clone();
+    translated
+        .translate_evidence_offset(7, TEXT.len() + 7)
+        .unwrap();
+    translated.validate_support().unwrap();
+    let after = translated.support_verification.clone().unwrap();
+    assert_ne!(after, before, "the receipt is bound to the new coordinates");
+    assert!(after.minted_under_occurrence_contract());
+    assert_eq!(
+        translated.occurrence_evidence(),
+        OccurrenceEvidence::Occurrence
+    );
+    let rebound = serde_json::to_value(after.occurrence().unwrap()).unwrap();
+    let original = serde_json::to_value(before.occurrence().unwrap()).unwrap();
+    assert_eq!(rebound["identity"], original["identity"]);
+    assert_ne!(
+        rebound["support_fingerprint"],
+        original["support_fingerprint"]
+    );
+
+    // The old decision does not fit the translated receipt.
+    let mut stale = translated.clone();
+    stale.support_verification = Some(after.clone().with_occurrence(before.occurrence().cloned()));
+    assert_eq!(
+        stale.occurrence_evidence(),
+        OccurrenceEvidence::InvalidDecision
+    );
+
+    // A decision that was not valid before the move is dropped by it, never
+    // repaired: here a positive decision borrowed onto a standing fact.
+    let mut borrowed = contract_claim(&fixture, QUOTE, "works_at", |_| {}).await;
+    borrowed.support_verification = borrowed
+        .support_verification
+        .take()
+        .map(|receipt| receipt.with_occurrence(before.occurrence().cloned()));
+    assert_eq!(
+        borrowed.occurrence_evidence(),
+        OccurrenceEvidence::InvalidDecision
+    );
+    borrowed
+        .translate_evidence_offset(7, TEXT.len() + 7)
+        .unwrap();
+    borrowed.validate_support().unwrap();
+    assert_eq!(
+        borrowed.occurrence_evidence(),
+        OccurrenceEvidence::MissingDecision
+    );
+
+    // Moving the evidence without the trusted translation (another quote,
+    // other coordinates) invalidates the receipt and with it the decision.
+    let mut moved = raw.clone();
+    let visited = TEXT.find(VISITED_QUOTE).unwrap();
+    moved.evidence_span.start = visited as u32;
+    moved.evidence_span.end = (visited + VISITED_QUOTE.len()) as u32;
+    moved.evidence_span.quote_hash = AssertionValidator::hash_quote(VISITED_QUOTE);
+    moved.quote = Some(VISITED_QUOTE.into());
+    assert!(moved.validate_support().is_err());
+    assert_eq!(
+        moved.occurrence_evidence(),
+        OccurrenceEvidence::InvalidReceipt
+    );
+    assert!(!moved.occurrence_evidence().permits_new_event());
+    assert!(moved.translate_evidence_offset(2, TEXT.len() + 2).is_err());
+}
+
+#[test]
+fn event_projection_rule_is_on_unless_explicitly_turned_off() {
+    for on in [
+        None,
+        Some(""),
+        Some("1"),
+        Some("true"),
+        Some("yes"),
+        Some("anything"),
+    ] {
+        assert!(event_projection_requires_evidence_from(on), "{on:?}");
+    }
+    for off in ["0", "false", "FALSE", " no ", "off"] {
+        assert!(!event_projection_requires_evidence_from(Some(off)), "{off}");
     }
 }

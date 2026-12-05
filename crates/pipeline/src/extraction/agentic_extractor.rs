@@ -2028,12 +2028,14 @@ impl AgenticExtractor {
         overall_started: Instant,
         #[allow(unused_variables)] llm: Arc<dyn AgentLlmClient>,
     ) -> Result<u64, PipelineError> {
-        use super::support::{apply_support_verdicts, support_candidates, SupportVerdict};
+        use super::support::{
+            apply_occurrence_support_verdicts, support_candidates, OccurrenceSupportVerdict,
+        };
         use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Response {
-            decisions: Vec<SupportVerdict>,
+            decisions: Vec<OccurrenceSupportVerdict>,
         }
         let candidates = support_candidates(assertions, &ctx.node_text);
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
@@ -2041,9 +2043,10 @@ impl AgenticExtractor {
             "type": "object", "additionalProperties": false,
             "required": ["decisions"], "properties": {"decisions": {
                 "type": "array", "items": {"type": "object", "additionalProperties": false,
-                    "required": ["index", "supported"], "properties": {
+                    "required": ["index", "supported", "occurrence"], "properties": {
                         "index": {"type": "integer", "minimum": 0},
-                        "supported": {"type": "boolean"}
+                        "supported": {"type": "boolean"},
+                        "occurrence": {"type": "boolean"}
                     }}
             }}
         }))
@@ -2200,7 +2203,15 @@ impl AgenticExtractor {
             verdicts.extend(response.decisions);
         }
         if let Some(identity) = verification_identity {
-            apply_support_verdicts(assertions, &candidates, &verdicts, &identity)?;
+            // One call decides support and occurrence, so one identity
+            // (model, governed binding and prompt hash) names both.
+            apply_occurrence_support_verdicts(
+                assertions,
+                &candidates,
+                &verdicts,
+                &identity,
+                &identity,
+            )?;
         }
         Ok(usage)
     }
@@ -4205,7 +4216,8 @@ mod tests {
             // A separate, tool-free call verifies support after extraction.
             let verified = LlmStreamResult::new(
                 vec![AssistantBlock::Text {
-                    text: r#"{"decisions":[{"index":0,"supported":true}]}"#.to_string(),
+                    text: r#"{"decisions":[{"index":0,"supported":true,"occurrence":false}]}"#
+                        .to_string(),
                     meta: None,
                 }],
                 StopReason::EndTurn,

@@ -5975,7 +5975,6 @@ mod tests {
                     .with_timezone(&Utc),
             ),
             media_attachments: &[crate::extraction::ExtractionMediaAttachment {
-            investigate: false,
                 attachment_id: "att-1".to_string(),
                 kind: elephant_types::records::doc::DocMediaKind::Video,
                 media_type: "video/mp4".to_string(),
@@ -5991,6 +5990,7 @@ mod tests {
                     },
                 ),
             }],
+            investigate: false,
         });
 
         assert!(prompt.contains("Document title:\nObservation frame"));

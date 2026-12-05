@@ -2513,9 +2513,12 @@ async fn mentions_declaring_the_same_entity_share_one_occurrence_row() {
     let prepared = promote_with_entity_ids(&fixture, &[short, initial], true).await;
     let people = final_people(&prepared);
     assert_eq!(people.len(), 1, "one row, however the document writes it");
-    // Both wordings are this document's own.
-    assert_eq!(people[0].display_name, "Åsa");
-    assert_eq!(people[0].aliases, ["Å. L."]);
+    // Both wordings are this document's own: one is the row's name, the
+    // other its alias (which one depends on promotion order).
+    let mut names = people[0].aliases.clone();
+    names.push(people[0].display_name.clone());
+    names.sort();
+    assert_eq!(names, ["Å. L.", "Åsa"]);
     assert_eq!(link_target(&people[0]), Some(id));
     let subjects = planned_subjects(&prepared);
     assert_eq!(subjects.len(), 2);

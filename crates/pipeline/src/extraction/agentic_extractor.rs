@@ -983,6 +983,35 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
 /// envelope that echoed its id and has malformed decisions.
 const SUPPORT_OUTPUT_DISPATCHES: u32 = 3;
 
+/// The agent's wording for a provider call that completed without output.
+/// Once its retries are spent the agent keeps only the text of the failed
+/// call, so the terminal form is recognized by this sentence; a test pins
+/// it to the agent's own constructor.
+const EMPTY_PROVIDER_RESPONSE: &str = "completed without user-visible text";
+
+/// Whether an agent failure is the provider completing without any output:
+/// the typed retryable incomplete response, or the terminal failure the
+/// agent reports when its retries for that response are spent.
+fn is_empty_provider_response(error: &AgentError) -> bool {
+    use meerkat_core::turn_execution_authority::TurnTerminalCauseKind as Cause;
+    match error.primary_error() {
+        AgentError::Llm {
+            reason: LlmFailureReason::ProviderError(provider),
+            message,
+            ..
+        } => {
+            provider.kind == LlmProviderErrorKind::IncompleteResponse
+                && message.contains(EMPTY_PROVIDER_RESPONSE)
+        }
+        AgentError::TerminalFailure {
+            cause_kind: Cause::RetryExhausted | Cause::LlmFailure,
+            message,
+            ..
+        } => message.contains(EMPTY_PROVIDER_RESPONSE),
+        _ => false,
+    }
+}
+
 /// Run the verifier agent once and count the provider calls it repeated
 /// inside that run (`AgentEvent::Retrying`: a failed call or an empty
 /// response, repeated under the agent's retry policy). With `events` the
@@ -2770,6 +2799,7 @@ impl AgenticExtractor {
             // that echoed its id and then failed the local validation of
             // its decisions comes round again.
             let mut correlated_dispatches = 0_u32;
+            let mut malformed_before = false;
             let decisions = loop {
                 let observed_tokens = boxed_extraction_phase(|| {
                     measured_extraction_tokens(ctx, extraction_tokens.saturating_add(usage))
@@ -2871,7 +2901,22 @@ impl AgenticExtractor {
                 );
                 let mut agent: DynAgent = {
                     // Keep the borrowed config alive only for this build statement.
-                    let verifier_config = meerkat_core::Config::default();
+                    let mut verifier_config = meerkat_core::Config::default();
+                    if correlate {
+                        // The agent repeats a provider call that failed or
+                        // came back empty under this retry policy, inside
+                        // the run and before Recall sees anything. Each
+                        // repetition is a physical request, so the policy
+                        // is capped to the slots this batch has left after
+                        // the request itself: with one slot left the agent
+                        // may not repeat at all. While slots remain the
+                        // existing policy applies unchanged.
+                        let slots = SUPPORT_OUTPUT_DISPATCHES.saturating_sub(correlated_dispatches);
+                        verifier_config.retry.max_retries = verifier_config
+                            .retry
+                            .max_retries
+                            .min(slots.saturating_sub(1));
+                    }
                     boxed_extraction_phase(|| factory.build_agent(build, &verifier_config))
                         .await
                         .map_err(|error| {
@@ -2893,21 +2938,42 @@ impl AgenticExtractor {
                 .await;
                 // Close the event channel before anything else is awaited.
                 drop(agent);
-                let result = result.map_err(|error| {
-                    failure::run("support_agent_run", "Support verifier failed", &error)
-                })?;
-                require_completed_extraction_run(&result)?;
-                if result.tool_calls != 0 {
-                    return Err(PipelineError::ValidationError(
-                        "Support verification attempted a tool call".into(),
-                    ));
-                }
                 // Every provider request this run made counts against the
                 // allowance, whatever made the agent send it: the request
                 // itself and each repetition the agent announced.
                 correlated_dispatches = correlated_dispatches
                     .saturating_add(1)
                     .saturating_add(agent_retries);
+                let result = match result {
+                    // The provider returned nothing, and the agent's retries
+                    // (capped to the slots that were left) are spent. After
+                    // malformed output on this batch that is the end of the
+                    // same allowance: invalid structured output, as when the
+                    // agent's own repair turn comes back empty for an
+                    // uncorrelated request. Without earlier malformed output
+                    // it stays the provider failure it is.
+                    Err(error)
+                        if correlate && malformed_before && is_empty_provider_response(&error) =>
+                    {
+                        return Err(PipelineError::ExtractionFailure {
+                            stage: "structured_output",
+                            code: "structured_output_invalid",
+                            detail: format!(
+                                "Structured extraction failed after {} attempts: the response was empty",
+                                SUPPORT_OUTPUT_DISPATCHES - 1
+                            ),
+                        });
+                    }
+                    other => other.map_err(|error| {
+                        failure::run("support_agent_run", "Support verifier failed", &error)
+                    })?,
+                };
+                require_completed_extraction_run(&result)?;
+                if result.tool_calls != 0 {
+                    return Err(PipelineError::ValidationError(
+                        "Support verification attempted a tool call".into(),
+                    ));
+                }
                 usage = usage.saturating_add(result.usage.total_tokens());
                 if boxed_extraction_phase(|| {
                     measured_extraction_tokens(ctx, extraction_tokens.saturating_add(usage))
@@ -2962,6 +3028,7 @@ impl AgenticExtractor {
                     // requests for the batch.
                     (reason, _) => {
                         if correlated_dispatches < SUPPORT_OUTPUT_DISPATCHES {
+                            malformed_before = true;
                             continue;
                         }
                         return Err(PipelineError::ExtractionFailure {
@@ -6341,6 +6408,8 @@ mod tests {
         Text(&'static str),
         /// The dispatch itself fails.
         Fails,
+        /// The dispatch fails in a way the agent retries (server overload).
+        Overloaded,
     }
 
     /// Which provider adapter compiles an output schema for the scripted
@@ -6420,6 +6489,16 @@ mod tests {
             let text = match reply {
                 Reply::Fails => {
                     return Err(AgentError::ConfigError("scripted dispatch failure".into()))
+                }
+                Reply::Overloaded => {
+                    return Err(AgentError::llm(
+                        "other",
+                        LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                            LlmProviderErrorKind::ServerOverloaded,
+                            json!({}),
+                        )),
+                        "scripted overload",
+                    ))
                 }
                 Reply::NotAnEnvelope => "[1, 2, 3]".to_string(),
                 Reply::Text(text) => {
@@ -7018,6 +7097,162 @@ mod tests {
                     assert_eq!(result.expect("the reply from before correlation"), 10);
                     assert_eq!(verifier.dispatches(), 1, "{name}");
                     assert!(verifier.schema_compilations() >= 1, "{name}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn an_empty_provider_response_is_recognized_in_the_agents_own_wording() {
+        // The agent's constructor for a response without output.
+        let empty = AgentError::llm_empty_response("other");
+        assert!(empty.to_string().contains(EMPTY_PROVIDER_RESPONSE));
+        assert!(is_empty_provider_response(&empty));
+        // Another retryable provider failure is not an empty response.
+        let overloaded = AgentError::llm(
+            "other",
+            LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                LlmProviderErrorKind::ServerOverloaded,
+                json!({}),
+            )),
+            "scripted overload",
+        );
+        assert!(!is_empty_provider_response(&overloaded));
+        assert!(!is_empty_provider_response(&AgentError::ConfigError(
+            "x".into()
+        )));
+    }
+
+    #[test]
+    fn the_agents_own_retries_never_send_a_fourth_request_for_a_batch() {
+        use crate::extraction::support_context::VerifierSettings;
+        run_factory_test(|| async {
+            let ctx = make_context();
+            let valid = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: true,
+            };
+            let malformed = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: false,
+            };
+            let empty = Reply::Text("");
+            let invalid_output = |result: &Result<u64, PipelineError>| {
+                matches!(
+                    result,
+                    Err(PipelineError::ExtractionFailure {
+                        stage: "structured_output",
+                        code: "structured_output_invalid",
+                        ..
+                    })
+                )
+            };
+            for compiler in [Compiler::Passthrough, Compiler::Anthropic, Compiler::OpenAi] {
+                for occurrence in [false, true] {
+                    let name = format!("{compiler:?} occurrence={occurrence}");
+                    let correlated = VerifierSettings {
+                        new_contract: true,
+                        occurrence_rule: occurrence,
+                        ..VerifierSettings::default()
+                    };
+                    let run = |script: Vec<Reply>| {
+                        let ctx = ctx.clone();
+                        async move {
+                            let verifier =
+                                ScriptedVerifier::compiling(compiler, occurrence, &script);
+                            let (result, assertions, records) =
+                                verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                            let receipts = assertions
+                                .iter()
+                                .filter(|assertion| assertion.support_verification.is_some())
+                                .count();
+                            (verifier.dispatches(), result, receipts, records.len())
+                        }
+                    };
+
+                    // Two malformed replies leave one slot. The third
+                    // response is empty: the agent may not repeat it, so
+                    // the valid fourth reply is never requested.
+                    let (sends, result, receipts, records) =
+                        run(vec![Reply::NotAnEnvelope, malformed, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}: physical requests");
+                    assert!(invalid_output(&result), "{name}: {result:?}");
+                    assert_eq!((receipts, records), (0, 0), "{name}");
+                    // The same with the malformed forms in any order and
+                    // with a retryable provider failure in the last slot.
+                    for script in [
+                        vec![malformed, Reply::NotAnEnvelope, empty, valid],
+                        vec![malformed, malformed, empty, valid],
+                    ] {
+                        let (sends, result, receipts, records) = run(script).await;
+                        assert_eq!(sends, 3, "{name}");
+                        assert!(invalid_output(&result), "{name}: {result:?}");
+                        assert_eq!((receipts, records), (0, 0), "{name}");
+                    }
+                    let (sends, result, receipts, records) = run(vec![
+                        Reply::NotAnEnvelope,
+                        malformed,
+                        Reply::Overloaded,
+                        valid,
+                    ])
+                    .await;
+                    assert_eq!(sends, 3, "{name}");
+                    // A provider failure keeps its own outcome.
+                    assert!(
+                        result.is_err() && !invalid_output(&result),
+                        "{name}: {result:?}"
+                    );
+                    assert_eq!((receipts, records), (0, 0), "{name}");
+
+                    // One malformed reply leaves two slots: the agent may
+                    // repeat the empty second response once, and the valid
+                    // third reply is accepted.
+                    let (sends, result, receipts, records) =
+                        run(vec![Reply::NotAnEnvelope, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    result.expect("the third reply is valid");
+                    assert_eq!((receipts, records), (2, 2), "{name}");
+                    let (sends, result, receipts, _) =
+                        run(vec![Reply::NotAnEnvelope, Reply::Overloaded, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    result.expect("the third reply is valid");
+                    assert_eq!(receipts, 2, "{name}");
+                    // ... but not twice: a second empty response ends the
+                    // allowance, and the valid fourth reply stays unused.
+                    let (sends, result, receipts, records) =
+                        run(vec![Reply::NotAnEnvelope, empty, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    assert!(invalid_output(&result), "{name}: {result:?}");
+                    assert_eq!((receipts, records), (0, 0), "{name}");
+
+                    // The first run has all three slots: an empty first
+                    // response is repeated, and a valid reply is accepted
+                    // on the second or the third request.
+                    let (sends, result, receipts, _) = run(vec![empty, valid]).await;
+                    assert_eq!(sends, 2, "{name}");
+                    result.expect("the second reply is valid");
+                    assert_eq!(receipts, 2, "{name}");
+                    let (sends, result, receipts, _) = run(vec![empty, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    result.expect("the third reply is valid");
+                    assert_eq!(receipts, 2, "{name}");
+                    // Three empty responses: three requests, the provider's
+                    // failure (there was no malformed output), and the
+                    // valid fourth reply stays unused.
+                    let (sends, result, receipts, records) =
+                        run(vec![empty, empty, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    assert!(
+                        result.is_err() && !invalid_output(&result),
+                        "{name}: {result:?}"
+                    );
+                    assert_eq!((receipts, records), (0, 0), "{name}");
+                    // An empty response, then malformed output twice.
+                    let (sends, result, receipts, _) =
+                        run(vec![empty, malformed, malformed, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    assert!(invalid_output(&result), "{name}: {result:?}");
+                    assert_eq!(receipts, 0, "{name}");
                 }
             }
         });

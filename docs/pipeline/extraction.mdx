@@ -401,8 +401,12 @@ and has malformed decisions. The same request is sent again within ONE
 allowance of three physical requests per batch for both forms together;
 then the attempt fails with `structured_output_invalid`. A provider call
 that fails or returns nothing at all is repeated by the agent's own retry
-policy, with and without correlation; those repetitions are physical
-requests and are charged to the same allowance. The token and time budget is
+policy, with and without correlation. For a correlated request those
+repetitions are physical requests of the same allowance: each run's retry
+policy is capped to the slots the batch has left after the request itself,
+so with one slot left nothing is repeated and a fourth request is never
+sent. An empty response that ends the allowance after malformed output is
+`structured_output_invalid`; otherwise it remains the provider failure. The token and time budget is
 checked before every request and usage is accounted per request. An original request and a repair request never share an id, also
 when their batches are equal. Each record of a claim the verifier was asked
 about carries `verification_request`: the `id`, the `batch` position, the

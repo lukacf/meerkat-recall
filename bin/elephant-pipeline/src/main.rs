@@ -953,7 +953,13 @@ mod work_item_tests {
             .ok_or_else(|| anyhow::anyhow!("fixture original run disappeared"))?;
         run.completed_at = Some(Utc::now());
         run.success = result.is_ok();
-        run.error = result.as_ref().err().map(ToString::to_string);
+        // The text the worker's settlement keeps: an integrity failure as
+        // its stage and reason code, every other error as before.
+        let kept = result
+            .as_ref()
+            .err()
+            .map(elephant_pipeline::scheduler::execution_contract::durable_failure_text);
+        run.error.clone_from(&kept);
         if let Ok(metrics) = &result {
             // The same merge as the worker's settlement: the stored
             // budget, format and seals win over anything returned.
@@ -1024,7 +1030,7 @@ mod work_item_tests {
                     &item.base.id,
                     &attempt.lease_token,
                     WorkItemStatus::Failed,
-                    result.as_ref().err().map(ToString::to_string),
+                    kept,
                 )
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("fixture lost original attempt"))?;

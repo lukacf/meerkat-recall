@@ -91,16 +91,31 @@ pub fn configured_unsupported_claims() -> Result<UnsupportedClaims, PipelineErro
 /// was bounded and has been used; what is still unsupported is not published.
 ///
 /// No receipt is minted, kept or moved here.
+#[cfg(test)]
 pub(crate) fn apply_unsupported_claims_policy(
     assertions: &mut Vec<RawAssertion>,
     records: &[super::ClaimVerdictRecord],
     policy: UnsupportedClaims,
     is_repair: bool,
 ) -> usize {
-    use super::ClaimDisposition;
     let before = assertions.len();
-    match (policy, is_repair) {
-        (UnsupportedClaims::Reject, _) | (UnsupportedClaims::DropAfterRepair, false) => 0,
+    before - staged_after_policy(assertions, records, policy, is_repair).len()
+}
+
+/// [`apply_unsupported_claims_policy`], returning the positions in the
+/// verified proposal of the claims that remain, in order.
+pub(crate) fn staged_after_policy(
+    assertions: &mut Vec<RawAssertion>,
+    records: &[super::ClaimVerdictRecord],
+    policy: UnsupportedClaims,
+    is_repair: bool,
+) -> Vec<usize> {
+    use super::ClaimDisposition;
+    let all: Vec<usize> = (0..assertions.len()).collect();
+    let keep: Vec<bool> = match (policy, is_repair) {
+        (UnsupportedClaims::Reject, _) | (UnsupportedClaims::DropAfterRepair, false) => {
+            return all;
+        }
         (UnsupportedClaims::Drop, false) => {
             let complete = records.len() == assertions.len();
             let accepted = records
@@ -113,24 +128,30 @@ pub(crate) fn apply_unsupported_claims_policy(
                 )
             });
             if !complete || !accepted || undecided {
-                return 0;
+                return all;
             }
-            let mut index = 0;
-            assertions.retain(|assertion| {
-                let record = &records[index];
-                index += 1;
-                // Removed only on an explicit refusal; an accepted claim
-                // must also still hold its receipt.
-                record.disposition == ClaimDisposition::Accepted
-                    && assertion.validate_support().is_ok()
-            });
-            before - assertions.len()
+            // Removed only on an explicit refusal; an accepted claim must
+            // also still hold its receipt.
+            assertions
+                .iter()
+                .zip(records)
+                .map(|(assertion, record)| {
+                    record.disposition == ClaimDisposition::Accepted
+                        && assertion.validate_support().is_ok()
+                })
+                .collect()
         }
-        (UnsupportedClaims::DropAfterRepair | UnsupportedClaims::Drop, true) => {
-            assertions.retain(|assertion| assertion.validate_support().is_ok());
-            before - assertions.len()
-        }
-    }
+        (UnsupportedClaims::DropAfterRepair | UnsupportedClaims::Drop, true) => assertions
+            .iter()
+            .map(|assertion| assertion.validate_support().is_ok())
+            .collect(),
+    };
+    let mut position = 0;
+    assertions.retain(|_| {
+        position += 1;
+        keep[position - 1]
+    });
+    all.into_iter().filter(|index| keep[*index]).collect()
 }
 
 #[cfg(test)]

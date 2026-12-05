@@ -356,6 +356,9 @@ pub struct ExtractionResult {
     /// The verification settings in force when `claim_verdicts` were
     /// produced, for the run's seal. `None` when no records were produced.
     pub verification_settings: Option<serde_json::Value>,
+    /// The position in the verified proposal of every claim in
+    /// `raw_assertions`, in order. Empty when no records were produced.
+    pub staged_proposal_indices: Vec<usize>,
 }
 
 impl ExtractionResult {
@@ -369,6 +372,7 @@ impl ExtractionResult {
             model,
             claim_verdicts: Vec::new(),
             verification_settings: None,
+            staged_proposal_indices: Vec::new(),
         }
     }
 
@@ -379,8 +383,14 @@ impl ExtractionResult {
         mut self,
         records: Vec<super::ClaimVerdictRecord>,
         settings: Option<serde_json::Value>,
+        staged_proposal_indices: Vec<usize>,
     ) -> Self {
         self.verification_settings = settings.filter(|_| !records.is_empty());
+        self.staged_proposal_indices = if records.is_empty() {
+            Vec::new()
+        } else {
+            staged_proposal_indices
+        };
         self.claim_verdicts = records;
         self
     }
@@ -404,6 +414,7 @@ impl ExtractionResult {
             model,
             claim_verdicts: Vec::new(),
             verification_settings: None,
+            staged_proposal_indices: Vec::new(),
         }
     }
 

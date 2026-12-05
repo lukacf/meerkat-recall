@@ -115,33 +115,15 @@ pub fn canonical_sha256(value: &Value) -> String {
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
-/// Whether a staged assertion is the proposed claim of `record`.
+/// Whether a staged assertion is the proposed claim of `record`: the same
+/// subject, predicate, object and literal.
 fn is_claim(record: &ClaimVerdictRecord, assertion: &SerializedRawAssertion) -> bool {
     let text = |key: &str| record.claim.get(key).and_then(Value::as_str);
+    let literal = serde_json::to_value(&assertion.typed_object_literal).unwrap_or(Value::Null);
     text("subject") == Some(assertion.subject_text.as_str())
         && text("predicate") == Some(assertion.predicate_text.as_str())
         && text("object") == assertion.object_text.as_deref()
-}
-
-/// The proposal index of every staged assertion, in staged order: each
-/// assertion is the next proposed claim, searching forward only, that it
-/// matches. `None` when an assertion is not a claim of the proposal or the
-/// order differs.
-fn staged_indices(
-    records: &[ClaimVerdictRecord],
-    assertions: &[SerializedRawAssertion],
-) -> Option<Vec<usize>> {
-    let mut indices = Vec::with_capacity(assertions.len());
-    let mut next = 0;
-    for assertion in assertions {
-        let offset = records
-            .get(next..)?
-            .iter()
-            .position(|record| is_claim(record, assertion))?;
-        indices.push(next + offset);
-        next += offset + 1;
-    }
-    Some(indices)
+        && record.claim.get("literal").unwrap_or(&Value::Null) == &literal
 }
 
 /// Build the seal of an extraction about to be staged.
@@ -155,13 +137,23 @@ pub(crate) fn build_seal(
     node_id: &RecordId,
     records: &[ClaimVerdictRecord],
     assertions: &[SerializedRawAssertion],
+    indices: &[usize],
     settings: Value,
 ) -> Result<VerdictSeal, PipelineError> {
-    let indices = staged_indices(records, assertions).ok_or_else(|| {
-        PipelineError::ValidationError(
-            "Staged assertions are not claims of the verified proposal".into(),
-        )
-    })?;
+    // The producer states which proposed claim each staged assertion is;
+    // the statement must be complete, ordered and true of the content.
+    let consistent = indices.len() == assertions.len()
+        && indices.windows(2).all(|pair| pair[0] < pair[1])
+        && indices.iter().zip(assertions).all(|(index, assertion)| {
+            records
+                .get(*index)
+                .is_some_and(|record| is_claim(record, assertion))
+        });
+    if !consistent {
+        return Err(PipelineError::ValidationError(
+            "Staged assertions are not, in order, claims of the verified proposal".into(),
+        ));
+    }
     let records_value = serde_json::to_value(records)
         .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
     Ok(VerdictSeal {
@@ -170,10 +162,10 @@ pub(crate) fn build_seal(
         node_id: node_id.to_string(),
         records_sha256: canonical_sha256(&records_value),
         staged: indices
-            .into_iter()
+            .iter()
             .zip(assertions)
             .map(|(proposal_index, assertion)| SealedClaim {
-                proposal_index,
+                proposal_index: *proposal_index,
                 receipt: assertion
                     .support_verification
                     .as_ref()
@@ -483,6 +475,7 @@ mod tests {
                 &node,
                 &records,
                 &staged,
+                &[0, 2],
                 json!({"evidence_context": "document", "unsupported_claims": "drop"}),
             )
             .expect("seal");
@@ -517,6 +510,64 @@ mod tests {
             artifact,
             proposal,
         }
+    }
+
+    /// Two proposed claims with the same subject, predicate and object that
+    /// differ only in the literal; the verifier refused the first.
+    #[test]
+    fn a_claim_sharing_its_triple_with_a_refused_one_is_sealed_at_its_own_position() {
+        use elephant_types::records::attribute::Literal;
+        let revision = RecordId::new_v4(TableName::DocRevision);
+        let node = RecordId::new_v4(TableName::DocNode);
+        let claim = |literal: &str| RawAssertion {
+            support_verification: None,
+            subject_text: "The pump".into(),
+            predicate_text: "has_state".into(),
+            object_text: None,
+            object_literal: Some(Literal::String(literal.into())),
+            evidence_span: EvidenceSpan {
+                revision: Link::new(revision.clone()),
+                node: Some(Link::new(node.clone())),
+                start: 0,
+                end: 14,
+                quote_hash: AssertionValidator::hash_quote(&TEXT[0..14]),
+            },
+            confidence: 0.9,
+            quote: Some(TEXT[0..14].into()),
+            source_event_time: None,
+            source_event_time_precision: None,
+            event_title: None,
+            event_lineage_key: None,
+            subject_entity_id: None,
+            subject_entity_type: None,
+            object_entity_id: None,
+            object_entity_type: None,
+            significance: None,
+        };
+        let mut proposal = vec![claim("stopped"), claim("running")];
+        let proposed = ProposedClaim::snapshot(&proposal);
+        proposal[1].support_verification =
+            Some(SupportVerification::verified(&proposal[1], "verifier-a"));
+        let records = claim_verdict_records(
+            &proposed,
+            &proposal,
+            &[0, 1],
+            &[(0, false, None), (1, true, None)],
+            Some("digest"),
+            Some("verifier-a"),
+        );
+        let staged = vec![serialized(&proposal[1])];
+        let seal = build_seal(&revision, &node, &records, &staged, &[1], json!({})).expect("seal");
+        assert_eq!(seal.staged.len(), 1);
+        assert_eq!(seal.staged[0].proposal_index, 1);
+        assert!(seal.staged[0].receipt.is_some());
+        // The refused claim's position is not the staged claim, and a
+        // statement that is incomplete or out of order seals nothing.
+        for wrong in [&[0][..], &[][..], &[0, 1][..]] {
+            assert!(build_seal(&revision, &node, &records, &staged, wrong, json!({})).is_err());
+        }
+        let both = vec![serialized(&proposal[0]), serialized(&proposal[1])];
+        assert!(build_seal(&revision, &node, &records, &both, &[1, 0], json!({})).is_err());
     }
 
     fn set_assertions(artifact: &mut WorkArtifact, assertions: &[SerializedRawAssertion]) {

@@ -2014,6 +2014,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             node_id,
             &records,
             &staged,
+            &extraction_result.staged_proposal_indices,
             extraction_result
                 .verification_settings
                 .clone()

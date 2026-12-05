@@ -2953,12 +2953,14 @@ impl AgenticExtractor {
             })
             .await?;
             eprintln!("[agentic] direct support complete");
-            let dropped_unsupported = super::unsupported_claims::apply_unsupported_claims_policy(
+            let proposed_count = raw_assertions.len();
+            let staged_indices = super::unsupported_claims::staged_after_policy(
                 &mut raw_assertions,
                 &claim_verdicts,
                 super::unsupported_claims::configured_unsupported_claims()?,
                 ctx.is_repair(),
             );
+            let dropped_unsupported = proposed_count - staged_indices.len();
             if dropped_unsupported > 0 {
                 // Counts only: a claim is model output derived from source text.
                 tracing::warn!(
@@ -3003,7 +3005,11 @@ impl AgenticExtractor {
                 u32::try_from(tokens_used).unwrap_or(u32::MAX),
                 self.config.model.clone(),
             )
-            .with_claim_verdicts(claim_verdicts, Some(verification_settings()?))
+            .with_claim_verdicts(
+                claim_verdicts,
+                Some(verification_settings()?),
+                staged_indices,
+            )
             .with_action_disposition_proposals(action_proposals));
         }
 
@@ -3236,12 +3242,14 @@ impl AgenticExtractor {
         })
         .await?;
         eprintln!("[agentic] support complete");
-        let dropped_unsupported = super::unsupported_claims::apply_unsupported_claims_policy(
+        let proposed_count = raw_assertions.len();
+        let staged_indices = super::unsupported_claims::staged_after_policy(
             &mut raw_assertions,
             &claim_verdicts,
             super::unsupported_claims::configured_unsupported_claims()?,
             ctx.is_repair(),
         );
+        let dropped_unsupported = proposed_count - staged_indices.len();
         if dropped_unsupported > 0 {
             // Counts only: a claim is model output derived from source text.
             tracing::warn!(
@@ -3289,7 +3297,11 @@ impl AgenticExtractor {
             u32::try_from(tokens_used).unwrap_or(u32::MAX),
             self.config.model.clone(),
         )
-        .with_claim_verdicts(claim_verdicts, Some(verification_settings()?))
+        .with_claim_verdicts(
+            claim_verdicts,
+            Some(verification_settings()?),
+            staged_indices,
+        )
         .with_action_disposition_proposals(action_proposals))
     }
 }

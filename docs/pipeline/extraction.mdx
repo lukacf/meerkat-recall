@@ -336,16 +336,30 @@ agent gets exactly the quote-only instructions.
 
 ### Verdict records
 
-When the evidence context or the unsupported-claims policy is not at its
-default, verification writes one record per proposed claim into the staged
-extraction payload under the key `_claim_verdicts`: the complete claim as
-the extractor proposed it, its proposed span and quote hash, whether its
-evidence passed the exact checks, the verifier's factual decision as
+The evidence context, the unsupported-claims policy and the occurrence rule
+(`EVENT_PROJECTION_REQUIRE_EVIDENCE`) are read once per extraction attempt,
+before the extractor is dispatched, and frozen as a versioned snapshot
+(`extraction-verification-settings-v1`). The extractor, verification,
+validation and publication of that attempt use the snapshot and never read
+the process settings again. The one repair of a rejected proposal runs under
+the snapshot of the attempt that produced the proposal.
+
+When any of the three settings is not at its default, the attempt is in the
+sealed format. Its snapshot is written to the work run (run metrics, key
+`extraction_verification_format`) before dispatch, and verification writes
+one record per proposed claim into the staged extraction payload under the
+key `_claim_verdicts` (an empty list when the extractor proposed nothing):
+the complete claim as the extractor proposed it, its proposed span and quote
+hash, the normalized span and quote the verifier was asked about, whether
+the evidence passed the exact checks, the verifier's factual decision as
 returned, the occurrence decision, the disposition (`accepted`,
 `refused_by_verifier`, `invalid_evidence`, `supported_without_receipt`), the
-evidence digest and the identity of the verification. A claim with invalid
-evidence has no verdict, which is not a refusal. With both settings at their
-defaults nothing is recorded and the staged payload is unchanged.
+evidence digest and the identity of the verification. `proposal_index`
+counts the claims of the proposal as parsed; rows the parser does not treat
+as claims (no object and no literal, or bookkeeping about the source
+itself) are not part of the proposal. A claim with invalid evidence has no
+verdict, which is not a refusal. With all three settings at their defaults
+nothing is frozen or recorded and the staged payload is unchanged.
 
 Every verifier request of a run under the new verification contract is
 correlated with its response. A run is under the new contract when any of
@@ -371,28 +385,39 @@ the verification, so the seal covers them through the records and the
 receipts. With all three settings at their defaults no id is sent and the
 verifier's prompt, schema and response are unchanged.
 
-The payload cannot vouch for itself, so the producer also seals what it
-staged in the work run that owns the artifact (run metrics, key
-`extraction_verdict_seals`, one entry per artifact): the revision and node
-that were verified, a digest of the records, the staged claims by proposal
-index with the fingerprint of the receipt each holds, the verifier identity
-and the verification settings in force.
+The payload cannot vouch for itself, so the producer also seals the outcome
+its verdicts call for in the work run that owns the artifact (run metrics,
+key `extraction_verdict_seals`, one entry per artifact, written before the
+artifact exists): the revision and node, the frozen settings, a digest of
+the records, the proposal positions the verifier accepted, and whether the
+staged rows are exactly that accepted set (`accepted`) or the whole proposal
+of which the verifier did not accept every claim (`rejected_proposal`, the
+input of the one repair, never publishable). Every staged row is sealed by
+its proposal position, a digest of the complete row (claim, literal, entity
+ids, event time and title, evidence span and quote hash, support receipt,
+occurrence decision), the fingerprint of its receipt and a digest of its
+occurrence decision.
 
-Before an artifact of such a run can be published, at first validation and
-when a previously validated artifact is resumed after a restart, the staged
-payload must agree with the seal exactly: the same revision and node, the
-same records, the same claims in the same order with the same receipts, and
-receipts only on claims the verifier accepted. A disagreement fails
-validation with a message that starts with `extraction_integrity:`. The
-artifact is refused as a whole: it is not recorded as a rejected proposal,
-not offered to grounding repair, not trimmed to the claims that still check
-out and not validated by its receipts alone, and the prior publication of
-the source stays. A run that sealed nothing is earlier work, or work
-produced with both settings at their defaults; its artifacts carry no
-records and are validated as before. Which format a run requires is decided
-by its seal, not by the settings of the validating process: a sealed
-artifact stays eligible when process settings change, and a sealed run whose
-records are missing fails closed even with the settings off.
+A staged artifact must agree with its run exactly: at first validation,
+when a previously validated artifact is resumed after a restart, and once
+more at the final bundle comparison before a new commit is written. Any of
+the following fails with a message that starts with `extraction_integrity:`:
+the producing run cannot be found or belongs to another space; its frozen
+format or its seals are unreadable; the run froze a format and holds no
+seal for the artifact; a seal exists without a frozen format; records,
+positions, rows, receipts or occurrence decisions differ from the seal; a
+proposal sealed as rejected is marked validated or reaches publication; the
+seal names another node or revision than the publication manifest expects.
+The artifact is refused as a whole: it is not recorded as a rejected
+proposal, not offered to grounding repair, not trimmed to the claims that
+still check out and not validated by its receipts alone. No new completion
+is written and the prior publication of the source stays current.
+
+Publication uses the sealed settings: claims verified with the occurrence
+rule on do not gain a timeline event from a process that has the rule off,
+and the reverse. Only a run that froze nothing and sealed nothing (earlier
+work, or an attempt with all three settings at their defaults) is read and
+published as before; its artifacts carry no records.
 
 ### Extraction budget
 

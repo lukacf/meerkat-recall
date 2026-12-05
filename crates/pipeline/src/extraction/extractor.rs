@@ -193,6 +193,9 @@ pub struct ExtractionContext {
     pub media_attachments: Vec<ExtractionMediaAttachment>,
     pub(crate) repair: Option<ExtractionRepairContext>,
     pub(crate) work_run_id: Option<RecordId>,
+    /// The verification settings frozen for this attempt before dispatch.
+    /// `None`: the extractor reads the settings of the process once.
+    pub verification: Option<super::VerificationSnapshot>,
 }
 
 /// Untrusted prior proposal, available only after the original authority and
@@ -236,6 +239,7 @@ impl ExtractionContext {
             media_attachments: Vec::new(),
             repair: None,
             work_run_id: None,
+            verification: None,
         }
     }
 
@@ -340,6 +344,14 @@ impl ExtractionContext {
         self
     }
 
+    /// Sets the verification settings frozen for this attempt. The
+    /// extractor then never reads the process settings.
+    #[must_use]
+    pub fn with_verification(mut self, verification: Option<super::VerificationSnapshot>) -> Self {
+        self.verification = verification;
+        self
+    }
+
     /// Sets media attachments relevant to the node currently being extracted.
     pub fn with_media_attachments(
         mut self,
@@ -408,11 +420,12 @@ pub struct ExtractionResult {
     /// What independent verification decided about every proposed claim,
     /// accepted or not. Empty when the extractor records none.
     pub claim_verdicts: Vec<super::ClaimVerdictRecord>,
-    /// The verification settings in force when `claim_verdicts` were
-    /// produced, for the run's seal. `None` when no records were produced.
-    pub verification_settings: Option<serde_json::Value>,
+    /// The frozen settings the proposal was verified under, when they
+    /// select the sealed verification format; also for a proposal without
+    /// any claim. `None`: the extraction is in the unsealed format.
+    pub verification: Option<super::VerificationSnapshot>,
     /// The position in the verified proposal of every claim in
-    /// `raw_assertions`, in order. Empty when no records were produced.
+    /// `raw_assertions`, in order. Empty in the unsealed format.
     pub staged_proposal_indices: Vec<usize>,
 }
 
@@ -426,27 +439,34 @@ impl ExtractionResult {
             tokens_used,
             model,
             claim_verdicts: Vec::new(),
-            verification_settings: None,
+            verification: None,
             staged_proposal_indices: Vec::new(),
         }
     }
 
-    /// Attach the per-claim verification records and the settings they were
-    /// produced under.
+    /// Attach the outcome of verification: one record per proposed claim,
+    /// the frozen settings they were produced under and the position in the
+    /// proposal of every claim that remains. Settings that do not select the
+    /// sealed format attach nothing.
     #[must_use]
     pub fn with_claim_verdicts(
         mut self,
         records: Vec<super::ClaimVerdictRecord>,
-        settings: Option<serde_json::Value>,
+        settings: Option<super::VerificationSnapshot>,
         staged_proposal_indices: Vec<usize>,
     ) -> Self {
-        self.verification_settings = settings.filter(|_| !records.is_empty());
-        self.staged_proposal_indices = if records.is_empty() {
-            Vec::new()
-        } else {
-            staged_proposal_indices
-        };
-        self.claim_verdicts = records;
+        match settings.filter(super::VerificationSnapshot::sealed_format) {
+            Some(settings) => {
+                self.verification = Some(settings);
+                self.staged_proposal_indices = staged_proposal_indices;
+                self.claim_verdicts = records;
+            }
+            None => {
+                self.verification = None;
+                self.staged_proposal_indices = Vec::new();
+                self.claim_verdicts = Vec::new();
+            }
+        }
         self
     }
 
@@ -468,7 +488,7 @@ impl ExtractionResult {
             tokens_used: 0,
             model,
             claim_verdicts: Vec::new(),
-            verification_settings: None,
+            verification: None,
             staged_proposal_indices: Vec::new(),
         }
     }

@@ -3,27 +3,34 @@
 //! A staged extraction artifact carries its assertions, their receipts and
 //! the verdict records of the proposal in ONE payload. Anything inside that
 //! payload can be edited together, so the payload cannot vouch for itself.
-//! When verification produced verdict records, the producer therefore seals
-//! what it staged in the work run record that owns the artifact: which
-//! revision and node were verified, a digest of the verdict records, which
-//! proposed claims were staged and the receipt each one holds, the verifier
-//! identity and the settings in force.
+//! The work run that produces the artifact is the independent reference. It
+//! holds two things, both outside the payload:
 //!
-//! Before an artifact of such a run can be published, at first validation
-//! and whenever a previously validated artifact is resumed, the staged
-//! payload must agree with that seal exactly. A disagreement is an integrity
-//! failure: the artifact is refused as a whole. It is never repaired,
-//! trimmed to the claims that still check out, or validated by its receipts
-//! alone.
+//! - the FORMAT of the attempt, written before the extractor is dispatched:
+//!   the frozen verification settings ([`VerificationSnapshot`]) when they
+//!   select the sealed format. A run without it is earlier work or an
+//!   attempt with every setting at its default; only such a run's artifacts
+//!   are read as before.
+//! - one SEAL per artifact, written before the artifact exists: the outcome
+//!   the verifier's complete verdicts call for. It names the revision and
+//!   node, a digest of the verdict records, the ordered accepted subset of
+//!   the proposal, whether the staged rows are that accepted set or a
+//!   rejected proposal that may enter one repair, and for every staged row
+//!   its position in the proposal and a digest of the complete row (claim,
+//!   evidence span and quote hash, support receipt, occurrence decision).
 //!
-//! A run without a seal is earlier work, or work produced with the new
-//! verification settings off: its artifacts carry no verdict records and are
-//! validated as before. Which format a run requires is decided by the seal
-//! its producer wrote, not by the settings of the process that validates.
+//! Before an artifact can be published, at first validation, whenever a
+//! previously validated artifact is resumed and again at the final bundle
+//! comparison before a new commit, the staged payload must agree with its
+//! seal exactly. A disagreement, a missing required seal and unreadable
+//! provenance are integrity failures: the artifact is refused as a whole.
+//! It is never repaired, trimmed to the claims that still check out, or
+//! validated by its receipts alone. The settings used for publication are
+//! the sealed ones, never those of the publishing process.
 
 use elephant_storage::work_run_repository::WorkRunRepository;
 use elephant_storage::{Repository, StorageClient};
-use elephant_types::records::work::WorkArtifact;
+use elephant_types::records::work::{WorkArtifact, WorkRun};
 use elephant_types::RecordId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,11 +40,17 @@ use super::extraction_work_kinds::{
     ExtractionArtifactData, SerializedRawAssertion, CLAIM_VERDICTS_ARTIFACT_KEY,
 };
 use crate::error::PipelineError;
-use crate::extraction::{ClaimDisposition, ClaimVerdictRecord, CLAIM_VERDICT_CONTRACT};
+use crate::extraction::{
+    ClaimDisposition, ClaimVerdictRecord, VerificationSnapshot, CLAIM_VERDICT_CONTRACT,
+};
 
 /// Key of the work run's custom metrics under which seals are kept, one per
 /// artifact id.
 pub const VERDICT_SEALS_KEY: &str = "extraction_verdict_seals";
+
+/// Key of the work run's custom metrics under which the frozen verification
+/// settings of an attempt in the sealed format are kept.
+pub const VERIFICATION_FORMAT_KEY: &str = "extraction_verification_format";
 
 /// Version of the seal.
 pub const VERDICT_SEAL_CONTRACT: &str = "extraction-verdict-seal-v1";
@@ -46,18 +59,40 @@ pub const VERDICT_SEAL_CONTRACT: &str = "extraction-verdict-seal-v1";
 /// ordinary validation error and from a grounding outcome.
 pub const INTEGRITY_FAILURE_PREFIX: &str = "extraction_integrity:";
 
-/// One staged claim as sealed: its position in the proposal and the
-/// fingerprint of the receipt it holds, if any.
+/// What the staged rows of a sealed artifact are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealedOutcome {
+    /// Exactly the claims the verifier accepted, in proposal order. The
+    /// artifact may be published.
+    Accepted,
+    /// The whole proposal, of which the verifier did not accept every
+    /// claim. It can never be published; it is the trusted input of the one
+    /// repair.
+    RejectedProposal,
+}
+
+/// One staged row as sealed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SealedClaim {
     /// Position of the claim in the extractor's proposal.
     pub proposal_index: usize,
-    /// Fingerprint of the claim's support receipt; `None` when it holds none.
+    /// SHA-256 over the canonical form of the complete staged row: the
+    /// claim with its literal, types, entity ids, event time and title, the
+    /// evidence span and quote hash, the support receipt and the occurrence
+    /// decision.
+    pub row_sha256: String,
+    /// Fingerprint of the row's support receipt; `None` when it holds none.
     pub receipt: Option<String>,
+    /// SHA-256 over the canonical form of the row's serialized occurrence
+    /// decision, which is stored beside the receipt; `None` when it has none.
+    pub occurrence_sha256: Option<String>,
 }
 
 /// What the producer sealed about one staged extraction artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerdictSeal {
     /// [`VERDICT_SEAL_CONTRACT`].
     pub contract: String,
@@ -65,20 +100,27 @@ pub struct VerdictSeal {
     pub revision_id: String,
     /// Node the proposal was verified against.
     pub node_id: String,
+    /// The frozen settings of the attempt. Publication uses these.
+    pub settings: VerificationSnapshot,
     /// SHA-256 over the canonical form of the staged verdict records.
     pub records_sha256: String,
-    /// The staged claims, in staged order.
+    /// Number of claims in the verified proposal.
+    pub proposed: usize,
+    /// The proposal positions the verifier accepted, in order, derived from
+    /// the complete verdicts.
+    pub accepted: Vec<usize>,
+    /// What the staged rows are.
+    pub outcome: SealedOutcome,
+    /// The staged rows, in staged order.
     pub staged: Vec<SealedClaim>,
     /// Identity of the verification, as recorded in the verdict records.
     pub verifier: Option<String>,
-    /// The verification settings in force for the run (evidence context,
-    /// unsupported-claims policy, occurrence rule, zone). Sealed for the
-    /// record; validation never compares them with the validating process.
-    pub settings: Value,
 }
 
 /// SHA-256 over a canonical rendering of `value`: object keys sorted, no
-/// insignificant whitespace. Independent of the key order a store returns.
+/// insignificant whitespace, non-integer numbers at twelve significant
+/// digits. Independent of the key order a store returns and of the last
+/// digits of a float a store may round.
 #[must_use]
 pub fn canonical_sha256(value: &Value) -> String {
     fn write(value: &Value, out: &mut String) {
@@ -107,6 +149,12 @@ pub fn canonical_sha256(value: &Value) -> String {
                 }
                 out.push(']');
             }
+            Value::Number(number) if !number.is_i64() && !number.is_u64() => {
+                match number.as_f64() {
+                    Some(float) => out.push_str(&format!("{float:.11e}")),
+                    None => out.push_str(&number.to_string()),
+                }
+            }
             other => out.push_str(&other.to_string()),
         }
     }
@@ -115,44 +163,117 @@ pub fn canonical_sha256(value: &Value) -> String {
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
-/// Whether a staged assertion is the proposed claim of `record`: the same
-/// subject, predicate, object and literal.
-fn is_claim(record: &ClaimVerdictRecord, assertion: &SerializedRawAssertion) -> bool {
+fn row_sha256(assertion: &SerializedRawAssertion) -> Result<String, String> {
+    serde_json::to_value(assertion)
+        .map(|value| canonical_sha256(&value))
+        .map_err(|_| "a staged row cannot be encoded".to_string())
+}
+
+fn occurrence_sha256(assertion: &SerializedRawAssertion) -> Option<String> {
+    assertion
+        .occurrence_verification
+        .as_ref()
+        .and_then(|decision| serde_json::to_value(decision).ok())
+        .map(|value| canonical_sha256(&value))
+}
+
+/// Why a staged row is not the proposed claim of `record` as the verifier
+/// was asked about it: the same subject, predicate, object and literal, and
+/// for a claim that was asked about, the evidence span and quote shown.
+fn claim_mismatch(record: &ClaimVerdictRecord, assertion: &SerializedRawAssertion) -> bool {
     let text = |key: &str| record.claim.get(key).and_then(Value::as_str);
     let literal = serde_json::to_value(&assertion.typed_object_literal).unwrap_or(Value::Null);
-    text("subject") == Some(assertion.subject_text.as_str())
+    let same_claim = text("subject") == Some(assertion.subject_text.as_str())
         && text("predicate") == Some(assertion.predicate_text.as_str())
         && text("object") == assertion.object_text.as_deref()
-        && record.claim.get("literal").unwrap_or(&Value::Null) == &literal
+        && record.claim.get("literal").unwrap_or(&Value::Null) == &literal;
+    let same_evidence = record.evidence_shown.as_ref().is_none_or(|shown| {
+        shown.start == assertion.evidence_start
+            && shown.end == assertion.evidence_end
+            && Some(shown.quote_sha256.as_str()) == assertion.quote_hash.as_deref()
+    });
+    !(same_claim && same_evidence)
+}
+
+/// The proposal positions the verifier accepted, in order.
+fn accepted_indices(records: &[ClaimVerdictRecord]) -> Vec<usize> {
+    records
+        .iter()
+        .filter(|record| record.disposition == ClaimDisposition::Accepted)
+        .map(|record| record.proposal_index)
+        .collect()
+}
+
+fn records_malformed(records: &[ClaimVerdictRecord]) -> bool {
+    records.iter().enumerate().any(|(index, record)| {
+        record.contract != CLAIM_VERDICT_CONTRACT || record.proposal_index != index
+    })
 }
 
 /// Build the seal of an extraction about to be staged.
 ///
+/// The expected outcome comes from the verifier's complete verdicts
+/// (`records`), never from the rows about to be staged: the accepted subset
+/// is the claims the records accept. `kept` is the producer's statement of
+/// which proposal position each staged row is. The rows must be either
+/// exactly the accepted subset, or the whole proposal (a rejected proposal
+/// kept for the one repair), and each must be the claim at its position as
+/// the verifier was asked about it.
+///
 /// # Errors
 ///
-/// `PipelineError::ValidationError` when the staged assertions are not, in
-/// order, claims of the recorded proposal.
+/// `PipelineError::ValidationError` when the staged rows are neither of the
+/// two, or a row is not the recorded claim, or a receipt sits on a claim the
+/// records do not accept.
 pub(crate) fn build_seal(
     revision_id: &RecordId,
     node_id: &RecordId,
     records: &[ClaimVerdictRecord],
     assertions: &[SerializedRawAssertion],
-    indices: &[usize],
-    settings: Value,
+    kept: &[usize],
+    settings: &VerificationSnapshot,
 ) -> Result<VerdictSeal, PipelineError> {
-    // The producer states which proposed claim each staged assertion is;
-    // the statement must be complete, ordered and true of the content.
-    let consistent = indices.len() == assertions.len()
-        && indices.windows(2).all(|pair| pair[0] < pair[1])
-        && indices.iter().zip(assertions).all(|(index, assertion)| {
-            records
-                .get(*index)
-                .is_some_and(|record| is_claim(record, assertion))
-        });
-    if !consistent {
-        return Err(PipelineError::ValidationError(
-            "Staged assertions are not, in order, claims of the verified proposal".into(),
+    let refuse = |reason: &str| {
+        PipelineError::ValidationError(format!(
+            "The extraction to stage is not the outcome of its verification: {reason}"
+        ))
+    };
+    if records_malformed(records) {
+        return Err(refuse("the verdict records are out of order"));
+    }
+    let accepted = accepted_indices(records);
+    let whole: Vec<usize> = (0..records.len()).collect();
+    let outcome = if kept == accepted.as_slice() {
+        SealedOutcome::Accepted
+    } else if kept == whole.as_slice() {
+        SealedOutcome::RejectedProposal
+    } else {
+        return Err(refuse(
+            "the staged rows are neither the accepted claims nor the whole proposal",
         ));
+    };
+    if kept.len() != assertions.len() {
+        return Err(refuse("a staged row has no position in the proposal"));
+    }
+    let mut staged = Vec::with_capacity(assertions.len());
+    for (index, assertion) in kept.iter().zip(assertions) {
+        let record = &records[*index];
+        if claim_mismatch(record, assertion) {
+            return Err(refuse("a staged row is not the claim at its position"));
+        }
+        let accepted_claim = record.disposition == ClaimDisposition::Accepted;
+        if assertion.support_verification.is_some() != accepted_claim {
+            return Err(refuse("a receipt and the verdict of its claim disagree"));
+        }
+        staged.push(SealedClaim {
+            proposal_index: *index,
+            row_sha256: row_sha256(assertion).map_err(|reason| refuse(&reason))?,
+            receipt: assertion
+                .support_verification
+                .as_ref()
+                .map(|receipt| receipt.fingerprint().to_string()),
+            occurrence_sha256: occurrence_sha256(assertion),
+        });
     }
     let records_value = serde_json::to_value(records)
         .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
@@ -160,30 +281,146 @@ pub(crate) fn build_seal(
         contract: VERDICT_SEAL_CONTRACT.to_string(),
         revision_id: revision_id.to_string(),
         node_id: node_id.to_string(),
+        settings: settings.clone(),
         records_sha256: canonical_sha256(&records_value),
-        staged: indices
-            .iter()
-            .zip(assertions)
-            .map(|(proposal_index, assertion)| SealedClaim {
-                proposal_index: *proposal_index,
-                receipt: assertion
-                    .support_verification
-                    .as_ref()
-                    .map(|receipt| receipt.fingerprint().to_string()),
-            })
-            .collect(),
+        proposed: records.len(),
+        accepted,
+        outcome,
+        staged,
         verifier: records.iter().find_map(|record| record.verifier.clone()),
-        settings,
     })
 }
 
-/// Seal `seal` for `artifact_id` in the work run that produces the artifact.
-/// A seal already present for the artifact must be identical.
+/// Freeze `settings` as the format of the attempt `work_run_id`, before its
+/// extractor is dispatched, and return the settings the attempt runs under.
+///
+/// A run that already froze its format keeps it: the frozen settings are
+/// returned and `settings` is ignored. Settings that do not select the
+/// sealed format write nothing.
 ///
 /// # Errors
 ///
 /// Storage errors; `PipelineError::ValidationError` when the run is missing
-/// or already holds a different seal for the artifact.
+/// or its frozen format is unreadable.
+pub(crate) async fn freeze_format(
+    storage: &StorageClient,
+    space_id: &str,
+    work_run_id: &RecordId,
+    settings: VerificationSnapshot,
+) -> Result<VerificationSnapshot, PipelineError> {
+    let repo = WorkRunRepository::new(storage.clone());
+    let mut run = repo
+        .get(space_id, work_run_id)
+        .await
+        .map_err(PipelineError::StorageError)?
+        .ok_or_else(|| {
+            PipelineError::ValidationError("Extraction run to freeze is missing".into())
+        })?;
+    if let Some(frozen) = frozen_format(&run).map_err(integrity_error)? {
+        return Ok(frozen);
+    }
+    if !settings.sealed_format() {
+        return Ok(settings);
+    }
+    run.metrics.custom.insert(
+        VERIFICATION_FORMAT_KEY.to_string(),
+        serde_json::to_value(&settings)
+            .map_err(|error| PipelineError::ValidationError(error.to_string()))?,
+    );
+    repo.update(space_id, work_run_id, run)
+        .await
+        .map_err(PipelineError::StorageError)?;
+    Ok(settings)
+}
+
+/// The verification settings the attempt `work_run_id` runs under, frozen
+/// in the run when they select the sealed format.
+///
+/// - A run that already froze its format keeps it.
+/// - An attempt that follows a rejected proposal of the same work item (the
+///   one repair) runs under the settings of the attempt that produced that
+///   proposal, whatever the process settings are now.
+/// - Any other attempt freezes the settings of this process.
+///
+/// # Errors
+///
+/// Storage and configuration errors; an integrity failure when a frozen
+/// format is unreadable.
+pub(crate) async fn attempt_settings(
+    storage: &StorageClient,
+    space_id: &str,
+    work_run_id: &RecordId,
+) -> Result<VerificationSnapshot, PipelineError> {
+    let repo = WorkRunRepository::new(storage.clone());
+    let run = repo
+        .get(space_id, work_run_id)
+        .await
+        .map_err(PipelineError::StorageError)?
+        .ok_or_else(|| {
+            PipelineError::ValidationError("Extraction run to freeze is missing".into())
+        })?;
+    if let Some(frozen) = frozen_format(&run).map_err(integrity_error)? {
+        return Ok(frozen);
+    }
+    let process = VerificationSnapshot::from_env()?;
+    let mut origin: Option<WorkRun> = None;
+    for earlier in repo
+        .find_by_work_item(run.work_item.id())
+        .await
+        .map_err(PipelineError::StorageError)?
+    {
+        if earlier.base.id != run.base.id
+            && earlier.base.space_id == space_id
+            && earlier
+                .metrics
+                .custom
+                .contains_key(super::extraction_repair::REJECTION_KEY)
+            && origin
+                .as_ref()
+                .is_none_or(|latest| earlier.started_at > latest.started_at)
+        {
+            origin = Some(earlier);
+        }
+    }
+    let settings = match origin {
+        None => process,
+        Some(origin) => match frozen_format(&origin).map_err(integrity_error)? {
+            Some(frozen) => frozen,
+            // The rejected proposal was produced with every setting at its
+            // default: so is its repair.
+            None => VerificationSnapshot::new(
+                crate::extraction::SupportEvidenceContext::Quote,
+                crate::extraction::UnsupportedClaims::Reject,
+                false,
+                process.local_timezone,
+            ),
+        },
+    };
+    freeze_format(storage, space_id, work_run_id, settings).await
+}
+
+/// The format a run froze, if any.
+pub(crate) fn frozen_format(run: &WorkRun) -> Result<Option<VerificationSnapshot>, String> {
+    let Some(value) = run.metrics.custom.get(VERIFICATION_FORMAT_KEY) else {
+        return Ok(None);
+    };
+    let frozen: VerificationSnapshot = serde_json::from_value(value.clone())
+        .map_err(|_| "the run's frozen verification format is unreadable".to_string())?;
+    if !frozen.is_known_version() || !frozen.sealed_format() {
+        return Err("the run's frozen verification format is not one this build seals".into());
+    }
+    Ok(Some(frozen))
+}
+
+/// Seal `seal` for `artifact_id` in the work run that produces the artifact.
+/// Call before the artifact is created. Sealing the same value again is a
+/// no-op.
+///
+/// # Errors
+///
+/// `PipelineError::ValidationError` when the run is missing, has not frozen
+/// the seal's settings as its format, holds unreadable seals, or already
+/// holds a different seal for the artifact.
 pub(crate) async fn write_seal(
     storage: &StorageClient,
     space_id: &str,
@@ -199,6 +436,11 @@ pub(crate) async fn write_seal(
         .ok_or_else(|| {
             PipelineError::ValidationError("Extraction run to seal is missing".into())
         })?;
+    if frozen_format(&run).map_err(integrity_error)?.as_ref() != Some(&seal.settings) {
+        return Err(PipelineError::ValidationError(
+            "Extraction run did not freeze the settings of the seal before dispatch".into(),
+        ));
+    }
     let value = serde_json::to_value(seal)
         .map_err(|error| PipelineError::ValidationError(error.to_string()))?;
     let seals = run
@@ -229,98 +471,176 @@ pub(crate) async fn write_seal(
     Ok(())
 }
 
-/// The reason, if any, why a staged extraction artifact disagrees with what
-/// its producing run sealed. `None`: the artifact is intact, or it is earlier
-/// work that never had a seal or records.
+/// What the producing run says about a staged extraction artifact that
+/// agrees with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Provenance {
+    /// The run froze no format and sealed nothing: earlier work, or an
+    /// attempt with every verification setting at its default. The artifact
+    /// is read as before.
+    Unsealed,
+    /// The artifact is exactly what its run sealed.
+    Sealed(Box<VerdictSeal>),
+}
+
+impl Provenance {
+    /// Whether the artifact is a rejected proposal kept for the one repair.
+    pub(crate) fn is_rejected_proposal(&self) -> bool {
+        matches!(self, Self::Sealed(seal) if seal.outcome == SealedOutcome::RejectedProposal)
+    }
+}
+
+/// An integrity failure as the error every caller returns for it.
+pub(crate) fn integrity_error(reason: String) -> PipelineError {
+    PipelineError::ValidationError(format!("{INTEGRITY_FAILURE_PREFIX} {reason}"))
+}
+
+/// Whether `error` is an integrity failure.
+#[must_use]
+pub fn is_integrity_failure(error: &PipelineError) -> bool {
+    matches!(error, PipelineError::ValidationError(message)
+        if message.starts_with(INTEGRITY_FAILURE_PREFIX))
+}
+
+/// Resolve the producing run of a staged extraction artifact and compare
+/// the artifact with what that run froze and sealed.
+///
+/// The inner `Err` is the reason for an integrity failure: the run is
+/// missing or belongs to another space, its format or seals are unreadable,
+/// a seal its format requires is missing, or the payload disagrees with the
+/// seal.
 ///
 /// # Errors
 ///
-/// Storage errors only. Every disagreement is returned as a reason.
-pub(crate) async fn integrity_failure(
+/// Storage errors only.
+pub(crate) async fn provenance(
     storage: &StorageClient,
     space_id: &str,
     artifact: &WorkArtifact,
-) -> Result<Option<String>, PipelineError> {
+) -> Result<Result<Provenance, String>, PipelineError> {
     let run = WorkRunRepository::new(storage.clone())
         .get(space_id, artifact.work_run.id())
         .await
         .map_err(PipelineError::StorageError)?;
-    let sealed = run
-        .as_ref()
-        .and_then(|run| run.metrics.custom.get(VERDICT_SEALS_KEY))
-        .and_then(|seals| seals.get(artifact.base.id.to_string()));
-    Ok(seal_disagreement(sealed, artifact))
+    Ok(run_provenance(run.as_ref(), space_id, artifact))
 }
 
-/// Compare a staged artifact with the seal found for it in its run.
-fn seal_disagreement(sealed: Option<&Value>, artifact: &WorkArtifact) -> Option<String> {
+fn run_provenance(
+    run: Option<&WorkRun>,
+    space_id: &str,
+    artifact: &WorkArtifact,
+) -> Result<Provenance, String> {
     let staged_records = artifact
         .data
         .get(CLAIM_VERDICTS_ARTIFACT_KEY)
         .filter(|records| !records.is_null());
+    let Some(run) = run else {
+        return Err("the producing run of the artifact cannot be found".into());
+    };
+    if run.base.space_id != space_id || artifact.base.space_id != space_id {
+        return Err("the producing run belongs to another space".into());
+    }
+    let format = frozen_format(run)?;
+    let sealed = match run.metrics.custom.get(VERDICT_SEALS_KEY) {
+        None => None,
+        Some(Value::Object(seals)) => seals.get(&artifact.base.id.to_string()),
+        Some(_) => return Err("the run's verdict seals are unreadable".into()),
+    };
     let Some(sealed) = sealed else {
-        // No seal: earlier work or the new settings were off. Such a payload
-        // has no verdict records; records without a seal vouch for nothing.
-        return staged_records
-            .is_some()
-            .then(|| "verdict records are present but the producing run sealed none".into());
+        if staged_records.is_some() {
+            return Err("verdict records are present but the producing run sealed none".into());
+        }
+        return match format {
+            // Nothing frozen, nothing sealed, no records: unsealed work.
+            None => Ok(Provenance::Unsealed),
+            // A node this run withheld publishes no claim and has no
+            // verified proposal of its own to seal.
+            Some(_) if is_withheld_marker(artifact) => Ok(Provenance::Unsealed),
+            Some(_) => Err("the run requires a seal and holds none for the artifact".into()),
+        };
     };
-    let Ok(seal) = serde_json::from_value::<VerdictSeal>(sealed.clone()) else {
-        return Some("the run's verdict seal is unreadable".into());
+    let Some(format) = format else {
+        return Err("the run holds a seal without a frozen verification format".into());
     };
+    let seal: VerdictSeal = serde_json::from_value(sealed.clone())
+        .map_err(|_| "the run's verdict seal is unreadable".to_string())?;
     if seal.contract != VERDICT_SEAL_CONTRACT {
-        return Some("the run's verdict seal has an unknown contract".into());
+        return Err("the run's verdict seal has an unknown contract".into());
+    }
+    if seal.settings != format {
+        return Err("the seal was not made under the run's frozen settings".into());
     }
     let Ok(payload) = serde_json::from_value::<ExtractionArtifactData>(artifact.data.clone())
     else {
-        return Some("the staged payload is unreadable".into());
+        return Err("the staged payload is unreadable".into());
     };
     if payload.revision_id != seal.revision_id || payload.node_id != seal.node_id {
-        return Some("the staged payload names another revision or node than was verified".into());
+        return Err("the staged payload names another revision or node than was verified".into());
     }
     let Some(staged_records) = staged_records else {
-        return Some("the run requires verdict records and the staged payload has none".into());
+        return Err("the run requires verdict records and the staged payload has none".into());
     };
     if canonical_sha256(staged_records) != seal.records_sha256 {
-        return Some("the staged verdict records differ from the sealed ones".into());
+        return Err("the staged verdict records differ from the sealed ones".into());
     }
     let Ok(records) = serde_json::from_value::<Vec<ClaimVerdictRecord>>(staged_records.clone())
     else {
-        return Some("the staged verdict records are unreadable".into());
+        return Err("the staged verdict records are unreadable".into());
     };
-    if records.iter().enumerate().any(|(index, record)| {
-        record.contract != CLAIM_VERDICT_CONTRACT || record.proposal_index != index
-    }) {
-        return Some("the verdict records have an unknown contract or order".into());
+    if records_malformed(&records) || records.len() != seal.proposed {
+        return Err("the verdict records have an unknown contract, order or count".into());
     }
-    // Exact ordered equality of the staged claims with the sealed ones,
-    // including multiplicity, and of the receipt each one holds.
-    if payload.assertions.len() != seal.staged.len() {
-        return Some("the staged claims are not the sealed set".into());
+    // The expected outcome is re-derived from the complete verdicts.
+    let accepted = accepted_indices(&records);
+    if accepted != seal.accepted {
+        return Err("the accepted claims of the records are not the sealed ones".into());
+    }
+    let expected: Vec<usize> = match seal.outcome {
+        SealedOutcome::Accepted => accepted,
+        SealedOutcome::RejectedProposal => (0..records.len()).collect(),
+    };
+    let sealed_positions: Vec<usize> = seal
+        .staged
+        .iter()
+        .map(|claim| claim.proposal_index)
+        .collect();
+    if sealed_positions != expected || payload.assertions.len() != expected.len() {
+        return Err("the staged claims are not the sealed set".into());
     }
     for (assertion, sealed_claim) in payload.assertions.iter().zip(&seal.staged) {
-        let Some(record) = records.get(sealed_claim.proposal_index) else {
-            return Some("a sealed claim is outside the recorded proposal".into());
-        };
-        if !is_claim(record, assertion) {
-            return Some("a staged claim is not the sealed claim at its position".into());
+        let record = &records[sealed_claim.proposal_index];
+        if claim_mismatch(record, assertion) {
+            return Err("a staged claim is not the sealed claim at its position".into());
         }
         let receipt = assertion.support_verification.as_ref();
         if receipt.map(|receipt| receipt.fingerprint()) != sealed_claim.receipt.as_deref() {
-            return Some("a staged claim does not hold the sealed receipt".into());
+            return Err("a staged claim does not hold the sealed receipt".into());
         }
         if let Some(receipt) = receipt {
             if record.disposition != ClaimDisposition::Accepted || record.supported != Some(true) {
-                return Some("a receipt sits on a claim the verifier did not accept".into());
+                return Err("a receipt sits on a claim the verifier did not accept".into());
             }
             if record.verifier.as_deref() != Some(receipt.verifier_identity())
                 || record.verifier != seal.verifier
             {
-                return Some("a receipt names another verification than was sealed".into());
+                return Err("a receipt names another verification than was sealed".into());
             }
         }
+        if occurrence_sha256(assertion) != sealed_claim.occurrence_sha256 {
+            return Err("a staged claim does not hold the sealed occurrence decision".into());
+        }
+        if row_sha256(assertion)? != sealed_claim.row_sha256 {
+            return Err("a staged claim differs from the sealed row".into());
+        }
     }
-    None
+    Ok(Provenance::Sealed(Box::new(seal)))
+}
+
+/// Whether the artifact is the marker of a withheld node: no claims and no
+/// records, only the statement that the node publishes nothing.
+fn is_withheld_marker(artifact: &WorkArtifact) -> bool {
+    serde_json::from_value::<ExtractionArtifactData>(artifact.data.clone())
+        .is_ok_and(|payload| payload.withheld.is_some() && payload.assertions.is_empty())
 }
 
 #[cfg(test)]
@@ -356,6 +676,25 @@ mod tests {
     use elephant_types::Link;
 
     const SPACE: &str = "default";
+
+    /// Settings that select the sealed format.
+    fn settings() -> VerificationSnapshot {
+        VerificationSnapshot::new(
+            crate::extraction::SupportEvidenceContext::Document,
+            crate::extraction::UnsupportedClaims::Drop,
+            false,
+            None,
+        )
+    }
+
+    /// The reason the artifact is refused, if it is.
+    async fn integrity_failure(
+        storage: &StorageClient,
+        space: &str,
+        artifact: &WorkArtifact,
+    ) -> Result<Option<String>, PipelineError> {
+        Ok(provenance(storage, space, artifact).await?.err())
+    }
     const TEXT: &str = "The pump runs. The valve is open.";
 
     struct Sealed {
@@ -470,15 +809,15 @@ mod tests {
         let artifact_id = RecordId::new_v4(TableName::WorkArtifact);
         if seal {
             data[CLAIM_VERDICTS_ARTIFACT_KEY] = serde_json::to_value(&records).expect("records");
-            let seal = build_seal(
-                &revision,
-                &node,
-                &records,
-                &staged,
-                &[0, 2],
-                json!({"evidence_context": "document", "unsupported_claims": "drop"}),
-            )
-            .expect("seal");
+            let seal = build_seal(&revision, &node, &records, &staged, &[0, 2], &settings())
+                .expect("seal");
+            // The attempt froze its format before dispatch.
+            assert_eq!(
+                freeze_format(&storage, SPACE, &run_id, settings())
+                    .await
+                    .expect("frozen"),
+                settings()
+            );
             write_seal(&storage, SPACE, &run_id, &artifact_id, &seal)
                 .await
                 .expect("sealed");
@@ -557,17 +896,512 @@ mod tests {
             Some("verifier-a"),
         );
         let staged = vec![serialized(&proposal[1])];
-        let seal = build_seal(&revision, &node, &records, &staged, &[1], json!({})).expect("seal");
+        let seal =
+            build_seal(&revision, &node, &records, &staged, &[1], &settings()).expect("seal");
         assert_eq!(seal.staged.len(), 1);
         assert_eq!(seal.staged[0].proposal_index, 1);
         assert!(seal.staged[0].receipt.is_some());
         // The refused claim's position is not the staged claim, and a
         // statement that is incomplete or out of order seals nothing.
         for wrong in [&[0][..], &[][..], &[0, 1][..]] {
-            assert!(build_seal(&revision, &node, &records, &staged, wrong, json!({})).is_err());
+            assert!(build_seal(&revision, &node, &records, &staged, wrong, &settings()).is_err());
         }
         let both = vec![serialized(&proposal[0]), serialized(&proposal[1])];
-        assert!(build_seal(&revision, &node, &records, &both, &[1, 0], json!({})).is_err());
+        assert!(build_seal(&revision, &node, &records, &both, &[1, 0], &settings()).is_err());
+    }
+
+    /// A run of `item` (a new item when `None`), with nothing frozen.
+    async fn new_run(storage: &StorageClient, item: Option<RecordId>) -> WorkRun {
+        let item_id = match item {
+            Some(item) => item,
+            None => {
+                let item_id = RecordId::new_v4(TableName::WorkItem);
+                elephant_storage::WorkItemRepository::new(storage.clone())
+                    .create(WorkItem {
+                        base: BaseFields::new(item_id.clone(), SPACE.into(), "test".into()),
+                        kind: "extract_assertions".into(),
+                        payload: json!({}),
+                        status: WorkItemStatus::Runnable,
+                        priority: 0,
+                        idempotency_key: format!("test:{item_id}"),
+                        attempts: 0,
+                        lease_expires_at: None,
+                        leased_by: None,
+                        run_after: None,
+                        last_error: None,
+                    })
+                    .await
+                    .expect("work item");
+                item_id
+            }
+        };
+        WorkRunRepository::new(storage.clone())
+            .create(WorkRun {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkRun),
+                    SPACE.into(),
+                    "test".into(),
+                ),
+                work_item: Link::new(item_id),
+                attempt: 1,
+                started_at: chrono::Utc::now(),
+                completed_at: None,
+                success: false,
+                error: None,
+                metrics: WorkRunMetrics::default(),
+                worker_id: "test-worker".into(),
+                worker_version: "test".into(),
+                model_version: None,
+                prompt_id: None,
+                config_hash: None,
+            })
+            .await
+            .expect("work run")
+    }
+
+    /// Stage `rows` (positions `kept` of the sealed fixture's proposal) as a
+    /// new artifact of a new run, sealed from the fixture's records.
+    async fn restaged(sealed: &Sealed, kept: &[usize]) -> (WorkArtifact, VerdictSeal) {
+        let run = new_run(&sealed.storage, None).await;
+        freeze_format(&sealed.storage, SPACE, &run.base.id, settings())
+            .await
+            .expect("frozen");
+        let records: Vec<ClaimVerdictRecord> =
+            serde_json::from_value(sealed.artifact.data[CLAIM_VERDICTS_ARTIFACT_KEY].clone())
+                .expect("records");
+        let rows: Vec<_> = kept
+            .iter()
+            .map(|index| serialized(&sealed.proposal[*index]))
+            .collect();
+        let payload: ExtractionArtifactData =
+            serde_json::from_value(sealed.artifact.data.clone()).expect("payload");
+        let seal = build_seal(
+            &payload.revision_id.parse().expect("revision"),
+            &payload.node_id.parse().expect("node"),
+            &records,
+            &rows,
+            kept,
+            &settings(),
+        )
+        .expect("seal");
+        let mut artifact = sealed.artifact.clone();
+        artifact.base.id = RecordId::new_v4(TableName::WorkArtifact);
+        artifact.work_run = Link::new(run.base.id.clone());
+        set_assertions(&mut artifact, &rows);
+        write_seal(
+            &sealed.storage,
+            SPACE,
+            &run.base.id,
+            &artifact.base.id,
+            &seal,
+        )
+        .await
+        .expect("sealed");
+        (artifact, seal)
+    }
+
+    #[tokio::test]
+    async fn a_rejected_proposal_is_sealed_whole_and_can_never_be_published() {
+        let sealed = sealed_extraction(true).await;
+        // The accepted set is derived from the verdicts, not from the rows.
+        let (_, accepted) = restaged(&sealed, &[0, 2]).await;
+        assert_eq!(accepted.outcome, SealedOutcome::Accepted);
+        assert_eq!(accepted.accepted, [0, 2]);
+        assert_eq!(accepted.proposed, 3);
+        // The whole proposal, of which one claim was refused.
+        let (artifact, seal) = restaged(&sealed, &[0, 1, 2]).await;
+        assert_eq!(seal.outcome, SealedOutcome::RejectedProposal);
+        assert_eq!(seal.accepted, [0, 2]);
+        let read = provenance(&sealed.storage, SPACE, &artifact)
+            .await
+            .unwrap()
+            .expect("intact");
+        assert!(read.is_rejected_proposal());
+
+        // The receiptless row is repair input: its literal and its span are
+        // as sealed, although neither changes subject, predicate or object.
+        let mut literal = sealed.proposal[1].clone();
+        literal.object_literal = Some(elephant_types::records::attribute::Literal::String(
+            "another value".into(),
+        ));
+        let mut span = sealed.proposal[1].clone();
+        span.evidence_span.start = 15;
+        span.evidence_span.end = 33;
+        span.evidence_span.quote_hash = AssertionValidator::hash_quote(&TEXT[15..33]);
+        for (name, row) in [("literal", literal), ("span", span)] {
+            let mut edited = artifact.clone();
+            set_assertions(
+                &mut edited,
+                &[
+                    serialized(&sealed.proposal[0]),
+                    serialized(&row),
+                    serialized(&sealed.proposal[2]),
+                ],
+            );
+            assert!(
+                integrity_failure(&sealed.storage, SPACE, &edited)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "a changed {name} of a refused claim must be refused"
+            );
+        }
+        // A subset that is neither the accepted set nor the whole proposal
+        // cannot be sealed at all.
+        let records: Vec<ClaimVerdictRecord> =
+            serde_json::from_value(sealed.artifact.data[CLAIM_VERDICTS_ARTIFACT_KEY].clone())
+                .unwrap();
+        let payload: ExtractionArtifactData =
+            serde_json::from_value(sealed.artifact.data.clone()).unwrap();
+        assert!(build_seal(
+            &payload.revision_id.parse().unwrap(),
+            &payload.node_id.parse().unwrap(),
+            &records,
+            &[serialized(&sealed.proposal[0])],
+            &[0],
+            &settings(),
+        )
+        .is_err());
+
+        // First validation records it as a rejected proposal (the outcome a
+        // repair starts from), never as validated.
+        let staged = StagedCommit::new(sealed.storage.clone());
+        let run_id = artifact.work_run.id().clone();
+        staged.stage(artifact.clone()).await.expect("stage");
+        let validated = validate_artifacts::execute(&staged, SPACE, &run_id)
+            .await
+            .expect("validation ran");
+        assert_eq!(validated.len(), 1);
+        assert_eq!(validated[0].status, ArtifactStatus::Rejected);
+
+        // Marked validated behind validation's back: an integrity failure.
+        let (mut forged, _) = restaged(&sealed, &[0, 1, 2]).await;
+        forged.status = ArtifactStatus::Validated;
+        forged.validated_at = Some(chrono::Utc::now());
+        let forged_run = forged.work_run.id().clone();
+        elephant_storage::work_artifact_repository::WorkArtifactRepository::new(
+            sealed.storage.clone(),
+        )
+        .create(forged)
+        .await
+        .expect("stored");
+        let error = validate_artifacts::execute(&staged, SPACE, &forged_run)
+            .await
+            .expect_err("a rejected proposal cannot be resumed as validated");
+        assert!(is_integrity_failure(&error), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_proposal_in_the_sealed_format_is_sealed_and_never_read_as_earlier_work() {
+        let sealed = sealed_extraction(true).await;
+        let run = new_run(&sealed.storage, None).await;
+        freeze_format(&sealed.storage, SPACE, &run.base.id, settings())
+            .await
+            .expect("frozen");
+        let payload: ExtractionArtifactData =
+            serde_json::from_value(sealed.artifact.data.clone()).unwrap();
+        let seal = build_seal(
+            &payload.revision_id.parse().unwrap(),
+            &payload.node_id.parse().unwrap(),
+            &[],
+            &[],
+            &[],
+            &settings(),
+        )
+        .expect("an empty proposal is sealed");
+        assert_eq!(seal.outcome, SealedOutcome::Accepted);
+        assert_eq!(seal.proposed, 0);
+        let mut artifact = sealed.artifact.clone();
+        artifact.base.id = RecordId::new_v4(TableName::WorkArtifact);
+        artifact.work_run = Link::new(run.base.id.clone());
+        set_assertions(&mut artifact, &[]);
+        artifact.data[CLAIM_VERDICTS_ARTIFACT_KEY] = json!([]);
+
+        // Before its seal exists the run requires one: refused, not legacy.
+        let missing = integrity_failure(&sealed.storage, SPACE, &artifact)
+            .await
+            .unwrap()
+            .expect("a required seal is missing");
+        assert!(missing.contains("sealed none"), "{missing}");
+        let mut bare = artifact.clone();
+        bare.data
+            .as_object_mut()
+            .unwrap()
+            .remove(CLAIM_VERDICTS_ARTIFACT_KEY);
+        let missing = integrity_failure(&sealed.storage, SPACE, &bare)
+            .await
+            .unwrap()
+            .expect("a required seal is missing");
+        assert!(missing.contains("requires a seal"), "{missing}");
+
+        write_seal(
+            &sealed.storage,
+            SPACE,
+            &run.base.id,
+            &artifact.base.id,
+            &seal,
+        )
+        .await
+        .expect("sealed");
+        assert_eq!(
+            integrity_failure(&sealed.storage, SPACE, &artifact)
+                .await
+                .unwrap(),
+            None
+        );
+        // Sealed empty: a claim added afterwards, with a valid receipt of
+        // its own, is refused; so is the payload without its empty records.
+        let mut grown = artifact.clone();
+        set_assertions(&mut grown, &[serialized(&sealed.proposal[0])]);
+        assert!(integrity_failure(&sealed.storage, SPACE, &grown)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(integrity_failure(&sealed.storage, SPACE, &bare)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn missing_or_malformed_provenance_is_refused_and_told_apart_from_earlier_work() {
+        let sealed = sealed_extraction(true).await;
+        let run_repo = WorkRunRepository::new(sealed.storage.clone());
+        let reason = |artifact: WorkArtifact| {
+            let storage = sealed.storage.clone();
+            async move {
+                integrity_failure(&storage, SPACE, &artifact)
+                    .await
+                    .unwrap()
+                    .unwrap_or_default()
+            }
+        };
+        // The producing run cannot be found.
+        let mut orphan = sealed.artifact.clone();
+        orphan.work_run = Link::new(RecordId::new_v4(TableName::WorkRun));
+        assert!(reason(orphan).await.contains("cannot be found"));
+        // Earlier work without records whose run cannot be found either:
+        // not the same thing as a run that sealed nothing.
+        let legacy = sealed_extraction(false).await;
+        let mut lost = legacy.artifact.clone();
+        lost.work_run = Link::new(RecordId::new_v4(TableName::WorkRun));
+        assert!(integrity_failure(&legacy.storage, SPACE, &lost)
+            .await
+            .unwrap()
+            .is_some_and(|reason| reason.contains("cannot be found")));
+
+        let stored = run_repo
+            .get(SPACE, &sealed.run_id)
+            .await
+            .unwrap()
+            .expect("run");
+        let with = |change: &dyn Fn(&mut WorkRun)| {
+            let mut run = stored.clone();
+            change(&mut run);
+            run_provenance(Some(&run), SPACE, &sealed.artifact).err()
+        };
+        assert_eq!(with(&|_| {}), None);
+        for (name, expected, change) in [
+            (
+                "seal map",
+                "seals are unreadable",
+                (&|run: &mut WorkRun| {
+                    run.metrics
+                        .custom
+                        .insert(VERDICT_SEALS_KEY.into(), json!("lost"));
+                }) as &dyn Fn(&mut WorkRun),
+            ),
+            ("format", "format is unreadable", &|run: &mut WorkRun| {
+                run.metrics
+                    .custom
+                    .insert(VERIFICATION_FORMAT_KEY.into(), json!({"version": 2}));
+            }),
+            (
+                "seal without format",
+                "without a frozen",
+                &|run: &mut WorkRun| {
+                    run.metrics.custom.remove(VERIFICATION_FORMAT_KEY);
+                },
+            ),
+            (
+                "absent entry under a frozen format",
+                "requires a seal",
+                &|run: &mut WorkRun| {
+                    run.metrics.custom.remove(VERDICT_SEALS_KEY);
+                },
+            ),
+            (
+                "seal under other settings",
+                "frozen settings",
+                &|run: &mut WorkRun| {
+                    let other = VerificationSnapshot::new(
+                        crate::extraction::SupportEvidenceContext::Document,
+                        crate::extraction::UnsupportedClaims::Drop,
+                        true,
+                        None,
+                    );
+                    run.metrics.custom.insert(
+                        VERIFICATION_FORMAT_KEY.into(),
+                        serde_json::to_value(other).unwrap(),
+                    );
+                },
+            ),
+            ("another space", "another space", &|run: &mut WorkRun| {
+                run.base.space_id = "elsewhere".into()
+            }),
+        ] {
+            let mut artifact = sealed.artifact.clone();
+            if name == "absent entry under a frozen format" {
+                artifact
+                    .data
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(CLAIM_VERDICTS_ARTIFACT_KEY);
+            }
+            let mut run = stored.clone();
+            change(&mut run);
+            let found = run_provenance(Some(&run), SPACE, &artifact)
+                .err()
+                .unwrap_or_default();
+            assert!(found.contains(expected), "{name}: {found}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_one_repair_runs_under_the_settings_of_the_attempt_it_repairs() {
+        let sealed = sealed_extraction(true).await;
+        let run_repo = WorkRunRepository::new(sealed.storage.clone());
+        let mut origin = run_repo
+            .get(SPACE, &sealed.run_id)
+            .await
+            .unwrap()
+            .expect("run");
+        // A fresh attempt of an item nobody rejected: the process settings,
+        // which in this test process select nothing to freeze.
+        let fresh = new_run(&sealed.storage, Some(origin.work_item.id().clone())).await;
+        let process = attempt_settings(&sealed.storage, SPACE, &fresh.base.id)
+            .await
+            .expect("settings");
+        assert!(!process.sealed_format());
+        let fresh = run_repo.get(SPACE, &fresh.base.id).await.unwrap().unwrap();
+        assert!(!fresh.metrics.custom.contains_key(VERIFICATION_FORMAT_KEY));
+
+        // The origin recorded a rejected proposal: the next attempt of the
+        // same item is its repair and inherits the origin's frozen settings,
+        // although the process would freeze nothing.
+        origin.metrics.custom.insert(
+            crate::scheduler::extraction_repair::REJECTION_KEY.into(),
+            json!({"artifact_id": sealed.artifact.base.id.to_string()}),
+        );
+        run_repo
+            .update(SPACE, &sealed.run_id, origin.clone())
+            .await
+            .expect("origin");
+        let repair = new_run(&sealed.storage, Some(origin.work_item.id().clone())).await;
+        assert_eq!(
+            attempt_settings(&sealed.storage, SPACE, &repair.base.id)
+                .await
+                .expect("settings"),
+            settings()
+        );
+        let repair = run_repo.get(SPACE, &repair.base.id).await.unwrap().unwrap();
+        assert_eq!(frozen_format(&repair).unwrap(), Some(settings()));
+        // Asked again, the run answers with what it froze.
+        assert_eq!(
+            attempt_settings(&sealed.storage, SPACE, &repair.base.id)
+                .await
+                .expect("settings"),
+            settings()
+        );
+        // An attempt of another item is unaffected.
+        let other = new_run(&sealed.storage, None).await;
+        assert!(!attempt_settings(&sealed.storage, SPACE, &other.base.id)
+            .await
+            .expect("settings")
+            .sealed_format());
+    }
+
+    #[tokio::test]
+    async fn the_occurrence_decision_is_sealed_beside_the_receipt() {
+        let sealed = sealed_extraction(true).await;
+        let run = new_run(&sealed.storage, None).await;
+        freeze_format(&sealed.storage, SPACE, &run.base.id, settings())
+            .await
+            .expect("frozen");
+        let mut claim = sealed.proposal[0].clone();
+        claim.support_verification = None;
+        let proposed = ProposedClaim::snapshot(std::slice::from_ref(&claim));
+        claim.support_verification = Some(SupportVerification::verified_under_occurrence_contract(
+            &claim,
+            "verifier-a",
+            "verifier-a",
+            Some(false),
+        ));
+        let verifier = claim
+            .support_verification
+            .as_ref()
+            .unwrap()
+            .verifier_identity()
+            .to_string();
+        let records = claim_verdict_records(
+            &proposed,
+            std::slice::from_ref(&claim),
+            &[0],
+            &[(0, true, Some(false))],
+            Some("digest"),
+            Some(&verifier),
+        );
+        let row = serialized(&claim);
+        assert!(row.occurrence_verification.is_some());
+        let payload: ExtractionArtifactData =
+            serde_json::from_value(sealed.artifact.data.clone()).unwrap();
+        let seal = build_seal(
+            &payload.revision_id.parse().unwrap(),
+            &payload.node_id.parse().unwrap(),
+            &records,
+            std::slice::from_ref(&row),
+            &[0],
+            &settings(),
+        )
+        .expect("seal");
+        assert!(seal.staged[0].occurrence_sha256.is_some());
+        let mut artifact = sealed.artifact.clone();
+        artifact.base.id = RecordId::new_v4(TableName::WorkArtifact);
+        artifact.work_run = Link::new(run.base.id.clone());
+        set_assertions(&mut artifact, std::slice::from_ref(&row));
+        artifact.data[CLAIM_VERDICTS_ARTIFACT_KEY] = serde_json::to_value(&records).unwrap();
+        write_seal(
+            &sealed.storage,
+            SPACE,
+            &run.base.id,
+            &artifact.base.id,
+            &seal,
+        )
+        .await
+        .expect("sealed");
+        assert_eq!(
+            integrity_failure(&sealed.storage, SPACE, &artifact)
+                .await
+                .unwrap(),
+            None
+        );
+        // The decision removed (a reader would then find a missing decision)
+        // and the decision turned around: both are refused, although the
+        // receipt beside it is untouched.
+        let mut removed = artifact.clone();
+        removed.data["assertions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("occurrence_verification");
+        let mut turned = artifact.clone();
+        turned.data["assertions"][0]["occurrence_verification"]["occurrence"] = json!(true);
+        for (name, edited) in [("removed", removed), ("turned", turned)] {
+            let reason = integrity_failure(&sealed.storage, SPACE, &edited)
+                .await
+                .unwrap()
+                .unwrap_or_default();
+            assert!(reason.contains("occurrence decision"), "{name}: {reason}");
+        }
     }
 
     fn set_assertions(artifact: &mut WorkArtifact, assertions: &[SerializedRawAssertion]) {

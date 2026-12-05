@@ -675,7 +675,8 @@ pub mod validate_artifacts {
         Ok(errors)
     }
 
-    /// Refuse an extraction artifact that disagrees with the seal of its run.
+    /// Resolve what the producing run froze and sealed for an extraction
+    /// artifact and refuse an artifact that disagrees with it.
     ///
     /// # Errors
     ///
@@ -685,26 +686,17 @@ pub mod validate_artifacts {
         staged_commit: &StagedCommit,
         space_id: &str,
         artifact: &WorkArtifact,
-    ) -> Result<(), PipelineError> {
+    ) -> Result<crate::scheduler::verdict_seal::Provenance, PipelineError> {
+        use crate::scheduler::verdict_seal;
         if !matches!(
             artifact.artifact_type.as_str(),
             KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE | LEGACY_ASSERTION_BATCH_ARTIFACT_TYPE
         ) {
-            return Ok(());
+            return Ok(verdict_seal::Provenance::Unsealed);
         }
-        match crate::scheduler::verdict_seal::integrity_failure(
-            &staged_commit.storage,
-            space_id,
-            artifact,
-        )
-        .await?
-        {
-            None => Ok(()),
-            Some(reason) => Err(PipelineError::ValidationError(format!(
-                "{} {reason}",
-                crate::scheduler::verdict_seal::INTEGRITY_FAILURE_PREFIX
-            ))),
-        }
+        verdict_seal::provenance(&staged_commit.storage, space_id, artifact)
+            .await?
+            .map_err(verdict_seal::integrity_error)
     }
 
     /// A repair may reconsider a structurally valid proposal lacking semantic
@@ -767,14 +759,29 @@ pub mod validate_artifacts {
             // An artifact that disagrees with what its run sealed is refused
             // as a whole, before and apart from ordinary validation: it is
             // neither recorded as a rejected proposal nor repaired.
-            if matches!(
+            let rejected_proposal = if matches!(
                 artifact.status,
                 ArtifactStatus::Draft | ArtifactStatus::Validated
             ) {
-                require_integrity(staged_commit, space_id, &artifact).await?;
+                require_integrity(staged_commit, space_id, &artifact)
+                    .await?
+                    .is_rejected_proposal()
+            } else {
+                false
+            };
+            if rejected_proposal && artifact.status == ArtifactStatus::Validated {
+                // Sealed as a proposal the verifier did not accept in full:
+                // nothing may have validated it.
+                return Err(crate::scheduler::verdict_seal::integrity_error(
+                    "a proposal sealed as rejected is marked validated".into(),
+                ));
             }
             if artifact.status == ArtifactStatus::Draft {
-                let errors = validation_errors(staged_commit, space_id, &artifact).await?;
+                let mut errors = validation_errors(staged_commit, space_id, &artifact).await?;
+                if rejected_proposal && errors.is_empty() {
+                    // Never published on the strength of its rows alone.
+                    errors.push("The verifier did not accept every claim of the proposal".into());
+                }
                 let validated = staged_commit
                     .validate(space_id, &artifact.base.id, move |_artifact| {
                         if errors.is_empty() {

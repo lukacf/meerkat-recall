@@ -1774,13 +1774,21 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     // revision is copied only in the document evidence context and only
     // when it is small enough to be used there, together with the exact
     // window the node text was sliced from.
+    //
+    // The verification settings of this attempt are frozen here, once,
+    // before anything is dispatched: the extractor, the seal, validation
+    // and publication use them and never the settings of a later process.
+    let verification = boxed_extraction_work(|| {
+        super::verdict_seal::attempt_settings(storage, space_id, work_run_id)
+    })
+    .await?;
     let (document_text, document_window) = revision_context_for_window(
         &revision.text,
         start,
         end,
         matches!(
-            crate::extraction::configured_support_evidence_context(),
-            Ok(crate::extraction::SupportEvidenceContext::Document)
+            verification.context(),
+            crate::extraction::SupportEvidenceContext::Document
         ),
     );
 
@@ -1818,6 +1826,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_source_timestamp(declared_source_time(&lineage.source))
     .with_document_text(document_text)
     .with_document_window(document_window)
+    .with_verification(Some(verification.clone()))
     .with_media_attachments(media_attachments);
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {
@@ -2008,9 +2017,19 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
 
     let mut artifact_data = serde_json::to_value(&artifact_data)
         .map_err(|error| PipelineError::ConfigError(error.to_string()))?;
-    if !extraction_result.claim_verdicts.is_empty() {
-        // One record per proposed claim, accepted or not, beside the accepted
-        // assertions. Spans are translated to revision offsets like theirs.
+    // The extractor ran under the frozen settings; its result must be in
+    // the format they select, also when it proposed nothing.
+    if extraction_result.verification.as_ref() != Some(&verification).filter(|v| v.sealed_format())
+    {
+        return Err(PipelineError::ConfigError(
+            "The extractor did not produce the verification format its frozen settings require"
+                .into(),
+        ));
+    }
+    if extraction_result.verification.is_some() {
+        // One record per proposed claim, accepted or not, beside the staged
+        // assertions; an empty list for a proposal without claims. Spans are
+        // translated to revision offsets like theirs.
         let offset = u32::try_from(start).map_err(|_| {
             PipelineError::InvalidInput("Extraction span start exceeds u32 range".to_string())
         })?;
@@ -2021,6 +2040,10 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             .map(|mut record| {
                 record.evidence_start = record.evidence_start.saturating_add(offset);
                 record.evidence_end = record.evidence_end.saturating_add(offset);
+                if let Some(shown) = &mut record.evidence_shown {
+                    shown.start = shown.start.saturating_add(offset);
+                    shown.end = shown.end.saturating_add(offset);
+                }
                 record
             })
             .collect();
@@ -2059,9 +2082,9 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             .insert("_source_window".into(), serde_json::json!([start, end]));
         boxed_extraction_work(|| context.ensure_current(storage)).await?;
     }
-    if !extraction_result.claim_verdicts.is_empty() {
-        // Seal what is about to be staged in the run that owns it, outside
-        // the payload, before the artifact exists.
+    if let Some(settings) = &extraction_result.verification {
+        // Seal the outcome the verdicts call for in the run that owns the
+        // artifact, outside the payload, before the artifact exists.
         let records: Vec<crate::extraction::ClaimVerdictRecord> = serde_json::from_value(
             artifact_data
                 .get(CLAIM_VERDICTS_ARTIFACT_KEY)
@@ -2078,10 +2101,7 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
             &records,
             &staged,
             &extraction_result.staged_proposal_indices,
-            extraction_result
-                .verification_settings
-                .clone()
-                .unwrap_or(serde_json::Value::Null),
+            settings,
         )?;
         boxed_extraction_work(|| {
             super::verdict_seal::write_seal(storage, space_id, work_run_id, &artifact_id, &seal)

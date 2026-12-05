@@ -25,7 +25,7 @@ use crate::PipelineError;
 
 /// Frozen execution input retained in the existing WorkRun metrics.
 pub const EXTRACTION_BUDGET_KEY: &str = "grounded_extraction_budget_v1";
-const REJECTION_KEY: &str = "grounded_extraction_rejection_v1";
+pub(crate) const REJECTION_KEY: &str = "grounded_extraction_rejection_v1";
 /// Execution time of the work's earlier runs, recorded on each run at prepare.
 /// Older releases ignore it and keep reading the anchored deadline.
 const EXECUTION_KEY: &str = "grounded_extraction_execution_v1";

@@ -17,6 +17,7 @@ pub(crate) mod support;
 pub(crate) mod support_context;
 mod unsupported_claims;
 mod validator;
+mod verification_snapshot;
 
 #[cfg(feature = "meerkat-extraction")]
 mod agentic_extractor;
@@ -38,7 +39,7 @@ pub use support::{
 };
 pub use support_context::{
     configured_support_evidence_context, new_verification_contract, parse_support_evidence_context,
-    ClaimDisposition, ClaimVerdictRecord, GuidanceOrigin, SupportEvidenceContext,
+    ClaimDisposition, ClaimVerdictRecord, EvidenceShown, GuidanceOrigin, SupportEvidenceContext,
     CLAIM_VERDICT_CONTRACT, SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES, SUPPORT_EVIDENCE_CONTEXT_ENV,
 };
 pub use unsupported_claims::{
@@ -46,6 +47,10 @@ pub use unsupported_claims::{
     UNSUPPORTED_CLAIMS_ENV,
 };
 pub use validator::*;
+pub use verification_snapshot::{
+    SnapshotEvidenceContext, SnapshotUnsupportedClaims, VerificationSnapshot,
+    VERIFICATION_SNAPSHOT_VERSION,
+};
 
 #[cfg(feature = "meerkat-extraction")]
 pub use agentic_extractor::*;

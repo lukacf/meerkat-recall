@@ -133,18 +133,9 @@ impl VerifierSettings {
     /// # Errors
     ///
     /// See [`parse_support_evidence_context`].
+    #[cfg(test)]
     pub(crate) fn from_env() -> Result<Self, PipelineError> {
-        let context = configured_support_evidence_context()?;
-        let policy = super::unsupported_claims::configured_unsupported_claims()?;
-        Ok(Self {
-            context,
-            occurrence_rule: super::support::occurrence_rule_enabled(),
-            new_contract: new_verification_contract(
-                context,
-                policy,
-                super::support::occurrence_rule_enabled(),
-            ),
-        })
+        Ok(super::VerificationSnapshot::from_env()?.verifier())
     }
 }
 
@@ -853,7 +844,11 @@ pub enum ClaimDisposition {
 pub struct ClaimVerdictRecord {
     /// [`CLAIM_VERDICT_CONTRACT`].
     pub contract: String,
-    /// Position of the claim in the extractor's proposal.
+    /// Position of the claim in the extractor's proposal as parsed: the
+    /// claims the parser kept, in the order returned. Rows the parser does
+    /// not treat as claims at all (no object and no literal, or bookkeeping
+    /// about the source itself) are not part of the proposal and are not
+    /// counted.
     pub proposal_index: usize,
     /// The complete claim exactly as the extractor proposed it, before any
     /// normalization: subject, predicate, object, literal, entity types and
@@ -865,6 +860,12 @@ pub struct ClaimVerdictRecord {
     pub evidence_end: u32,
     /// SHA-256 of the exact quote as proposed, when the extractor gave one.
     pub quote_sha256: Option<String>,
+    /// The evidence the verifier was asked about: the span and quote after
+    /// normalization, which can differ from the proposed ones (a unique
+    /// exact quote is placed, an absent span is recovered). `None` when the
+    /// evidence failed the exact checks and the verifier was not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_shown: Option<EvidenceShown>,
     /// Whether the proposed evidence passed the exact checks against the
     /// text, which is the condition for asking the verifier.
     pub evidence_valid: bool,
@@ -889,6 +890,18 @@ pub struct ClaimVerdictRecord {
     /// correlated, and in records written before correlation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_request: Option<VerificationRequest>,
+}
+
+/// The normalized evidence of a claim as the verifier was asked about it
+/// (offsets in the revision once staged).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct EvidenceShown {
+    /// Span start.
+    pub start: u32,
+    /// Span end.
+    pub end: u32,
+    /// SHA-256 of the exact quote at that span.
+    pub quote_sha256: String,
 }
 
 /// A proposed claim exactly as the extractor returned it, captured before
@@ -971,6 +984,14 @@ pub(crate) fn claim_verdict_records(
                 evidence_start: claim.evidence_start,
                 evidence_end: claim.evidence_end,
                 quote_sha256: claim.quote_sha256.clone(),
+                evidence_shown: after
+                    .get(index)
+                    .filter(|_| evidence_valid)
+                    .map(|assertion| EvidenceShown {
+                        start: assertion.evidence_span.start,
+                        end: assertion.evidence_span.end,
+                        quote_sha256: assertion.evidence_span.quote_hash.clone(),
+                    }),
                 evidence_valid,
                 supported,
                 occurrence: verdict.and_then(|(_, _, occurrence)| *occurrence),

@@ -517,9 +517,10 @@ pub(crate) fn support_system_prompt(
         prompt.push_str(include_str!(
             "../../prompts/assertion_support_correlation.txt"
         ));
-        // The provider-facing schema of a correlated request only says that
-        // the response is an object (see `correlated_envelope_schema`), so
-        // the exact shape is stated here.
+        // A correlated request is sent without an output schema (so that no
+        // schema compilation and no repair turn of the agent stands between
+        // the verifier's reply and the echo check); the exact shape is
+        // stated here.
         prompt.push('\n');
         prompt.push_str(if occurrence {
             CORRELATED_SHAPE_WITH_OCCURRENCE
@@ -533,30 +534,35 @@ pub(crate) fn support_system_prompt(
 const CORRELATED_SHAPE: &str = "Respond with one JSON object of exactly this shape and nothing else: {\"request_id\": \"<the request_id of the input>\", \"decisions\": [{\"index\": <candidate index>, \"supported\": <true or false>}]}";
 const CORRELATED_SHAPE_WITH_OCCURRENCE: &str = "Respond with one JSON object of exactly this shape and nothing else: {\"request_id\": \"<the request_id of the input>\", \"decisions\": [{\"index\": <candidate index>, \"supported\": <true or false>, \"occurrence\": <true or false>}]}";
 
-/// The output schema handed to the agent for a CORRELATED request. It only
-/// requires a JSON object and describes its two members without constraining
-/// them. Any object the verifier returns is a verdict envelope that reaches
-/// the echo check; a schema that validated the id or the decisions would let
-/// the agent ask the verifier again before the echo was looked at. The
-/// complete shape is validated afterwards by
-/// [`validate_correlated_envelope`].
-pub(crate) fn correlated_envelope_schema(occurrence: bool) -> Value {
-    let decision = if occurrence {
-        "{\"index\": integer, \"supported\": boolean, \"occurrence\": boolean}"
-    } else {
-        "{\"index\": integer, \"supported\": boolean}"
-    };
-    json!({
-        "type": "object",
-        "properties": {
-            "request_id": {
-                "description": "The request_id of the input, copied exactly."
-            },
-            "decisions": {
-                "description": format!("Array with exactly one object per candidate: {decision}")
+/// Parse the plain text a correlated verifier request returns. The text is
+/// the JSON document itself, optionally inside one Markdown code fence.
+/// `None` when it is not JSON.
+pub(crate) fn parse_verdict_text(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let unfenced = text
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(|inner| {
+            // Drop an optional language tag on the opening fence line.
+            match inner.split_once('\n') {
+                Some((tag, body)) if !tag.trim_start().starts_with(['{', '[']) => body,
+                _ => inner,
             }
-        }
-    })
+        })
+        .unwrap_or(text);
+    serde_json::from_str(unfenced.trim()).ok()
+}
+
+/// Whether a parsed verifier response is a recognizable verdict envelope:
+/// a JSON object that has a `request_id` member or a `decisions` member,
+/// whatever their values and whatever else it holds. Such a response is
+/// held to the echo rule on the spot. Anything else (text that is not JSON,
+/// a JSON value that is not an object, an object with neither member) is
+/// malformed output that says nothing about which request it answers.
+pub(crate) fn is_verdict_envelope(response: &Value) -> bool {
+    response
+        .as_object()
+        .is_some_and(|object| object.contains_key("request_id") || object.contains_key("decisions"))
 }
 
 /// Validate a correlated verdict envelope completely, after its echo was
@@ -1896,21 +1902,51 @@ mod tests {
     }
 
     #[test]
-    fn the_correlated_schema_accepts_any_object_and_the_envelope_is_validated_after_the_echo() {
-        // The provider-facing schema requires an object and nothing else.
-        for occurrence in [false, true] {
-            let schema = correlated_envelope_schema(occurrence);
-            assert_eq!(schema["type"], "object");
-            assert!(schema.get("required").is_none());
-            assert!(schema.get("additionalProperties").is_none());
-            for member in ["request_id", "decisions"] {
-                let described = schema["properties"][member].as_object().unwrap();
-                assert_eq!(
-                    described.keys().collect::<Vec<_>>(),
-                    ["description"],
-                    "{member} is described, not constrained"
-                );
-            }
+    fn a_verdict_envelope_is_recognized_parsed_and_validated_locally() {
+        // What counts as a verdict envelope: an object with either member.
+        for envelope in [
+            json!({"request_id": "x"}),
+            json!({"decisions": []}),
+            json!({"request_id": null, "extra": true}),
+            json!({"decisions": "nonsense", "extra": 1}),
+        ] {
+            assert!(is_verdict_envelope(&envelope), "{envelope}");
+        }
+        for other in [
+            json!([]),
+            json!([{"request_id": "x", "decisions": []}]),
+            json!("text"),
+            json!(7),
+            json!(null),
+            json!({}),
+            json!({"error": "overloaded"}),
+        ] {
+            assert!(!is_verdict_envelope(&other), "{other}");
+        }
+        // The reply text is the JSON document, optionally in one code fence.
+        let envelope = json!({"request_id": "x", "decisions": []});
+        for text in [
+            envelope.to_string(),
+            format!("  {envelope}\n"),
+            format!("```json\n{envelope}\n```"),
+            format!("```\n{envelope}\n```"),
+            format!("```{envelope}```"),
+        ] {
+            assert_eq!(
+                parse_verdict_text(&text).as_ref(),
+                Some(&envelope),
+                "{text}"
+            );
+        }
+        assert_eq!(parse_verdict_text("[1, 2, 3]"), Some(json!([1, 2, 3])));
+        for text in [
+            "",
+            "   ",
+            "not json",
+            "Here it is: {\"decisions\": []}",
+            "```json\n```",
+        ] {
+            assert_eq!(parse_verdict_text(text), None, "{text}");
         }
         // The complete shape, checked locally.
         let valid = json!({"request_id": "x", "decisions": [{"index": 0, "supported": true}]});

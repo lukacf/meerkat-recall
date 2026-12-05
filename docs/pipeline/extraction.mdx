@@ -385,18 +385,25 @@ there. The request is not sent again, none of its decisions is applied, no
 receipt is minted, nothing is staged, and neither a grounding repair nor a
 fresh extraction is requested; the attempt fails terminally. This holds
 whatever else the response contains, also when its decisions are malformed:
-the echo is the first thing checked. To make that possible the agent is
-given an output schema for a correlated request that only requires a JSON
-object and describes its `request_id` and `decisions` without constraining
-them (it is not sent in the provider's strict mode, and the exact shape is
-stated in the verifier's instructions), so every object the verifier returns
-reaches the echo check. After the echo is accepted the complete envelope is
-validated locally against the same shape the uncorrelated schema enforces.
-A response that echoes its id and has malformed decisions is invalid
-structured output and keeps that handling: the same request is sent again,
-three requests in all, then the attempt fails with
-`structured_output_invalid`. Output that is not a JSON object at all, and
-transport failures, are handled as for an uncorrelated request. An original request and a repair request never share an id, also
+the echo is the first thing checked. To make that hold for every provider,
+a correlated request is sent without an output schema: with one, the agent
+validates the reply against the schema as the provider's adapter compiled it
+and asks the verifier again itself when that fails, before Recall has seen
+the reply. Without one, the reply comes back as text (the exact shape is
+stated in the verifier's instructions) and Recall reads it. A reply is a
+verdict envelope when it is a JSON object with a `request_id` member or a
+`decisions` member; its echo is checked on the spot, and only an envelope
+that echoed its id is then validated completely, against the same shape the
+uncorrelated schema enforces. Malformed output is invalid structured output
+in either form: a reply that is not a verdict envelope (not JSON, not an
+object, an object with neither member) and an envelope that echoed its id
+and has malformed decisions. The same request is sent again within ONE
+allowance of three physical requests per batch for both forms together;
+then the attempt fails with `structured_output_invalid`. A provider call
+that fails or returns nothing at all is repeated by the agent's own retry
+policy, with and without correlation; those repetitions are physical
+requests and are charged to the same allowance. The token and time budget is
+checked before every request and usage is accounted per request. An original request and a repair request never share an id, also
 when their batches are equal. Each record of a claim the verifier was asked
 about carries `verification_request`: the `id`, the `batch` position, the
 effective `evidence_context`, the `selected_window`, and `request_sha256`,

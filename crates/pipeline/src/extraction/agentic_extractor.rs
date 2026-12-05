@@ -977,9 +977,47 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
 /// Physical verifier requests spent on one batch whose response is invalid
 /// structured output: the first and the two the agent adds with one
 /// structured-output retry. The agent counts them for an uncorrelated
-/// request; for a correlated envelope that echoed its id and has malformed
-/// decisions, the verifier loop counts the same number.
+/// request. For a correlated request, which has no output schema, the
+/// verifier loop counts them itself: one allowance per batch for every
+/// malformed reply, whether it is not a verdict envelope at all or an
+/// envelope that echoed its id and has malformed decisions.
 const SUPPORT_OUTPUT_DISPATCHES: u32 = 3;
+
+/// Run the verifier agent once and count the provider calls it repeated
+/// inside that run (`AgentEvent::Retrying`: a failed call or an empty
+/// response, repeated under the agent's retry policy). With `events` the
+/// channel is drained while the run is polled, so the agent never waits on
+/// it; without, nothing is counted.
+async fn run_counting_retries(
+    agent: &mut meerkat::DynAgent,
+    input: String,
+    events: Option<&mut tokio::sync::mpsc::Receiver<meerkat::AgentEvent>>,
+) -> (Result<meerkat::RunResult, AgentError>, u32) {
+    let Some(events) = events else {
+        return (agent.run(ContentInput::Text(input)).await, 0);
+    };
+    let mut retries = 0_u32;
+    let mut count = |event: &meerkat::AgentEvent| {
+        if matches!(event, meerkat::AgentEvent::Retrying { .. }) {
+            retries = retries.saturating_add(1);
+        }
+    };
+    let result = {
+        let run = agent.run(ContentInput::Text(input));
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut run => break result,
+                Some(event) = events.recv() => count(&event),
+            }
+        }
+    };
+    while let Ok(event) = events.try_recv() {
+        count(&event);
+    }
+    (result, retries)
+}
 
 /// Decode the verifier's structured response with the decoder that belongs
 /// to the occurrence rule, exactly as the prompt and the schema follow it.
@@ -2686,26 +2724,27 @@ impl AgenticExtractor {
             "type": "array", "items": {"type": "object", "additionalProperties": false,
                 "required": decision_required, "properties": decision_properties}
         }});
-        // Correlated: the agent is only told that the response is an object.
-        // Any object is a verdict envelope whose echo Recall checks on the
-        // FIRST response; a schema that validated the id or the decisions
-        // would make the agent ask the verifier again before the echo was
-        // looked at. The complete envelope is validated locally after the
-        // echo. Uncorrelated: the strict schema from before correlation.
+        // Correlated: the agent gets NO output schema. With one, the agent
+        // validates the verifier's reply against the schema as the provider
+        // adapter compiled it and, when that fails, asks the verifier again
+        // itself, before Recall has seen the reply. Without one, every agent
+        // run is exactly one physical request and returns the reply as text:
+        // Recall parses it, checks the echo first, validates the envelope and
+        // owns the whole allowance of physical requests for malformed output.
+        // Uncorrelated: the strict schema from before correlation, validated
+        // and repaired by the agent as before.
         let schema = if correlate {
-            OutputSchema::new(super::support_context::correlated_envelope_schema(
-                occurrence_rule,
-            ))
-            .map_err(|error| PipelineError::ConfigError(error.to_string()))?
-            .with_name("assertion_support")
+            None
         } else {
-            OutputSchema::new(json!({
-                "type": "object", "additionalProperties": false,
-                "required": ["decisions"], "properties": response_properties
-            }))
-            .map_err(|error| PipelineError::ConfigError(error.to_string()))?
-            .with_name("assertion_support")
-            .strict()
+            Some(
+                OutputSchema::new(json!({
+                    "type": "object", "additionalProperties": false,
+                    "required": ["decisions"], "properties": response_properties
+                }))
+                .map_err(|error| PipelineError::ConfigError(error.to_string()))?
+                .with_name("assertion_support")
+                .strict(),
+            )
         };
         let budget = resolve_budget(&self.config.budget, &ctx.budget);
         let max_duration = Duration::from_secs(u64::from(budget.max_wall_time_secs));
@@ -2808,11 +2847,17 @@ impl AgenticExtractor {
                 verification_identity = Some(binding_identity);
                 build.system_prompt =
                     meerkat_core::SystemPromptOverride::Set(system_prompt.clone());
-                build.output_schema = Some(schema.clone());
+                build.output_schema = schema.clone();
                 build.override_builtins = ToolCategoryOverride::Disable;
                 build.override_memory = ToolCategoryOverride::Disable;
                 build.override_comms = ToolCategoryOverride::Disable;
-                build.structured_output_retries = Some(1);
+                build.structured_output_retries = Some(u32::from(!correlate));
+                // Correlated: listen to the agent's events for this run.
+                let mut retry_events = correlate.then(|| {
+                    let (events, received) = tokio::sync::mpsc::channel(256);
+                    build.event_tx = Some(events);
+                    received
+                });
                 build.override_shell = ToolCategoryOverride::Disable;
                 build.override_mob = ToolCategoryOverride::Disable;
                 build.max_tokens = Some(
@@ -2837,19 +2882,32 @@ impl AgenticExtractor {
                             )
                         })?
                 };
-                correlated_dispatches += 1;
                 let input = prompt.clone();
-                let result = boxed_extraction_phase(|| agent.run(ContentInput::Text(input)))
-                    .await
-                    .map_err(|error| {
-                        failure::run("support_agent_run", "Support verifier failed", &error)
-                    })?;
+                // The agent repeats a provider call that failed or came back
+                // empty under its own retry policy, inside one run. Those
+                // physical requests are counted here from the agent's retry
+                // events, so that they are charged to the allowance too.
+                let (result, agent_retries) = boxed_extraction_phase(|| {
+                    run_counting_retries(&mut agent, input, retry_events.as_mut())
+                })
+                .await;
+                // Close the event channel before anything else is awaited.
+                drop(agent);
+                let result = result.map_err(|error| {
+                    failure::run("support_agent_run", "Support verifier failed", &error)
+                })?;
                 require_completed_extraction_run(&result)?;
                 if result.tool_calls != 0 {
                     return Err(PipelineError::ValidationError(
                         "Support verification attempted a tool call".into(),
                     ));
                 }
+                // Every provider request this run made counts against the
+                // allowance, whatever made the agent send it: the request
+                // itself and each repetition the agent announced.
+                correlated_dispatches = correlated_dispatches
+                    .saturating_add(1)
+                    .saturating_add(agent_retries);
                 usage = usage.saturating_add(result.usage.total_tokens());
                 if boxed_extraction_phase(|| {
                     measured_extraction_tokens(ctx, extraction_tokens.saturating_add(usage))
@@ -2862,40 +2920,61 @@ impl AgenticExtractor {
                         "Independent support verification exceeded the extraction budget".into(),
                     ));
                 }
-                let output = result.structured_output.ok_or_else(|| {
-                    PipelineError::ExtractionError(
-                        "Support verifier omitted structured decisions".into(),
-                    )
-                })?;
-                if let Some(sent) = request_id.as_deref() {
-                    // The echo boundary: the id of the envelope is checked
-                    // before anything else in it. A missing, unusable or
-                    // foreign id ends the verification on this response,
-                    // whatever its decisions look like.
-                    super::support_context::require_request_echo(sent, output.get("request_id"))?;
-                    // Only an envelope that belongs to this request is held to
-                    // the complete shape. A malformed one is invalid structured
-                    // output, handled as the agent handles it for an
-                    // uncorrelated request: the same request is sent again,
-                    // SUPPORT_OUTPUT_DISPATCHES times in all.
-                    if let Err(reason) = super::support_context::validate_correlated_envelope(
-                        &output,
-                        occurrence_rule,
-                    ) {
+                let Some(sent) = request_id.as_deref() else {
+                    // Uncorrelated: the agent validated the structured output.
+                    let output = result.structured_output.ok_or_else(|| {
+                        PipelineError::ExtractionError(
+                            "Support verifier omitted structured decisions".into(),
+                        )
+                    })?;
+                    break decode_support_decisions(output, occurrence_rule, None)?;
+                };
+                // Correlated: the reply is text that Recall reads itself.
+                let reply = super::support_context::parse_verdict_text(&result.text);
+                let malformed = match &reply {
+                    Some(envelope) if super::support_context::is_verdict_envelope(envelope) => {
+                        // The echo boundary: the id of a verdict envelope is
+                        // checked before anything else in it. A missing,
+                        // unusable or foreign id ends the verification on
+                        // this physical response, whatever else it holds.
+                        super::support_context::require_request_echo(
+                            sent,
+                            envelope.get("request_id"),
+                        )?;
+                        // Only an envelope that belongs to this request is
+                        // held to the complete shape.
+                        super::support_context::validate_correlated_envelope(
+                            envelope,
+                            occurrence_rule,
+                        )
+                        .err()
+                    }
+                    Some(_) => Some("the response is not a verdict envelope".to_string()),
+                    None => Some("the response is not JSON".to_string()),
+                };
+                match (malformed, reply) {
+                    (None, Some(envelope)) => {
+                        break decode_support_decisions(envelope, occurrence_rule, Some(sent))?;
+                    }
+                    // Malformed output of either form is invalid structured
+                    // output: the same request is sent again, within ONE
+                    // allowance of SUPPORT_OUTPUT_DISPATCHES physical
+                    // requests for the batch.
+                    (reason, _) => {
                         if correlated_dispatches < SUPPORT_OUTPUT_DISPATCHES {
                             continue;
                         }
                         return Err(PipelineError::ExtractionFailure {
-                        stage: "structured_output",
-                        code: "structured_output_invalid",
-                        detail: format!(
-                            "Structured extraction failed after {} attempts: Schema validation failed: {reason}",
-                            SUPPORT_OUTPUT_DISPATCHES - 1
-                        ),
-                    });
+                            stage: "structured_output",
+                            code: "structured_output_invalid",
+                            detail: format!(
+                                "Structured extraction failed after {} attempts: Schema validation failed: {}",
+                                SUPPORT_OUTPUT_DISPATCHES - 1,
+                                reason.unwrap_or_default()
+                            ),
+                        });
                     }
                 }
-                break decode_support_decisions(output, occurrence_rule, request_id.as_deref())?;
             };
             // Validate each batch before accumulating; duplicate or cross-batch
             // indices cannot manufacture a complete set of supported claims.
@@ -4068,6 +4147,79 @@ mod tests {
             assert!(body["input"]
                 .to_string()
                 .contains("Alice works at Acme Corp"));
+        });
+    }
+
+    #[test]
+    fn correlated_verification_sends_one_governed_request_without_an_output_schema() {
+        run_factory_test(|| async {
+            use crate::extraction::support_context::{ProposedClaim, VerifierSettings};
+            use crate::governed_request_test_fixture::{RequestFixture, SPACE};
+            use elephant_types::provider_binding::ModelOperation;
+
+            // The real governed provider client of the space binding, with a
+            // local endpoint that captures the one physical request and
+            // refuses it.
+            let fixture = RequestFixture::new(ModelOperation::SupportVerification).await;
+            let mut config = make_config();
+            config.model = "gpt-6.1-sol".into();
+            let extractor = AgenticExtractor::new(config);
+            let mut ctx = make_context().with_storage(Some(fixture.storage.clone()));
+            ctx.space_id = SPACE.into();
+            let parsed = parse_llm_output(r#"{"assertions":[{
+                "subject_text":"Alice","predicate_text":"works at","object_text":"Acme Corp",
+                "object_literal":null,"evidence":{"start":0,"end":23,"quote":"Alice works at Acme Corp"},
+                "confidence":0.95,"subject_entity_type":"person","object_entity_type":"org"
+            }]}"#).unwrap();
+            let proposed = ProposedClaim::snapshot(&parsed);
+            let mut assertions = normalize_extracted_assertions(parsed, &ctx);
+            let unused_client = Arc::new(MockLlmClient::new(Vec::new()));
+            let mut records = Vec::new();
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::provider_dispatch::with_dispatch_credentials(
+                    fixture.credentials.clone(),
+                    extractor.verify_support_recorded(
+                        VerifierSettings {
+                            new_contract: true,
+                            ..VerifierSettings::default()
+                        },
+                        &mut assertions,
+                        &proposed,
+                        &ctx,
+                        0,
+                        Instant::now(),
+                        unused_client.clone(),
+                        &mut records,
+                    ),
+                ),
+            )
+            .await
+            .expect("support request deadline");
+            let body = fixture.captured_request().await;
+            // The governed transport was used, once, and its refusal is the
+            // verifier's failure: not a protocol failure, nothing applied.
+            assert_eq!(unused_client.call_count(), 0);
+            assert!(
+                matches!(&result, Err(PipelineError::ExtractionFailure { stage: "support_agent_run", detail: message, .. })
+                    if message.starts_with("Support verifier failed:")),
+                "{result:?}"
+            );
+            assert!(assertions[0].support_verification.is_none());
+            assert!(records.is_empty());
+            // The physical request carries the id with the candidates and
+            // NO output schema: neither the native format slot nor a
+            // compiled schema in the instructions. Nothing a provider
+            // adapter compiles stands between the reply and the echo check.
+            assert_eq!(body["model"], "gpt-6.1-sol");
+            assert!(body["text"].get("format").is_none(), "{}", body["text"]);
+            let request = body["input"].to_string();
+            assert!(request.contains("request_id"));
+            assert!(request.contains("Alice works at Acme Corp"));
+            assert!(!request.contains("<structured_output>"));
+            assert!(!request.contains("JSON Schema:"));
+            // The response shape is stated in the instructions instead.
+            assert!(request.contains("Respond with one JSON object of exactly this shape"));
         });
     }
 
@@ -6185,8 +6337,24 @@ mod tests {
         Envelope { id: ReplyId, valid: bool },
         /// Output that is no verdict envelope at all: not a JSON object.
         NotAnEnvelope,
+        /// This exact text, with `$ID` replaced by the id of the request.
+        Text(&'static str),
         /// The dispatch itself fails.
         Fails,
+    }
+
+    /// Which provider adapter compiles an output schema for the scripted
+    /// verifier, as the governed client delegates it to the adapter of the
+    /// bound provider. The functions are the pinned adapters' own.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Compiler {
+        /// The agent's default: the schema unchanged.
+        Passthrough,
+        /// `meerkat::AnthropicClient::compile_schema`: closes every object
+        /// that declares properties, also without strict mode.
+        Anthropic,
+        /// `meerkat::OpenAiClient::compile_schema`.
+        OpenAi,
     }
 
     /// A verifier that answers its n-th physical request with the n-th
@@ -6194,16 +6362,29 @@ mod tests {
     struct ScriptedVerifier {
         replies: Vec<Reply>,
         occurrence: bool,
+        compiler: Compiler,
         calls: std::sync::atomic::AtomicUsize,
+        compiled: std::sync::atomic::AtomicUsize,
     }
 
     impl ScriptedVerifier {
         fn new(occurrence: bool, replies: &[Reply]) -> Arc<Self> {
+            Self::compiling(Compiler::Passthrough, occurrence, replies)
+        }
+
+        fn compiling(compiler: Compiler, occurrence: bool, replies: &[Reply]) -> Arc<Self> {
             Arc::new(Self {
                 replies: replies.to_vec(),
                 occurrence,
+                compiler,
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                compiled: std::sync::atomic::AtomicUsize::new(0),
             })
+        }
+
+        /// How often the agent asked for a compiled output schema.
+        fn schema_compilations(&self) -> usize {
+            self.compiled.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn dispatches(&self) -> usize {
@@ -6241,6 +6422,9 @@ mod tests {
                     return Err(AgentError::ConfigError("scripted dispatch failure".into()))
                 }
                 Reply::NotAnEnvelope => "[1, 2, 3]".to_string(),
+                Reply::Text(text) => {
+                    text.replace("$ID", input["request_id"].as_str().unwrap_or_default())
+                }
                 Reply::Envelope { id, valid } => {
                     let decisions: Vec<serde_json::Value> = if valid {
                         input
@@ -6282,6 +6466,30 @@ mod tests {
             Ok(LlmStreamResult::new(blocks, stop_reason, usage))
         }
 
+        fn compile_schema(
+            &self,
+            output_schema: &OutputSchema,
+        ) -> Result<meerkat_core::schema::CompiledSchema, meerkat_core::schema::SchemaError>
+        {
+            self.compiled
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.compiler {
+                Compiler::Passthrough => Ok(meerkat_core::schema::CompiledSchema {
+                    schema: output_schema.schema.as_value().clone(),
+                    warnings: Vec::new(),
+                }),
+                Compiler::Anthropic => meerkat::AnthropicClient::builder(String::new())
+                    .build()
+                    .expect("an Anthropic adapter")
+                    .compile_schema(output_schema),
+                Compiler::OpenAi => meerkat::OpenAiClient::new_with_base_url(
+                    String::new(),
+                    "http://127.0.0.1:9".to_string(),
+                )
+                .compile_schema(output_schema),
+            }
+        }
+
         fn provider(&self) -> meerkat::Provider {
             meerkat::Provider::Other
         }
@@ -6304,7 +6512,14 @@ mod tests {
                 id: ReplyId::Exact,
                 valid: true,
             };
-            for occurrence in [false, true] {
+            for (compiler, occurrence) in [
+                (Compiler::Passthrough, false),
+                (Compiler::Passthrough, true),
+                (Compiler::Anthropic, false),
+                (Compiler::Anthropic, true),
+                (Compiler::OpenAi, false),
+                (Compiler::OpenAi, true),
+            ] {
                 let correlated = VerifierSettings {
                     new_contract: true,
                     occurrence_rule: occurrence,
@@ -6320,9 +6535,10 @@ mod tests {
                     // for comparison, with valid ones.
                     for decisions_valid in [false, true] {
                         let name = format!(
-                            "occurrence={occurrence} id={id:?} valid_decisions={decisions_valid}"
+                            "{compiler:?} occurrence={occurrence} id={id:?} valid_decisions={decisions_valid}"
                         );
-                        let verifier = ScriptedVerifier::new(
+                        let verifier = ScriptedVerifier::compiling(
+                            compiler,
                             occurrence,
                             &[
                                 Reply::Envelope {
@@ -6358,7 +6574,7 @@ mod tests {
                     id: ReplyId::Exact,
                     valid: false,
                 };
-                let verifier = ScriptedVerifier::new(occurrence, &[malformed]);
+                let verifier = ScriptedVerifier::compiling(compiler, occurrence, &[malformed]);
                 let (result, assertions, records) =
                     verify_two_claims(&ctx, correlated, verifier.clone()).await;
                 assert_eq!(verifier.dispatches(), 3, "occurrence={occurrence}");
@@ -6377,7 +6593,8 @@ mod tests {
                     .iter()
                     .all(|assertion| assertion.support_verification.is_none()));
                 assert!(records.is_empty());
-                let verifier = ScriptedVerifier::new(occurrence, &[malformed, valid]);
+                let verifier =
+                    ScriptedVerifier::compiling(compiler, occurrence, &[malformed, valid]);
                 let (result, assertions, _) =
                     verify_two_claims(&ctx, correlated, verifier.clone()).await;
                 result.expect("the second reply is valid");
@@ -6387,7 +6604,8 @@ mod tests {
                     .all(|assertion| assertion.validate_support().is_ok()));
                 // A repeated request whose reply then has a bad echo is a
                 // protocol failure on that reply.
-                let verifier = ScriptedVerifier::new(
+                let verifier = ScriptedVerifier::compiling(
+                    compiler,
                     occurrence,
                     &[
                         malformed,
@@ -6417,7 +6635,8 @@ mod tests {
                     ..VerifierSettings::default()
                 };
                 for settings in [correlated, uncorrelated] {
-                    let verifier = ScriptedVerifier::new(occurrence, &[Reply::NotAnEnvelope]);
+                    let verifier =
+                        ScriptedVerifier::compiling(compiler, occurrence, &[Reply::NotAnEnvelope]);
                     let (result, assertions, _) =
                         verify_two_claims(&ctx, settings, verifier.clone()).await;
                     assert_eq!(verifier.dispatches(), 3, "{settings:?}");
@@ -6441,7 +6660,8 @@ mod tests {
                 // protocol failure.
                 let mut failures = Vec::new();
                 for settings in [correlated, uncorrelated] {
-                    let verifier = ScriptedVerifier::new(occurrence, &[Reply::Fails, valid]);
+                    let verifier =
+                        ScriptedVerifier::compiling(compiler, occurrence, &[Reply::Fails, valid]);
                     let (result, assertions, _) =
                         verify_two_claims(&ctx, settings, verifier.clone()).await;
                     assert_eq!(verifier.dispatches(), 1, "{settings:?}");
@@ -6461,7 +6681,7 @@ mod tests {
                     id: ReplyId::Missing,
                     valid: true,
                 };
-                let verifier = ScriptedVerifier::new(occurrence, &[legacy_valid]);
+                let verifier = ScriptedVerifier::compiling(compiler, occurrence, &[legacy_valid]);
                 let (result, assertions, _) =
                     verify_two_claims(&ctx, uncorrelated, verifier.clone()).await;
                 result.expect("the reply from before correlation");
@@ -6469,7 +6689,8 @@ mod tests {
                 assert!(assertions
                     .iter()
                     .all(|assertion| assertion.validate_support().is_ok()));
-                let verifier = ScriptedVerifier::new(
+                let verifier = ScriptedVerifier::compiling(
+                    compiler,
                     occurrence,
                     &[Reply::Envelope {
                         id: ReplyId::Missing,
@@ -6485,6 +6706,319 @@ mod tests {
                         ..
                     })
                 ));
+            }
+        });
+    }
+
+    #[test]
+    fn the_first_reply_rule_and_one_allowance_hold_under_every_provider_schema_compiler() {
+        use crate::extraction::support_context::{
+            VerifierSettings, SUPPORT_PROTOCOL_FAILURE_PREFIX,
+        };
+        run_factory_test(|| async {
+            let ctx = make_context();
+            let valid = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: true,
+            };
+            let malformed = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: false,
+            };
+            for compiler in [Compiler::Passthrough, Compiler::Anthropic, Compiler::OpenAi] {
+                for occurrence in [false, true] {
+                    let name = format!("{compiler:?} occurrence={occurrence}");
+                    let correlated = VerifierSettings {
+                        new_contract: true,
+                        occurrence_rule: occurrence,
+                        ..VerifierSettings::default()
+                    };
+
+                    // Case 1. A recognizable verdict with another request's
+                    // id, malformed decisions AND an extra top-level
+                    // member, the member an adapter that closes objects
+                    // refuses. A valid matching reply is primed second.
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[
+                            Reply::Text(
+                                r#"{"request_id":"other","decisions":[{"index":0}],"extra":true}"#,
+                            ),
+                            valid,
+                        ],
+                    );
+                    let (result, assertions, records) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 1, "{name}: physical requests");
+                    assert!(
+                        matches!(&result, Err(PipelineError::ValidationError(message))
+                            if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)
+                                && message.ends_with("the id of another request")),
+                        "{name}: {result:?}"
+                    );
+                    assert!(assertions
+                        .iter()
+                        .all(|assertion| assertion.support_verification.is_none()));
+                    assert!(records.is_empty());
+                    // No schema ever reaches an adapter for a correlated
+                    // request, so no adapter can turn the reply away first.
+                    assert_eq!(verifier.schema_compilations(), 0, "{name}");
+                    // The same with a missing and with an unusable id.
+                    for (text, what) in [
+                        (
+                            r#"{"decisions":[{"index":0}],"extra":true}"#,
+                            "no request id",
+                        ),
+                        (
+                            r#"{"request_id":["$ID"],"decisions":[{"index":0}],"extra":true}"#,
+                            "an unusable request id",
+                        ),
+                        (
+                            r#"{"request_id":"other","extra":true}"#,
+                            "the id of another request",
+                        ),
+                    ] {
+                        let verifier = ScriptedVerifier::compiling(
+                            compiler,
+                            occurrence,
+                            &[Reply::Text(text), valid],
+                        );
+                        let (result, assertions, _) =
+                            verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                        assert_eq!(verifier.dispatches(), 1, "{name}: {text}");
+                        assert!(
+                            matches!(&result, Err(PipelineError::ValidationError(message))
+                                if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)
+                                    && message.ends_with(what)),
+                            "{name}: {result:?}"
+                        );
+                        assert!(assertions
+                            .iter()
+                            .all(|assertion| assertion.support_verification.is_none()));
+                    }
+
+                    // Case 2. Both forms of malformed output share ONE
+                    // allowance of three physical requests: not a verdict
+                    // envelope, a matching echo with malformed decisions,
+                    // not an envelope again. The fourth and fifth replies,
+                    // the fifth being valid, are never requested.
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[
+                            Reply::NotAnEnvelope,
+                            malformed,
+                            Reply::NotAnEnvelope,
+                            malformed,
+                            valid,
+                        ],
+                    );
+                    let (result, assertions, records) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{name}: physical requests");
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(PipelineError::ExtractionFailure {
+                                stage: "structured_output",
+                                code: "structured_output_invalid",
+                                ..
+                            })
+                        ),
+                        "{name}: {result:?}"
+                    );
+                    assert!(assertions
+                        .iter()
+                        .all(|assertion| assertion.support_verification.is_none()));
+                    assert!(records.is_empty());
+                    assert_eq!(verifier.schema_compilations(), 0, "{name}");
+                    // Every other mix of the malformed forms stops at three
+                    // as well, and a valid third reply is still accepted.
+                    for script in [
+                        [malformed, Reply::NotAnEnvelope, malformed, valid],
+                        [
+                            Reply::Text("not json"),
+                            Reply::Text(""),
+                            Reply::Text("{}"),
+                            valid,
+                        ],
+                        [Reply::Text("```json\n[]\n```"), malformed, malformed, valid],
+                    ] {
+                        let verifier = ScriptedVerifier::compiling(compiler, occurrence, &script);
+                        let (result, _, _) =
+                            verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                        assert_eq!(verifier.dispatches(), 3, "{name}: {script:?}");
+                        assert!(matches!(
+                            &result,
+                            Err(PipelineError::ExtractionFailure {
+                                code: "structured_output_invalid",
+                                ..
+                            })
+                        ));
+                    }
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[Reply::NotAnEnvelope, malformed, valid],
+                    );
+                    let (result, assertions, _) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{name}");
+                    // Usage is accounted per physical request: three
+                    // requests of ten tokens each.
+                    assert_eq!(result.expect("the third reply is valid"), 30, "{name}");
+                    assert!(assertions
+                        .iter()
+                        .all(|assertion| assertion.validate_support().is_ok()));
+                    // A bad echo on the third request is still a protocol
+                    // failure on that reply.
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[
+                            Reply::NotAnEnvelope,
+                            malformed,
+                            Reply::Envelope {
+                                id: ReplyId::Missing,
+                                valid: true,
+                            },
+                        ],
+                    );
+                    let (result, _, _) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{name}");
+                    assert!(
+                        matches!(&result, Err(PipelineError::ValidationError(message))
+                        if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX))
+                    );
+
+                    // One request, one accounted call: a valid first reply,
+                    // also inside a code fence.
+                    for first in [
+                        valid,
+                        Reply::Text(if occurrence {
+                            "```json\n{\"request_id\":\"$ID\",\"decisions\":[{\"index\":0,\"supported\":true,\"occurrence\":false},{\"index\":1,\"supported\":false,\"occurrence\":false}]}\n```"
+                        } else {
+                            "```json\n{\"request_id\":\"$ID\",\"decisions\":[{\"index\":0,\"supported\":true},{\"index\":1,\"supported\":false}]}\n```"
+                        }),
+                    ] {
+                        let verifier = ScriptedVerifier::compiling(compiler, occurrence, &[first]);
+                        let (result, _, records) =
+                            verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                        assert_eq!(result.expect("a valid reply"), 10, "{name}");
+                        assert_eq!(verifier.dispatches(), 1, "{name}");
+                        assert_eq!(records.len(), 2);
+                    }
+
+                    // The token budget bounds the physical requests: the
+                    // remaining budget is computed before each one and
+                    // handed to that request. With room for one call the
+                    // malformed first reply is not followed by a second
+                    // request; with room for one and a half the second is
+                    // made and ends the verification on the budget. The
+                    // primed valid reply is never accepted.
+                    let over_budget = |result: &Result<u64, PipelineError>| {
+                        matches!(
+                            result,
+                            Err(PipelineError::BudgetExceeded(_)
+                                | PipelineError::ExtractionFailure {
+                                    code: "extraction_budget_exceeded",
+                                    ..
+                                })
+                        )
+                    };
+                    for (max_tokens, requests) in [(10, 1), (15, 2)] {
+                        let mut tight = ctx.clone();
+                        tight.budget.max_tokens = max_tokens;
+                        let verifier =
+                            ScriptedVerifier::compiling(compiler, occurrence, &[malformed, valid]);
+                        let (result, assertions, records) =
+                            verify_two_claims(&tight, correlated, verifier.clone()).await;
+                        assert_eq!(
+                            verifier.dispatches(),
+                            requests,
+                            "{name}: budget {max_tokens}"
+                        );
+                        assert!(over_budget(&result), "{name}: {result:?}");
+                        assert!(assertions
+                            .iter()
+                            .all(|assertion| assertion.support_verification.is_none()));
+                        assert!(records.is_empty());
+                    }
+
+                    // An EMPTY provider response is not output: the agent
+                    // treats it as a failed call and repeats it under its
+                    // retry policy, with and without correlation. Those
+                    // repetitions are physical requests, so the correlated
+                    // loop charges them to the allowance: an empty reply
+                    // and two malformed ones are three requests.
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[Reply::Text(""), malformed, malformed, valid],
+                    );
+                    let (result, _, _) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{name}: empty then malformed");
+                    assert!(matches!(
+                        &result,
+                        Err(PipelineError::ExtractionFailure {
+                            code: "structured_output_invalid",
+                            ..
+                        })
+                    ));
+                    // An empty reply followed by a valid one is accepted on
+                    // the second request, the same with and without
+                    // correlation.
+                    let legacy_valid = Reply::Envelope {
+                        id: ReplyId::Missing,
+                        valid: true,
+                    };
+                    for (settings, second) in [
+                        (correlated, valid),
+                        (
+                            VerifierSettings {
+                                occurrence_rule: occurrence,
+                                ..VerifierSettings::default()
+                            },
+                            legacy_valid,
+                        ),
+                    ] {
+                        let verifier = ScriptedVerifier::compiling(
+                            compiler,
+                            occurrence,
+                            &[Reply::Text(""), second],
+                        );
+                        let (result, assertions, _) =
+                            verify_two_claims(&ctx, settings, verifier.clone()).await;
+                        result.expect("the reply after the empty one");
+                        assert_eq!(verifier.dispatches(), 2, "{name}: {settings:?}");
+                        assert!(assertions
+                            .iter()
+                            .all(|assertion| assertion.validate_support().is_ok()));
+                    }
+
+                    // Control: the all-default request still hands the
+                    // agent its strict schema, compiled by the adapter.
+                    let uncorrelated = VerifierSettings {
+                        occurrence_rule: occurrence,
+                        ..VerifierSettings::default()
+                    };
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[Reply::Envelope {
+                            id: ReplyId::Missing,
+                            valid: true,
+                        }],
+                    );
+                    let (result, _, _) =
+                        verify_two_claims(&ctx, uncorrelated, verifier.clone()).await;
+                    assert_eq!(result.expect("the reply from before correlation"), 10);
+                    assert_eq!(verifier.dispatches(), 1, "{name}");
+                    assert!(verifier.schema_compilations() >= 1, "{name}");
+                }
             }
         });
     }

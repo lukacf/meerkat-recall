@@ -25,7 +25,7 @@ use crate::PipelineError;
 
 /// Frozen execution input retained in the existing WorkRun metrics.
 pub const EXTRACTION_BUDGET_KEY: &str = "grounded_extraction_budget_v1";
-const REJECTION_KEY: &str = "grounded_extraction_rejection_v1";
+pub(crate) const REJECTION_KEY: &str = "grounded_extraction_rejection_v1";
 /// Execution time of the work's earlier runs, recorded on each run at prepare.
 /// Older releases ignore it and keep reading the anchored deadline.
 const EXECUTION_KEY: &str = "grounded_extraction_execution_v1";
@@ -483,6 +483,7 @@ pub(crate) async fn prepare<E: Extractor + ?Sized>(
                 for claim in proposal.as_array_mut().ok_or_else(exhausted)? {
                     let object = claim.as_object_mut().ok_or_else(exhausted)?;
                     object.remove("support_verification");
+                    object.remove("occurrence_verification");
                     for field in ["evidence_start", "evidence_end"] {
                         let value = object
                             .get(field)

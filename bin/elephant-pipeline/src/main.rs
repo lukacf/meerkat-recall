@@ -103,6 +103,207 @@ use elephant_types::{Link, RecordId};
 
 pub mod config;
 
+/// Merge the metrics a handler returned for a successful attempt with the
+/// custom metrics its run already holds. The run's own record is the
+/// authority for the frozen extraction budget, the frozen verification
+/// format and the verdict seals. Returned metrics may neither replace nor
+/// drop them, may not add a seal (a seal is only stored with its artifact)
+/// or establish that the run is closed for seals (only the store does),
+/// and may not introduce the budget or the format after execution: both are
+/// frozen by their own write before dispatch, so a value is carried only if
+/// the run already stored it. The run update repeats the write-once rule
+/// inside its transaction. Every other stored key is kept where the handler
+/// returned none.
+///
+/// # Errors
+///
+/// An extraction integrity failure naming what the returned metrics tried
+/// to do. It is deterministic: the attempt is settled once as a terminal
+/// failure and is neither retried nor repaired. `returned` is then not for
+/// use.
+fn merge_settled_metrics(
+    stored: &WorkRunMetrics,
+    returned: &mut WorkRunMetrics,
+) -> Result<(), elephant_pipeline::error::PipelineError> {
+    use elephant_pipeline::scheduler::verdict_seal::INTEGRITY_FAILURE_PREFIX;
+    let refuse = |what: &str| {
+        Err(elephant_pipeline::error::PipelineError::ValidationError(
+            format!("{INTEGRITY_FAILURE_PREFIX} returned metrics {what}"),
+        ))
+    };
+    let budget_key = elephant_pipeline::scheduler::extraction_repair::EXTRACTION_BUDGET_KEY;
+    let format_key = elephant_storage::work_run_repository::WRITE_ONCE_RUN_METRICS[0];
+    for (key, name) in [
+        (budget_key, "frozen extraction budget"),
+        (format_key, "frozen verification format"),
+    ] {
+        match (stored.custom.get(key), returned.custom.get(key)) {
+            (None, Some(_)) => return refuse(&format!("introduced the {name} after execution")),
+            (Some(original), Some(returned)) if returned != original => {
+                return refuse(&format!("changed the {name}"))
+            }
+            _ => {}
+        }
+    }
+    if elephant_storage::work_run_repository::preserve_write_once_metrics(
+        &stored.custom,
+        &mut returned.custom,
+    )
+    .is_err()
+    {
+        return refuse("added or changed a verdict seal or the seal closure");
+    }
+    for (key, value) in &stored.custom {
+        returned
+            .custom
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod settled_metrics_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{merge_settled_metrics, WorkRunMetrics};
+    use elephant_pipeline::scheduler::extraction_repair::EXTRACTION_BUDGET_KEY;
+    use elephant_storage::work_run_repository::{
+        WRITE_ONCE_RUN_METRICS, WRITE_ONCE_RUN_METRIC_MAPS,
+    };
+    use serde_json::json;
+
+    const SEALS: &str = WRITE_ONCE_RUN_METRIC_MAPS[0];
+    const FORMAT: &str = WRITE_ONCE_RUN_METRICS[0];
+
+    fn metrics(custom: &[(&str, serde_json::Value)]) -> WorkRunMetrics {
+        let mut metrics = WorkRunMetrics::default();
+        for (key, value) in custom {
+            metrics.custom.insert((*key).to_string(), value.clone());
+        }
+        metrics
+    }
+
+    #[test]
+    fn returned_metrics_never_add_or_replace_a_seal_format_or_budget() {
+        let seals = json!({"work_artifact:a": {"records_sha256": "one"}});
+        let stored = metrics(&[
+            (SEALS, seals.clone()),
+            (FORMAT, json!({"version": "v1"})),
+            (EXTRACTION_BUDGET_KEY, json!({"limit": 2})),
+            ("kept", json!("stored")),
+            ("shared", json!("stored")),
+        ]);
+
+        // A handler that returns none of them keeps what is stored; its own
+        // keys win everywhere else.
+        let mut returned = metrics(&[("shared", json!("returned")), ("new", json!(1))]);
+        merge_settled_metrics(&stored, &mut returned).unwrap();
+        assert_eq!(returned.custom[SEALS], seals);
+        assert_eq!(returned.custom[FORMAT], json!({"version": "v1"}));
+        assert_eq!(returned.custom[EXTRACTION_BUDGET_KEY], json!({"limit": 2}));
+        assert_eq!(returned.custom["kept"], json!("stored"));
+        assert_eq!(returned.custom["shared"], json!("returned"));
+        assert_eq!(returned.custom["new"], json!(1));
+
+        // Returning the stored seals unchanged is not a collision.
+        let mut returned = metrics(&[(SEALS, seals.clone())]);
+        merge_settled_metrics(&stored, &mut returned).unwrap();
+        assert_eq!(returned.custom[SEALS], seals);
+
+        // A changed, added or replaced seal refuses completion.
+        for colliding in [
+            json!({"work_artifact:a": {"records_sha256": "other"}}),
+            json!({"work_artifact:a": {"records_sha256": "one"}, "work_artifact:b": {}}),
+            json!(null),
+            json!("replaced"),
+        ] {
+            let mut returned = metrics(&[(SEALS, colliding)]);
+            assert!(merge_settled_metrics(&stored, &mut returned).is_err());
+        }
+        // So does a seal returned for a run that sealed nothing.
+        let mut returned = metrics(&[(SEALS, seals)]);
+        assert!(merge_settled_metrics(&metrics(&[]), &mut returned).is_err());
+        // A changed format and a changed budget are refused.
+        let mut returned = metrics(&[(FORMAT, json!({"version": "v2"}))]);
+        assert!(merge_settled_metrics(&stored, &mut returned).is_err());
+        let mut returned = metrics(&[(EXTRACTION_BUDGET_KEY, json!({"limit": 9}))]);
+        assert!(merge_settled_metrics(&stored, &mut returned).is_err());
+    }
+
+    /// The budget and the format are frozen before dispatch by their own
+    /// write. A run that stored neither cannot receive one from the metrics
+    /// its handler returned, each key independently; a stored value
+    /// returned unchanged is carried.
+    #[test]
+    fn returned_metrics_cannot_introduce_the_format_or_the_budget() {
+        use elephant_pipeline::scheduler::execution_contract::{
+            classify_failure, retry_action, FailureClass, RetryAction,
+        };
+        use elephant_pipeline::scheduler::verdict_seal::is_integrity_failure;
+        for (key, value) in [
+            (FORMAT, json!({"version": "v1"})),
+            (EXTRACTION_BUDGET_KEY, json!({"limit": 2})),
+        ] {
+            // Absent -> returned: refused as a terminal integrity failure.
+            let stored = metrics(&[("kept", json!("stored"))]);
+            let mut returned = metrics(&[(key, value.clone())]);
+            let error = merge_settled_metrics(&stored, &mut returned).unwrap_err();
+            assert!(is_integrity_failure(&error), "{key}: {error}");
+            let class = classify_failure(&anyhow::Error::new(error));
+            assert_eq!(class, FailureClass::Terminal, "{key}");
+            assert_eq!(retry_action(class, 1, 3, 5, 60), RetryAction::Fail);
+            // Stored -> returned unchanged: carried. Stored -> not
+            // returned: carried. Stored -> returned changed: refused.
+            let stored = metrics(&[(key, value.clone())]);
+            for mut returned in [metrics(&[(key, value.clone())]), metrics(&[])] {
+                merge_settled_metrics(&stored, &mut returned).unwrap();
+                assert_eq!(returned.custom[key], value, "{key}");
+            }
+            let mut returned = metrics(&[(key, json!({"other": true}))]);
+            let error = merge_settled_metrics(&stored, &mut returned).unwrap_err();
+            assert!(is_integrity_failure(&error), "{key}: {error}");
+        }
+        // Returned metrics cannot close a live run for seals, whatever value
+        // they supply; a closure the store recorded is carried.
+        let closed_key = elephant_storage::work_run_repository::SEALS_CLOSED_KEY;
+        for supplied in [json!(true), json!(false)] {
+            let mut returned = metrics(&[(closed_key, supplied)]);
+            let error = merge_settled_metrics(&metrics(&[]), &mut returned).unwrap_err();
+            assert!(is_integrity_failure(&error), "{error}");
+            assert_eq!(
+                classify_failure(&anyhow::Error::new(error)),
+                FailureClass::Terminal
+            );
+        }
+        let stored = metrics(&[(closed_key, json!(true))]);
+        for mut returned in [metrics(&[(closed_key, json!(true))]), metrics(&[])] {
+            merge_settled_metrics(&stored, &mut returned).unwrap();
+            assert_eq!(returned.custom[closed_key], json!(true));
+        }
+        let mut returned = metrics(&[(closed_key, json!(false))]);
+        assert!(merge_settled_metrics(&stored, &mut returned).is_err());
+        // A refused seal is the same class of failure.
+        let mut returned = metrics(&[(SEALS, json!({"work_artifact:a": {}}))]);
+        let error = merge_settled_metrics(&metrics(&[]), &mut returned).unwrap_err();
+        assert!(is_integrity_failure(&error), "{error}");
+        assert_eq!(
+            classify_failure(&anyhow::Error::new(error)),
+            FailureClass::Terminal
+        );
+    }
+
+    #[test]
+    fn a_run_without_seals_merges_as_before() {
+        let stored = metrics(&[("kept", json!("stored")), ("shared", json!("stored"))]);
+        let mut returned = metrics(&[("shared", json!("returned"))]);
+        merge_settled_metrics(&stored, &mut returned).unwrap();
+        assert_eq!(
+            returned.custom,
+            metrics(&[("kept", json!("stored")), ("shared", json!("returned"))]).custom
+        );
+    }
+}
+
 // These are cumulative process totals, not usage attributed to this work item.
 fn record_summary_process_totals(metrics: &mut WorkRunMetrics) {
     metrics.custom.insert(
@@ -139,6 +340,40 @@ const AGENTIC_EXTRACTOR_ID: &str = "elephant.extractor.agentic";
 const MANAGED_WIKI_TIMEOUT_SECS: u64 = 4 * 60 * 60;
 const MANAGED_WIKI_LEASE_GRACE_SECS: u64 = 60;
 
+/// Decide, once at worker start, whether this worker admits extraction work.
+///
+/// A worker that would claim `extract_assertions` validates the extraction
+/// settings first. When they are invalid the error is reported once and the
+/// kind is added to the worker's disabled kinds: no extraction work item is
+/// admitted, queued extraction work stays runnable, and every other work
+/// kind proceeds. Extraction stays unready until the configuration is
+/// corrected and the worker restarted. A worker that does not claim the kind
+/// (extraction disabled here) is not validated and not affected.
+///
+/// Returns whether extraction work is admitted.
+#[cfg_attr(not(feature = "meerkat-extraction"), allow(dead_code))]
+fn admit_extraction_work_or_disable<E: std::fmt::Display>(
+    queue_config: &mut WorkQueueWorkerConfig,
+    validate: impl FnOnce() -> Result<(), E>,
+) -> bool {
+    if !queue_config.allows_kind(EXTRACT_ASSERTIONS_KIND) {
+        return false;
+    }
+    match validate() {
+        Ok(()) => true,
+        Err(configuration_error) => {
+            error!(
+                %configuration_error,
+                "extraction_configuration_invalid: this worker admits no extraction work until the configuration is corrected and the worker restarted"
+            );
+            queue_config
+                .disabled_kinds
+                .push(EXTRACT_ASSERTIONS_KIND.to_string());
+            false
+        }
+    }
+}
+
 fn build_semantic_extractor(extractor_id: Option<&str>) -> anyhow::Result<Box<dyn Extractor>> {
     let extractor_id = extractor_id.unwrap_or(AGENTIC_EXTRACTOR_ID);
 
@@ -149,9 +384,9 @@ fn build_semantic_extractor(extractor_id: Option<&str>) -> anyhow::Result<Box<dy
                 .unwrap_or_else(|_| "http://localhost:3000/mcp/agent".to_string());
             let model = std::env::var("PIPELINE_AGENTIC_MODEL")
                 .unwrap_or_else(|_| "gpt-6.1-sol".to_string());
-            return Ok(Box::new(AgenticExtractor::new(
+            return Ok(Box::new(AgenticExtractor::try_new(
                 AgenticExtractorConfig::new(mcp_url, model),
-            )));
+            )?));
         }
         Err(anyhow::anyhow!(
             "Unknown extractor_id for extract_assertions: {extractor_id}"
@@ -719,11 +954,12 @@ mod work_item_tests {
         run.success = result.is_ok();
         run.error = result.as_ref().err().map(ToString::to_string);
         if let Ok(metrics) = &result {
-            let preserved = run.metrics.custom.clone();
-            run.metrics = metrics.clone();
-            for (key, value) in preserved {
-                run.metrics.custom.entry(key).or_insert(value);
-            }
+            // The same merge as the worker's settlement: the stored
+            // budget, format and seals win over anything returned.
+            let stored = run.metrics.clone();
+            let mut returned = metrics.clone();
+            merge_settled_metrics(&stored, &mut returned)?;
+            run.metrics = returned;
         }
         run.metrics
             .custom
@@ -7409,7 +7645,13 @@ async fn run_work_queue_loop(
                                     Err(error) => { error!(%error, "Usage receipts unavailable; refusing completion"); return; }
                                 };
 
-                                match result {
+                                // Returned metrics that would change, add or
+                                // introduce a frozen extraction reference turn the
+                                // attempt into a failure: it is settled below, once,
+                                // with its stored authority and usage, as a terminal
+                                // integrity failure. Nothing is left for lease
+                                // recovery to retry.
+                                let result = match result {
                                     Ok(mut run_metrics) => {
                                         run_metrics.wall_time_ms = wall_time_ms;
                                         if let Err(error) = usage.write_metrics(&mut run_metrics) {
@@ -7419,16 +7661,18 @@ async fn run_work_queue_loop(
                                         record_summary_process_totals(&mut run_metrics);
                                         run_metrics.custom.insert("attempt_fence".to_string(), item.payload["_attempt_fence"].clone());
                                         run_metrics.custom.insert("cost_ledger_id".to_string(), serde_json::json!(ledger_id.to_string()));
-                                        let frozen_key = elephant_pipeline::scheduler::extraction_repair::EXTRACTION_BUDGET_KEY;
-                                        if updated_run.metrics.custom.get(frozen_key).is_some_and(|original| {
-                                            run_metrics.custom.get(frozen_key).is_some_and(|returned| returned != original)
-                                        }) {
-                                            error!("Returned metrics changed frozen extraction input; refusing completion");
-                                            return;
+                                        match merge_settled_metrics(&updated_run.metrics, &mut run_metrics) {
+                                            Ok(()) => Ok(run_metrics),
+                                            Err(refusal) => {
+                                                error!(work_item = %item.base.id, %refusal, "Refusing completion");
+                                                Err(anyhow::Error::new(refusal))
+                                            }
                                         }
-                                        for (key, value) in &updated_run.metrics.custom {
-                                            run_metrics.custom.entry(key.clone()).or_insert_with(|| value.clone());
-                                        }
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                match result {
+                                    Ok(run_metrics) => {
                                         updated_run.metrics = run_metrics.clone();
                                         updated_run.success = true;
                                         if let Err(err) = settlement.persist("record_successful_outcome", || async {
@@ -8154,7 +8398,16 @@ pub async fn run_pipeline_with_shutdown(
     // Spawn work queue worker
     if config.work_queue.enabled {
         let client = storage_client.clone();
-        let queue_config = config.work_queue.clone();
+        #[cfg_attr(not(feature = "meerkat-extraction"), expect(unused_mut))]
+        let mut queue_config = config.work_queue.clone();
+        // Validate the extraction settings before this worker admits its
+        // first extraction work item. The work-item factory repeats the check
+        // as a fallback.
+        #[cfg(feature = "meerkat-extraction")]
+        admit_extraction_work_or_disable(
+            &mut queue_config,
+            elephant_pipeline::extraction::validate_agentic_extraction_settings,
+        );
         let embed_config = config.embed.clone();
         let rx = shutdown_rx.clone();
 
@@ -8399,6 +8652,58 @@ mod tests {
         let config = PipelineConfig::default();
         assert!(config.embed.enabled);
         assert!(config.promote.enabled);
+    }
+
+    #[test]
+    fn extraction_work_is_admitted_when_the_configuration_is_valid() {
+        let mut config = WorkQueueWorkerConfig::default();
+        let admitted = admit_extraction_work_or_disable(&mut config, || Ok::<(), String>(()));
+        assert!(admitted);
+        assert!(config.allows_kind(EXTRACT_ASSERTIONS_KIND));
+        assert!(config.disabled_kinds.is_empty());
+    }
+
+    #[test]
+    fn invalid_extraction_configuration_admits_no_extraction_work_but_keeps_other_kinds() {
+        let mut config = WorkQueueWorkerConfig::default();
+        let mut validations = 0;
+        let admitted = admit_extraction_work_or_disable(&mut config, || {
+            validations += 1;
+            Err::<(), _>("source_local_timezone_invalid: synthetic")
+        });
+        assert!(!admitted);
+        assert_eq!(validations, 1);
+        assert!(!config.allows_kind(EXTRACT_ASSERTIONS_KIND));
+        // Every other kind is still claimed, so the installation keeps
+        // rendering and committing; reads never depended on this worker.
+        assert!(config.allows_kind("render_doc"));
+        assert!(config.allows_kind("commit_artifacts"));
+        assert_eq!(config.disabled_kinds, vec![EXTRACT_ASSERTIONS_KIND]);
+    }
+
+    #[test]
+    fn a_worker_that_does_not_claim_extraction_is_not_validated() {
+        // Extraction disabled on this worker.
+        let mut disabled = WorkQueueWorkerConfig {
+            disabled_kinds: vec![EXTRACT_ASSERTIONS_KIND.to_string()],
+            ..WorkQueueWorkerConfig::default()
+        };
+        let admitted = admit_extraction_work_or_disable(&mut disabled, || -> Result<(), String> {
+            panic!("a worker without extraction must not validate extraction settings")
+        });
+        assert!(!admitted);
+        assert_eq!(disabled.disabled_kinds, vec![EXTRACT_ASSERTIONS_KIND]);
+
+        // A selector-filtered worker for other kinds.
+        let mut filtered = WorkQueueWorkerConfig {
+            allowed_kinds: vec!["render_doc".to_string()],
+            ..WorkQueueWorkerConfig::default()
+        };
+        let admitted = admit_extraction_work_or_disable(&mut filtered, || -> Result<(), String> {
+            panic!("a worker without extraction must not validate extraction settings")
+        });
+        assert!(!admitted);
+        assert!(filtered.disabled_kinds.is_empty());
     }
 
     #[test]

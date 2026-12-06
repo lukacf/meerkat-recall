@@ -52,6 +52,8 @@ pub mod predicate;
 pub mod predicate_hygiene;
 pub(crate) mod provenance;
 pub mod provider_dispatch;
+#[cfg(test)]
+mod provider_http_policy_tests;
 pub mod provider_usage;
 pub mod public_predicate_proposal;
 pub mod remote_source;

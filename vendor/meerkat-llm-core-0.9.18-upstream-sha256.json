@@ -1,0 +1,29 @@
+{
+  "archive_sha256": "6ac53d4c0138bdca7986181d5e165bad63d506c68a145cd9e62731e45919ad45",
+  "files": {
+    ".cargo_vcs_info.json": "b596df8d8e6c725ea96e45753a2f4b7e104279d397c7afe2f83d61fbb44ecbb8",
+    "BUILD.bazel": "7949ccb77dbf9f31cf82f1f02a2de5314d98ba415ac411b970d253433c073d1f",
+    "Cargo.lock": "ec7bde0c48ab0bc95440a417d541f331550bc6e1f661ce96fe73822be9a52cc0",
+    "Cargo.toml": "aafd2d987e63b5f683579df2ad9223482966b70e3390a6a0f25ce099f2c2ac63",
+    "Cargo.toml.orig": "ef2b005fc6541c330332e8bf6b799e509e9bc7da2b6f60587f4ffe02d0273027",
+    "LICENSE-APACHE": "3a0ffd02ca79c2a687921b0f5d8094f2f6a7058a4c01775d1351ea6514fcd180",
+    "LICENSE-MIT": "b45d1f632f83aeb359da8e2b8716ad72591ec7267a489fdda39989c618d65a0f",
+    "src/adapter.rs": "b0ace82481aa19c46cf116b40e5a0699883c6a1d5f75a0cfbbd894558d338dbd",
+    "src/block_assembler.rs": "483a5d1c2990bfce3e2fcd1524e454dd46fed58fb0367685801c7aa797c1187d",
+    "src/error.rs": "fbd30dec457f78ddd79430d68401e9f66bcacf1e92f7fe93976dccf81a382584",
+    "src/factory.rs": "eb1fc92f6eccbd4be726de575a4f48cb7bbe606ff29330810e01883e0e431b65",
+    "src/http.rs": "550a28ab164505d6cd0fb7778591e144635521d22b49ec7a92f039a5dbba0ee7",
+    "src/lib.rs": "f3152d3992818e48b9c3b8f0bdbc9e8d57a9773fdc88c7b318c7008a6c58d0b1",
+    "src/provider_runtime/binding.rs": "036b7230c7fb5e9d3a11c9a2d6925cd9d1a61d600353a014ea815198ef09f14b",
+    "src/provider_runtime/catalog.rs": "2d062861848ae32a3f6e0ea278b27e3f48335d058780c8a9dbb4409d6004f00a",
+    "src/provider_runtime/errors.rs": "d575695a391a3dd41e827d48415a293d3d006f3ac0a73d3135cf59e16937fb1a",
+    "src/provider_runtime/mod.rs": "f565e2ceaa757b0e16ddfaca37d34a401478bc043f3bf8834db21f7b18ecb3dc",
+    "src/provider_runtime/registry.rs": "1b76ec03b015ee16fa6c6b86c6a23a093f6dfed5f609af776c32678af16e2e09",
+    "src/provider_runtime/runtime.rs": "18c6ef18cfadc9620b7ae4e693fba159a5831b4fb31f86c030248b82628925e8",
+    "src/realtime_session.rs": "9ac17e984e1e179f966d1ffcb40f77deeb994608a312d934cbf5fc0e07ec6a98",
+    "src/request_authorization.rs": "4e2987861eb6abd1feaea31b424c018a3731128f6f73537d7c15a25a4a1089be",
+    "src/streaming.rs": "f496fe8031d23749cdad51eb47f7648e101387a1e875d0eb0d509230fcb1a621",
+    "src/test_client.rs": "cc73afa78d83854170f4574e626a93cda7344734b942ee3ba5ded7e203ea795b",
+    "src/types.rs": "2667dc935eaa36247d9e0450cef3d2ed172e63480b0a0c3b8c86a8836f214499"
+  }
+}

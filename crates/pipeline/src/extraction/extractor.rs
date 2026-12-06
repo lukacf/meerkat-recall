@@ -46,13 +46,40 @@ pub struct ExtractionBudget {
     pub max_wall_time_secs: u32,
 }
 
+/// Environment variable that raises or lowers the token budget of one
+/// extraction (agent turns, tool results and verification together).
+pub const EXTRACT_MAX_TOKENS_ENV: &str = "PIPELINE_EXTRACT_MAX_TOKENS";
+
+/// Environment variable that raises or lowers the wall-clock budget, in
+/// seconds, of one extraction. The work item deadline
+/// (`PIPELINE_WORK_ITEM_TIMEOUT_SECS`) still applies and should be at least
+/// as long.
+pub const EXTRACT_MAX_WALL_SECS_ENV: &str = "PIPELINE_EXTRACT_MAX_WALL_SECS";
+
+const DEFAULT_EXTRACT_MAX_TOKENS: u32 = 500_000;
+const DEFAULT_EXTRACT_MAX_WALL_SECS: u32 = 600;
+
+/// A positive integer setting, or `default` when unset, blank, zero or not a
+/// number.
+fn positive_setting(raw: Option<&str>, default: u32) -> u32 {
+    raw.and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
 impl Default for ExtractionBudget {
     fn default() -> Self {
         Self {
             // Total token budget (input + output) for the meerkat agent.
             // Must accommodate: document text + prompt + skill body + output JSON.
-            max_tokens: 500_000,
-            max_wall_time_secs: 600,
+            max_tokens: positive_setting(
+                std::env::var(EXTRACT_MAX_TOKENS_ENV).ok().as_deref(),
+                DEFAULT_EXTRACT_MAX_TOKENS,
+            ),
+            max_wall_time_secs: positive_setting(
+                std::env::var(EXTRACT_MAX_WALL_SECS_ENV).ok().as_deref(),
+                DEFAULT_EXTRACT_MAX_WALL_SECS,
+            ),
         }
     }
 }
@@ -128,6 +155,19 @@ pub struct ExtractionContext {
     pub budget: ExtractionBudget,
     /// Optional space purpose to guide extraction relevance.
     pub purpose: Option<String>,
+    /// Where `purpose` came from. Only a purpose an operator set is trusted
+    /// operator context for the support verifier; any other, including one
+    /// of unstated origin, is presented to it as source metadata.
+    pub purpose_origin: super::GuidanceOrigin,
+    /// What selected the extraction skill behind `skill_body` among the
+    /// operator's templates. Carried to the support verifier as a label.
+    pub skill_origin: super::GuidanceOrigin,
+    /// Whether operator-controlled configuration (the space configuration
+    /// or a deployment setting) independently names the same extraction
+    /// skill for this space or input scope. Only then may the skill text
+    /// settle for the support verifier whom a document concerns. `false`
+    /// when the caller does not state it.
+    pub skill_operator_bound: bool,
     /// Entities already identified from earlier chunks of this document.
     pub known_entities: Vec<KnownEntity>,
     /// Optional extraction skill body (loaded from SKILL.md via FilesystemSkillSource).
@@ -140,10 +180,28 @@ pub struct ExtractionContext {
     pub sidecar_text: Option<String>,
     /// Optional source timestamp for the evidence item backing this extraction.
     pub source_timestamp: Option<DateTime<Utc>>,
+    /// Complete text of the revision when `node_text` is only a part of it.
+    /// Context for the extractor and the verifier; evidence spans always
+    /// refer to `node_text`.
+    pub document_text: Option<String>,
+    /// Whether `node_text` is proven to be the complete revision. Only then
+    /// may the node text alone be presented to the support verifier as the
+    /// document. `false` when the node is an excerpt or the caller does not
+    /// state it: an excerpt is a document only together with its revision
+    /// (`document_text` and `document_window`).
+    pub node_is_whole_revision: bool,
+    /// Byte window (start, end) of `node_text` inside `document_text`. The
+    /// verifier reads the revision only when slicing `document_text` by this
+    /// window yields `node_text` exactly; otherwise, or when it is absent,
+    /// verification narrows to the quote-only context.
+    pub document_window: Option<(usize, usize)>,
     /// Media attachments relevant to this node span.
     pub media_attachments: Vec<ExtractionMediaAttachment>,
     pub(crate) repair: Option<ExtractionRepairContext>,
     pub(crate) work_run_id: Option<RecordId>,
+    /// The verification settings frozen for this attempt before dispatch.
+    /// `None`: the extractor reads the settings of the process once.
+    pub verification: Option<super::VerificationSnapshot>,
 }
 
 /// Untrusted prior proposal, available only after the original authority and
@@ -173,15 +231,22 @@ impl ExtractionContext {
             security,
             budget: ExtractionBudget::default(),
             purpose: None,
+            purpose_origin: super::GuidanceOrigin::Unspecified,
+            skill_origin: super::GuidanceOrigin::Unspecified,
+            skill_operator_bound: false,
             known_entities: Vec::new(),
             skill_body: None,
             doc_id: None,
             doc_title: None,
             sidecar_text: None,
             source_timestamp: None,
+            node_is_whole_revision: false,
+            document_text: None,
+            document_window: None,
             media_attachments: Vec::new(),
             repair: None,
             work_run_id: None,
+            verification: None,
         }
     }
 
@@ -207,6 +272,29 @@ impl ExtractionContext {
     /// Sets the space purpose for this context.
     pub fn with_purpose(mut self, purpose: Option<String>) -> Self {
         self.purpose = purpose;
+        self
+    }
+
+    /// States where the purpose came from. Without it the purpose is not
+    /// operator context for the support verifier.
+    #[must_use]
+    pub fn with_purpose_origin(mut self, origin: super::GuidanceOrigin) -> Self {
+        self.purpose_origin = origin;
+        self
+    }
+
+    /// States what selected the extraction skill.
+    #[must_use]
+    pub fn with_skill_origin(mut self, origin: super::GuidanceOrigin) -> Self {
+        self.skill_origin = origin;
+        self
+    }
+
+    /// States whether operator-controlled configuration independently binds
+    /// the extraction skill to this space or input scope.
+    #[must_use]
+    pub fn with_skill_operator_bound(mut self, bound: bool) -> Self {
+        self.skill_operator_bound = bound;
         self
     }
 
@@ -243,6 +331,38 @@ impl ExtractionContext {
     /// Sets source timestamp context for multimodal extraction.
     pub fn with_source_timestamp(mut self, source_timestamp: Option<DateTime<Utc>>) -> Self {
         self.source_timestamp = source_timestamp;
+        self
+    }
+
+    /// States whether the node text is the complete revision.
+    #[must_use]
+    pub fn with_whole_revision(mut self, whole: bool) -> Self {
+        self.node_is_whole_revision = whole;
+        self
+    }
+
+    /// Sets the complete revision text when the node is only a part of it.
+    /// Give the node's position with [`Self::with_document_window`]: a
+    /// revision without it is not shown to the verifier.
+    #[must_use]
+    pub fn with_document_text(mut self, document_text: Option<String>) -> Self {
+        self.document_text = document_text;
+        self
+    }
+
+    /// Sets the exact byte window (start, end) of the node text inside the
+    /// revision text given to [`Self::with_document_text`].
+    #[must_use]
+    pub fn with_document_window(mut self, document_window: Option<(usize, usize)>) -> Self {
+        self.document_window = document_window;
+        self
+    }
+
+    /// Sets the verification settings frozen for this attempt. The
+    /// extractor then never reads the process settings.
+    #[must_use]
+    pub fn with_verification(mut self, verification: Option<super::VerificationSnapshot>) -> Self {
+        self.verification = verification;
         self
     }
 
@@ -311,6 +431,16 @@ pub struct ExtractionResult {
     pub tokens_used: u32,
     /// Model used for extraction.
     pub model: String,
+    /// What independent verification decided about every proposed claim,
+    /// accepted or not. Empty when the extractor records none.
+    pub claim_verdicts: Vec<super::ClaimVerdictRecord>,
+    /// The frozen settings the proposal was verified under, when they
+    /// select the sealed verification format; also for a proposal without
+    /// any claim. `None`: the extraction is in the unsealed format.
+    pub verification: Option<super::VerificationSnapshot>,
+    /// The position in the verified proposal of every claim in
+    /// `raw_assertions`, in order. Empty in the unsealed format.
+    pub staged_proposal_indices: Vec<usize>,
 }
 
 impl ExtractionResult {
@@ -322,7 +452,36 @@ impl ExtractionResult {
             raw_assertions,
             tokens_used,
             model,
+            claim_verdicts: Vec::new(),
+            verification: None,
+            staged_proposal_indices: Vec::new(),
         }
+    }
+
+    /// Attach the outcome of verification: one record per proposed claim,
+    /// the frozen settings they were produced under and the position in the
+    /// proposal of every claim that remains. Settings that do not select the
+    /// sealed format attach nothing.
+    #[must_use]
+    pub fn with_claim_verdicts(
+        mut self,
+        records: Vec<super::ClaimVerdictRecord>,
+        settings: Option<super::VerificationSnapshot>,
+        staged_proposal_indices: Vec<usize>,
+    ) -> Self {
+        match settings.filter(super::VerificationSnapshot::sealed_format) {
+            Some(settings) => {
+                self.verification = Some(settings);
+                self.staged_proposal_indices = staged_proposal_indices;
+                self.claim_verdicts = records;
+            }
+            None => {
+                self.verification = None;
+                self.staged_proposal_indices = Vec::new();
+                self.claim_verdicts = Vec::new();
+            }
+        }
+        self
     }
 
     /// Attach untrusted proposals separately from extracted factual assertions.
@@ -342,6 +501,9 @@ impl ExtractionResult {
             raw_assertions: Vec::new(),
             tokens_used: 0,
             model,
+            claim_verdicts: Vec::new(),
+            verification: None,
+            staged_proposal_indices: Vec::new(),
         }
     }
 
@@ -1154,6 +1316,17 @@ mod tests {
             "default".to_string(),
             Security::default(),
         )
+    }
+
+    #[test]
+    fn extraction_budget_setting_accepts_positive_integers_only() {
+        assert_eq!(positive_setting(None, 600), 600);
+        assert_eq!(positive_setting(Some(""), 600), 600);
+        assert_eq!(positive_setting(Some("0"), 600), 600);
+        assert_eq!(positive_setting(Some("-5"), 600), 600);
+        assert_eq!(positive_setting(Some("many"), 600), 600);
+        assert_eq!(positive_setting(Some(" 1800 "), 600), 1800);
+        assert_eq!(positive_setting(Some("2000000"), 500_000), 2_000_000);
     }
 
     #[test]

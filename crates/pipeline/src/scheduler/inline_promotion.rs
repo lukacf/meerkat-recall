@@ -80,6 +80,10 @@ pub struct PromotionResult {
     pub outbox_events_written: usize,
     /// Number of event records created.
     pub events_created: usize,
+    /// Number of promoted assertions for which no new event was created
+    /// because their verification does not establish an occurrence or
+    /// scheduled activity (see [`crate::extraction::OccurrenceEvidence`]).
+    pub events_withheld_without_occurrence_evidence: usize,
 }
 
 /// Configuration seam for inline promotion.
@@ -95,6 +99,16 @@ pub struct PromotionOptions {
     /// Optional LLM disambiguator consulted when identity-key entity reuse is
     /// ambiguous or type-conflicting. `None` means deterministic rules only.
     pub disambiguator: Option<Arc<dyn PromotionDisambiguator>>,
+    /// Whether a NEW timeline event needs the claim's verification to
+    /// establish an occurrence. `None` reads
+    /// `EVENT_PROJECTION_REQUIRE_EVIDENCE` (off unless turned on).
+    pub event_projection_requires_evidence: Option<bool>,
+    /// The occurrence rule sealed by the attempt that verified a node's
+    /// claims, by node id. It decides for that node's group before
+    /// `event_projection_requires_evidence` and before the process setting:
+    /// claims verified with the rule on never gain an event from a process
+    /// that has it off, and the reverse.
+    pub sealed_event_projection: std::collections::BTreeMap<String, bool>,
 }
 
 /// Promotes a batch of extracted assertions with default options
@@ -294,6 +308,8 @@ pub(crate) async fn prepare_assertion_groups_with_plan(
         result.assertions_skipped += counts.assertions_skipped;
         result.outbox_events_written += counts.outbox_events_written;
         result.events_created += counts.events_created;
+        result.events_withheld_without_occurrence_evidence +=
+            counts.events_withheld_without_occurrence_evidence;
     }
     let plan = capture.finish()?;
     let sources: std::collections::BTreeSet<_> = plan
@@ -364,6 +380,12 @@ async fn prepare_group(
     let mut result = PromotionResult::default();
     let mut outbox_records: Vec<RecordRef> = Vec::new();
     let event_auto_approve_threshold = event_auto_approve_threshold();
+    let event_projection_requires_evidence = options
+        .sealed_event_projection
+        .get(&doc_node_id.to_string())
+        .copied()
+        .or(options.event_projection_requires_evidence)
+        .unwrap_or_else(event_projection_requires_evidence);
 
     let lineage = Box::pin(load_grounding_lineage(
         storage,
@@ -557,6 +579,18 @@ async fn prepare_group(
         // unless the document is internal review bookkeeping. That path neither
         // creates nor refines an event, so reprocessing cannot resurrect one an
         // operator rejected or retired.
+        //
+        // A NEW event additionally needs the claim's verification to
+        // establish an occurrence or scheduled activity
+        // (`RawAssertion::occurrence_evidence`): a valid positive decision of
+        // the verifier about this claim. A title, a precision label or a time
+        // on the claim is not evidence, and neither is the absence of
+        // evidence: a missing or invalid decision, a support-only verdict or
+        // a missing receipt creates no event. Only replayed work that carries
+        // a receipt from before the occurrence contract keeps the earlier
+        // rule, and an event that already exists for the lineage key is still
+        // refined, so reprocessing an earlier source plans the same event it
+        // always did.
         if !suppress_timeline_events {
             let event_id = RecordId::new_v4(TableName::Event);
             let mut event_base =
@@ -615,6 +649,15 @@ async fn prepare_group(
                     },
                 ))
                 .await?;
+            } else if event_projection_requires_evidence
+                && !raw.occurrence_evidence().permits_new_event()
+            {
+                result.events_withheld_without_occurrence_evidence += 1;
+                // Only the verification outcome is logged, no model output.
+                tracing::debug!(
+                    occurrence_evidence = ?raw.occurrence_evidence(),
+                    "event_projection_withheld: verification does not establish an occurrence"
+                );
             } else {
                 let mut event = Event {
                     base: event_base,
@@ -1803,6 +1846,13 @@ fn build_event_title(raw: &RawAssertion) -> String {
 fn event_time_precision(raw: &RawAssertion) -> TimePrecision {
     raw.source_event_time_precision
         .unwrap_or(TimePrecision::Unknown)
+}
+
+/// Whether a NEW timeline event needs a verified occurrence: the setting
+/// `EVENT_PROJECTION_REQUIRE_EVIDENCE`, off unless explicitly turned on. Off:
+/// every promoted assertion creates an event, as before the rule.
+fn event_projection_requires_evidence() -> bool {
+    crate::extraction::occurrence_rule_enabled()
 }
 
 fn event_auto_approve_threshold() -> f32 {

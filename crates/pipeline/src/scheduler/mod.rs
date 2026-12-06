@@ -29,6 +29,7 @@ mod promotion_plan;
 pub mod source_stage;
 pub mod staged_commit;
 pub mod triage;
+pub mod verdict_seal;
 pub mod work_queue;
 pub mod worker_registry;
 

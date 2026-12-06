@@ -2256,7 +2256,9 @@ dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
+ "chrono-tz",
  "elephant-auth",
  "elephant-embeddings",
  "elephant-extensions",
@@ -2268,11 +2270,14 @@ dependencies = [
  "elephant-storage",
  "elephant-types",
  "futures",
+ "h2",
  "hex",
+ "http",
  "jsonwebtoken",
  "meerkat",
  "meerkat-copilot",
  "meerkat-core",
+ "meerkat-llm-core",
  "meerkat-mcp",
  "meerkat-models",
  "meerkat-runtime",
@@ -4590,8 +4595,6 @@ dependencies = [
 [[package]]
 name = "meerkat-llm-core"
 version = "0.9.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ac53d4c0138bdca7986181d5e165bad63d506c68a145cd9e62731e45919ad45"
 dependencies = [
  "async-stream",
  "async-trait",

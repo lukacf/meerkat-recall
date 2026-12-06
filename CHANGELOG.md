@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   associated with the document revision. When the source supplies no usable
   timestamp, extraction leaves the time unspecified.
 
+### Meerkat 0.9 integration
+- Build against a copy of `meerkat-llm-core` 0.9.18 with one change: the
+  provider HTTP client the adapters use for Recall's requests no longer resends
+  a request transparently when an HTTP/2 peer refuses it. One authorized
+  provider call is one physical request; a transport refusal now reaches the
+  SDK's visible retry policy. The other Meerkat crates stay unmodified registry
+  dependencies. The original archive checksum, the patch and the file inventory
+  are recorded beside the copy and in `vendor/meerkat-provider-upstream.json`.
+
 ## [0.9.3] - Candidate
 
 ### API and providers

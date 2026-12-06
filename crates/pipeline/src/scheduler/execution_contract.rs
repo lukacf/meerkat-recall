@@ -178,6 +178,130 @@ pub fn classify_failure(error: &anyhow::Error) -> FailureClass {
     classify_untyped(&error.to_string())
 }
 
+/// The durable, content-free code of an extraction integrity failure in
+/// `error`, if it is one.
+///
+/// The reason text of an integrity failure is nested under the stage that
+/// met it (for example `validate_artifacts failed`), and only the outermost
+/// text of an error is kept on a failed work item. This code is what is
+/// kept beside the stage, so that the failure is still recognizable after a
+/// restart. It comes from a fixed vocabulary and never carries document
+/// text, claim text or identifiers:
+///
+/// - `returned_metrics`: metrics returned by the handler would change, add
+///   or introduce a frozen extraction value or a seal;
+/// - `run_update`: a work run update would change a seal or the format;
+/// - `seal_write`: the paired seal and artifact write was refused;
+/// - `seal_missing`: the run requires a seal and holds none, or sealed none;
+/// - `provenance_unreadable`: the run, its format or its seal cannot be
+///   read or does not belong to the artifact;
+/// - `records_differ`: the staged verdict records or their requests are
+///   not the sealed ones;
+/// - `claims_differ`: the staged claims, receipts or occurrence decisions
+///   are not the sealed ones;
+/// - `candidate_differs`: any other disagreement of the candidate with its
+///   seal.
+#[must_use]
+pub fn integrity_reason_code(error: &anyhow::Error) -> Option<&'static str> {
+    // The store's own refusals, in every form the classifier recognizes:
+    // bare in the chain or wrapped unconverted in a pipeline error. (The
+    // converted form is an integrity failure by its text, below.)
+    for cause in error.chain() {
+        let storage = cause.downcast_ref::<StorageError>().or_else(|| {
+            match cause.downcast_ref::<PipelineError>() {
+                Some(PipelineError::StorageError(storage)) => Some(storage),
+                _ => None,
+            }
+        });
+        match storage {
+            Some(storage) if crate::scheduler::verdict_seal::is_write_once_refusal(storage) => {
+                return Some("run_update");
+            }
+            Some(StorageError::DataIntegrityError(code))
+                if code == elephant_storage::work_run_repository::SEAL_CONFLICT
+                    || code == elephant_storage::work_run_repository::SEALS_ON_CREATE =>
+            {
+                return Some("seal_write");
+            }
+            _ => {}
+        }
+    }
+    let reason = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<PipelineError>()
+            .filter(|error| crate::scheduler::verdict_seal::is_integrity_failure(error))
+            .map(ToString::to_string)
+    })?;
+    let has = |words: &[&str]| words.iter().any(|word| reason.contains(word));
+    Some(if has(&["returned metrics"]) {
+        "returned_metrics"
+    } else if has(&["work run update"]) {
+        "run_update"
+    } else if has(&["cannot seal this artifact"]) {
+        "seal_write"
+    } else if has(&["sealed none", "holds none"]) {
+        "seal_missing"
+    } else if has(&[
+        "unreadable",
+        "unknown contract",
+        "cannot be found",
+        "another space",
+        "without a frozen",
+        "not one this build seals",
+        "frozen settings",
+    ]) {
+        "provenance_unreadable"
+    } else if has(&["records", "requests"]) {
+        "records_differ"
+    } else if has(&["claim", "receipt", "row", "occurrence"]) {
+        "claims_differ"
+    } else {
+        "candidate_differs"
+    })
+}
+
+/// The stage contexts the worker itself attaches to a failed work kind.
+/// Only these exact texts are kept as the stage of an integrity failure.
+pub const TRUSTED_STAGES: [&str; 11] = [
+    "build_doc_tree failed",
+    "commit_artifacts failed",
+    "embed_doc failed",
+    "extract_assertions failed",
+    "ingest_metadata failed",
+    "ingest_source_stub failed",
+    "plan_extraction failed",
+    "render_doc failed",
+    "triage_source failed",
+    "upgrade_ingest_mode failed",
+    "validate_artifacts failed",
+];
+
+/// The text kept on a failed work item and its run for `error`.
+///
+/// An extraction integrity failure is kept as `extraction_integrity:` and
+/// its [`integrity_reason_code`], preceded by the stage that met it when
+/// the outermost text of the error is one of the [`TRUSTED_STAGES`], for
+/// example `validate_artifacts failed: extraction_integrity:records_differ`.
+/// Any other outermost text (a context added elsewhere, which can carry
+/// caller data, or the failure's own sentence) is not kept: the code stands
+/// alone. Every error that is not an integrity failure is kept as its
+/// outermost text, as before.
+#[must_use]
+pub fn durable_failure_text(error: &anyhow::Error) -> String {
+    let Some(code) = integrity_reason_code(error) else {
+        return error.to_string();
+    };
+    let prefix = crate::scheduler::verdict_seal::INTEGRITY_FAILURE_PREFIX;
+    let outermost = error.to_string();
+    TRUSTED_STAGES
+        .iter()
+        .find(|stage| **stage == outermost)
+        .map_or_else(
+            || format!("{prefix}{code}"),
+            |stage| format!("{stage}: {prefix}{code}"),
+        )
+}
+
 /// The retry class a typed extraction cause decides by itself. A provider
 /// overload, server error, reset, incomplete response, stalled stream or rate
 /// limit is transient; a network or call deadline is a timeout; rejected
@@ -227,6 +351,21 @@ fn classify_storage(error: &StorageError) -> FailureClass {
         }
         StorageError::Conflict(message) if message.contains("stale_attempt") => {
             FailureClass::LostLease
+        }
+        // A paired seal-and-artifact write offered to a run that is closed:
+        // the attempt was interrupted or its lease recovered while it was
+        // still running. Its authority is gone, like a lost lease; the
+        // recovery that closed the run decides what the work item does next.
+        StorageError::Conflict(message)
+            if message.contains(elephant_storage::work_run_repository::SEAL_REFUSED) =>
+        {
+            FailureClass::LostLease
+        }
+        // An update that would add or change a verdict seal or the frozen
+        // verification format: an integrity failure, whichever way the
+        // storage error reached this point. Retrying cannot make it right.
+        error if crate::scheduler::verdict_seal::is_write_once_refusal(error) => {
+            FailureClass::Terminal
         }
         StorageError::ErasureInProgress
         | StorageError::ConnectionError(_)
@@ -429,6 +568,200 @@ impl AttemptUsage {
 mod tests {
     #![allow(clippy::expect_used, clippy::float_cmp)]
     use super::*;
+
+    #[test]
+    fn an_integrity_failure_is_kept_as_its_stage_and_a_content_free_code() {
+        use crate::scheduler::verdict_seal::integrity_error;
+        let nested = |reason: &str| {
+            anyhow::Error::new(integrity_error(reason.to_string()))
+                .context("validate_artifacts failed")
+        };
+        for (reason, code) in [
+            (
+                "returned metrics changed the frozen verification format",
+                "returned_metrics",
+            ),
+            (
+                "a work run update would add or change a sealed extraction reference (x)",
+                "run_update",
+            ),
+            (
+                "the producing run cannot seal this artifact (work_run_seal_conflict)",
+                "seal_write",
+            ),
+            (
+                "the run requires a seal and holds none for the artifact",
+                "seal_missing",
+            ),
+            (
+                "verdict records are present but the producing run sealed none",
+                "seal_missing",
+            ),
+            (
+                "the run's verdict seal is unreadable",
+                "provenance_unreadable",
+            ),
+            (
+                "the producing run of the artifact cannot be found",
+                "provenance_unreadable",
+            ),
+            (
+                "the staged verdict records differ from the sealed ones",
+                "records_differ",
+            ),
+            (
+                "a staged claim does not hold the sealed receipt",
+                "claims_differ",
+            ),
+            (
+                "the sealed outcome is not the one the frozen policy requires",
+                "candidate_differs",
+            ),
+        ] {
+            let error = nested(reason);
+            assert_eq!(integrity_reason_code(&error), Some(code), "{reason}");
+            assert_eq!(
+                durable_failure_text(&error),
+                format!("validate_artifacts failed: extraction_integrity:{code}")
+            );
+            // Without a stage only the code is kept; the sentence is not.
+            let bare = anyhow::Error::new(integrity_error(reason.to_string()));
+            assert_eq!(
+                durable_failure_text(&bare),
+                format!("extraction_integrity:{code}")
+            );
+        }
+        // Whatever the nested reason says, nothing of it is kept; a stage
+        // that is not one of the worker's own is not kept either, however
+        // it is nested.
+        let secret = "the staged claim \"Alice owes Bob 100\" differs from the sealed row";
+        for error in [
+            anyhow::Error::new(integrity_error(secret.into())).context("note:7f3a-private-id"),
+            anyhow::Error::new(integrity_error(secret.into()))
+                .context("validate_artifacts failed")
+                .context("note:7f3a-private-id"),
+            anyhow::Error::new(integrity_error(secret.into())).context("s".repeat(500)),
+        ] {
+            assert_eq!(
+                durable_failure_text(&error),
+                "extraction_integrity:claims_differ"
+            );
+        }
+        // Every worker stage is kept exactly.
+        for stage in TRUSTED_STAGES {
+            let error = anyhow::Error::new(integrity_error(secret.into())).context(stage);
+            assert_eq!(
+                durable_failure_text(&error),
+                format!("{stage}: extraction_integrity:claims_differ")
+            );
+        }
+        // Other errors are kept as before.
+        let other = anyhow::Error::new(PipelineError::ValidationError("plain".into()))
+            .context("validate_artifacts failed");
+        assert_eq!(integrity_reason_code(&other), None);
+        assert_eq!(durable_failure_text(&other), "validate_artifacts failed");
+    }
+
+    #[test]
+    fn a_refused_seal_or_format_update_is_terminal_and_other_conflicts_stay_transient() {
+        use crate::scheduler::verdict_seal::is_integrity_failure;
+        use elephant_storage::work_run_repository::WRITE_ONCE_CONFLICT;
+        let refused = || StorageError::Conflict(WRITE_ONCE_CONFLICT.into());
+        // As a pipeline error it is an integrity failure by its reason.
+        let converted = PipelineError::from(refused());
+        assert!(is_integrity_failure(&converted), "{converted}");
+        // Terminal however the storage error travelled: converted, wrapped
+        // without conversion, or bare.
+        // The durable text is the same code in every form, with the stage
+        // only when it is one of the worker's own.
+        for (error, kept) in [
+            (
+                anyhow::Error::new(converted),
+                "extraction_integrity:run_update",
+            ),
+            (
+                anyhow::Error::new(PipelineError::StorageError(refused())),
+                "extraction_integrity:run_update",
+            ),
+            (
+                anyhow::Error::new(refused()),
+                "extraction_integrity:run_update",
+            ),
+            (
+                anyhow::Error::new(refused()).context("settling the attempt"),
+                "extraction_integrity:run_update",
+            ),
+            (
+                anyhow::Error::new(PipelineError::StorageError(refused()))
+                    .context("validate_artifacts failed"),
+                "validate_artifacts failed: extraction_integrity:run_update",
+            ),
+            (
+                anyhow::Error::new(refused()).context("commit_artifacts failed"),
+                "commit_artifacts failed: extraction_integrity:run_update",
+            ),
+            (
+                anyhow::Error::new(PipelineError::from(refused()))
+                    .context("extract_assertions failed"),
+                "extract_assertions failed: extraction_integrity:run_update",
+            ),
+        ] {
+            let class = classify_failure(&error);
+            assert_eq!(class, FailureClass::Terminal, "{error:#}");
+            assert_eq!(retry_action(class, 1, 3, 5, 60), RetryAction::Fail);
+            assert_eq!(durable_failure_text(&error), kept, "{error:#}");
+        }
+        // The paired write's own refusal, bare, is terminal and coded too.
+        let seal_conflict = anyhow::Error::new(StorageError::DataIntegrityError(
+            elephant_storage::work_run_repository::SEAL_CONFLICT.into(),
+        ))
+        .context("extract_assertions failed");
+        assert_eq!(classify_failure(&seal_conflict), FailureClass::Terminal);
+        assert_eq!(
+            durable_failure_text(&seal_conflict),
+            "extract_assertions failed: extraction_integrity:seal_write"
+        );
+        // Ordinary diagnostics are stored as before, conflicts included.
+        for (error, kept) in [
+            (
+                anyhow::Error::new(StorageError::Conflict("any other conflict".into()))
+                    .context("settling the attempt"),
+                "settling the attempt".to_string(),
+            ),
+            (
+                anyhow::Error::new(StorageError::Conflict("any other conflict".into())),
+                StorageError::Conflict("any other conflict".into()).to_string(),
+            ),
+            (
+                anyhow::Error::new(PipelineError::ValidationError("plain".into()))
+                    .context("validate_artifacts failed"),
+                "validate_artifacts failed".to_string(),
+            ),
+        ] {
+            assert_eq!(integrity_reason_code(&error), None);
+            assert_eq!(durable_failure_text(&error), kept);
+        }
+        // Every other storage conflict keeps its class, including the update
+        // that lost a race with a concurrent change of the run.
+        for other in [
+            "work_run_changed_during_write_once_update",
+            "any other conflict",
+        ] {
+            let error =
+                anyhow::Error::new(PipelineError::from(StorageError::Conflict(other.into())));
+            assert_eq!(classify_failure(&error), FailureClass::Transient, "{other}");
+        }
+        // A seal offered to a closed run has the disposition of a lost
+        // attempt: abandoned by this worker, never retried by it.
+        let closed = anyhow::Error::new(PipelineError::from(StorageError::Conflict(
+            elephant_storage::work_run_repository::SEAL_REFUSED.into(),
+        )));
+        assert_eq!(classify_failure(&closed), FailureClass::LostLease);
+        assert_eq!(
+            retry_action(FailureClass::LostLease, 1, 3, 5, 60),
+            RetryAction::Abandon
+        );
+    }
 
     #[test]
     fn typed_space_authorization_blocks_but_outage_remains_transient() {

@@ -254,7 +254,257 @@ struct LlmResponse {
     assertions: Vec<LlmAssertion>,
 }
 
+/// Environment variable naming the IANA time zone (for example
+/// `Europe/Stockholm`) that is the FALLBACK for a `source_event_time` written
+/// without a UTC offset. It suits an installation in which one zone describes
+/// every offset-less input; an explicit offset in the value always wins.
+/// Unset or empty: no zone is declared and such values are dropped (see
+/// `parse_source_event_time_in_zone`). A nonempty value that is not an IANA
+/// zone name is a configuration error ([`parse_source_local_timezone_setting`]).
+pub const SOURCE_LOCAL_TIMEZONE_ENV: &str = "PIPELINE_SOURCE_LOCAL_TIMEZONE";
+
+/// Stable reasons for a dropped `source_event_time` (log field `reason`).
+const SOURCE_EVENT_TIME_DROP_NO_ZONE: &str = "offset_less_local_time_without_declared_zone";
+const SOURCE_EVENT_TIME_DROP_UNRESOLVABLE: &str = "local_time_not_resolvable_in_declared_zone";
+const SOURCE_EVENT_TIME_DROP_UNPARSEABLE: &str = "unparseable";
+
+/// Number of `source_event_time` values dropped by this process since start.
+static SOURCE_EVENT_TIME_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The fallback zone of this process, fixed once: by
+/// [`validate_agentic_extraction_settings`] when a worker starts or an
+/// extractor is initialized, otherwise by the first parse.
+static SOURCE_LOCAL_TIMEZONE: std::sync::OnceLock<Option<chrono_tz::Tz>> =
+    std::sync::OnceLock::new();
+
+/// How many `source_event_time` values this process has dropped since it
+/// started, for whatever reason. Exposed so a host can publish it as a metric.
+#[must_use]
+pub fn source_event_time_drop_count() -> u64 {
+    SOURCE_EVENT_TIME_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count a dropped value and log its stable reason. The value itself is not
+/// logged: it is model output derived from source text.
+fn record_source_event_time_drop(reason: &'static str) {
+    SOURCE_EVENT_TIME_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(
+        reason,
+        "source_event_time_dropped: the assertion keeps no event time"
+    );
+}
+
+/// Read the setting of [`SOURCE_LOCAL_TIMEZONE_ENV`].
+///
+/// - `None`, empty or blank: no zone is declared (a supported configuration).
+/// - An IANA zone name: that zone.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError` for a nonempty value that is not an IANA time
+/// zone name. The value is not echoed.
+pub fn parse_source_local_timezone_setting(
+    raw: Option<&str>,
+) -> Result<Option<chrono_tz::Tz>, PipelineError> {
+    let Some(name) = raw.map(str::trim).filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    name.parse::<chrono_tz::Tz>().map(Some).map_err(|_| {
+        PipelineError::ConfigError(format!(
+            "source_local_timezone_invalid: {SOURCE_LOCAL_TIMEZONE_ENV} is set but is not an IANA time zone name (for example Europe/Stockholm or Etc/UTC)"
+        ))
+    })
+}
+
+/// Fix the fallback zone held by `cell` to `setting`, or confirm that it is
+/// already fixed to the same setting.
+///
+/// A process has ONE fallback zone, decided by whoever fixes it first: an
+/// initialized extractor, a worker start, or a parse that ran before either.
+/// Fixing the same setting again succeeds. A different setting is refused,
+/// so a caller is never told that a zone took effect when the parser keeps
+/// using another one.
+///
+/// Settings are compared as parsed IANA zone names, exactly. Two names with
+/// the same current offset are different settings: after `UTC` was fixed,
+/// `Etc/UTC` is refused. Changing the name is a settings change and needs a
+/// restart like any other.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError`, without echoing either setting, when
+/// `setting` is not blank and not an IANA zone name
+/// (`source_local_timezone_invalid`), or when the cell is already fixed to a
+/// different setting (`source_local_timezone_conflict`).
+fn fix_source_local_timezone_in(
+    cell: &std::sync::OnceLock<Option<chrono_tz::Tz>>,
+    setting: Option<&str>,
+) -> Result<Option<chrono_tz::Tz>, PipelineError> {
+    let zone = parse_source_local_timezone_setting(setting)?;
+    let fixed = *cell.get_or_init(|| zone);
+    if fixed != zone {
+        return Err(PipelineError::ConfigError(format!(
+            "source_local_timezone_conflict: {SOURCE_LOCAL_TIMEZONE_ENV} differs from the source-local time zone already fixed for this process; restart the process to change it"
+        )));
+    }
+    Ok(fixed)
+}
+
+/// The value of [`SOURCE_LOCAL_TIMEZONE_ENV`] as the environment holds it.
+///
+/// A variable that is not present is "no setting". A variable that is
+/// present but not valid Unicode is NOT "no setting": it is an invalid
+/// setting, so an operator's malformed value never silently disables the
+/// fallback.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError` (`source_local_timezone_invalid`) when the
+/// variable is present and is not valid Unicode. The value is not echoed.
+fn source_local_timezone_setting_from(
+    read: Result<String, std::env::VarError>,
+) -> Result<Option<String>, PipelineError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(PipelineError::ConfigError(format!(
+            "source_local_timezone_invalid: {SOURCE_LOCAL_TIMEZONE_ENV} is set but is not valid Unicode, so it cannot be an IANA time zone name"
+        ))),
+    }
+}
+
+/// The fallback zone held by `cell`. When nothing fixed it before the first
+/// parse, `setting` (the environment value) decides it now. A parse has no
+/// error channel: a value that is not valid Unicode or not an IANA zone name
+/// is reported once at warn and fixed as "not declared".
+fn declared_source_timezone_in(
+    cell: &std::sync::OnceLock<Option<chrono_tz::Tz>>,
+    setting: impl FnOnce() -> Result<String, std::env::VarError>,
+) -> Option<chrono_tz::Tz> {
+    *cell.get_or_init(|| {
+        match source_local_timezone_setting_from(setting())
+            .and_then(|raw| parse_source_local_timezone_setting(raw.as_deref()))
+        {
+            Ok(zone) => zone,
+            Err(_) => {
+                tracing::warn!(
+                    variable = SOURCE_LOCAL_TIMEZONE_ENV,
+                    "source_local_timezone_invalid: not valid Unicode or not an IANA time zone name; treated as not declared"
+                );
+                None
+            }
+        }
+    })
+}
+
+/// The fallback zone for offset-less source times, if one is declared.
+///
+/// Resolved once per process. When no extractor or worker validated the
+/// setting first (a direct parse outside managed extraction), an invalid
+/// value is reported once at warn and treated as not declared.
+fn declared_source_timezone() -> Option<chrono_tz::Tz> {
+    declared_source_timezone_in(&SOURCE_LOCAL_TIMEZONE, || {
+        std::env::var(SOURCE_LOCAL_TIMEZONE_ENV)
+    })
+}
+
+/// Validate the process settings that agentic extraction reads from the
+/// environment and fix them for this process.
+///
+/// This is the ONE validated configuration path of managed extraction: the
+/// worker calls it before it admits its first extraction work item, the
+/// readiness probe and the work-item factory reach it through
+/// [`AgenticExtractor::try_new`]. All three therefore agree on whether the
+/// configuration is usable.
+///
+/// # Errors
+///
+/// `PipelineError::ConfigError` when [`SOURCE_LOCAL_TIMEZONE_ENV`] is
+/// present but not valid Unicode, is not blank and not an IANA time zone
+/// name, or differs from the zone already fixed for this process.
+pub fn validate_agentic_extraction_settings() -> Result<(), PipelineError> {
+    super::support_context::configured_support_evidence_context()?;
+    super::unsupported_claims::configured_unsupported_claims()?;
+    validate_agentic_extraction_settings_in(
+        &SOURCE_LOCAL_TIMEZONE,
+        std::env::var(SOURCE_LOCAL_TIMEZONE_ENV),
+    )
+}
+
+fn validate_agentic_extraction_settings_in(
+    cell: &std::sync::OnceLock<Option<chrono_tz::Tz>>,
+    read: Result<String, std::env::VarError>,
+) -> Result<(), PipelineError> {
+    let raw = source_local_timezone_setting_from(read)?;
+    fix_source_local_timezone_in(cell, raw.as_deref()).map(|_| ())
+}
+
+/// An offset-less date-time, `T` or space separated, with optional seconds
+/// and fractional seconds.
+fn parse_offset_less_date_time(trimmed: &str) -> Option<chrono::NaiveDateTime> {
+    const FORMATS: [&str; 6] = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ];
+    FORMATS
+        .iter()
+        .find_map(|format| chrono::NaiveDateTime::parse_from_str(trimmed, format).ok())
+}
+
+/// The instant of a local wall-clock time in `zone`.
+///
+/// - One valid reading: that instant.
+/// - A repeated hour (clocks set back): the EARLIER instant, the first time
+///   the wall clock showed that reading.
+/// - A skipped hour (clocks set forward): the reading is taken with the
+///   offset in force before the change, so `02:30` on a spring-forward night
+///   is the instant one hour after `01:30` (shown as `03:30` afterwards).
+/// - No offset found within three hours before a skipped reading: `None`.
+///
+/// The repeated-hour and skipped-hour results are NORMALIZATION CHOICES of
+/// this parser. The source supplied no offset; neither result is evidence of
+/// one, and the stored instant must not be presented as source-stated.
+fn resolve_local_date_time(
+    naive: chrono::NaiveDateTime,
+    zone: chrono_tz::Tz,
+) -> Option<DateTime<Utc>> {
+    use chrono::{LocalResult, Offset, TimeZone};
+
+    match zone.from_local_datetime(&naive) {
+        LocalResult::Single(resolved) => Some(resolved.with_timezone(&Utc)),
+        LocalResult::Ambiguous(earlier, _later) => Some(earlier.with_timezone(&Utc)),
+        LocalResult::None => {
+            let before = naive.checked_sub_signed(chrono::Duration::hours(3))?;
+            let offset = zone.from_local_datetime(&before).earliest()?.offset().fix();
+            let utc_naive = naive.checked_sub_signed(chrono::Duration::seconds(i64::from(
+                offset.local_minus_utc(),
+            )))?;
+            Some(DateTime::<Utc>::from_naive_utc_and_offset(utc_naive, Utc))
+        }
+    }
+}
+
 fn parse_source_event_time(raw: Option<String>) -> Option<DateTime<Utc>> {
+    parse_source_event_time_in_zone(raw, declared_source_timezone())
+}
+
+/// Parse an extractor-supplied event time.
+///
+/// - A value with a UTC offset (RFC 3339) is that instant, whatever `zone` is.
+/// - A date, a month (`YYYY-MM`) or a year (`YYYY`) stays a calendar value
+///   stored at 00:00Z of its first day, whatever `zone` is.
+/// - An offset-less date-time (`T` or space separated) is a local wall-clock
+///   time. With a declared `zone` it is resolved there
+///   ([`resolve_local_date_time`]). With no declared zone it is dropped with
+///   a warning and counted: it is never read as UTC.
+fn parse_source_event_time_in_zone(
+    raw: Option<String>,
+    zone: Option<chrono_tz::Tz>,
+) -> Option<DateTime<Utc>> {
     let raw = raw?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -265,8 +515,16 @@ fn parse_source_event_time(raw: Option<String>) -> Option<DateTime<Utc>> {
         return Some(dt.with_timezone(&Utc));
     }
 
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+    if let Some(naive) = parse_offset_less_date_time(trimmed) {
+        let Some(zone) = zone else {
+            record_source_event_time_drop(SOURCE_EVENT_TIME_DROP_NO_ZONE);
+            return None;
+        };
+        let resolved = resolve_local_date_time(naive, zone);
+        if resolved.is_none() {
+            record_source_event_time_drop(SOURCE_EVENT_TIME_DROP_UNRESOLVABLE);
+        }
+        return resolved;
     }
 
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
@@ -297,7 +555,7 @@ fn parse_source_event_time(raw: Option<String>) -> Option<DateTime<Utc>> {
         }
     }
 
-    tracing::debug!("Ignoring non-parseable source_event_time: {trimmed}");
+    record_source_event_time_drop(SOURCE_EVENT_TIME_DROP_UNPARSEABLE);
     None
 }
 
@@ -716,10 +974,302 @@ fn deserialize_llm_response(value: Value, context: &str) -> Result<LlmResponse, 
     }
 }
 
+/// Physical verifier requests spent on one batch whose response is invalid
+/// structured output: the first and the two the agent adds with one
+/// structured-output retry. The agent counts them for an uncorrelated
+/// request. For a correlated request, which has no output schema, the
+/// verifier loop counts them itself: one allowance per batch for every
+/// malformed reply, whether it is not a verdict envelope at all or an
+/// envelope that echoed its id and has malformed decisions.
+const SUPPORT_OUTPUT_DISPATCHES: u32 = 3;
+
+/// The agent's complete cause for a provider call that completed without
+/// output: the whole message of its empty-response failure. A test pins it
+/// to the agent's own constructor.
+const EMPTY_PROVIDER_RESPONSE: &str =
+    "LLM completed without user-visible text, images, or tool calls";
+
+/// The heads under which the agent reports a failed provider call once the
+/// run has ended on it: retries spent, or a failure that was not retried.
+/// After the head comes "<provider>): <cause>".
+const TERMINAL_LLM_FAILURE_HEADS: [&str; 2] = [
+    "retry exhausted: LLM error (",
+    "LLM failure terminal turn: LLM error (",
+];
+
+/// Whether an agent failure is the provider completing without any output:
+/// the typed retryable incomplete response with exactly the agent's cause,
+/// or the terminal failure the agent reports for it. Once a run has ended
+/// the agent keeps only the text of the failed call, so the terminal form is
+/// read at its fixed position: the agent's head, the provider, and then the
+/// COMPLETE cause and nothing else. A provider failure whose own diagnostic
+/// mentions an empty completion has another cause there and is not this.
+fn is_empty_provider_response(error: &AgentError) -> bool {
+    use meerkat_core::turn_execution_authority::TurnTerminalCauseKind as Cause;
+    match error.primary_error() {
+        AgentError::Llm {
+            reason: LlmFailureReason::ProviderError(provider),
+            message,
+            ..
+        } => {
+            provider.kind == LlmProviderErrorKind::IncompleteResponse
+                && message == EMPTY_PROVIDER_RESPONSE
+        }
+        AgentError::TerminalFailure {
+            cause_kind: Cause::RetryExhausted | Cause::LlmFailure,
+            message,
+            ..
+        } => TERMINAL_LLM_FAILURE_HEADS.iter().any(|head| {
+            message
+                .strip_prefix(head)
+                .and_then(|rest| rest.split_once("): "))
+                .is_some_and(|(_, cause)| cause == EMPTY_PROVIDER_RESPONSE)
+        }),
+        _ => false,
+    }
+}
+
+/// Run the verifier agent once and count the provider calls it repeated
+/// inside that run (`AgentEvent::Retrying`: a failed call or an empty
+/// response, repeated under the agent's retry policy). With `events` the
+/// channel is drained while the run is polled, so the agent never waits on
+/// it; without, nothing is counted.
+async fn run_counting_retries(
+    agent: &mut meerkat::DynAgent,
+    input: String,
+    events: Option<&mut tokio::sync::mpsc::Receiver<meerkat::AgentEvent>>,
+) -> (Result<meerkat::RunResult, AgentError>, u32) {
+    let Some(events) = events else {
+        return (agent.run(ContentInput::Text(input)).await, 0);
+    };
+    let mut retries = 0_u32;
+    let mut count = |event: &meerkat::AgentEvent| {
+        if matches!(event, meerkat::AgentEvent::Retrying { .. }) {
+            retries = retries.saturating_add(1);
+        }
+    };
+    let result = {
+        let run = agent.run(ContentInput::Text(input));
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut run => break result,
+                Some(event) = events.recv() => count(&event),
+            }
+        }
+    };
+    while let Ok(event) = events.try_recv() {
+        count(&event);
+    }
+    (result, retries)
+}
+
+/// Decode the verifier's structured response with the decoder that belongs
+/// to the occurrence rule, exactly as the prompt and the schema follow it.
+/// Off: the strict support-only response from before the rule, which refuses
+/// an `occurrence` field nobody asked for. On: the occurrence contract.
+///
+/// `request_id` is the id sent with a correlated request, `None` for an
+/// uncorrelated one. Correlated: the response must echo exactly that id.
+/// The echo is checked here on the raw envelope, before any decision is
+/// decoded: a missing, unusable or foreign id is a protocol failure whatever
+/// else the envelope holds. Uncorrelated: the response is the one from
+/// before correlation, and a `request_id` field nobody asked for is refused
+/// like any unknown field.
+fn decode_support_decisions(
+    output: Value,
+    occurrence_rule: bool,
+    request_id: Option<&str>,
+) -> Result<Vec<super::support::OccurrenceSupportVerdict>, PipelineError> {
+    use super::support::{OccurrenceSupportVerdict, SupportVerdict};
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Response<V> {
+        decisions: Vec<V>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Correlated<V> {
+        // Checked on the raw envelope before decoding; any JSON value.
+        #[serde(default, rename = "request_id")]
+        _request_id: Option<Value>,
+        decisions: Vec<V>,
+    }
+    fn decode<V: serde::de::DeserializeOwned>(
+        output: Value,
+        request_id: Option<&str>,
+    ) -> Result<Vec<V>, PipelineError> {
+        let invalid = |error: serde_json::Error| {
+            PipelineError::ExtractionError(format!("Invalid support verification: {error}"))
+        };
+        let Some(sent) = request_id else {
+            return Ok(serde_json::from_value::<Response<V>>(output)
+                .map_err(invalid)?
+                .decisions);
+        };
+        super::support_context::require_request_echo(sent, output.get("request_id"))?;
+        Ok(serde_json::from_value::<Correlated<V>>(output)
+            .map_err(invalid)?
+            .decisions)
+    }
+    if occurrence_rule {
+        return decode::<OccurrenceSupportVerdict>(output, request_id);
+    }
+    Ok(decode::<SupportVerdict>(output, request_id)?
+        .iter()
+        .map(|verdict| OccurrenceSupportVerdict::from_support(verdict, None))
+        .collect())
+}
+
 const EXTRACTION_PROMPT_TEMPLATE: &str = include_str!("../../prompts/extraction.txt");
 const EVIDENCE_CONTEXT_GUIDANCE: &str = include_str!("../../prompts/evidence_context.txt");
+/// The same guidance when the verifier reads the document and the declared
+/// entity records (`PIPELINE_SUPPORT_EVIDENCE_CONTEXT=document`).
+const EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE: &str =
+    include_str!("../../prompts/evidence_context_document.txt");
+
+/// The evidence context that applies to this extraction and the text the
+/// verifier will judge it in. One resolution serves the verifier and what
+/// the extractor is told about it.
+fn evidence_window(
+    configured: super::support_context::SupportEvidenceContext,
+    ctx: &ExtractionContext,
+) -> (
+    super::support_context::SupportEvidenceContext,
+    super::support_context::EvidenceWindow<'_>,
+) {
+    super::support_context::resolve_evidence_window(
+        configured,
+        &ctx.node_text,
+        ctx.node_is_whole_revision,
+        ctx.document_text.as_deref(),
+        ctx.document_window,
+    )
+}
+
+/// What verification of an extraction context will use, for tests that
+/// compose the worker with the resolver.
+#[cfg(test)]
+pub(crate) struct EffectiveVerification {
+    /// The evidence context in effect.
+    pub context: super::support_context::SupportEvidenceContext,
+    /// The node's window in the text the verifier would read.
+    pub window: (usize, usize),
+    /// Length of the text the verifier would read.
+    pub text_len: usize,
+    /// Whether verifier requests are correlated.
+    pub correlated: bool,
+    /// Whether the extractor is told that the verifier reads the document.
+    pub extractor_told_document: bool,
+}
+
+/// See [`EffectiveVerification`]. The settings are those frozen in `ctx`.
+#[cfg(test)]
+pub(crate) fn effective_verification(
+    ctx: &ExtractionContext,
+) -> Result<EffectiveVerification, PipelineError> {
+    let settings = match &ctx.verification {
+        Some(frozen) => frozen.verifier(),
+        None => super::VerificationSnapshot::from_env()?.verifier(),
+    };
+    let (context, window) = evidence_window(settings.context, ctx);
+    Ok(EffectiveVerification {
+        context,
+        window: (window.start, window.end),
+        text_len: window.text.len(),
+        correlated: settings.new_contract,
+        extractor_told_document: agentic_prompt_for(ctx, settings.context)?
+            .contains(EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE),
+    })
+}
+
+/// Adapt a built extraction prompt to the `document` evidence context: the
+/// extractor is told what the verifier will read, is given its own document
+/// id for the document tools, and, when its text is only a part of the
+/// revision, the whole revision as context. The EFFECTIVE context decides:
+/// when verification of this extraction narrows to quote-only, the prompt is
+/// the quote-only prompt, unchanged.
+fn apply_document_context(
+    prompt: &mut String,
+    configured: super::support_context::SupportEvidenceContext,
+    ctx: &ExtractionContext,
+) {
+    let (context, window) = evidence_window(configured, ctx);
+    if context != super::support_context::SupportEvidenceContext::Document {
+        return;
+    }
+    *prompt = prompt.replacen(
+        EVIDENCE_CONTEXT_GUIDANCE,
+        EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE,
+        1,
+    );
+    if let Some(doc_id) = ctx.doc_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        prompt.push_str("\n\nThis document's id (for the document tools):\n");
+        prompt.push_str(doc_id.trim());
+    }
+    // The revision, exactly as the verifier will read it, and where the
+    // Source Text lies in it.
+    if ctx.document_text.is_some() {
+        prompt.push_str(&format!(
+            "\n\nWhole document (context only). The Source Text above is the part of this \
+             document at UTF-8 bytes {} to {}. Use the rest to understand who and when; \
+             evidence quotes and their byte offsets must come from the Source Text.\n---\n",
+            window.start, window.end
+        ));
+        prompt.push_str(window.text);
+        prompt.push_str("\n---\n");
+    }
+}
 const AGENTIC_EXTRACTION_PROMPT_TEMPLATE: &str =
     include_str!("../../prompts/agentic_extraction.txt");
+
+/// The complete prompt of the agentic extraction run. `configured` is the
+/// configured evidence context; what the extractor is told follows the
+/// context that is effective for this extraction.
+fn agentic_prompt_for(
+    ctx: &ExtractionContext,
+    configured: super::support_context::SupportEvidenceContext,
+) -> Result<String, PipelineError> {
+    let mut prompt = build_agentic_extraction_prompt(AgenticPromptInput {
+        text: &ctx.node_text,
+        doc_id: ctx.doc_id.as_deref(),
+        doc_title: ctx.doc_title.as_deref(),
+        purpose: ctx.purpose.as_deref(),
+        skill_body: ctx.skill_body.as_deref(),
+        known_entities: &ctx.known_entities,
+        sidecar_text: ctx.sidecar_text.as_deref(),
+        source_timestamp: ctx.source_timestamp.as_ref(),
+        media_attachments: &ctx.media_attachments,
+        // The investigation workflow belongs to the document context as it
+        // applies to this extraction.
+        investigate: evidence_window(configured, ctx).0
+            == super::support_context::SupportEvidenceContext::Document,
+    });
+    append_repair_context(&mut prompt, ctx)?;
+    apply_document_context(&mut prompt, configured, ctx);
+    append_action_disposition_guidance(&mut prompt);
+    Ok(prompt)
+}
+
+/// The complete prompt of the direct structured extraction, used for a
+/// large text span and as the fallback after an empty agentic output.
+fn direct_prompt_for(
+    ctx: &ExtractionContext,
+    configured: super::support_context::SupportEvidenceContext,
+) -> Result<String, PipelineError> {
+    let mut prompt = build_extraction_prompt(
+        &ctx.node_text,
+        ctx.purpose.as_deref(),
+        ctx.skill_body.as_deref(),
+        &ctx.known_entities,
+    );
+    append_source_timestamp(&mut prompt, ctx.source_timestamp.as_ref());
+    append_repair_context(&mut prompt, ctx)?;
+    apply_document_context(&mut prompt, configured, ctx);
+    append_action_disposition_guidance(&mut prompt);
+    Ok(prompt)
+}
 
 /// JSON Schema for the expected LLM output structure.
 ///
@@ -1033,6 +1583,44 @@ struct AgenticPromptInput<'a> {
     sidecar_text: Option<&'a str>,
     source_timestamp: Option<&'a DateTime<Utc>>,
     media_attachments: &'a [crate::extraction::ExtractionMediaAttachment],
+    /// Replace the fixed four-step workflow and three-tool list of the base
+    /// prompt with the investigation workflow and the full read-only tool
+    /// list.
+    investigate: bool,
+}
+
+/// The base prompt with its workflow and tool sections replaced by the
+/// investigation text. The base text is returned unchanged if its section
+/// markers are not found exactly once.
+fn investigation_template(template: &str) -> String {
+    const START: &str = "## Workflow\n";
+    const END: &str = "## What to Extract\n";
+    match (template.find(START), template.find(END)) {
+        (Some(start), Some(end))
+            if start < end
+                && template.matches(START).count() == 1
+                && template.matches(END).count() == 1 =>
+        {
+            // The file ends with one newline; the blank line before the next
+            // section is added here.
+            format!(
+                "{}{}\n{}",
+                &template[..start],
+                include_str!("../../prompts/agentic_workflow_investigate.txt"),
+                &template[end..]
+            )
+        }
+        _ => template.to_string(),
+    }
+}
+
+/// Tell the extractor the time the source declares for its content, in the
+/// same words on every prompt path (agentic, direct and fallback).
+fn append_source_timestamp(prompt: &mut String, source_timestamp: Option<&DateTime<Utc>>) {
+    if let Some(source_timestamp) = source_timestamp {
+        prompt.push_str("\n\nSource timestamp:\n");
+        prompt.push_str(&source_timestamp.to_rfc3339());
+    }
 }
 
 /// Builds the agentic extraction prompt.
@@ -1050,9 +1638,15 @@ fn build_agentic_extraction_prompt(input: AgenticPromptInput<'_>) -> String {
         sidecar_text,
         source_timestamp,
         media_attachments,
+        investigate,
     } = input;
-    let mut template = AGENTIC_EXTRACTION_PROMPT_TEMPLATE
-        .replace("{{EVIDENCE_CONTEXT}}", EVIDENCE_CONTEXT_GUIDANCE);
+    // Trusted template text only; caller and source content come later.
+    let base = if investigate {
+        investigation_template(AGENTIC_EXTRACTION_PROMPT_TEMPLATE)
+    } else {
+        AGENTIC_EXTRACTION_PROMPT_TEMPLATE.to_string()
+    };
+    let mut template = base.replace("{{EVIDENCE_CONTEXT}}", EVIDENCE_CONTEXT_GUIDANCE);
 
     resolve_conditional(&mut template, "EXTRACTION_SKILL", skill_body);
     resolve_conditional(&mut template, "SPACE_PURPOSE", purpose);
@@ -1086,10 +1680,7 @@ fn build_agentic_extraction_prompt(input: AgenticPromptInput<'_>) -> String {
         template.push_str(sidecar.trim());
     }
 
-    if let Some(source_timestamp) = source_timestamp {
-        template.push_str("\n\nSource timestamp:\n");
-        template.push_str(&source_timestamp.to_rfc3339());
-    }
+    append_source_timestamp(&mut template, source_timestamp);
 
     if !media_attachments.is_empty() {
         template.push_str(
@@ -1962,7 +2553,46 @@ pub struct AgenticExtractor {
 }
 
 impl AgenticExtractor {
+    /// Creates an agentic extractor after validating the process settings it
+    /// reads from the environment ([`validate_agentic_extraction_settings`]).
+    ///
+    /// The first validation fixes the fallback zone for this process. Unset
+    /// is a supported configuration.
+    ///
+    /// # Errors
+    ///
+    /// `PipelineError::ConfigError` when [`SOURCE_LOCAL_TIMEZONE_ENV`] is not
+    /// blank and is not an IANA time zone name, or differs from the zone
+    /// already fixed for this process.
+    pub fn try_new(config: AgenticExtractorConfig) -> Result<Self, PipelineError> {
+        validate_agentic_extraction_settings()?;
+        Ok(Self::new(config))
+    }
+
+    /// [`Self::try_new`] with the zone setting passed in instead of read from
+    /// the environment.
+    ///
+    /// Succeeds when the process has no fixed zone yet (this setting fixes
+    /// it) or is already fixed to the same setting.
+    ///
+    /// # Errors
+    ///
+    /// `PipelineError::ConfigError`, without echoing either setting, for a
+    /// `source_local_timezone` that is not blank and not an IANA time zone
+    /// name, or that differs from the zone already fixed for this process,
+    /// whether an earlier initialization or an earlier parse fixed it.
+    pub fn try_new_with_source_local_timezone_setting(
+        config: AgenticExtractorConfig,
+        source_local_timezone: Option<&str>,
+    ) -> Result<Self, PipelineError> {
+        fix_source_local_timezone_in(&SOURCE_LOCAL_TIMEZONE, source_local_timezone)?;
+        Ok(Self::new(config))
+    }
+
     /// Creates a new agentic extractor with the given configuration.
+    ///
+    /// Does not validate environment settings; a host should initialize its
+    /// extractor with [`Self::try_new`].
     #[must_use]
     pub fn new(config: AgenticExtractorConfig) -> Self {
         let manifest = PluginManifest {
@@ -2020,188 +2650,497 @@ impl AgenticExtractor {
 
     /// Independent, tool-free support verification using the same governed
     /// provider binding as extraction. Batched to keep response schemas bounded.
+    #[cfg(test)]
     async fn verify_support(
         &self,
         assertions: &mut [RawAssertion],
         ctx: &ExtractionContext,
         extraction_tokens: u64,
         overall_started: Instant,
-        #[allow(unused_variables)] llm: Arc<dyn AgentLlmClient>,
+        llm: Arc<dyn AgentLlmClient>,
     ) -> Result<u64, PipelineError> {
-        use super::support::{apply_support_verdicts, support_candidates, SupportVerdict};
+        let proposed = super::support_context::ProposedClaim::snapshot(assertions);
+        let mut records = Vec::new();
+        self.verify_support_recorded(
+            super::support_context::VerifierSettings::from_env()?,
+            assertions,
+            &proposed,
+            ctx,
+            extraction_tokens,
+            overall_started,
+            llm,
+            &mut records,
+        )
+        .await
+    }
+
+    /// Verify support and write one record per proposed claim into
+    /// `records`: the claim as proposed, the verifier's decision and the
+    /// claim's disposition. `proposed` is the snapshot of the extractor's
+    /// output taken before evidence normalization, in the same order as
+    /// `assertions`. `settings` are the verifier settings of this run: they
+    /// select the prompt, the response schema and the response decoder
+    /// together.
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_support_recorded(
+        &self,
+        settings: super::support_context::VerifierSettings,
+        assertions: &mut [RawAssertion],
+        proposed: &[super::support_context::ProposedClaim],
+        ctx: &ExtractionContext,
+        extraction_tokens: u64,
+        overall_started: Instant,
+        #[allow(unused_variables)] llm: Arc<dyn AgentLlmClient>,
+        records: &mut Vec<super::ClaimVerdictRecord>,
+    ) -> Result<u64, PipelineError> {
+        use super::support::{apply_occurrence_support_verdicts, support_candidates};
         use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Response {
-            decisions: Vec<SupportVerdict>,
-        }
         let candidates = support_candidates(assertions, &ctx.node_text);
+        // What the verifier may read besides each quote, and the text it is
+        // read in: the whole revision when the node is a part of it, it fits
+        // and slicing it by the node's exact window yields the node text.
+        // Anything else narrows to quote-only.
+        let (evidence_context, window) = evidence_window(settings.context, ctx);
+        let document = super::support_context::SupportDocument {
+            text: window.text,
+            window_start: window.start,
+            window_end: window.end,
+            source_time: ctx.source_timestamp,
+            local_timezone: declared_source_timezone(),
+            // What the extractor was told, with the origin of each piece.
+            // None of it is source evidence, and only what an operator set
+            // reaches the verifier as operator context: the title and a
+            // purpose from document or source metadata are source metadata.
+            guidance: super::support_context::SupportGuidance {
+                purpose: ctx.purpose.as_deref(),
+                purpose_origin: ctx.purpose_origin,
+                strategy: ctx.skill_body.as_deref(),
+                strategy_selected_by: ctx.skill_origin,
+                strategy_operator_bound: ctx.skill_operator_bound,
+                title: ctx.doc_title.as_deref(),
+            },
+        };
+        // Every quote at its position in that text. A quote that cannot be
+        // placed fails verification as a whole.
+        let positions = super::support_context::quote_positions(
+            evidence_context,
+            &candidates,
+            assertions,
+            &document,
+        )?;
+        let evidence_digest =
+            super::support_context::evidence_digest(evidence_context, &document, &positions);
+        // The occurrence rule decides whether the verifier is asked about
+        // occurrences at all. Off: prompt, schema and receipts are what they
+        // were before the rule.
+        let occurrence_rule = settings.occurrence_rule;
+        // Request correlation belongs to the new verification contract,
+        // which was decided from the settings this run started with. It
+        // does not depend on what this verification narrows to or records.
+        // Off: no id in the request, and the prompt, schema and decoder
+        // from before correlation.
+        let correlate = settings.new_contract;
+        let system_prompt = super::support_context::support_system_prompt(
+            evidence_context,
+            occurrence_rule,
+            correlate,
+        );
+        let request_scope = super::support_context::RequestScope {
+            work_run: ctx.work_run_id.as_ref().map(ToString::to_string),
+            revision: ctx.revision_id.to_string(),
+            node: ctx.node_id.to_string(),
+            repair: ctx.is_repair(),
+            system_prompt: &system_prompt,
+            context: evidence_context,
+            window: (window.start, window.end),
+            occurrence_rule,
+            evidence_digest: evidence_digest.as_deref(),
+        };
         let factory = AgentFactory::new(std::path::PathBuf::from("/tmp/elephant-support"));
-        let schema = OutputSchema::new(json!({
-            "type": "object", "additionalProperties": false,
-            "required": ["decisions"], "properties": {"decisions": {
-                "type": "array", "items": {"type": "object", "additionalProperties": false,
-                    "required": ["index", "supported"], "properties": {
-                        "index": {"type": "integer", "minimum": 0},
-                        "supported": {"type": "boolean"}
-                    }}
-            }}
-        }))
-        .map_err(|error| PipelineError::ConfigError(error.to_string()))?
-        .with_name("assertion_support")
-        .strict();
+        let mut decision_properties = json!({
+            "index": {"type": "integer", "minimum": 0},
+            "supported": {"type": "boolean"}
+        });
+        let mut decision_required = vec!["index", "supported"];
+        if occurrence_rule {
+            decision_properties["occurrence"] = json!({"type": "boolean"});
+            decision_required.push("occurrence");
+        }
+        let response_properties = json!({"decisions": {
+            "type": "array", "items": {"type": "object", "additionalProperties": false,
+                "required": decision_required, "properties": decision_properties}
+        }});
+        // Correlated: the agent gets NO output schema. With one, the agent
+        // validates the verifier's reply against the schema as the provider
+        // adapter compiled it and, when that fails, asks the verifier again
+        // itself, before Recall has seen the reply. Without one, every agent
+        // run is exactly one physical request and returns the reply as text:
+        // Recall parses it, checks the echo first, validates the envelope and
+        // owns the whole allowance of physical requests for malformed output.
+        // Uncorrelated: the strict schema from before correlation, validated
+        // and repaired by the agent as before.
+        let schema = if correlate {
+            None
+        } else {
+            Some(
+                OutputSchema::new(json!({
+                    "type": "object", "additionalProperties": false,
+                    "required": ["decisions"], "properties": response_properties
+                }))
+                .map_err(|error| PipelineError::ConfigError(error.to_string()))?
+                .with_name("assertion_support")
+                .strict(),
+            )
+        };
         let budget = resolve_budget(&self.config.budget, &ctx.budget);
         let max_duration = Duration::from_secs(u64::from(budget.max_wall_time_secs));
         let mut usage = 0_u64;
         let mut verdicts = Vec::with_capacity(candidates.len());
         let mut verification_identity: Option<String> = None;
-        for batch in candidates.chunks(32) {
-            let observed_tokens = boxed_extraction_phase(|| {
-                measured_extraction_tokens(ctx, extraction_tokens.saturating_add(usage))
-            })
-            .await?;
-            let remaining_tokens = u64::from(budget.max_tokens)
-                .checked_sub(observed_tokens)
-                .filter(|remaining| *remaining > 0)
-                .ok_or_else(|| {
-                    PipelineError::BudgetExceeded(
-                        "No token budget remains for independent support verification".into(),
-                    )
-                })?;
-            let remaining_time = max_duration
-                .checked_sub(overall_started.elapsed())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or_else(|| {
-                    PipelineError::BudgetExceeded(
-                        "No time budget remains for independent support verification".into(),
-                    )
-                })?;
-            let mut build = AgentBuildConfig::new(self.config.model.clone());
-            // Local defaults precede the final space-authorized provider policy.
-            build.provider_params = extraction_effort_params(&build.model);
-            // Use the caller's governed client, including revocation and usage
-            // wrappers. A fresh factory must never choose an ambient provider.
-            let binding_identity = if let Some(storage) = &ctx.storage {
-                let binding = boxed_extraction_phase(|| {
-                    crate::provider_dispatch::govern_agent_build(
-                        elephant_storage::SpaceConfigRepository::new(storage.clone()),
-                        &ctx.space_id,
-                        elephant_types::provider_binding::ModelOperation::SupportVerification,
-                        &mut build,
-                    )
+        let mut answered: Vec<super::support_context::AnsweredBatch> = Vec::new();
+        for (batch_number, batch) in candidates.chunks(32).enumerate() {
+            // The id of this request, generated here on the trusted side
+            // before dispatch and bound to exactly what is sent.
+            let request_id = correlate.then(super::support_context::new_request_id);
+            let prompt = super::support_context::support_batch_input(
+                evidence_context,
+                batch,
+                &document,
+                &positions,
+                request_id.as_deref(),
+            )?;
+            let request = request_id.as_deref().map(|id| {
+                super::support_context::bind_request(id, batch_number, &prompt, &request_scope)
+            });
+            // One pass per physical request. Only a correlated envelope
+            // that echoed its id and then failed the local validation of
+            // its decisions comes round again.
+            let mut correlated_dispatches = 0_u32;
+            let mut malformed_before = false;
+            let decisions = loop {
+                let observed_tokens = boxed_extraction_phase(|| {
+                    measured_extraction_tokens(ctx, extraction_tokens.saturating_add(usage))
                 })
                 .await?;
-                serde_json::to_string(&json!({ "model": build.model, "binding": binding,
+                let remaining_tokens = u64::from(budget.max_tokens)
+                    .checked_sub(observed_tokens)
+                    .filter(|remaining| *remaining > 0)
+                    .ok_or_else(|| {
+                        PipelineError::BudgetExceeded(
+                            "No token budget remains for independent support verification".into(),
+                        )
+                    })?;
+                let remaining_time = max_duration
+                    .checked_sub(overall_started.elapsed())
+                    .filter(|remaining| !remaining.is_zero())
+                    .ok_or_else(|| {
+                        PipelineError::BudgetExceeded(
+                            "No time budget remains for independent support verification".into(),
+                        )
+                    })?;
+                let mut build = AgentBuildConfig::new(self.config.model.clone());
+                // Local defaults precede the final space-authorized provider policy.
+                build.provider_params = extraction_effort_params(&build.model);
+                // Use the caller's governed client, including revocation and usage
+                // wrappers. A fresh factory must never choose an ambient provider.
+                let binding_identity = if let Some(storage) = &ctx.storage {
+                    let binding = boxed_extraction_phase(|| {
+                        crate::provider_dispatch::govern_agent_build(
+                            elephant_storage::SpaceConfigRepository::new(storage.clone()),
+                            &ctx.space_id,
+                            elephant_types::provider_binding::ModelOperation::SupportVerification,
+                            &mut build,
+                        )
+                    })
+                    .await?;
+                    let mut identity = json!({ "model": build.model, "binding": binding,
                     "request_policy": "space-governed-defaults-v1",
-                    "prompt": super::AssertionValidator::hash_quote(include_str!("../../prompts/assertion_support.txt")) }))
-                    .map_err(|error| PipelineError::ConfigError(error.to_string()))?
-            } else {
-                #[cfg(test)]
-                {
-                    build.agent_llm_client_override = Some(llm.clone());
-                    self.config.model.clone()
-                }
-                #[cfg(not(test))]
+                    "prompt": super::AssertionValidator::hash_quote(&system_prompt) });
+                    // Quote-only keeps the identity it always had. A wider
+                    // context names its contract beside the composed prompt hash.
+                    if let (Some(contract), Some(fields)) = (
+                        super::support_context::context_contract(evidence_context),
+                        identity.as_object_mut(),
+                    ) {
+                        fields.insert("evidence_context".into(), json!(contract));
+                        // Binds the verdict to the revision text, the node's
+                        // window, every quote position, the declared time and
+                        // zone and the guidance shown.
+                        fields.insert("evidence".into(), json!(evidence_digest));
+                    }
+                    serde_json::to_string(&identity)
+                        .map_err(|error| PipelineError::ConfigError(error.to_string()))?
+                } else {
+                    #[cfg(test)]
+                    {
+                        build.agent_llm_client_override = Some(llm.clone());
+                        self.config.model.clone()
+                    }
+                    #[cfg(not(test))]
+                    {
+                        return Err(PipelineError::ConfigError(
+                            "Support verification requires a governed space binding".into(),
+                        ));
+                    }
+                };
+                if verification_identity
+                    .as_ref()
+                    .is_some_and(|identity| identity != &binding_identity)
                 {
                     return Err(PipelineError::ConfigError(
-                        "Support verification requires a governed space binding".into(),
+                        "Support verification binding changed between batches".into(),
                     ));
                 }
-            };
-            if verification_identity
-                .as_ref()
-                .is_some_and(|identity| identity != &binding_identity)
-            {
-                return Err(PipelineError::ConfigError(
-                    "Support verification binding changed between batches".into(),
-                ));
-            }
-            verification_identity = Some(binding_identity);
-            build.system_prompt = meerkat_core::SystemPromptOverride::Set(
-                include_str!("../../prompts/assertion_support.txt").to_string(),
-            );
-            build.output_schema = Some(schema.clone());
-            build.override_builtins = ToolCategoryOverride::Disable;
-            build.override_memory = ToolCategoryOverride::Disable;
-            build.override_comms = ToolCategoryOverride::Disable;
-            build.structured_output_retries = Some(1);
-            build.override_shell = ToolCategoryOverride::Disable;
-            build.override_mob = ToolCategoryOverride::Disable;
-            build.max_tokens = Some(
-                u32::try_from(remaining_tokens.min(4_000))
-                    .map_err(|error| PipelineError::ConfigError(error.to_string()))?,
-            );
-            build.budget_limits = Some(
-                BudgetLimits::default()
-                    .with_max_tokens(remaining_tokens)
-                    .with_max_duration(remaining_time),
-            );
-            let mut agent: DynAgent = {
-                // Keep the borrowed config alive only for this build statement.
-                let verifier_config = meerkat_core::Config::default();
-                boxed_extraction_phase(|| factory.build_agent(build, &verifier_config))
-                    .await
-                    .map_err(|error| {
-                        failure::build(
-                            "support_agent_build",
-                            "Support verifier build failed",
-                            &error,
+                verification_identity = Some(binding_identity);
+                build.system_prompt =
+                    meerkat_core::SystemPromptOverride::Set(system_prompt.clone());
+                build.output_schema = schema.clone();
+                build.override_builtins = ToolCategoryOverride::Disable;
+                build.override_memory = ToolCategoryOverride::Disable;
+                build.override_comms = ToolCategoryOverride::Disable;
+                build.structured_output_retries = Some(u32::from(!correlate));
+                // Correlated: listen to the agent's events for this run.
+                let mut retry_events = correlate.then(|| {
+                    let (events, received) = tokio::sync::mpsc::channel(256);
+                    build.event_tx = Some(events);
+                    received
+                });
+                build.override_shell = ToolCategoryOverride::Disable;
+                build.override_mob = ToolCategoryOverride::Disable;
+                build.max_tokens = Some(
+                    u32::try_from(remaining_tokens.min(4_000))
+                        .map_err(|error| PipelineError::ConfigError(error.to_string()))?,
+                );
+                build.budget_limits = Some(
+                    BudgetLimits::default()
+                        .with_max_tokens(remaining_tokens)
+                        .with_max_duration(remaining_time),
+                );
+                let mut agent: DynAgent = {
+                    // Keep the borrowed config alive only for this build statement.
+                    let mut verifier_config = meerkat_core::Config::default();
+                    if correlate {
+                        // The agent repeats a provider call that failed or
+                        // came back empty under this retry policy, inside
+                        // the run and before Recall sees anything. Each
+                        // repetition is a physical request, so the policy
+                        // is capped to the slots this batch has left after
+                        // the request itself: with one slot left the agent
+                        // may not repeat at all. While slots remain the
+                        // existing policy applies unchanged.
+                        let slots = SUPPORT_OUTPUT_DISPATCHES.saturating_sub(correlated_dispatches);
+                        verifier_config.retry.max_retries = verifier_config
+                            .retry
+                            .max_retries
+                            .min(slots.saturating_sub(1));
+                    }
+                    boxed_extraction_phase(|| factory.build_agent(build, &verifier_config))
+                        .await
+                        .map_err(|error| {
+                            failure::build(
+                                "support_agent_build",
+                                "Support verifier build failed",
+                                &error,
+                            )
+                        })?
+                };
+                let input = prompt.clone();
+                // The agent repeats a provider call that failed or came back
+                // empty under its own retry policy, inside one run. Those
+                // physical requests are counted here from the agent's retry
+                // events, so that they are charged to the allowance too.
+                let (result, agent_retries) = boxed_extraction_phase(|| {
+                    run_counting_retries(&mut agent, input, retry_events.as_mut())
+                })
+                .await;
+                // Close the event channel before anything else is awaited.
+                drop(agent);
+                // Every provider request this run made counts against the
+                // allowance, whatever made the agent send it: the request
+                // itself and each repetition the agent announced.
+                correlated_dispatches = correlated_dispatches
+                    .saturating_add(1)
+                    .saturating_add(agent_retries);
+                let result = match result {
+                    // The provider returned nothing, and the agent's retries
+                    // (capped to the slots that were left) are spent. After
+                    // malformed output on this batch that is the end of the
+                    // same allowance: invalid structured output, as when the
+                    // agent's own repair turn comes back empty for an
+                    // uncorrelated request. Without earlier malformed output
+                    // it stays the provider failure it is.
+                    Err(error)
+                        if correlate && malformed_before && is_empty_provider_response(&error) =>
+                    {
+                        return Err(PipelineError::ExtractionFailure {
+                            stage: "structured_output",
+                            code: "structured_output_invalid",
+                            detail: format!(
+                                "Structured extraction failed after {} attempts: the response was empty",
+                                SUPPORT_OUTPUT_DISPATCHES - 1
+                            ),
+                        });
+                    }
+                    other => other.map_err(|error| {
+                        failure::run("support_agent_run", "Support verifier failed", &error)
+                    })?,
+                };
+                require_completed_extraction_run(&result)?;
+                if result.tool_calls != 0 {
+                    return Err(PipelineError::ValidationError(
+                        "Support verification attempted a tool call".into(),
+                    ));
+                }
+                usage = usage.saturating_add(result.usage.total_tokens());
+                if boxed_extraction_phase(|| {
+                    measured_extraction_tokens(ctx, extraction_tokens.saturating_add(usage))
+                })
+                .await?
+                    > u64::from(budget.max_tokens)
+                    || overall_started.elapsed() > max_duration
+                {
+                    return Err(PipelineError::BudgetExceeded(
+                        "Independent support verification exceeded the extraction budget".into(),
+                    ));
+                }
+                let Some(sent) = request_id.as_deref() else {
+                    // Uncorrelated: the agent validated the structured output.
+                    let output = result.structured_output.ok_or_else(|| {
+                        PipelineError::ExtractionError(
+                            "Support verifier omitted structured decisions".into(),
                         )
-                    })?
+                    })?;
+                    break decode_support_decisions(output, occurrence_rule, None)?;
+                };
+                // Correlated: the reply is text that Recall reads itself.
+                let reply = super::support_context::parse_verdict_text(&result.text);
+                let malformed = match &reply {
+                    Some(envelope) if super::support_context::is_verdict_envelope(envelope) => {
+                        // The echo boundary: the id of a verdict envelope is
+                        // checked before anything else in it. A missing,
+                        // unusable or foreign id ends the verification on
+                        // this physical response, whatever else it holds.
+                        super::support_context::require_request_echo(
+                            sent,
+                            envelope.get("request_id"),
+                        )?;
+                        // Only an envelope that belongs to this request is
+                        // held to the complete shape.
+                        super::support_context::validate_correlated_envelope(
+                            envelope,
+                            occurrence_rule,
+                        )
+                        .err()
+                    }
+                    Some(_) => Some("the response is not a verdict envelope".to_string()),
+                    None => Some("the response is not JSON".to_string()),
+                };
+                match (malformed, reply) {
+                    (None, Some(envelope)) => {
+                        break decode_support_decisions(envelope, occurrence_rule, Some(sent))?;
+                    }
+                    // Malformed output of either form is invalid structured
+                    // output: the same request is sent again, within ONE
+                    // allowance of SUPPORT_OUTPUT_DISPATCHES physical
+                    // requests for the batch.
+                    (reason, _) => {
+                        if correlated_dispatches < SUPPORT_OUTPUT_DISPATCHES {
+                            malformed_before = true;
+                            continue;
+                        }
+                        return Err(PipelineError::ExtractionFailure {
+                            stage: "structured_output",
+                            code: "structured_output_invalid",
+                            detail: format!(
+                                "Structured extraction failed after {} attempts: Schema validation failed: {}",
+                                SUPPORT_OUTPUT_DISPATCHES - 1,
+                                reason.unwrap_or_default()
+                            ),
+                        });
+                    }
+                }
             };
-            let prompt = serde_json::to_string(batch)
-                .map_err(|error| PipelineError::ConfigError(error.to_string()))?;
-            let result = boxed_extraction_phase(|| agent.run(ContentInput::Text(prompt)))
-                .await
-                .map_err(|error| {
-                    failure::run("support_agent_run", "Support verifier failed", &error)
-                })?;
-            require_completed_extraction_run(&result)?;
-            if result.tool_calls != 0 {
-                return Err(PipelineError::ValidationError(
-                    "Support verification attempted a tool call".into(),
-                ));
-            }
-            usage = usage.saturating_add(result.usage.total_tokens());
-            if boxed_extraction_phase(|| {
-                measured_extraction_tokens(ctx, extraction_tokens.saturating_add(usage))
-            })
-            .await?
-                > u64::from(budget.max_tokens)
-                || overall_started.elapsed() > max_duration
-            {
-                return Err(PipelineError::BudgetExceeded(
-                    "Independent support verification exceeded the extraction budget".into(),
-                ));
-            }
-            let response: Response =
-                serde_json::from_value(result.structured_output.ok_or_else(|| {
-                    PipelineError::ExtractionError(
-                        "Support verifier omitted structured decisions".into(),
-                    )
-                })?)
-                .map_err(|error| {
-                    PipelineError::ExtractionError(format!("Invalid support verification: {error}"))
-                })?;
             // Validate each batch before accumulating; duplicate or cross-batch
             // indices cannot manufacture a complete set of supported claims.
             let expected: std::collections::BTreeSet<_> =
                 batch.iter().map(|candidate| candidate.index).collect();
-            let returned: std::collections::BTreeSet<_> = response
-                .decisions
-                .iter()
-                .map(|verdict| verdict.index)
-                .collect();
-            if expected != returned || batch.len() != response.decisions.len() {
+            let returned: std::collections::BTreeSet<_> =
+                decisions.iter().map(|verdict| verdict.index).collect();
+            if expected != returned || batch.len() != decisions.len() {
                 return Err(PipelineError::ValidationError(
                     "Incomplete support verification batch".into(),
                 ));
             }
-            verdicts.extend(response.decisions);
+            verdicts.extend(decisions);
+            answered.push(super::support_context::AnsweredBatch {
+                indices: batch.iter().map(|candidate| candidate.index).collect(),
+                request,
+            });
         }
+        // Every response has been checked against its own request. Receipts
+        // are minted only now, under one identity that names the correlated
+        // requests of this verification (unchanged when there are none).
+        let verification_identity = verification_identity
+            .map(|identity| super::support_context::correlated_identity(&identity, &answered));
+        let recorded_verifier = verification_identity.clone();
         if let Some(identity) = verification_identity {
-            apply_support_verdicts(assertions, &candidates, &verdicts, &identity)?;
+            if occurrence_rule {
+                // One call decides support and occurrence, so one identity
+                // (model, governed binding and prompt hash) names both.
+                apply_occurrence_support_verdicts(
+                    assertions,
+                    &candidates,
+                    &verdicts,
+                    &identity,
+                    &identity,
+                )?;
+            } else {
+                // The verifier was not asked about occurrences: receipts as
+                // before the rule. The strict decoder above has already
+                // refused a response that carried an occurrence decision.
+                super::support::apply_support_verdicts_before_occurrence_contract(
+                    assertions,
+                    &candidates,
+                    &verdicts
+                        .iter()
+                        .map(|verdict| super::support::SupportVerdict {
+                            index: verdict.index,
+                            supported: verdict.supported,
+                        })
+                        .collect::<Vec<_>>(),
+                    &identity,
+                )?;
+            }
         }
+        // Verdict records are part of the sealed verification format. With
+        // the evidence context, the unsupported-claims policy and the
+        // occurrence rule at their defaults nothing is recorded and the
+        // staged payload is what it was.
+        if !settings.new_contract {
+            records.clear();
+            return Ok(usage);
+        }
+        *records = super::support_context::claim_verdict_records(
+            proposed,
+            assertions,
+            &candidates
+                .iter()
+                .map(|candidate| candidate.index)
+                .collect::<Vec<_>>(),
+            &verdicts
+                .iter()
+                .map(|verdict| {
+                    (
+                        verdict.index,
+                        verdict.supported,
+                        verdict.occurrence.filter(|_| occurrence_rule),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            evidence_digest.as_deref(),
+            recorded_verifier.as_deref(),
+        );
+        super::support_context::bind_verification_requests(records, &answered);
         Ok(usage)
     }
 
@@ -2237,23 +3176,21 @@ impl AgenticExtractor {
         use meerkat_core::Config;
         use std::path::PathBuf;
 
+        // Read once: the verifier's prompt, schema and decoder, and what the
+        // extractor is told about verification, all follow the same settings.
+        // The worker freezes them before dispatch; a direct caller's are
+        // read here, once.
+        let verification = match &ctx.verification {
+            Some(frozen) => frozen.clone(),
+            None => super::VerificationSnapshot::from_env()?,
+        };
+        let verifier_settings = verification.verifier();
+
         let budget = resolve_budget(&self.config.budget, &ctx.budget);
         let overall_started = Instant::now();
 
         let prompt_started = Instant::now();
-        let mut prompt = build_agentic_extraction_prompt(AgenticPromptInput {
-            text: &ctx.node_text,
-            doc_id: ctx.doc_id.as_deref(),
-            doc_title: ctx.doc_title.as_deref(),
-            purpose: ctx.purpose.as_deref(),
-            skill_body: ctx.skill_body.as_deref(),
-            known_entities: &ctx.known_entities,
-            sidecar_text: ctx.sidecar_text.as_deref(),
-            source_timestamp: ctx.source_timestamp.as_ref(),
-            media_attachments: &ctx.media_attachments,
-        });
-        append_repair_context(&mut prompt, &ctx)?;
-        append_action_disposition_guidance(&mut prompt);
+        let prompt = agentic_prompt_for(&ctx, verifier_settings.context)?;
         let prompt_ms = prompt_started.elapsed().as_millis();
 
         // Wrap the dispatcher with a ReadTextRange tool for evidence verification
@@ -2285,14 +3222,7 @@ impl AgenticExtractor {
                 direct_threshold_tokens,
                 "Using direct structured extraction for large text span"
             );
-            let mut direct_prompt = build_extraction_prompt(
-                &ctx.node_text,
-                ctx.purpose.as_deref(),
-                ctx.skill_body.as_deref(),
-                &ctx.known_entities,
-            );
-            append_repair_context(&mut direct_prompt, &ctx)?;
-            append_action_disposition_guidance(&mut direct_prompt);
+            let direct_prompt = direct_prompt_for(&ctx, verifier_settings.context)?;
             let mut direct_build = AgentBuildConfig::new(self.config.model.clone());
             #[cfg(test)]
             {
@@ -2363,22 +3293,45 @@ impl AgenticExtractor {
             );
 
             let normalize_started = Instant::now();
+            // The proposal exactly as returned, before normalization.
+            let proposed = super::support_context::ProposedClaim::snapshot(&raw_assertions);
             let mut raw_assertions = normalize_extracted_assertions(raw_assertions, &ctx);
             eprintln!(
                 "[agentic] direct support begin: assertions={}",
                 raw_assertions.len()
             );
+            let mut claim_verdicts = Vec::new();
             let verification_tokens = boxed_extraction_phase(|| {
-                self.verify_support(
+                self.verify_support_recorded(
+                    verifier_settings,
                     &mut raw_assertions,
+                    &proposed,
                     &ctx,
                     direct_result.usage.total_tokens(),
                     overall_started,
                     llm.clone(),
+                    &mut claim_verdicts,
                 )
             })
             .await?;
             eprintln!("[agentic] direct support complete");
+            let proposed_count = raw_assertions.len();
+            let staged_indices = super::unsupported_claims::staged_after_policy(
+                &mut raw_assertions,
+                &claim_verdicts,
+                verification.policy(),
+                ctx.is_repair(),
+            );
+            let dropped_unsupported = proposed_count - staged_indices.len();
+            if dropped_unsupported > 0 {
+                // Counts only: a claim is model output derived from source text.
+                tracing::warn!(
+                    dropped = dropped_unsupported,
+                    kept = raw_assertions.len(),
+                    repair = ctx.is_repair(),
+                    "unsupported_claims_dropped: claims without independent support were removed from the proposal"
+                );
+            }
             let normalize_ms = normalize_started.elapsed().as_millis();
 
             let tokens_used = direct_result
@@ -2414,6 +3367,7 @@ impl AgenticExtractor {
                 u32::try_from(tokens_used).unwrap_or(u32::MAX),
                 self.config.model.clone(),
             )
+            .with_claim_verdicts(claim_verdicts, Some(verification.clone()), staged_indices)
             .with_action_disposition_proposals(action_proposals));
         }
 
@@ -2512,14 +3466,7 @@ impl AgenticExtractor {
                     model = %self.config.model,
                     "Agentic extraction returned empty structured/text output; retrying once with direct structured extraction prompt"
                 );
-                let mut fallback_prompt = build_extraction_prompt(
-                    &ctx.node_text,
-                    ctx.purpose.as_deref(),
-                    ctx.skill_body.as_deref(),
-                    &ctx.known_entities,
-                );
-                append_repair_context(&mut fallback_prompt, &ctx)?;
-                append_action_disposition_guidance(&mut fallback_prompt);
+                let fallback_prompt = direct_prompt_for(&ctx, verifier_settings.context)?;
                 let mut fallback_build = AgentBuildConfig::new(self.config.model.clone());
                 #[cfg(test)]
                 {
@@ -2614,16 +3561,21 @@ impl AgenticExtractor {
         eprintln!("[agentic] parsed: assertions={}", raw_assertions.len());
 
         let normalize_started = Instant::now();
+        // The proposal exactly as returned, before normalization.
+        let proposed = super::support_context::ProposedClaim::snapshot(&raw_assertions);
         let mut raw_assertions = normalize_extracted_assertions(raw_assertions, &ctx);
         eprintln!(
             "[agentic] support begin: assertions={}",
             raw_assertions.len()
         );
+        let mut claim_verdicts = Vec::new();
         // Keep the separately governed verifier's state out of the extraction
         // poll frame. Its original budget, approvals and observer stay intact.
         let verification_tokens = boxed_extraction_phase(|| {
-            self.verify_support(
+            self.verify_support_recorded(
+                verifier_settings,
                 &mut raw_assertions,
+                &proposed,
                 &ctx,
                 run_result
                     .usage
@@ -2631,10 +3583,28 @@ impl AgenticExtractor {
                     .saturating_add(fallback_tokens),
                 overall_started,
                 llm.clone(),
+                &mut claim_verdicts,
             )
         })
         .await?;
         eprintln!("[agentic] support complete");
+        let proposed_count = raw_assertions.len();
+        let staged_indices = super::unsupported_claims::staged_after_policy(
+            &mut raw_assertions,
+            &claim_verdicts,
+            verification.policy(),
+            ctx.is_repair(),
+        );
+        let dropped_unsupported = proposed_count - staged_indices.len();
+        if dropped_unsupported > 0 {
+            // Counts only: a claim is model output derived from source text.
+            tracing::warn!(
+                dropped = dropped_unsupported,
+                kept = raw_assertions.len(),
+                repair = ctx.is_repair(),
+                "unsupported_claims_dropped: claims without independent support were removed from the proposal"
+            );
+        }
         let normalize_ms = normalize_started.elapsed().as_millis();
 
         let tokens_used = run_result
@@ -2673,6 +3643,7 @@ impl AgenticExtractor {
             u32::try_from(tokens_used).unwrap_or(u32::MAX),
             self.config.model.clone(),
         )
+        .with_claim_verdicts(claim_verdicts, Some(verification.clone()), staged_indices)
         .with_action_disposition_proposals(action_proposals))
     }
 }
@@ -3052,7 +4023,7 @@ mod tests {
     impl AgentLlmClient for MockLlmClient {
         async fn stream_response(
             &self,
-            _messages: &[Message],
+            messages: &[Message],
             _tools: &[Arc<ToolDef>],
             _max_tokens: u32,
             _temperature: Option<f32>,
@@ -3068,6 +4039,7 @@ mod tests {
                 ));
             }
             let (blocks, stop_reason, usage) = responses.remove(0).into_parts();
+            let blocks = echo_request_id(messages, blocks);
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let usage =
                 meerkat_core::TurnUsage::host_declared(self.provider(), self.model(), usage)
@@ -3082,6 +4054,47 @@ mod tests {
         fn model(&self) -> &str {
             "mock-model"
         }
+    }
+
+    /// The scripted verifier follows the request protocol like a compliant
+    /// model: when the request is correlated and the scripted answer is a
+    /// decisions object without an id, the request's id is echoed. Tests of
+    /// a missing or foreign id use their own verifier.
+    fn echo_request_id(messages: &[Message], blocks: Vec<AssistantBlock>) -> Vec<AssistantBlock> {
+        let mut texts = Vec::new();
+        for message in messages {
+            if let Message::User(user) = message {
+                if let Ok(value) = serde_json::to_value(user) {
+                    string_leaves(&value, &mut texts);
+                }
+            }
+        }
+        let Some(request_id) = texts
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .find_map(|input| input.get("request_id").cloned())
+        else {
+            return blocks;
+        };
+        blocks
+            .into_iter()
+            .map(|block| match block {
+                AssistantBlock::Text { text, meta } => {
+                    let text = match serde_json::from_str::<serde_json::Value>(&text) {
+                        Ok(serde_json::Value::Object(mut answer))
+                            if answer.contains_key("decisions")
+                                && !answer.contains_key("request_id") =>
+                        {
+                            answer.insert("request_id".into(), request_id.clone());
+                            serde_json::Value::Object(answer).to_string()
+                        }
+                        _ => text,
+                    };
+                    AssistantBlock::Text { text, meta }
+                }
+                other => other,
+            })
+            .collect()
     }
 
     #[derive(Debug)]
@@ -3218,6 +4231,79 @@ mod tests {
             assert!(body["input"]
                 .to_string()
                 .contains("Alice works at Acme Corp"));
+        });
+    }
+
+    #[test]
+    fn correlated_verification_sends_one_governed_request_without_an_output_schema() {
+        run_factory_test(|| async {
+            use crate::extraction::support_context::{ProposedClaim, VerifierSettings};
+            use crate::governed_request_test_fixture::{RequestFixture, SPACE};
+            use elephant_types::provider_binding::ModelOperation;
+
+            // The real governed provider client of the space binding, with a
+            // local endpoint that captures the one physical request and
+            // refuses it.
+            let fixture = RequestFixture::new(ModelOperation::SupportVerification).await;
+            let mut config = make_config();
+            config.model = "gpt-6.1-sol".into();
+            let extractor = AgenticExtractor::new(config);
+            let mut ctx = make_context().with_storage(Some(fixture.storage.clone()));
+            ctx.space_id = SPACE.into();
+            let parsed = parse_llm_output(r#"{"assertions":[{
+                "subject_text":"Alice","predicate_text":"works at","object_text":"Acme Corp",
+                "object_literal":null,"evidence":{"start":0,"end":23,"quote":"Alice works at Acme Corp"},
+                "confidence":0.95,"subject_entity_type":"person","object_entity_type":"org"
+            }]}"#).unwrap();
+            let proposed = ProposedClaim::snapshot(&parsed);
+            let mut assertions = normalize_extracted_assertions(parsed, &ctx);
+            let unused_client = Arc::new(MockLlmClient::new(Vec::new()));
+            let mut records = Vec::new();
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::provider_dispatch::with_dispatch_credentials(
+                    fixture.credentials.clone(),
+                    extractor.verify_support_recorded(
+                        VerifierSettings {
+                            new_contract: true,
+                            ..VerifierSettings::default()
+                        },
+                        &mut assertions,
+                        &proposed,
+                        &ctx,
+                        0,
+                        Instant::now(),
+                        unused_client.clone(),
+                        &mut records,
+                    ),
+                ),
+            )
+            .await
+            .expect("support request deadline");
+            let body = fixture.captured_request().await;
+            // The governed transport was used, once, and its refusal is the
+            // verifier's failure: not a protocol failure, nothing applied.
+            assert_eq!(unused_client.call_count(), 0);
+            assert!(
+                matches!(&result, Err(PipelineError::ExtractionFailure { stage: "support_agent_run", detail: message, .. })
+                    if message.starts_with("Support verifier failed:")),
+                "{result:?}"
+            );
+            assert!(assertions[0].support_verification.is_none());
+            assert!(records.is_empty());
+            // The physical request carries the id with the candidates and
+            // NO output schema: neither the native format slot nor a
+            // compiled schema in the instructions. Nothing a provider
+            // adapter compiles stands between the reply and the echo check.
+            assert_eq!(body["model"], "gpt-6.1-sol");
+            assert!(body["text"].get("format").is_none(), "{}", body["text"]);
+            let request = body["input"].to_string();
+            assert!(request.contains("request_id"));
+            assert!(request.contains("Alice works at Acme Corp"));
+            assert!(!request.contains("<structured_output>"));
+            assert!(!request.contains("JSON Schema:"));
+            // The response shape is stated in the instructions instead.
+            assert!(request.contains("Respond with one JSON object of exactly this shape"));
         });
     }
 
@@ -4232,6 +5318,2382 @@ mod tests {
         });
     }
 
+    /// A text window whose proposal mixes supported and unsupported claims
+    /// over ONE quoted sentence: two readings the sentence states, and three
+    /// relations it does not.
+    const MIXED_TEXT: &str = "Bench log. During the morning run, the north valve opened at 2.0 turns and the south valve opened at 1.5 turns. No endurance run was made.";
+    const MIXED_QUOTE: &str = "During the morning run, the north valve opened at 2.0 turns and the south valve opened at 1.5 turns.";
+
+    fn mixed_proposal() -> String {
+        let start = MIXED_TEXT.find(MIXED_QUOTE).expect("quote in text");
+        let claim = |subject: &str,
+                     predicate: &str,
+                     object: Option<&str>,
+                     literal: Option<&str>| {
+            json!({
+                "subject_text": subject,
+                "predicate_text": predicate,
+                "object_text": object,
+                "object_literal": literal.map(|value| json!({"type": "string", "value": value})),
+                "evidence": {"start": start, "end": start + MIXED_QUOTE.len(), "quote": MIXED_QUOTE},
+                "confidence": 1.0,
+                "source_event_time": null,
+                "source_event_time_precision": null,
+                "event_title": null,
+                "subject_entity_id": null,
+                "subject_entity_type": "device",
+                "object_entity_id": null,
+                "object_entity_type": object.map(|_| "device"),
+                "significance": null
+            })
+        };
+        json!({
+            "action_disposition_proposals": [],
+            "assertions": [
+                claim("north valve", "supplied_by", Some("south valve"), None),
+                claim("north valve", "opened_at", None, Some("2.0 turns")),
+                claim("south valve", "calibrates", Some("north valve"), None),
+                claim("south valve", "opened_at", None, Some("1.5 turns")),
+                claim("bench log", "established_endurance", None, Some("five years")),
+            ]
+        })
+        .to_string()
+    }
+
+    fn scripted(text: String) -> LlmStreamResult {
+        LlmStreamResult::new(
+            vec![AssistantBlock::Text { text, meta: None }],
+            StopReason::EndTurn,
+            Usage {
+                input_tokens: 5,
+                output_tokens: 5,
+                ..Usage::default()
+            },
+        )
+    }
+
+    /// Run the mixed proposal against a scripted verifier answer.
+    async fn run_mixed_window(
+        decisions: serde_json::Value,
+    ) -> Result<crate::extraction::ExtractionResult, PipelineError> {
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let mut ctx = make_context();
+        ctx.node_text = MIXED_TEXT.to_string();
+        // Frozen settings that select the sealed format and keep the
+        // proposal whole: one record per claim, nothing dropped.
+        ctx.verification = Some(crate::extraction::VerificationSnapshot::new(
+            crate::extraction::SupportEvidenceContext::Document,
+            crate::extraction::UnsupportedClaims::Reject,
+            crate::extraction::support::occurrence_rule_enabled(),
+            None,
+        ));
+        let dispatcher = Arc::new(RecordingDispatcher::new(
+            Arc::new(Mutex::new(Vec::new())),
+            Vec::new(),
+        ));
+        let llm = Arc::new(MockLlmClient::new(vec![
+            scripted(mixed_proposal()),
+            scripted(json!({ "decisions": decisions }).to_string()),
+        ]));
+        extractor.run_agent(ctx, dispatcher, llm).await
+    }
+
+    fn decision(index: usize, supported: bool) -> serde_json::Value {
+        json!({"index": index, "supported": supported})
+    }
+
+    #[test]
+    fn mixed_window_records_five_decisions_and_accepts_exactly_the_supported_two() {
+        run_factory_test(|| async {
+            let result = run_mixed_window(json!([
+                decision(0, false),
+                decision(1, true),
+                decision(2, false),
+                decision(3, true),
+                decision(4, false),
+            ]))
+            .await
+            .expect("a complete verifier response");
+
+            // Every proposed claim has an explicit, indexed decision.
+            use crate::extraction::ClaimDisposition;
+            let records = &result.claim_verdicts;
+            assert_eq!(records.len(), 5);
+            for (index, record) in records.iter().enumerate() {
+                let supported = [1, 3].contains(&index);
+                assert_eq!(record.proposal_index, index);
+                assert!(record.evidence_valid, "claim {index} reached the verifier");
+                assert_eq!(record.supported, Some(supported));
+                assert_eq!(
+                    record.disposition,
+                    if supported {
+                        ClaimDisposition::Accepted
+                    } else {
+                        ClaimDisposition::RefusedByVerifier
+                    }
+                );
+                // Negative and positive decisions name the same verification.
+                assert_eq!(record.verifier, records[1].verifier);
+                assert!(record.verifier.is_some());
+                // Bound to the proposed claim, its exact span and quote.
+                assert_eq!(
+                    &MIXED_TEXT[record.evidence_start as usize..record.evidence_end as usize],
+                    MIXED_QUOTE
+                );
+                assert_eq!(
+                    record.quote_sha256.as_deref(),
+                    Some(crate::extraction::AssertionValidator::hash_quote(MIXED_QUOTE).as_str())
+                );
+            }
+            assert_eq!(records[1].claim["subject"], "north valve");
+            assert_eq!(records[1].claim["literal"]["value"], "2.0 turns");
+            assert_eq!(records[3].claim["subject"], "south valve");
+            assert_eq!(records[3].claim["literal"]["value"], "1.5 turns");
+            assert_eq!(records[0].claim["predicate"], "supplied_by");
+            assert_eq!(records[2].claim["predicate"], "calibrates");
+            assert_eq!(records[4].claim["predicate"], "established_endurance");
+
+            // Receipts exist for exactly the two supported claims, at their
+            // original positions.
+            let receipts: Vec<bool> = result
+                .raw_assertions
+                .iter()
+                .map(|assertion| assertion.validate_support().is_ok())
+                .collect();
+            assert_eq!(receipts, [false, true, false, true, false]);
+
+            // The dropping policy publishes exactly those two; the default
+            // policy leaves the proposal whole for rejection and repair.
+            let mut dropped = result.raw_assertions.clone();
+            assert_eq!(
+                crate::extraction::unsupported_claims::apply_unsupported_claims_policy(
+                    &mut dropped,
+                    &result.claim_verdicts,
+                    crate::extraction::UnsupportedClaims::Drop,
+                    false,
+                ),
+                3
+            );
+            let published: Vec<(&str, &str)> = dropped
+                .iter()
+                .map(|assertion| {
+                    (
+                        assertion.subject_text.as_str(),
+                        assertion.predicate_text.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                published,
+                [("north valve", "opened_at"), ("south valve", "opened_at")]
+            );
+            let mut kept = result.raw_assertions.clone();
+            assert_eq!(
+                crate::extraction::unsupported_claims::apply_unsupported_claims_policy(
+                    &mut kept,
+                    &result.claim_verdicts,
+                    crate::extraction::UnsupportedClaims::Reject,
+                    false,
+                ),
+                0
+            );
+            assert_eq!(kept.len(), 5);
+        });
+    }
+
+    /// One normalized claim over the default test context, and a verifier
+    /// scripted to answer it with `decision`.
+    async fn verify_one_claim(
+        settings: crate::extraction::support_context::VerifierSettings,
+        decision: serde_json::Value,
+    ) -> (Result<u64, PipelineError>, Vec<RawAssertion>) {
+        // The agent retries a response its schema refuses once; the script
+        // gives the same answer again.
+        let answer = || scripted(json!({ "decisions": [decision] }).to_string());
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let ctx = make_context();
+        let parsed = parse_llm_output(
+            r#"{"assertions":[{
+                "subject_text":"Alice","predicate_text":"works at","object_text":"Acme Corp",
+                "object_literal":null,"evidence":{"start":0,"end":23,"quote":"Alice works at Acme Corp"},
+                "confidence":0.95,"subject_entity_type":"person","object_entity_type":"org"
+            }]}"#,
+        )
+        .expect("a valid proposal");
+        let proposed = crate::extraction::support_context::ProposedClaim::snapshot(&parsed);
+        let mut assertions = normalize_extracted_assertions(parsed, &ctx);
+        let llm = Arc::new(MockLlmClient::new(vec![answer(), answer()]));
+        let mut records = Vec::new();
+        let result = extractor
+            .verify_support_recorded(
+                settings,
+                &mut assertions,
+                &proposed,
+                &ctx,
+                0,
+                Instant::now(),
+                llm,
+                &mut records,
+            )
+            .await;
+        (result, assertions)
+    }
+
+    #[test]
+    fn verifier_response_decoder_follows_the_occurrence_rule() {
+        use crate::extraction::support_context::VerifierSettings;
+        run_factory_test(|| async {
+            let off = VerifierSettings::default();
+            assert!(!off.occurrence_rule);
+            let on = VerifierSettings {
+                occurrence_rule: true,
+                ..off
+            };
+            let unsolicited = json!({"index": 0, "supported": true, "occurrence": true});
+
+            // Rule off: the strict support-only decoder from before the
+            // rule refuses an occurrence decision nobody asked for; with the
+            // rule on the same response is the contract.
+            let response = json!({ "decisions": [unsolicited.clone()] });
+            let refused = decode_support_decisions(response.clone(), false, None);
+            assert!(
+                matches!(&refused, Err(PipelineError::ExtractionError(message))
+                    if message.starts_with("Invalid support verification:")
+                        && message.contains("occurrence")),
+                "an unsolicited occurrence field must be refused: {refused:?}"
+            );
+            let accepted = decode_support_decisions(response, true, None).expect("the contract");
+            assert_eq!(accepted[0].occurrence, Some(true));
+            let plain = json!({ "decisions": [decision(0, true)] });
+            let support_only =
+                decode_support_decisions(plain.clone(), false, None).expect("as before");
+            assert_eq!(
+                (support_only[0].index, support_only[0].supported),
+                (0, true)
+            );
+            assert_eq!(support_only[0].occurrence, None);
+            // A missing decision under the rule stays a missing decision.
+            assert_eq!(
+                decode_support_decisions(plain, true, None).expect("lenient")[0].occurrence,
+                None
+            );
+
+            // The whole call, rule off: verification fails and no claim is
+            // approved, whichever layer refuses the response first.
+            let (result, assertions) = verify_one_claim(off, unsolicited.clone()).await;
+            assert!(
+                result.is_err(),
+                "an unsolicited occurrence field must be refused: {result:?}"
+            );
+            assert!(assertions[0].support_verification.is_none());
+            assert!(assertions[0].validate_support().is_err());
+
+            // Rule off, the response that was asked for: accepted, with a
+            // receipt that carries no occurrence decision.
+            let (result, assertions) = verify_one_claim(off, decision(0, true)).await;
+            result.expect("the support-only response");
+            assert!(assertions[0].validate_support().is_ok());
+            assert!(assertions[0]
+                .support_verification
+                .as_ref()
+                .is_some_and(|receipt| receipt.occurrence().is_none()));
+
+            // Rule on: the same response is the contract and is accepted.
+            let (result, assertions) = verify_one_claim(on, unsolicited).await;
+            result.expect("the occurrence response");
+            assert!(assertions[0].validate_support().is_ok());
+            assert!(assertions[0]
+                .support_verification
+                .as_ref()
+                .is_some_and(|receipt| receipt.occurrence().is_some()));
+        });
+    }
+
+    /// Scripted answers, and every text that was sent with each request.
+    struct RecordingLlmClient {
+        scripted: MockLlmClient,
+        requests: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl RecordingLlmClient {
+        fn new(responses: Vec<LlmStreamResult>) -> Self {
+            Self {
+                scripted: MockLlmClient::new(responses),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The texts of the system and user messages of request `index`.
+        fn request(&self, index: usize) -> Vec<String> {
+            self.requests.lock().expect("requests lock")[index].clone()
+        }
+    }
+
+    fn string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text.clone()),
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| string_leaves(item, out));
+            }
+            serde_json::Value::Object(fields) => {
+                fields.values().for_each(|item| string_leaves(item, out));
+            }
+            _ => {}
+        }
+    }
+
+    #[async_trait]
+    impl AgentLlmClient for RecordingLlmClient {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            provider_params: Option<&ProviderParamsOverride>,
+        ) -> Result<LlmStreamResult, AgentError> {
+            let mut texts = Vec::new();
+            for message in messages {
+                let value = match message {
+                    Message::System(system) => serde_json::to_value(system).ok(),
+                    Message::User(user) => serde_json::to_value(user).ok(),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    string_leaves(&value, &mut texts);
+                }
+            }
+            self.requests.lock().expect("requests lock").push(texts);
+            self.scripted
+                .stream_response(messages, tools, max_tokens, temperature, provider_params)
+                .await
+        }
+
+        fn provider(&self) -> meerkat::Provider {
+            self.scripted.provider()
+        }
+
+        fn model(&self) -> &str {
+            self.scripted.model()
+        }
+    }
+
+    /// The same line under two headings.
+    const REPEATED_TEXT: &str = "# Ada\nMoves on Friday.\n\n# Bo\nMoves on Friday.\n";
+    const REPEATED_LINE: &str = "Moves on Friday.";
+
+    /// A context whose node is the repeated line alone, cut from `window`
+    /// of the revision.
+    fn repeated_line_context(window: Option<(usize, usize)>) -> ExtractionContext {
+        let mut ctx = make_context()
+            .with_document_text(Some(REPEATED_TEXT.to_string()))
+            .with_document_window(window)
+            .with_doc_id(Some("doc:fixture".into()));
+        ctx.node_text = REPEATED_LINE.to_string();
+        ctx
+    }
+
+    /// Verify one claim about the repeated line and return the verifier
+    /// request (its texts) and the verdict records.
+    async fn verify_repeated_line(
+        ctx: &ExtractionContext,
+    ) -> (Vec<String>, Vec<crate::extraction::ClaimVerdictRecord>) {
+        use crate::extraction::support_context::{
+            ProposedClaim, SupportEvidenceContext, VerifierSettings,
+        };
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let parsed = parse_llm_output(
+            &json!({"assertions": [{
+                "subject_text": "Bo", "predicate_text": "moves_on", "object_text": null,
+                "object_literal": {"type": "string", "value": "Friday"},
+                "evidence": {"start": 0, "end": REPEATED_LINE.len(), "quote": REPEATED_LINE},
+                "confidence": 0.9, "subject_entity_type": "person", "object_entity_type": null
+            }]})
+            .to_string(),
+        )
+        .expect("a valid proposal");
+        let proposed = ProposedClaim::snapshot(&parsed);
+        let mut assertions = normalize_extracted_assertions(parsed, ctx);
+        let llm = Arc::new(RecordingLlmClient::new(vec![scripted(
+            json!({ "decisions": [decision(0, true)] }).to_string(),
+        )]));
+        let mut records = Vec::new();
+        extractor
+            .verify_support_recorded(
+                VerifierSettings {
+                    context: SupportEvidenceContext::Document,
+                    occurrence_rule: false,
+                    new_contract: true,
+                },
+                &mut assertions,
+                &proposed,
+                ctx,
+                0,
+                Instant::now(),
+                llm.clone(),
+                &mut records,
+            )
+            .await
+            .expect("verification");
+        assert!(assertions[0].validate_support().is_ok());
+        (llm.request(0), records)
+    }
+
+    #[test]
+    fn verifier_request_anchors_a_repeated_line_at_the_window_of_its_node() {
+        run_factory_test(|| async {
+            let document_section = include_str!("../../prompts/assertion_support_document.txt");
+            let first = REPEATED_TEXT.find(REPEATED_LINE).expect("first line");
+            let second = REPEATED_TEXT.rfind(REPEATED_LINE).expect("second line");
+            let end = second + REPEATED_LINE.len();
+            assert_ne!(first, second);
+
+            // The node was cut from the second section.
+            let (request, records) =
+                verify_repeated_line(&repeated_line_context(Some((second, end)))).await;
+            assert!(request.iter().any(|text| text.contains(document_section)));
+            let input: serde_json::Value = request
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.get("candidates").is_some())
+                .expect("the document request");
+            assert_eq!(input["document"]["text"], REPEATED_TEXT);
+            assert_eq!(
+                input["document"]["selected_window"],
+                json!({"start": second, "end": end})
+            );
+            let sent = &input["candidates"][0];
+            assert_eq!(sent["quote"], REPEATED_LINE);
+            assert_eq!(sent["quote_start"], json!(second));
+            assert_eq!(sent["quote_end"], json!(end));
+            assert_eq!(sent["quote_occurrence"], json!({"number": 2, "of": 2}));
+            let second_digest = records[0].evidence_digest.clone().expect("a digest");
+
+            // The same node text cut from the first section is another
+            // position and another evidence digest.
+            let (request, records) = verify_repeated_line(&repeated_line_context(Some((
+                first,
+                first + REPEATED_LINE.len(),
+            ))))
+            .await;
+            let input: serde_json::Value = request
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.get("candidates").is_some())
+                .expect("the document request");
+            assert_eq!(input["candidates"][0]["quote_start"], json!(first));
+            assert_eq!(
+                input["candidates"][0]["quote_occurrence"],
+                json!({"number": 1, "of": 2})
+            );
+            assert_ne!(records[0].evidence_digest.as_ref(), Some(&second_digest));
+
+            // A window that does not yield the node, or no window at all:
+            // the revision is not shown. The request is the quote-only
+            // request under the quote-only prompt, with no evidence digest.
+            for unplaced in [Some((second + 1, end + 1)), Some((end, second)), None] {
+                let (request, records) =
+                    verify_repeated_line(&repeated_line_context(unplaced)).await;
+                assert!(
+                    !request.iter().any(|text| text.contains(document_section)),
+                    "window {unplaced:?}"
+                );
+                assert!(!request.iter().any(|text| text.contains("# Ada")));
+                // Quote-only under the new contract: the request id beside
+                // the same candidate list, and no document.
+                let narrowed = request
+                    .iter()
+                    .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .find(|value| value.get("candidates").is_some())
+                    .expect("the quote-only request");
+                assert!(narrowed.get("document").is_none());
+                assert!(narrowed.get("request_id").is_some());
+                let bare = &narrowed["candidates"];
+                assert_eq!(bare[0]["quote"], REPEATED_LINE);
+                assert!(bare[0].get("quote_start").is_none());
+                // Narrowed, and still recorded and correlated.
+                assert_eq!(
+                    records[0]
+                        .verification_request
+                        .as_ref()
+                        .map(|request| request.evidence_context.as_str()),
+                    Some("quote")
+                );
+                assert_eq!(records[0].evidence_digest, None);
+            }
+        });
+    }
+
+    /// A verifier that applies the stated rules mechanically, from the
+    /// request alone. WHO: a claim is supported only when its subject is
+    /// named in the document text or in `operator_context`; a name that
+    /// appears only in `source_selected_guidance` or `source_metadata`
+    /// supports nothing. WHAT: the claimed value must be in the document
+    /// text; no guidance supplies it. It stands in for
+    /// a model that follows the prompt; it shows what the request lets a
+    /// verifier tell apart.
+    struct OriginRuleVerifier {
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait]
+    impl AgentLlmClient for OriginRuleVerifier {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            _tools: &[Arc<ToolDef>],
+            _max_tokens: u32,
+            _temperature: Option<f32>,
+            _provider_params: Option<&ProviderParamsOverride>,
+        ) -> Result<LlmStreamResult, AgentError> {
+            let mut texts = Vec::new();
+            for message in messages {
+                if let Message::User(user) = message {
+                    if let Ok(value) = serde_json::to_value(user) {
+                        string_leaves(&value, &mut texts);
+                    }
+                }
+            }
+            let input = texts
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.get("candidates").is_some())
+                .ok_or_else(|| AgentError::ConfigError("no document request".into()))?;
+            let established = format!(
+                "{}\n{}",
+                input["document"]["text"].as_str().unwrap_or_default(),
+                input["operator_context"]
+            );
+            let decisions: Vec<serde_json::Value> = input["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|candidate| {
+                    let subject = candidate["claim"]["subject"].as_str().unwrap_or_default();
+                    let value = candidate["claim"]["literal"]["value"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let grounded = !value.is_empty()
+                        && input["document"]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(value));
+                    json!({
+                        "index": candidate["index"],
+                        "supported": grounded
+                            && !subject.is_empty()
+                            && established.contains(subject),
+                    })
+                })
+                .collect();
+            // Answers the request it was sent.
+            let mut response = json!({ "decisions": decisions });
+            if let Some(id) = input.get("request_id") {
+                response["request_id"] = id.clone();
+            }
+            self.requests
+                .lock()
+                .map_err(|_| AgentError::ConfigError("requests lock".into()))?
+                .push(input);
+            let (blocks, stop_reason, usage) = scripted(response.to_string()).into_parts();
+            let usage =
+                meerkat_core::TurnUsage::host_declared(self.provider(), self.model(), usage)
+                    .into_inner();
+            Ok(LlmStreamResult::new(blocks, stop_reason, usage))
+        }
+
+        fn provider(&self) -> meerkat::Provider {
+            meerkat::Provider::Other
+        }
+
+        fn model(&self) -> &str {
+            "mock-model"
+        }
+    }
+
+    /// A note that does not name whom it concerns, and a claim about Bo Ek.
+    /// Returns whether the claim was supported and the verifier request.
+    async fn verify_unnamed_note(ctx: ExtractionContext) -> (bool, serde_json::Value) {
+        verify_unnamed_note_claiming(ctx, "Friday").await
+    }
+
+    /// The same note with a claim about Bo Ek whose value is `day`.
+    async fn verify_unnamed_note_claiming(
+        ctx: ExtractionContext,
+        day: &str,
+    ) -> (bool, serde_json::Value) {
+        use crate::extraction::support_context::{
+            ProposedClaim, SupportEvidenceContext, VerifierSettings,
+        };
+        const NOTE: &str = "The appointment is moved to Friday.";
+        // The note is the complete revision.
+        let mut ctx = ctx.with_whole_revision(true);
+        ctx.node_text = NOTE.to_string();
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let parsed = parse_llm_output(
+            &json!({"assertions": [{
+                "subject_text": "Bo Ek", "predicate_text": "appointment_moved_to",
+                "object_text": null, "object_literal": {"type": "string", "value": day},
+                "evidence": {"start": 0, "end": NOTE.len(), "quote": NOTE},
+                "confidence": 0.9, "subject_entity_type": "person", "object_entity_type": null
+            }]})
+            .to_string(),
+        )
+        .expect("a valid proposal");
+        let proposed = ProposedClaim::snapshot(&parsed);
+        let mut assertions = normalize_extracted_assertions(parsed, &ctx);
+        let verifier = Arc::new(OriginRuleVerifier {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut records = Vec::new();
+        extractor
+            .verify_support_recorded(
+                VerifierSettings {
+                    context: SupportEvidenceContext::Document,
+                    occurrence_rule: false,
+                    new_contract: true,
+                },
+                &mut assertions,
+                &proposed,
+                &ctx,
+                0,
+                Instant::now(),
+                verifier.clone(),
+                &mut records,
+            )
+            .await
+            .expect("verification");
+        let supported = assertions[0].validate_support().is_ok();
+        assert_eq!(records[0].supported, Some(supported));
+        let request = verifier.requests.lock().expect("requests lock")[0].clone();
+        (supported, request)
+    }
+
+    #[test]
+    fn a_name_in_source_metadata_supports_nothing_and_an_operator_setting_does() {
+        use crate::extraction::GuidanceOrigin;
+        const PURPOSE: &str = "Notes in this space concern Bo Ek.";
+        run_factory_test(|| async {
+            // The document title names the person: source metadata.
+            let (supported, request) =
+                verify_unnamed_note(make_context().with_doc_title(Some("Bo Ek: dentist".into())))
+                    .await;
+            assert!(!supported, "a title must not settle whom the note concerns");
+            assert_eq!(
+                request["source_metadata"]["document_title"],
+                json!({"text": "Bo Ek: dentist", "origin": "document"})
+            );
+            assert!(!request["operator_context"].to_string().contains("Bo Ek"));
+
+            // A purpose that came from document or source metadata, or
+            // whose origin nobody stated: source metadata.
+            for (origin, label) in [
+                (GuidanceOrigin::DocumentMetadata, "document_metadata"),
+                (GuidanceOrigin::SourceMetadata, "source_metadata"),
+                (GuidanceOrigin::Unspecified, "unspecified"),
+            ] {
+                let (supported, request) = verify_unnamed_note(
+                    make_context()
+                        .with_purpose(Some(PURPOSE.into()))
+                        .with_purpose_origin(origin),
+                )
+                .await;
+                assert!(!supported, "a {label} purpose must not settle it");
+                assert_eq!(
+                    request["source_metadata"]["purpose"],
+                    json!({"text": PURPOSE, "origin": label})
+                );
+                assert!(request["operator_context"]["purpose"].is_null());
+            }
+
+            // The same words set by an operator in the space configuration:
+            // operator context, which may settle it.
+            let (supported, request) = verify_unnamed_note(
+                make_context()
+                    .with_purpose(Some(PURPOSE.into()))
+                    .with_purpose_origin(GuidanceOrigin::SpaceConfig),
+            )
+            .await;
+            assert!(supported, "an operator setting settles whom it concerns");
+            assert_eq!(
+                request["operator_context"]["purpose"],
+                json!({"text": PURPOSE, "origin": "space_config"})
+            );
+            assert!(request["source_metadata"]["purpose"].is_null());
+        });
+    }
+
+    #[test]
+    fn a_template_settles_who_only_when_operator_configuration_binds_it() {
+        use crate::extraction::GuidanceOrigin;
+        // An operator-installed template with a roster, and one revision
+        // that does not name whom it concerns.
+        const TEMPLATE: &str = "Notes in this space are about Bo Ek.";
+        let strategy = |selected_by: &str| json!({"text": TEMPLATE, "origin": "operator_template", "selected_by": selected_by});
+        run_factory_test(move || async move {
+            // Document metadata alone selected the template: it reaches the
+            // verifier without operator authority and cannot supply the
+            // person.
+            let (supported, request) = verify_unnamed_note(
+                make_context()
+                    .with_skill_body(Some(TEMPLATE.into()))
+                    .with_skill_origin(GuidanceOrigin::DocumentMetadata),
+            )
+            .await;
+            assert!(
+                !supported,
+                "a metadata-selected template must not settle who"
+            );
+            assert_eq!(
+                request["source_selected_guidance"]["strategy"],
+                strategy("document_metadata")
+            );
+            assert!(request["operator_context"]["strategy"].is_null());
+            assert!(!request["operator_context"].to_string().contains("Bo Ek"));
+            // Likewise a caller that states nothing about the template.
+            let (supported, _) =
+                verify_unnamed_note(make_context().with_skill_body(Some(TEMPLATE.into()))).await;
+            assert!(!supported);
+
+            // The same template, the same revision, still selected through
+            // document metadata, and the space configuration names that
+            // template: the reference is resolved.
+            let bound = || {
+                make_context()
+                    .with_skill_body(Some(TEMPLATE.into()))
+                    .with_skill_origin(GuidanceOrigin::DocumentMetadata)
+                    .with_skill_operator_bound(true)
+            };
+            let (supported, request) = verify_unnamed_note(bound()).await;
+            assert!(supported, "a space-bound template settles who");
+            assert_eq!(
+                request["operator_context"]["strategy"],
+                strategy("document_metadata")
+            );
+            assert!(request["source_selected_guidance"]["strategy"].is_null());
+
+            // The fact itself must still come from the revision: the
+            // roster names the person, it does not make a day the note
+            // does not state supported.
+            let (supported, _) = verify_unnamed_note_claiming(bound(), "Monday").await;
+            assert!(!supported, "membership alone proves no claim");
+        });
+    }
+
+    /// How the scripted verifier answers the request id.
+    enum Echo {
+        /// The id of the request, as required.
+        Exact,
+        /// A fixed id: a well-formed response that belongs to another request.
+        Other(String),
+        /// The response from before correlation, without an id.
+        Omitted,
+        /// An id of this JSON value (not a string: unusable).
+        Value(serde_json::Value),
+        /// The exact id on an envelope whose decisions are malformed: output
+        /// that is invalid for a reason unrelated to correlation.
+        ExactButMalformed,
+    }
+
+    /// A verifier that supports every candidate and answers the request id
+    /// as told. It records every request it receives.
+    struct CorrelationVerifier {
+        echo: Echo,
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl CorrelationVerifier {
+        fn new(echo: Echo) -> Arc<Self> {
+            Arc::new(Self {
+                echo,
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AgentLlmClient for CorrelationVerifier {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            _tools: &[Arc<ToolDef>],
+            _max_tokens: u32,
+            _temperature: Option<f32>,
+            _provider_params: Option<&ProviderParamsOverride>,
+        ) -> Result<LlmStreamResult, AgentError> {
+            let mut texts = Vec::new();
+            for message in messages {
+                if let Message::User(user) = message {
+                    if let Ok(value) = serde_json::to_value(user) {
+                        string_leaves(&value, &mut texts);
+                    }
+                }
+            }
+            let input = texts
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.is_array() || value.get("candidates").is_some())
+                .ok_or_else(|| AgentError::ConfigError("no verifier request".into()))?;
+            let candidates = input.get("candidates").unwrap_or(&input);
+            let decisions: Vec<serde_json::Value> = candidates
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|candidate| json!({"index": candidate["index"], "supported": true}))
+                .collect();
+            let mut response = json!({ "decisions": decisions });
+            match &self.echo {
+                Echo::Exact => response["request_id"] = input["request_id"].clone(),
+                Echo::Other(id) => response["request_id"] = json!(id),
+                Echo::Omitted => {}
+                Echo::Value(value) => response["request_id"] = value.clone(),
+                Echo::ExactButMalformed => {
+                    response["request_id"] = input["request_id"].clone();
+                    response["decisions"] = json!([{"index": 0}]);
+                }
+            }
+            self.requests
+                .lock()
+                .map_err(|_| AgentError::ConfigError("requests lock".into()))?
+                .push(input);
+            let (blocks, stop_reason, usage) = scripted(response.to_string()).into_parts();
+            let usage =
+                meerkat_core::TurnUsage::host_declared(self.provider(), self.model(), usage)
+                    .into_inner();
+            Ok(LlmStreamResult::new(blocks, stop_reason, usage))
+        }
+
+        fn provider(&self) -> meerkat::Provider {
+            meerkat::Provider::Other
+        }
+
+        fn model(&self) -> &str {
+            "mock-model"
+        }
+    }
+
+    /// Verify the same two claims over the default context with `verifier`.
+    /// Returns the outcome, the claims and the verdict records.
+    async fn verify_two_claims(
+        ctx: &ExtractionContext,
+        settings: crate::extraction::support_context::VerifierSettings,
+        verifier: Arc<dyn AgentLlmClient>,
+    ) -> (
+        Result<u64, PipelineError>,
+        Vec<RawAssertion>,
+        Vec<crate::extraction::ClaimVerdictRecord>,
+    ) {
+        use crate::extraction::support_context::ProposedClaim;
+        let mut config = make_config();
+        config.model = "mock-model".into();
+        let extractor = AgenticExtractor::new(config);
+        let claim = |predicate: &str, object: &str| {
+            json!({
+                "subject_text": "Alice", "predicate_text": predicate, "object_text": object,
+                "object_literal": null,
+                "evidence": {"start": 0, "end": 23, "quote": "Alice works at Acme Corp"},
+                "confidence": 0.95, "subject_entity_type": "person", "object_entity_type": "org"
+            })
+        };
+        let parsed = parse_llm_output(
+            &json!({"assertions": [claim("works at", "Acme Corp"), claim("employed by", "Acme Corp")]})
+                .to_string(),
+        )
+        .expect("a valid proposal");
+        let proposed = ProposedClaim::snapshot(&parsed);
+        let mut assertions = normalize_extracted_assertions(parsed, ctx);
+        let mut records = Vec::new();
+        let result = extractor
+            .verify_support_recorded(
+                settings,
+                &mut assertions,
+                &proposed,
+                ctx,
+                0,
+                Instant::now(),
+                verifier,
+                &mut records,
+            )
+            .await;
+        (result, assertions, records)
+    }
+
+    #[test]
+    fn a_response_with_the_id_of_another_request_is_refused_before_any_receipt() {
+        use crate::extraction::support_context::{
+            VerifierSettings, SUPPORT_PROTOCOL_FAILURE_PREFIX,
+        };
+        // A run under the new contract.
+        let correlated = VerifierSettings {
+            new_contract: true,
+            ..VerifierSettings::default()
+        };
+        run_factory_test(move || async move {
+            let ctx = make_context();
+            // The original request: its id is sent with the candidates and
+            // the exact echo is accepted.
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, assertions, records) =
+                verify_two_claims(&ctx, correlated, verifier.clone()).await;
+            result.expect("the response echoes its request");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            let first_id = sent["request_id"].as_str().expect("an id").to_string();
+            assert_eq!(sent["candidates"].as_array().map(Vec::len), Some(2));
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+            // The id is bound to its verdicts: in the records and, through
+            // the identity, in the receipts.
+            let first = records[0]
+                .verification_request
+                .clone()
+                .expect("a bound request");
+            assert_eq!(first.id, first_id);
+            assert_eq!(first.batch, 0);
+            assert_eq!(first.evidence_context, "quote");
+            assert_eq!(records[1].verification_request.as_ref(), Some(&first));
+            let identity = records[0].verifier.clone().expect("an identity");
+            assert!(identity.contains("\"requests\""));
+            assert_eq!(records[1].verifier.as_deref(), Some(identity.as_str()));
+            for assertion in &assertions {
+                let receipt = assertion.support_verification.as_ref().expect("a receipt");
+                assert_eq!(receipt.verifier_identity(), identity);
+            }
+
+            // A repair of the same node asks about an equal-shaped batch:
+            // another id and another binding.
+            let mut repair = ctx.clone();
+            repair.repair = Some(crate::extraction::extractor::ExtractionRepairContext {
+                proposal: json!({}),
+                unsupported_indices: Vec::new(),
+            });
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, _, repair_records) =
+                verify_two_claims(&repair, correlated, verifier.clone()).await;
+            result.expect("the repair response echoes its request");
+            let second = repair_records[0]
+                .verification_request
+                .clone()
+                .expect("a bound request");
+            assert_ne!(second.id, first.id);
+            assert_ne!(second.request_sha256, first.request_sha256);
+            assert_ne!(repair_records[0].verifier, records[0].verifier);
+            // An equal-shaped original request is distinct too.
+            let (_, _, again) =
+                verify_two_claims(&ctx, correlated, CorrelationVerifier::new(Echo::Exact)).await;
+            assert_ne!(
+                again[0]
+                    .verification_request
+                    .as_ref()
+                    .map(|request| &request.id),
+                Some(&first.id)
+            );
+
+            // A well-formed response that carries the id of the FIRST
+            // request, with the same valid indices and every claim
+            // supported: a protocol failure. Nothing of it is applied.
+            let verifier = CorrelationVerifier::new(Echo::Other(first_id.clone()));
+            let (result, assertions, records) =
+                verify_two_claims(&ctx, correlated, verifier.clone()).await;
+            let asked = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert_ne!(asked["request_id"], json!(first_id));
+            assert!(
+                matches!(&result, Err(PipelineError::ValidationError(message))
+                    if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)),
+                "a foreign id must be a protocol failure: {result:?}"
+            );
+            assert!(!matches!(
+                result,
+                Err(PipelineError::GroundingRepairRequired
+                    | PipelineError::GroundingRepairExhausted)
+            ));
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.support_verification.is_none()));
+            assert!(records.is_empty());
+
+            // A document run whose verification narrows to quote-only (the
+            // revision has no window) is still a new-contract run: its
+            // quote-only request is correlated, and the binding records the
+            // context that was in effect.
+            let narrowed = make_context().with_document_text(Some(
+                "A longer revision. Alice works at Acme Corp as a software engineer.".into(),
+            ));
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, assertions, records) = verify_two_claims(
+                &narrowed,
+                VerifierSettings {
+                    context: crate::extraction::SupportEvidenceContext::Document,
+                    ..correlated
+                },
+                verifier.clone(),
+            )
+            .await;
+            result.expect("the narrowed request echoes its id");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert!(sent["request_id"].is_string());
+            assert!(sent.get("document").is_none());
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+            let request = records[0]
+                .verification_request
+                .as_ref()
+                .expect("a bound request");
+            assert_eq!(request.evidence_context, "quote");
+            assert_eq!(request.selected_window, None);
+
+            // An excerpt whose revision was too large to copy (no revision
+            // text, not the whole revision) is not a document either: the
+            // same quote-only, correlated request.
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, _, records) = verify_two_claims(
+                &make_context(),
+                VerifierSettings {
+                    context: crate::extraction::SupportEvidenceContext::Document,
+                    ..correlated
+                },
+                verifier.clone(),
+            )
+            .await;
+            result.expect("the excerpt request echoes its id");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert!(sent["request_id"].is_string());
+            assert_eq!(sent.as_object().map(serde_json::Map::len), Some(2));
+            assert!(sent.get("operator_context").is_none());
+            assert_eq!(
+                records[0]
+                    .verification_request
+                    .as_ref()
+                    .map(|request| request.evidence_context.as_str()),
+                Some("quote")
+            );
+            // The same text proven to be the whole revision is a document.
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let whole = make_context().with_whole_revision(true);
+            let (result, _, records) = verify_two_claims(
+                &whole,
+                VerifierSettings {
+                    context: crate::extraction::SupportEvidenceContext::Document,
+                    ..correlated
+                },
+                verifier.clone(),
+            )
+            .await;
+            result.expect("the document request echoes its id");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert_eq!(sent["document"]["text"], whole.node_text);
+            assert_eq!(
+                sent["document"]["selected_window"],
+                json!({"start": 0, "end": whole.node_text.len()})
+            );
+            assert_eq!(
+                records[0]
+                    .verification_request
+                    .as_ref()
+                    .map(|request| request.evidence_context.as_str()),
+                Some("document")
+            );
+        });
+    }
+
+    /// The request id a scripted verifier reply carries.
+    #[derive(Clone, Copy, Debug)]
+    enum ReplyId {
+        Exact,
+        Missing,
+        Null,
+        Number,
+        Foreign,
+    }
+
+    /// One scripted reply of the verifier.
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        /// A verdict envelope with that id and valid or malformed decisions.
+        Envelope { id: ReplyId, valid: bool },
+        /// Output that is no verdict envelope at all: not a JSON object.
+        NotAnEnvelope,
+        /// This exact text, with `$ID` replaced by the id of the request.
+        Text(&'static str),
+        /// The dispatch itself fails.
+        Fails,
+        /// The dispatch fails in a way the agent retries (server overload).
+        Overloaded,
+    }
+
+    /// Which provider adapter compiles an output schema for the scripted
+    /// verifier, as the governed client delegates it to the adapter of the
+    /// bound provider. The functions are the pinned adapters' own.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Compiler {
+        /// The agent's default: the schema unchanged.
+        Passthrough,
+        /// `meerkat::AnthropicClient::compile_schema`: closes every object
+        /// that declares properties, also without strict mode.
+        Anthropic,
+        /// `meerkat::OpenAiClient::compile_schema`.
+        OpenAi,
+    }
+
+    /// A verifier that answers its n-th physical request with the n-th
+    /// scripted reply (the last one repeats) and counts every request.
+    struct ScriptedVerifier {
+        replies: Vec<Reply>,
+        occurrence: bool,
+        compiler: Compiler,
+        calls: std::sync::atomic::AtomicUsize,
+        compiled: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedVerifier {
+        fn new(occurrence: bool, replies: &[Reply]) -> Arc<Self> {
+            Self::compiling(Compiler::Passthrough, occurrence, replies)
+        }
+
+        fn compiling(compiler: Compiler, occurrence: bool, replies: &[Reply]) -> Arc<Self> {
+            Arc::new(Self {
+                replies: replies.to_vec(),
+                occurrence,
+                compiler,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                compiled: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        /// How often the agent asked for a compiled output schema.
+        fn schema_compilations(&self) -> usize {
+            self.compiled.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn dispatches(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl AgentLlmClient for ScriptedVerifier {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            _tools: &[Arc<ToolDef>],
+            _max_tokens: u32,
+            _temperature: Option<f32>,
+            _provider_params: Option<&ProviderParamsOverride>,
+        ) -> Result<LlmStreamResult, AgentError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reply = self.replies[call.min(self.replies.len() - 1)];
+            let mut texts = Vec::new();
+            for message in messages {
+                if let Message::User(user) = message {
+                    if let Ok(value) = serde_json::to_value(user) {
+                        string_leaves(&value, &mut texts);
+                    }
+                }
+            }
+            let input = texts
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .find(|value| value.is_array() || value.get("candidates").is_some())
+                .ok_or_else(|| AgentError::ConfigError("no verifier request".into()))?;
+            let text = match reply {
+                Reply::Fails => {
+                    return Err(AgentError::ConfigError("scripted dispatch failure".into()))
+                }
+                Reply::Overloaded => {
+                    return Err(AgentError::llm(
+                        "other",
+                        LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                            LlmProviderErrorKind::ServerOverloaded,
+                            json!({}),
+                        )),
+                        "scripted overload",
+                    ))
+                }
+                Reply::NotAnEnvelope => "[1, 2, 3]".to_string(),
+                Reply::Text(text) => {
+                    text.replace("$ID", input["request_id"].as_str().unwrap_or_default())
+                }
+                Reply::Envelope { id, valid } => {
+                    let decisions: Vec<serde_json::Value> = if valid {
+                        input
+                            .get("candidates")
+                            .unwrap_or(&input)
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|candidate| {
+                                let mut decision =
+                                    json!({"index": candidate["index"], "supported": true});
+                                if self.occurrence {
+                                    decision["occurrence"] = json!(false);
+                                }
+                                decision
+                            })
+                            .collect()
+                    } else {
+                        // The same inner failure in both occurrence modes.
+                        vec![json!({"index": 0})]
+                    };
+                    let mut envelope = json!({ "decisions": decisions });
+                    match id {
+                        ReplyId::Exact => envelope["request_id"] = input["request_id"].clone(),
+                        ReplyId::Missing => {}
+                        ReplyId::Null => envelope["request_id"] = serde_json::Value::Null,
+                        ReplyId::Number => envelope["request_id"] = json!(7),
+                        ReplyId::Foreign => {
+                            envelope["request_id"] = json!("0123456789abcdef0123456789abcdef");
+                        }
+                    }
+                    envelope.to_string()
+                }
+            };
+            let (blocks, stop_reason, usage) = scripted(text).into_parts();
+            let usage =
+                meerkat_core::TurnUsage::host_declared(self.provider(), self.model(), usage)
+                    .into_inner();
+            Ok(LlmStreamResult::new(blocks, stop_reason, usage))
+        }
+
+        fn compile_schema(
+            &self,
+            output_schema: &OutputSchema,
+        ) -> Result<meerkat_core::schema::CompiledSchema, meerkat_core::schema::SchemaError>
+        {
+            self.compiled
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.compiler {
+                Compiler::Passthrough => Ok(meerkat_core::schema::CompiledSchema {
+                    schema: output_schema.schema.as_value().clone(),
+                    warnings: Vec::new(),
+                }),
+                Compiler::Anthropic => meerkat::AnthropicClient::builder(String::new())
+                    .build()
+                    .expect("an Anthropic adapter")
+                    .compile_schema(output_schema),
+                Compiler::OpenAi => meerkat::OpenAiClient::new_with_base_url(
+                    String::new(),
+                    "http://127.0.0.1:9".to_string(),
+                )
+                .compile_schema(output_schema),
+            }
+        }
+
+        fn provider(&self) -> meerkat::Provider {
+            meerkat::Provider::Other
+        }
+
+        fn model(&self) -> &str {
+            "mock-model"
+        }
+    }
+
+    #[test]
+    fn a_bad_echo_with_malformed_decisions_never_reaches_a_second_dispatch() {
+        use crate::extraction::support_context::{
+            VerifierSettings, SUPPORT_PROTOCOL_FAILURE_PREFIX,
+        };
+        run_factory_test(|| async {
+            let ctx = make_context();
+            // A valid reply to the same request is primed second in every
+            // case: it would be accepted if a second request were sent.
+            let valid = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: true,
+            };
+            for (compiler, occurrence) in [
+                (Compiler::Passthrough, false),
+                (Compiler::Passthrough, true),
+                (Compiler::Anthropic, false),
+                (Compiler::Anthropic, true),
+                (Compiler::OpenAi, false),
+                (Compiler::OpenAi, true),
+            ] {
+                let correlated = VerifierSettings {
+                    new_contract: true,
+                    occurrence_rule: occurrence,
+                    ..VerifierSettings::default()
+                };
+                for (id, what) in [
+                    (ReplyId::Missing, "no request id"),
+                    (ReplyId::Null, "no request id"),
+                    (ReplyId::Number, "an unusable request id"),
+                    (ReplyId::Foreign, "the id of another request"),
+                ] {
+                    // The bad echo together with malformed decisions, and,
+                    // for comparison, with valid ones.
+                    for decisions_valid in [false, true] {
+                        let name = format!(
+                            "{compiler:?} occurrence={occurrence} id={id:?} valid_decisions={decisions_valid}"
+                        );
+                        let verifier = ScriptedVerifier::compiling(
+                            compiler,
+                            occurrence,
+                            &[
+                                Reply::Envelope {
+                                    id,
+                                    valid: decisions_valid,
+                                },
+                                valid,
+                            ],
+                        );
+                        let (result, assertions, records) =
+                            verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                        assert_eq!(verifier.dispatches(), 1, "{name}: physical requests");
+                        assert!(
+                            matches!(&result, Err(PipelineError::ValidationError(message))
+                                if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)
+                                    && message.ends_with(what)),
+                            "{name}: {result:?}"
+                        );
+                        assert!(
+                            assertions
+                                .iter()
+                                .all(|assertion| assertion.support_verification.is_none()),
+                            "{name}: no receipt"
+                        );
+                        assert!(records.is_empty(), "{name}: no records");
+                    }
+                }
+
+                // Control: the matching id with malformed decisions keeps
+                // its handling. Three requests, then invalid structured
+                // output; and when a later reply is valid it is accepted.
+                let malformed = Reply::Envelope {
+                    id: ReplyId::Exact,
+                    valid: false,
+                };
+                let verifier = ScriptedVerifier::compiling(compiler, occurrence, &[malformed]);
+                let (result, assertions, records) =
+                    verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                assert_eq!(verifier.dispatches(), 3, "occurrence={occurrence}");
+                assert!(
+                    matches!(
+                        &result,
+                        Err(PipelineError::ExtractionFailure {
+                            stage: "structured_output",
+                            code: "structured_output_invalid",
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
+                assert!(assertions
+                    .iter()
+                    .all(|assertion| assertion.support_verification.is_none()));
+                assert!(records.is_empty());
+                let verifier =
+                    ScriptedVerifier::compiling(compiler, occurrence, &[malformed, valid]);
+                let (result, assertions, _) =
+                    verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                result.expect("the second reply is valid");
+                assert_eq!(verifier.dispatches(), 2);
+                assert!(assertions
+                    .iter()
+                    .all(|assertion| assertion.validate_support().is_ok()));
+                // A repeated request whose reply then has a bad echo is a
+                // protocol failure on that reply.
+                let verifier = ScriptedVerifier::compiling(
+                    compiler,
+                    occurrence,
+                    &[
+                        malformed,
+                        Reply::Envelope {
+                            id: ReplyId::Foreign,
+                            valid: true,
+                        },
+                        valid,
+                    ],
+                );
+                let (result, assertions, _) =
+                    verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                assert_eq!(verifier.dispatches(), 2);
+                assert!(
+                    matches!(&result, Err(PipelineError::ValidationError(message))
+                    if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX))
+                );
+                assert!(assertions
+                    .iter()
+                    .all(|assertion| assertion.support_verification.is_none()));
+
+                // Control: output that is no verdict envelope at all is the
+                // agent's to handle, as for an uncorrelated request: three
+                // requests, invalid structured output.
+                let uncorrelated = VerifierSettings {
+                    occurrence_rule: occurrence,
+                    ..VerifierSettings::default()
+                };
+                for settings in [correlated, uncorrelated] {
+                    let verifier =
+                        ScriptedVerifier::compiling(compiler, occurrence, &[Reply::NotAnEnvelope]);
+                    let (result, assertions, _) =
+                        verify_two_claims(&ctx, settings, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{settings:?}");
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(PipelineError::ExtractionFailure {
+                                code: "structured_output_invalid",
+                                ..
+                            })
+                        ),
+                        "{result:?}"
+                    );
+                    assert!(assertions
+                        .iter()
+                        .all(|assertion| assertion.support_verification.is_none()));
+                }
+
+                // Control: a failed dispatch is the same failure with and
+                // without correlation, after one request, and never a
+                // protocol failure.
+                let mut failures = Vec::new();
+                for settings in [correlated, uncorrelated] {
+                    let verifier =
+                        ScriptedVerifier::compiling(compiler, occurrence, &[Reply::Fails, valid]);
+                    let (result, assertions, _) =
+                        verify_two_claims(&ctx, settings, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 1, "{settings:?}");
+                    let error = result.expect_err("a failed dispatch").to_string();
+                    assert!(!error.contains(SUPPORT_PROTOCOL_FAILURE_PREFIX), "{error}");
+                    assert!(assertions
+                        .iter()
+                        .all(|assertion| assertion.support_verification.is_none()));
+                    failures.push(error);
+                }
+                assert_eq!(failures[0], failures[1]);
+
+                // Control: the all-default wire. The bare list goes out, the
+                // reply without an id is accepted in one request, and a
+                // malformed reply takes the agent's three requests.
+                let legacy_valid = Reply::Envelope {
+                    id: ReplyId::Missing,
+                    valid: true,
+                };
+                let verifier = ScriptedVerifier::compiling(compiler, occurrence, &[legacy_valid]);
+                let (result, assertions, _) =
+                    verify_two_claims(&ctx, uncorrelated, verifier.clone()).await;
+                result.expect("the reply from before correlation");
+                assert_eq!(verifier.dispatches(), 1);
+                assert!(assertions
+                    .iter()
+                    .all(|assertion| assertion.validate_support().is_ok()));
+                let verifier = ScriptedVerifier::compiling(
+                    compiler,
+                    occurrence,
+                    &[Reply::Envelope {
+                        id: ReplyId::Missing,
+                        valid: false,
+                    }],
+                );
+                let (result, _, _) = verify_two_claims(&ctx, uncorrelated, verifier.clone()).await;
+                assert_eq!(verifier.dispatches(), 3);
+                assert!(matches!(
+                    &result,
+                    Err(PipelineError::ExtractionFailure {
+                        code: "structured_output_invalid",
+                        ..
+                    })
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn the_first_reply_rule_and_one_allowance_hold_under_every_provider_schema_compiler() {
+        use crate::extraction::support_context::{
+            VerifierSettings, SUPPORT_PROTOCOL_FAILURE_PREFIX,
+        };
+        run_factory_test(|| async {
+            let ctx = make_context();
+            let valid = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: true,
+            };
+            let malformed = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: false,
+            };
+            for compiler in [Compiler::Passthrough, Compiler::Anthropic, Compiler::OpenAi] {
+                for occurrence in [false, true] {
+                    let name = format!("{compiler:?} occurrence={occurrence}");
+                    let correlated = VerifierSettings {
+                        new_contract: true,
+                        occurrence_rule: occurrence,
+                        ..VerifierSettings::default()
+                    };
+
+                    // Case 1. A recognizable verdict with another request's
+                    // id, malformed decisions AND an extra top-level
+                    // member, the member an adapter that closes objects
+                    // refuses. A valid matching reply is primed second.
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[
+                            Reply::Text(
+                                r#"{"request_id":"other","decisions":[{"index":0}],"extra":true}"#,
+                            ),
+                            valid,
+                        ],
+                    );
+                    let (result, assertions, records) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 1, "{name}: physical requests");
+                    assert!(
+                        matches!(&result, Err(PipelineError::ValidationError(message))
+                            if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)
+                                && message.ends_with("the id of another request")),
+                        "{name}: {result:?}"
+                    );
+                    assert!(assertions
+                        .iter()
+                        .all(|assertion| assertion.support_verification.is_none()));
+                    assert!(records.is_empty());
+                    // No schema ever reaches an adapter for a correlated
+                    // request, so no adapter can turn the reply away first.
+                    assert_eq!(verifier.schema_compilations(), 0, "{name}");
+                    // The same with a missing and with an unusable id.
+                    for (text, what) in [
+                        (
+                            r#"{"decisions":[{"index":0}],"extra":true}"#,
+                            "no request id",
+                        ),
+                        (
+                            r#"{"request_id":["$ID"],"decisions":[{"index":0}],"extra":true}"#,
+                            "an unusable request id",
+                        ),
+                        (
+                            r#"{"request_id":"other","extra":true}"#,
+                            "the id of another request",
+                        ),
+                    ] {
+                        let verifier = ScriptedVerifier::compiling(
+                            compiler,
+                            occurrence,
+                            &[Reply::Text(text), valid],
+                        );
+                        let (result, assertions, _) =
+                            verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                        assert_eq!(verifier.dispatches(), 1, "{name}: {text}");
+                        assert!(
+                            matches!(&result, Err(PipelineError::ValidationError(message))
+                                if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)
+                                    && message.ends_with(what)),
+                            "{name}: {result:?}"
+                        );
+                        assert!(assertions
+                            .iter()
+                            .all(|assertion| assertion.support_verification.is_none()));
+                    }
+
+                    // Case 2. Both forms of malformed output share ONE
+                    // allowance of three physical requests: not a verdict
+                    // envelope, a matching echo with malformed decisions,
+                    // not an envelope again. The fourth and fifth replies,
+                    // the fifth being valid, are never requested.
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[
+                            Reply::NotAnEnvelope,
+                            malformed,
+                            Reply::NotAnEnvelope,
+                            malformed,
+                            valid,
+                        ],
+                    );
+                    let (result, assertions, records) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{name}: physical requests");
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(PipelineError::ExtractionFailure {
+                                stage: "structured_output",
+                                code: "structured_output_invalid",
+                                ..
+                            })
+                        ),
+                        "{name}: {result:?}"
+                    );
+                    assert!(assertions
+                        .iter()
+                        .all(|assertion| assertion.support_verification.is_none()));
+                    assert!(records.is_empty());
+                    assert_eq!(verifier.schema_compilations(), 0, "{name}");
+                    // Every other mix of the malformed forms stops at three
+                    // as well, and a valid third reply is still accepted.
+                    for script in [
+                        [malformed, Reply::NotAnEnvelope, malformed, valid],
+                        [
+                            Reply::Text("not json"),
+                            Reply::Text(""),
+                            Reply::Text("{}"),
+                            valid,
+                        ],
+                        [Reply::Text("```json\n[]\n```"), malformed, malformed, valid],
+                    ] {
+                        let verifier = ScriptedVerifier::compiling(compiler, occurrence, &script);
+                        let (result, _, _) =
+                            verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                        assert_eq!(verifier.dispatches(), 3, "{name}: {script:?}");
+                        assert!(matches!(
+                            &result,
+                            Err(PipelineError::ExtractionFailure {
+                                code: "structured_output_invalid",
+                                ..
+                            })
+                        ));
+                    }
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[Reply::NotAnEnvelope, malformed, valid],
+                    );
+                    let (result, assertions, _) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{name}");
+                    // Usage is accounted per physical request: three
+                    // requests of ten tokens each.
+                    assert_eq!(result.expect("the third reply is valid"), 30, "{name}");
+                    assert!(assertions
+                        .iter()
+                        .all(|assertion| assertion.validate_support().is_ok()));
+                    // A bad echo on the third request is still a protocol
+                    // failure on that reply.
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[
+                            Reply::NotAnEnvelope,
+                            malformed,
+                            Reply::Envelope {
+                                id: ReplyId::Missing,
+                                valid: true,
+                            },
+                        ],
+                    );
+                    let (result, _, _) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{name}");
+                    assert!(
+                        matches!(&result, Err(PipelineError::ValidationError(message))
+                        if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX))
+                    );
+
+                    // One request, one accounted call: a valid first reply,
+                    // also inside a code fence.
+                    for first in [
+                        valid,
+                        Reply::Text(if occurrence {
+                            "```json\n{\"request_id\":\"$ID\",\"decisions\":[{\"index\":0,\"supported\":true,\"occurrence\":false},{\"index\":1,\"supported\":false,\"occurrence\":false}]}\n```"
+                        } else {
+                            "```json\n{\"request_id\":\"$ID\",\"decisions\":[{\"index\":0,\"supported\":true},{\"index\":1,\"supported\":false}]}\n```"
+                        }),
+                    ] {
+                        let verifier = ScriptedVerifier::compiling(compiler, occurrence, &[first]);
+                        let (result, _, records) =
+                            verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                        assert_eq!(result.expect("a valid reply"), 10, "{name}");
+                        assert_eq!(verifier.dispatches(), 1, "{name}");
+                        assert_eq!(records.len(), 2);
+                    }
+
+                    // The token budget bounds the physical requests: the
+                    // remaining budget is computed before each one and
+                    // handed to that request. With room for one call the
+                    // malformed first reply is not followed by a second
+                    // request; with room for one and a half the second is
+                    // made and ends the verification on the budget. The
+                    // primed valid reply is never accepted.
+                    let over_budget = |result: &Result<u64, PipelineError>| {
+                        matches!(
+                            result,
+                            Err(PipelineError::BudgetExceeded(_)
+                                | PipelineError::ExtractionFailure {
+                                    code: "extraction_budget_exceeded",
+                                    ..
+                                })
+                        )
+                    };
+                    for (max_tokens, requests) in [(10, 1), (15, 2)] {
+                        let mut tight = ctx.clone();
+                        tight.budget.max_tokens = max_tokens;
+                        let verifier =
+                            ScriptedVerifier::compiling(compiler, occurrence, &[malformed, valid]);
+                        let (result, assertions, records) =
+                            verify_two_claims(&tight, correlated, verifier.clone()).await;
+                        assert_eq!(
+                            verifier.dispatches(),
+                            requests,
+                            "{name}: budget {max_tokens}"
+                        );
+                        assert!(over_budget(&result), "{name}: {result:?}");
+                        assert!(assertions
+                            .iter()
+                            .all(|assertion| assertion.support_verification.is_none()));
+                        assert!(records.is_empty());
+                    }
+
+                    // An EMPTY provider response is not output: the agent
+                    // treats it as a failed call and repeats it under its
+                    // retry policy, with and without correlation. Those
+                    // repetitions are physical requests, so the correlated
+                    // loop charges them to the allowance: an empty reply
+                    // and two malformed ones are three requests.
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[Reply::Text(""), malformed, malformed, valid],
+                    );
+                    let (result, _, _) =
+                        verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                    assert_eq!(verifier.dispatches(), 3, "{name}: empty then malformed");
+                    assert!(matches!(
+                        &result,
+                        Err(PipelineError::ExtractionFailure {
+                            code: "structured_output_invalid",
+                            ..
+                        })
+                    ));
+                    // An empty reply followed by a valid one is accepted on
+                    // the second request, the same with and without
+                    // correlation.
+                    let legacy_valid = Reply::Envelope {
+                        id: ReplyId::Missing,
+                        valid: true,
+                    };
+                    for (settings, second) in [
+                        (correlated, valid),
+                        (
+                            VerifierSettings {
+                                occurrence_rule: occurrence,
+                                ..VerifierSettings::default()
+                            },
+                            legacy_valid,
+                        ),
+                    ] {
+                        let verifier = ScriptedVerifier::compiling(
+                            compiler,
+                            occurrence,
+                            &[Reply::Text(""), second],
+                        );
+                        let (result, assertions, _) =
+                            verify_two_claims(&ctx, settings, verifier.clone()).await;
+                        result.expect("the reply after the empty one");
+                        assert_eq!(verifier.dispatches(), 2, "{name}: {settings:?}");
+                        assert!(assertions
+                            .iter()
+                            .all(|assertion| assertion.validate_support().is_ok()));
+                    }
+
+                    // Control: the all-default request still hands the
+                    // agent its strict schema, compiled by the adapter.
+                    let uncorrelated = VerifierSettings {
+                        occurrence_rule: occurrence,
+                        ..VerifierSettings::default()
+                    };
+                    let verifier = ScriptedVerifier::compiling(
+                        compiler,
+                        occurrence,
+                        &[Reply::Envelope {
+                            id: ReplyId::Missing,
+                            valid: true,
+                        }],
+                    );
+                    let (result, _, _) =
+                        verify_two_claims(&ctx, uncorrelated, verifier.clone()).await;
+                    assert_eq!(result.expect("the reply from before correlation"), 10);
+                    assert_eq!(verifier.dispatches(), 1, "{name}");
+                    assert!(verifier.schema_compilations() >= 1, "{name}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn an_empty_provider_response_is_recognized_by_its_complete_cause_only() {
+        use meerkat_core::turn_execution_authority::TurnTerminalCauseKind as Cause;
+        // The agent's constructor for a response without output: its whole
+        // message is the cause that is matched.
+        let empty = AgentError::llm_empty_response("other");
+        assert_eq!(
+            empty.to_string(),
+            format!("LLM error (other): {EMPTY_PROVIDER_RESPONSE}")
+        );
+        assert!(is_empty_provider_response(&empty));
+        let terminal = |cause_kind, message: String| AgentError::TerminalFailure {
+            outcome: meerkat_core::turn_execution_authority::TurnTerminalOutcome::Failed,
+            cause_kind,
+            message,
+        };
+        // The two terminal forms: retries spent, and a failure not retried.
+        for (cause_kind, head) in [
+            (Cause::RetryExhausted, "retry exhausted: "),
+            (Cause::LlmFailure, "LLM failure terminal turn: "),
+        ] {
+            assert!(is_empty_provider_response(&terminal(
+                cause_kind,
+                format!("{head}{empty}")
+            )));
+            // A provider failure whose own diagnostic mentions an empty
+            // completion keeps its classification: the phrase is not at
+            // the position of the cause, or is not the whole cause.
+            for diagnostic in [
+                format!("Server error: upstream said: {EMPTY_PROVIDER_RESPONSE}"),
+                format!("Server overloaded ({EMPTY_PROVIDER_RESPONSE})"),
+                format!("{EMPTY_PROVIDER_RESPONSE}: and more"),
+                format!("Invalid request: LLM error (other): {EMPTY_PROVIDER_RESPONSE}"),
+            ] {
+                let wrapped =
+                    terminal(cause_kind, format!("{head}LLM error (other): {diagnostic}"));
+                assert!(!is_empty_provider_response(&wrapped), "{diagnostic}");
+            }
+            // The cause without the agent's head is not the terminal form.
+            assert!(!is_empty_provider_response(&terminal(
+                cause_kind,
+                EMPTY_PROVIDER_RESPONSE.to_string()
+            )));
+            assert!(!is_empty_provider_response(&terminal(
+                cause_kind,
+                format!("provider said: {head}{empty}")
+            )));
+        }
+        // Another terminal cause with the same text is not it either.
+        assert!(!is_empty_provider_response(&terminal(
+            Cause::FatalFailure,
+            format!("retry exhausted: {empty}")
+        )));
+        // A typed provider failure of another kind, or of the same kind with
+        // another message, is not an empty response.
+        for (kind, message) in [
+            (
+                LlmProviderErrorKind::ServerOverloaded,
+                EMPTY_PROVIDER_RESPONSE,
+            ),
+            (
+                LlmProviderErrorKind::IncompleteResponse,
+                "stream ended before the response completed",
+            ),
+            (
+                LlmProviderErrorKind::Unknown,
+                "the model completed without user-visible text",
+            ),
+        ] {
+            let other = AgentError::llm(
+                "other",
+                LlmFailureReason::ProviderError(LlmProviderError::retryable(kind, json!({}))),
+                message,
+            );
+            assert!(!is_empty_provider_response(&other), "{message}");
+        }
+        assert!(!is_empty_provider_response(&AgentError::ConfigError(
+            EMPTY_PROVIDER_RESPONSE.into()
+        )));
+    }
+
+    #[test]
+    fn the_agents_own_retries_never_send_a_fourth_request_for_a_batch() {
+        use crate::extraction::support_context::VerifierSettings;
+        run_factory_test(|| async {
+            let ctx = make_context();
+            let valid = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: true,
+            };
+            let malformed = Reply::Envelope {
+                id: ReplyId::Exact,
+                valid: false,
+            };
+            let empty = Reply::Text("");
+            let invalid_output = |result: &Result<u64, PipelineError>| {
+                matches!(
+                    result,
+                    Err(PipelineError::ExtractionFailure {
+                        stage: "structured_output",
+                        code: "structured_output_invalid",
+                        ..
+                    })
+                )
+            };
+            for compiler in [Compiler::Passthrough, Compiler::Anthropic, Compiler::OpenAi] {
+                for occurrence in [false, true] {
+                    let name = format!("{compiler:?} occurrence={occurrence}");
+                    let correlated = VerifierSettings {
+                        new_contract: true,
+                        occurrence_rule: occurrence,
+                        ..VerifierSettings::default()
+                    };
+                    let run = |script: Vec<Reply>| {
+                        let ctx = ctx.clone();
+                        async move {
+                            let verifier =
+                                ScriptedVerifier::compiling(compiler, occurrence, &script);
+                            let (result, assertions, records) =
+                                verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                            let receipts = assertions
+                                .iter()
+                                .filter(|assertion| assertion.support_verification.is_some())
+                                .count();
+                            (verifier.dispatches(), result, receipts, records.len())
+                        }
+                    };
+
+                    // Two malformed replies leave one slot. The third
+                    // response is empty: the agent may not repeat it, so
+                    // the valid fourth reply is never requested.
+                    let (sends, result, receipts, records) =
+                        run(vec![Reply::NotAnEnvelope, malformed, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}: physical requests");
+                    assert!(invalid_output(&result), "{name}: {result:?}");
+                    assert_eq!((receipts, records), (0, 0), "{name}");
+                    // The same with the malformed forms in any order and
+                    // with a retryable provider failure in the last slot.
+                    for script in [
+                        vec![malformed, Reply::NotAnEnvelope, empty, valid],
+                        vec![malformed, malformed, empty, valid],
+                    ] {
+                        let (sends, result, receipts, records) = run(script).await;
+                        assert_eq!(sends, 3, "{name}");
+                        assert!(invalid_output(&result), "{name}: {result:?}");
+                        assert_eq!((receipts, records), (0, 0), "{name}");
+                    }
+                    let (sends, result, receipts, records) = run(vec![
+                        Reply::NotAnEnvelope,
+                        malformed,
+                        Reply::Overloaded,
+                        valid,
+                    ])
+                    .await;
+                    assert_eq!(sends, 3, "{name}");
+                    // A provider failure keeps its own outcome.
+                    assert!(
+                        result.is_err() && !invalid_output(&result),
+                        "{name}: {result:?}"
+                    );
+                    assert_eq!((receipts, records), (0, 0), "{name}");
+
+                    // One malformed reply leaves two slots: the agent may
+                    // repeat the empty second response once, and the valid
+                    // third reply is accepted.
+                    let (sends, result, receipts, records) =
+                        run(vec![Reply::NotAnEnvelope, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    result.expect("the third reply is valid");
+                    assert_eq!((receipts, records), (2, 2), "{name}");
+                    let (sends, result, receipts, _) =
+                        run(vec![Reply::NotAnEnvelope, Reply::Overloaded, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    result.expect("the third reply is valid");
+                    assert_eq!(receipts, 2, "{name}");
+                    // ... but not twice: a second empty response ends the
+                    // allowance, and the valid fourth reply stays unused.
+                    let (sends, result, receipts, records) =
+                        run(vec![Reply::NotAnEnvelope, empty, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    assert!(invalid_output(&result), "{name}: {result:?}");
+                    assert_eq!((receipts, records), (0, 0), "{name}");
+
+                    // The first run has all three slots: an empty first
+                    // response is repeated, and a valid reply is accepted
+                    // on the second or the third request.
+                    let (sends, result, receipts, _) = run(vec![empty, valid]).await;
+                    assert_eq!(sends, 2, "{name}");
+                    result.expect("the second reply is valid");
+                    assert_eq!(receipts, 2, "{name}");
+                    let (sends, result, receipts, _) = run(vec![empty, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    result.expect("the third reply is valid");
+                    assert_eq!(receipts, 2, "{name}");
+                    // Three empty responses: three requests, the provider's
+                    // failure (there was no malformed output), and the
+                    // valid fourth reply stays unused.
+                    let (sends, result, receipts, records) =
+                        run(vec![empty, empty, empty, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    assert!(
+                        result.is_err() && !invalid_output(&result),
+                        "{name}: {result:?}"
+                    );
+                    assert_eq!((receipts, records), (0, 0), "{name}");
+                    // An empty response, then malformed output twice.
+                    let (sends, result, receipts, _) =
+                        run(vec![empty, malformed, malformed, valid]).await;
+                    assert_eq!(sends, 3, "{name}");
+                    assert!(invalid_output(&result), "{name}: {result:?}");
+                    assert_eq!(receipts, 0, "{name}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_missing_unusable_or_foreign_request_id_stops_on_the_first_response() {
+        use crate::extraction::support_context::{
+            VerifierSettings, SUPPORT_PROTOCOL_FAILURE_PREFIX,
+        };
+        let correlated = VerifierSettings {
+            new_contract: true,
+            ..VerifierSettings::default()
+        };
+        run_factory_test(move || async move {
+            let ctx = make_context();
+            let calls = |verifier: &CorrelationVerifier| {
+                verifier.requests.lock().expect("requests lock").len()
+            };
+            // Each of these envelopes is otherwise well formed: the same
+            // valid indices, every claim supported.
+            for (name, echo, what) in [
+                ("missing", Echo::Omitted, "no request id"),
+                (
+                    "null",
+                    Echo::Value(serde_json::Value::Null),
+                    "no request id",
+                ),
+                ("number", Echo::Value(json!(7)), "an unusable request id"),
+                (
+                    "object",
+                    Echo::Value(json!({"id": "x"})),
+                    "an unusable request id",
+                ),
+                (
+                    "empty",
+                    Echo::Other(String::new()),
+                    "the id of another request",
+                ),
+                (
+                    "foreign",
+                    Echo::Other("0123456789abcdef0123456789abcdef".into()),
+                    "the id of another request",
+                ),
+            ] {
+                let verifier = CorrelationVerifier::new(echo);
+                let (result, assertions, records) =
+                    verify_two_claims(&ctx, correlated, verifier.clone()).await;
+                // One verifier dispatch: the first response ends it. The
+                // agent's structured-output retry is not spent on it.
+                assert_eq!(calls(&verifier), 1, "{name}: verifier dispatches");
+                // A protocol failure: a validation error, which the
+                // scheduler settles terminally; never invalid structured
+                // output and never a grounding outcome.
+                assert!(
+                    matches!(&result, Err(PipelineError::ValidationError(message))
+                        if message.starts_with(SUPPORT_PROTOCOL_FAILURE_PREFIX)
+                            && message.ends_with(what)),
+                    "{name}: {result:?}"
+                );
+                assert_eq!(
+                    crate::scheduler::execution_contract::classify_failure(&anyhow::Error::new(
+                        result.expect_err("a protocol failure")
+                    )),
+                    crate::scheduler::execution_contract::FailureClass::Terminal,
+                    "{name}"
+                );
+                // Nothing of the response is applied.
+                assert!(
+                    assertions
+                        .iter()
+                        .all(|assertion| assertion.support_verification.is_none()),
+                    "{name}: no receipt"
+                );
+                assert!(records.is_empty(), "{name}: no records");
+            }
+
+            // Control: the matching echo passes, in one dispatch.
+            let verifier = CorrelationVerifier::new(Echo::Exact);
+            let (result, assertions, records) =
+                verify_two_claims(&ctx, correlated, verifier.clone()).await;
+            result.expect("the matching echo");
+            assert_eq!(calls(&verifier), 1);
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+            assert_eq!(records.len(), 2);
+
+            // Control: output that is malformed for a reason unrelated to
+            // correlation keeps its handling. The agent asks again (three
+            // dispatches in all) and the failure is invalid structured
+            // output, not a protocol failure.
+            let verifier = CorrelationVerifier::new(Echo::ExactButMalformed);
+            let (result, assertions, _) =
+                verify_two_claims(&ctx, correlated, verifier.clone()).await;
+            assert_eq!(calls(&verifier), 3);
+            assert!(
+                matches!(
+                    &result,
+                    Err(PipelineError::ExtractionFailure {
+                        code: "structured_output_invalid",
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.support_verification.is_none()));
+
+            // Control: the all-default request and response are unchanged,
+            // in one dispatch.
+            let verifier = CorrelationVerifier::new(Echo::Omitted);
+            let (result, assertions, _) =
+                verify_two_claims(&ctx, VerifierSettings::default(), verifier.clone()).await;
+            result.expect("the response from before correlation");
+            assert_eq!(calls(&verifier), 1);
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert!(sent.is_array());
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+        });
+    }
+
+    #[test]
+    fn an_uncorrelated_request_carries_no_id_and_keeps_the_strict_response() {
+        // A run with every setting at its default.
+        let uncorrelated = crate::extraction::support_context::VerifierSettings::default();
+        run_factory_test(move || async move {
+            let ctx = make_context();
+            // Correlation off: the bare candidate list, the response from
+            // before correlation, and the identity as it was.
+            let verifier = CorrelationVerifier::new(Echo::Omitted);
+            let (result, assertions, records) =
+                verify_two_claims(&ctx, uncorrelated, verifier.clone()).await;
+            result.expect("the response from before correlation");
+            let sent = verifier.requests.lock().expect("requests lock")[0].clone();
+            assert!(sent.is_array());
+            assert!(!sent.to_string().contains("request_id"));
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_ok()));
+            // Outside the new contract nothing is recorded; the receipts
+            // name the identity as it was.
+            assert!(records.is_empty());
+            for assertion in &assertions {
+                let receipt = assertion.support_verification.as_ref().expect("a receipt");
+                assert!(!receipt.verifier_identity().contains("requests"));
+            }
+            // An id nobody asked for is an unknown field, as before.
+            let unasked = json!({"request_id": "x", "decisions": [decision(0, true)]});
+            assert!(decode_support_decisions(unasked.clone(), false, None).is_err());
+            assert!(decode_support_decisions(unasked.clone(), false, Some("x")).is_ok());
+            assert!(decode_support_decisions(unasked, false, Some("y")).is_err());
+            let (result, assertions, _) = verify_two_claims(
+                &ctx,
+                uncorrelated,
+                CorrelationVerifier::new(Echo::Other("x".into())),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(assertions
+                .iter()
+                .all(|assertion| assertion.support_verification.is_none()));
+        });
+    }
+
+    #[test]
+    fn extractor_instructions_follow_the_effective_evidence_context() {
+        use crate::extraction::support_context::SupportEvidenceContext::{Document, Quote};
+        let second = REPEATED_TEXT.rfind(REPEATED_LINE).expect("second line");
+        let end = second + REPEATED_LINE.len();
+
+        // Document context in effect: the extractor is told that the
+        // verifier reads the document, and is given the revision with the
+        // position of its own text in it.
+        let placed = repeated_line_context(Some((second, end)));
+        assert_eq!(evidence_window(Document, &placed).0, Document);
+        let prompt = agentic_prompt_for(&placed, Document).expect("prompt");
+        assert!(prompt.contains(EVIDENCE_CONTEXT_DOCUMENT_GUIDANCE));
+        assert!(!prompt.contains(EVIDENCE_CONTEXT_GUIDANCE));
+        assert!(prompt.contains(&format!("at UTF-8 bytes {second} to {end}.")));
+        assert!(prompt.contains(REPEATED_TEXT));
+        assert_ne!(
+            direct_prompt_for(&placed, Document).expect("prompt"),
+            direct_prompt_for(&placed, Quote).expect("prompt")
+        );
+
+        // Verification narrows to quote-only: an unplaced window, a
+        // revision without a window, a text too large to be shown. The
+        // extractor then gets exactly the quote-only instructions.
+        let mut oversized = make_context();
+        oversized.node_text = "x".repeat(crate::extraction::SUPPORT_DOCUMENT_CONTEXT_MAX_BYTES + 1);
+        for narrowed in [
+            repeated_line_context(Some((second + 1, end + 1))),
+            repeated_line_context(None),
+            oversized,
+        ] {
+            assert_eq!(evidence_window(Document, &narrowed).0, Quote);
+            let told = agentic_prompt_for(&narrowed, Document).expect("prompt");
+            assert_eq!(told, agentic_prompt_for(&narrowed, Quote).expect("prompt"));
+            assert!(told.contains(EVIDENCE_CONTEXT_GUIDANCE));
+            assert!(!told.contains("# Ada"));
+            assert_eq!(
+                direct_prompt_for(&narrowed, Document).expect("prompt"),
+                direct_prompt_for(&narrowed, Quote).expect("prompt")
+            );
+        }
+    }
+
+    #[test]
+    fn the_agentic_verifier_decides_occurrence_only_with_the_rule_on() {
+        use crate::extraction::OccurrenceEvidence;
+        run_factory_test(|| async {
+            let with_occurrence = |occurrences: [bool; 5]| {
+                json!([
+                    {"index": 0, "supported": false, "occurrence": occurrences[0]},
+                    {"index": 1, "supported": true, "occurrence": occurrences[1]},
+                    {"index": 2, "supported": false, "occurrence": occurrences[2]},
+                    {"index": 3, "supported": true, "occurrence": occurrences[3]},
+                    {"index": 4, "supported": false, "occurrence": occurrences[4]},
+                ])
+            };
+            // Rule on: the response must carry the decision, receipts are
+            // minted under the occurrence contract with the decision bound
+            // to them, and the records carry it.
+            crate::extraction::support::set_occurrence_rule_for_test(Some(true));
+            let result = run_mixed_window(with_occurrence([false, true, false, false, false]))
+                .await
+                .expect("a complete response with occurrence decisions");
+            let receipt = |index: usize| {
+                result.raw_assertions[index]
+                    .support_verification
+                    .as_ref()
+                    .expect("receipt")
+            };
+            assert!(receipt(1).minted_under_occurrence_contract());
+            assert!(receipt(3).minted_under_occurrence_contract());
+            assert_eq!(
+                result.raw_assertions[1].occurrence_evidence(),
+                OccurrenceEvidence::Occurrence
+            );
+            assert_eq!(
+                result.raw_assertions[3].occurrence_evidence(),
+                OccurrenceEvidence::NotAnOccurrence
+            );
+            assert_eq!(result.claim_verdicts[1].occurrence, Some(true));
+            assert_eq!(result.claim_verdicts[3].occurrence, Some(false));
+            // A response without the decision does not satisfy the schema of
+            // the rule and approves nothing.
+            assert!(run_mixed_window(json!([
+                decision(0, false),
+                decision(1, true),
+                decision(2, false),
+                decision(3, true),
+                decision(4, false),
+            ]))
+            .await
+            .is_err());
+
+            // Rule off: the verifier is not asked, receipts are what they
+            // were before the rule (earlier work if it is turned on later)
+            // and nothing about occurrences is recorded.
+            crate::extraction::support::set_occurrence_rule_for_test(Some(false));
+            let result = run_mixed_window(json!([
+                decision(0, false),
+                decision(1, true),
+                decision(2, false),
+                decision(3, true),
+                decision(4, false),
+            ]))
+            .await
+            .expect("a complete response without occurrence decisions");
+            for index in [1, 3] {
+                let receipt = result.raw_assertions[index]
+                    .support_verification
+                    .as_ref()
+                    .expect("receipt");
+                assert!(!receipt.minted_under_occurrence_contract());
+                assert_eq!(
+                    result.raw_assertions[index].occurrence_evidence(),
+                    OccurrenceEvidence::LegacyContract
+                );
+            }
+            assert!(result
+                .claim_verdicts
+                .iter()
+                .all(|record| record.occurrence.is_none()));
+            crate::extraction::support::set_occurrence_rule_for_test(None);
+        });
+    }
+
+    #[test]
+    fn all_negative_window_records_five_refusals_and_accepts_nothing() {
+        run_factory_test(|| async {
+            let result = run_mixed_window(json!([
+                decision(0, false),
+                decision(1, false),
+                decision(2, false),
+                decision(3, false),
+                decision(4, false),
+            ]))
+            .await
+            .expect("a complete negative response is a valid response");
+            assert_eq!(result.claim_verdicts.len(), 5);
+            assert!(result.claim_verdicts.iter().all(|record| {
+                record.evidence_valid
+                    && record.supported == Some(false)
+                    && record.disposition == crate::extraction::ClaimDisposition::RefusedByVerifier
+            }));
+            assert!(result
+                .raw_assertions
+                .iter()
+                .all(|assertion| assertion.validate_support().is_err()));
+        });
+    }
+
+    #[test]
+    fn incomplete_duplicate_or_foreign_verifier_response_approves_nothing() {
+        run_factory_test(|| async {
+            for (name, decisions) in [
+                (
+                    "duplicate index",
+                    json!([
+                        decision(0, false),
+                        decision(0, true),
+                        decision(2, false),
+                        decision(3, true),
+                        decision(4, false),
+                    ]),
+                ),
+                (
+                    "missing decision",
+                    json!([
+                        decision(0, false),
+                        decision(1, true),
+                        decision(2, false),
+                        decision(3, true),
+                    ]),
+                ),
+                (
+                    "decision for a claim that was not asked",
+                    json!([
+                        decision(0, false),
+                        decision(1, true),
+                        decision(2, false),
+                        decision(3, true),
+                        decision(7, true),
+                    ]),
+                ),
+                ("empty response", json!([])),
+            ] {
+                // A malformed or incomplete response is a verifier failure:
+                // the extraction fails as a whole and no claim is approved,
+                // not even the ones the response marked as supported.
+                assert!(
+                    run_mixed_window(decisions).await.is_err(),
+                    "{name} must not be accepted"
+                );
+            }
+        });
+    }
+
     #[test]
     fn test_agentic_extractor_returns_untrusted_action_proposal_separate_from_facts() {
         run_factory_test(|| async {
@@ -4559,6 +8021,356 @@ mod tests {
         assert!(a.source_event_time_precision.is_none());
     }
 
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, sec: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, sec).unwrap()
+    }
+
+    fn stockholm() -> Option<chrono_tz::Tz> {
+        Some(chrono_tz::Europe::Stockholm)
+    }
+
+    fn parse_in(raw: &str, zone: Option<chrono_tz::Tz>) -> Option<DateTime<Utc>> {
+        parse_source_event_time_in_zone(Some(raw.to_string()), zone)
+    }
+
+    #[test]
+    fn source_event_time_offset_less_local_time_resolves_in_declared_zone() {
+        // Winter: Europe/Stockholm is UTC+1.
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+        // Summer: UTC+2.
+        assert_eq!(
+            parse_in("2026-07-05T08:30:00", stockholm()),
+            Some(utc(2026, 7, 5, 6, 30, 0))
+        );
+        // The space separated form, minutes only and fractional seconds read the same way.
+        assert_eq!(
+            parse_in("2026-11-05 08:30:00", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+        assert_eq!(
+            parse_in("2026-11-05T08:30", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+        assert_eq!(
+            parse_in("2026-11-05 08:30", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00.250", stockholm()),
+            Some(utc(2026, 11, 5, 7, 30, 0) + chrono::Duration::milliseconds(250))
+        );
+    }
+
+    #[test]
+    fn source_event_time_with_offset_ignores_declared_zone() {
+        for zone in [None, stockholm(), Some(chrono_tz::America::New_York)] {
+            assert_eq!(
+                parse_in("2026-11-05T08:30:00+01:00", zone),
+                Some(utc(2026, 11, 5, 7, 30, 0))
+            );
+            assert_eq!(
+                parse_in("2026-11-05T08:30:00Z", zone),
+                Some(utc(2026, 11, 5, 8, 30, 0))
+            );
+        }
+    }
+
+    #[test]
+    fn source_event_time_calendar_values_ignore_declared_zone() {
+        for zone in [None, stockholm(), Some(chrono_tz::Pacific::Auckland)] {
+            assert_eq!(
+                parse_in("2026-11-05", zone),
+                Some(utc(2026, 11, 5, 0, 0, 0))
+            );
+            assert_eq!(parse_in("2026-11", zone), Some(utc(2026, 11, 1, 0, 0, 0)));
+            assert_eq!(parse_in("2026", zone), Some(utc(2026, 1, 1, 0, 0, 0)));
+        }
+    }
+
+    #[test]
+    fn source_event_time_repeated_hour_takes_the_earlier_instant() {
+        // 2026-10-25 03:00 CEST -> 02:00 CET: 02:30 happens twice.
+        assert_eq!(
+            parse_in("2026-10-25T02:30:00", stockholm()),
+            Some(utc(2026, 10, 25, 0, 30, 0))
+        );
+    }
+
+    #[test]
+    fn source_event_time_skipped_hour_uses_the_offset_before_the_change() {
+        // 2026-03-29 02:00 CET -> 03:00 CEST: 02:30 does not exist.
+        assert_eq!(
+            parse_in("2026-03-29T02:30:00", stockholm()),
+            Some(utc(2026, 3, 29, 1, 30, 0))
+        );
+    }
+
+    #[test]
+    fn source_event_time_offset_less_local_time_without_zone_is_dropped_and_counted() {
+        for raw in [
+            "2026-11-05T08:30:00",
+            "2026-11-05 08:30:00",
+            "2026-11-05T08:30",
+        ] {
+            let before = source_event_time_drop_count();
+            assert_eq!(parse_in(raw, None), None, "{raw} must not be read as UTC");
+            assert!(
+                source_event_time_drop_count() > before,
+                "{raw} drop is counted"
+            );
+        }
+    }
+
+    #[test]
+    fn source_event_time_unparseable_is_dropped_and_counted() {
+        let before = source_event_time_drop_count();
+        assert_eq!(parse_in("next Tuesday", stockholm()), None);
+        assert!(source_event_time_drop_count() > before);
+        // Empty and absent values are not drops.
+        let settled = source_event_time_drop_count();
+        assert_eq!(parse_in("   ", stockholm()), None);
+        assert_eq!(parse_source_event_time_in_zone(None, stockholm()), None);
+        // Other tests may drop concurrently, so only a lower bound is stable here.
+        assert!(source_event_time_drop_count() >= settled);
+    }
+
+    #[test]
+    fn source_local_timezone_setting_unset_or_blank_declares_no_zone() {
+        assert_eq!(parse_source_local_timezone_setting(None).unwrap(), None);
+        assert_eq!(parse_source_local_timezone_setting(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_source_local_timezone_setting(Some("   ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_source_local_timezone_setting(Some(" Europe/Stockholm ")).unwrap(),
+            stockholm()
+        );
+    }
+
+    #[test]
+    fn source_local_timezone_setting_invalid_is_a_configuration_error() {
+        for invalid in ["Europe/Atlantis", "+01:00", "CET+1", "stockholm time"] {
+            match parse_source_local_timezone_setting(Some(invalid)) {
+                Err(PipelineError::ConfigError(message)) => {
+                    assert!(message.starts_with("source_local_timezone_invalid"));
+                    assert!(message.contains(SOURCE_LOCAL_TIMEZONE_ENV));
+                    assert!(
+                        !message.contains(invalid),
+                        "the configured value is not echoed: {message}"
+                    );
+                }
+                other => panic!("{invalid} must be a configuration error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn extractor_initialization_rejects_an_invalid_source_local_timezone() {
+        let error = AgenticExtractor::try_new_with_source_local_timezone_setting(
+            make_config(),
+            Some("Europe/Atlantis"),
+        )
+        .expect_err("an invalid zone must fail initialization");
+        assert!(matches!(error, PipelineError::ConfigError(_)));
+
+        // Unset is a supported configuration.
+        let extractor =
+            AgenticExtractor::try_new_with_source_local_timezone_setting(make_config(), None)
+                .expect("no declared zone is supported");
+        assert_eq!(extractor.model(), "gpt-4o");
+    }
+
+    fn assert_content_free_conflict(result: Result<Option<chrono_tz::Tz>, PipelineError>) {
+        match result {
+            Err(PipelineError::ConfigError(message)) => {
+                assert!(message.starts_with("source_local_timezone_conflict"));
+                for zone in ["Stockholm", "Etc/UTC", "UTC", "Europe"] {
+                    assert!(
+                        !message.contains(zone),
+                        "neither setting is echoed: {message}"
+                    );
+                }
+            }
+            other => panic!("a different setting must be a configuration error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_local_timezone_same_setting_again_succeeds() {
+        let cell = std::sync::OnceLock::new();
+        assert_eq!(
+            fix_source_local_timezone_in(&cell, Some("Europe/Stockholm")).unwrap(),
+            stockholm()
+        );
+        assert_eq!(
+            fix_source_local_timezone_in(&cell, Some(" Europe/Stockholm ")).unwrap(),
+            stockholm()
+        );
+        // Unset fixed first, unset or blank again.
+        let unset = std::sync::OnceLock::new();
+        assert_eq!(fix_source_local_timezone_in(&unset, None).unwrap(), None);
+        assert_eq!(
+            fix_source_local_timezone_in(&unset, Some("  ")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn source_local_timezone_different_setting_after_fixing_is_refused() {
+        let cell = std::sync::OnceLock::new();
+        fix_source_local_timezone_in(&cell, Some("Europe/Stockholm")).unwrap();
+
+        assert_content_free_conflict(fix_source_local_timezone_in(&cell, Some("Etc/UTC")));
+        assert_content_free_conflict(fix_source_local_timezone_in(&cell, None));
+
+        // The refused setting did not take effect: the parser still reads the
+        // fixed zone (winter, UTC+1).
+        let zone = declared_source_timezone_in(&cell, || Ok("Etc/UTC".to_string()));
+        assert_eq!(zone, stockholm());
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00", zone),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+
+        // An invalid name is still reported as invalid, not as a conflict.
+        match fix_source_local_timezone_in(&cell, Some("Europe/Atlantis")) {
+            Err(PipelineError::ConfigError(message)) => {
+                assert!(message.starts_with("source_local_timezone_invalid"));
+            }
+            other => panic!("expected an invalid-name error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_local_timezone_fixed_by_a_lazy_parse_refuses_a_different_setting() {
+        // A parse ran before any initialization and fixed "not declared".
+        let unset_first = std::sync::OnceLock::new();
+        assert_eq!(
+            declared_source_timezone_in(&unset_first, || Err(std::env::VarError::NotPresent)),
+            None
+        );
+        assert_content_free_conflict(fix_source_local_timezone_in(
+            &unset_first,
+            Some("Europe/Stockholm"),
+        ));
+        assert_eq!(
+            fix_source_local_timezone_in(&unset_first, None).unwrap(),
+            None
+        );
+
+        // A parse fixed a declared zone from the environment value.
+        let zone_first = std::sync::OnceLock::new();
+        assert_eq!(
+            declared_source_timezone_in(&zone_first, || Ok("Europe/Stockholm".to_string())),
+            stockholm()
+        );
+        assert_eq!(
+            fix_source_local_timezone_in(&zone_first, Some("Europe/Stockholm")).unwrap(),
+            stockholm()
+        );
+        assert_content_free_conflict(fix_source_local_timezone_in(&zone_first, Some("Etc/UTC")));
+
+        // A parse met an invalid environment value and fixed "not declared".
+        let invalid_first = std::sync::OnceLock::new();
+        assert_eq!(
+            declared_source_timezone_in(&invalid_first, || Ok("Europe/Atlantis".to_string())),
+            None
+        );
+        assert_content_free_conflict(fix_source_local_timezone_in(
+            &invalid_first,
+            Some("Europe/Stockholm"),
+        ));
+    }
+
+    fn not_unicode() -> std::env::VarError {
+        // What std::env::var returns for a variable that is present but not
+        // valid Unicode. The carried value is never inspected or echoed.
+        std::env::VarError::NotUnicode(std::ffi::OsString::from("not-inspected"))
+    }
+
+    #[test]
+    fn source_local_timezone_present_but_not_unicode_is_invalid_not_unset() {
+        // Reading the variable: absent is "no setting", non-Unicode is an error.
+        assert_eq!(
+            source_local_timezone_setting_from(Err(std::env::VarError::NotPresent)).unwrap(),
+            None
+        );
+        assert_eq!(
+            source_local_timezone_setting_from(Ok("Europe/Stockholm".to_string())).unwrap(),
+            Some("Europe/Stockholm".to_string())
+        );
+        match source_local_timezone_setting_from(Err(not_unicode())) {
+            Err(PipelineError::ConfigError(message)) => {
+                assert!(message.starts_with("source_local_timezone_invalid"));
+                assert!(message.contains(SOURCE_LOCAL_TIMEZONE_ENV));
+                assert!(
+                    !message.contains("not-inspected"),
+                    "the value is not echoed"
+                );
+            }
+            other => panic!("a non-Unicode setting must be invalid, got {other:?}"),
+        }
+
+        // Managed validation refuses it and fixes nothing.
+        let cell = std::sync::OnceLock::new();
+        match validate_agentic_extraction_settings_in(&cell, Err(not_unicode())) {
+            Err(PipelineError::ConfigError(message)) => {
+                assert!(message.starts_with("source_local_timezone_invalid"));
+            }
+            other => panic!("managed validation must refuse it, got {other:?}"),
+        }
+        assert!(cell.get().is_none(), "a refused setting fixes no zone");
+        // Absent and valid settings still validate on the same path.
+        validate_agentic_extraction_settings_in(&cell, Err(std::env::VarError::NotPresent))
+            .unwrap();
+        assert_eq!(cell.get(), Some(&None));
+        let declared = std::sync::OnceLock::new();
+        validate_agentic_extraction_settings_in(&declared, Ok("Europe/Stockholm".to_string()))
+            .unwrap();
+        assert_eq!(declared.get(), Some(&stockholm()));
+
+        // A library parse has no error channel: it drops the fallback (one
+        // warning) and reads offset-less values as "no zone declared".
+        let lazy = std::sync::OnceLock::new();
+        let zone = declared_source_timezone_in(&lazy, || Err(not_unicode()));
+        assert_eq!(zone, None);
+        assert_eq!(parse_in("2026-11-05T08:30:00", zone), None);
+    }
+
+    #[test]
+    fn source_local_timezone_names_with_equal_offsets_are_different_settings() {
+        let cell = std::sync::OnceLock::new();
+        fix_source_local_timezone_in(&cell, Some("UTC")).unwrap();
+        fix_source_local_timezone_in(&cell, Some("UTC")).unwrap();
+        assert_content_free_conflict(fix_source_local_timezone_in(&cell, Some("Etc/UTC")));
+    }
+
+    #[test]
+    fn source_event_time_in_etc_utc_reproduces_the_earlier_utc_reading() {
+        // Before the declared-zone rule a space-separated value was read as
+        // UTC. A deployment that relied on that selects Etc/UTC.
+        let etc_utc = parse_source_local_timezone_setting(Some("Etc/UTC")).unwrap();
+        assert!(etc_utc.is_some());
+        assert_eq!(
+            parse_in("2026-11-05 08:30:00", etc_utc),
+            Some(utc(2026, 11, 5, 8, 30, 0))
+        );
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00", etc_utc),
+            Some(utc(2026, 11, 5, 8, 30, 0))
+        );
+        // An explicit source offset still wins over the fallback zone.
+        assert_eq!(
+            parse_in("2026-11-05T08:30:00+01:00", etc_utc),
+            Some(utc(2026, 11, 5, 7, 30, 0))
+        );
+    }
+
     #[test]
     fn test_parse_agent_run_output_rejects_empty_unstructured_result() {
         let err = parse_agent_run_output("gemini-3.1-flash-lite-preview", None, "")
@@ -4709,6 +8521,7 @@ mod tests {
                 sidecar_text: None,
                 source_timestamp: None,
                 media_attachments: &[],
+                investigate: false,
             });
             assert!(prompt.contains(EVIDENCE_CONTEXT_GUIDANCE));
             assert!(prompt.contains(purpose));
@@ -4939,6 +8752,39 @@ mod tests {
     }
 
     #[test]
+    fn every_prompt_path_states_the_source_timestamp_the_same_way() {
+        let declared = chrono::DateTime::parse_from_rfc3339("2026-11-13T15:49:20Z")
+            .expect("fixture time")
+            .with_timezone(&Utc);
+        let expected = "\n\nSource timestamp:\n2026-11-13T15:49:20+00:00";
+        // The direct and fallback prompts are built from the structured
+        // prompt and get the same statement appended.
+        let mut direct = build_extraction_prompt("some text", None, None, &[]);
+        assert!(!direct.contains("Source timestamp"));
+        append_source_timestamp(&mut direct, Some(&declared));
+        assert!(direct.ends_with(expected));
+        // No declared time: nothing is said.
+        let mut silent = build_extraction_prompt("some text", None, None, &[]);
+        let before = silent.clone();
+        append_source_timestamp(&mut silent, None);
+        assert_eq!(silent, before);
+        // The agentic prompt uses the same helper.
+        let agentic = build_agentic_extraction_prompt(AgenticPromptInput {
+            text: "some text",
+            doc_id: None,
+            doc_title: None,
+            purpose: None,
+            skill_body: None,
+            known_entities: &[],
+            sidecar_text: None,
+            source_timestamp: Some(&declared),
+            media_attachments: &[],
+            investigate: false,
+        });
+        assert!(agentic.contains(expected));
+    }
+
+    #[test]
     fn test_build_extraction_prompt_without_known_entities() {
         let prompt = build_extraction_prompt("some text", None, None, &[]);
 
@@ -5029,6 +8875,7 @@ mod tests {
                     },
                 ),
             }],
+            investigate: false,
         });
 
         assert!(prompt.contains("Document title:\nObservation frame"));

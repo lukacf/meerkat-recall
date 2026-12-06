@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "6bf88f7f4ad3069c2dbda7c9bd5f8646446b36fe"
+  },
+  "path_in_vcs": "crates/meerkat-llm-core"
+}

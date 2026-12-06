@@ -143,6 +143,27 @@ impl elephant_pipeline::extraction::AssertionSupportVerifier for EventSupport {
     fn identity(&self) -> &str {
         "dated-announcement-known-answer-v1"
     }
+    fn occurrence_identity(&self) -> Option<&str> {
+        Some("dated-announcement-occurrence-known-answer-v1")
+    }
+    /// Every claim this oracle supports is an announcement made at a stated
+    /// time: an occurrence.
+    async fn verify_with_occurrence(
+        &self,
+        candidates: &[elephant_pipeline::extraction::SupportCandidate],
+    ) -> Result<Vec<elephant_pipeline::extraction::OccurrenceSupportVerdict>, PipelineError> {
+        Ok(self
+            .verify(candidates)
+            .await?
+            .iter()
+            .map(|verdict| {
+                elephant_pipeline::extraction::OccurrenceSupportVerdict::from_support(
+                    verdict,
+                    Some(verdict.supported),
+                )
+            })
+            .collect())
+    }
     async fn verify(
         &self,
         candidates: &[elephant_pipeline::extraction::SupportCandidate],

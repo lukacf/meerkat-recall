@@ -196,6 +196,334 @@ pub struct RawAssertion {
   Assertions with `significance: "skip"` are recorded in the evidence layer but do not produce rels or attributes. This allows the extractor to note observations without polluting the knowledge graph.
 </Warning>
 
+### Event times without a UTC offset
+
+The extractor returns `source_event_time` as text. A value with a UTC offset
+(`2026-11-05T08:30:00+01:00`, `...Z`) is that instant: an explicit source
+offset always wins. A date, a month (`2026-11`) or a year stays a calendar
+value stored at 00:00Z of its first day.
+
+A date-time without an offset (`2026-11-05T08:30:00` or `2026-11-05 08:30`) is
+a local wall-clock time, and Recall does not guess its zone.
+`PIPELINE_SOURCE_LOCAL_TIMEZONE` (an IANA name such as `Europe/Stockholm`)
+declares a process-wide fallback zone for such values:
+
+| Case | Result |
+|------|--------|
+| Zone declared | Read in that zone. |
+| No zone declared | Dropped: the assertion and its evidence are kept, without an event time. The value is never read as UTC. |
+
+Set the fallback only when one zone describes every offset-less input of the
+installation. An installation that ingests sources written in several zones
+should leave it unset, unless the source or the space establishes the zone by
+other means.
+
+A process has one fallback zone; changing it needs a restart. Settings are
+compared as IANA zone names, exactly: two names with the same current offset
+are different settings, so changing `UTC` to `Etc/UTC` is a settings change
+that needs a restart like any other. The setting is
+validated on one path shared by the extraction worker, its work-item factory
+and the readiness probe, so they agree on whether it is usable:
+
+- Unset or empty is a supported configuration.
+- A nonempty value that is not an IANA zone name is a configuration error
+  (`source_local_timezone_invalid`). So is a variable that is present but
+  not valid Unicode: it is never treated as unset. A setting that differs from the zone
+  already fixed for the process is refused
+  (`source_local_timezone_conflict`). Neither error echoes the value.
+- A worker that claims `extract_assertions` validates before it admits its
+  first extraction work item. With an invalid setting it reports
+  `extraction_configuration_invalid` once and admits no extraction work until
+  the setting is corrected and the worker restarted. Queued extraction work
+  stays runnable, other work kinds proceed and reads are unaffected. The
+  readiness probe reports the extractor unready for the same reason. A worker
+  with extraction disabled is not validated.
+
+**Compatibility.** Earlier releases read the space-separated form
+(`2026-11-05 08:30:00`) as UTC and discarded the `T` form. Both forms now
+follow the table above. A deployment whose offset-less times really are UTC
+selects `PIPELINE_SOURCE_LOCAL_TIMEZONE=Etc/UTC`.
+
+**Clock changes.** Two local readings have no single instant. These results
+are normalization choices of the parser, not an offset supplied by the source:
+
+| Reading | Normalized as |
+|---------|---------------|
+| Repeated hour (clocks set back) | The earlier of the two instants. |
+| Skipped hour (clocks set forward) | The reading taken with the offset in force before the change. |
+
+Every dropped value is counted and logged at `warn` as
+`source_event_time_dropped` with a stable `reason`:
+`offset_less_local_time_without_declared_zone`,
+`local_time_not_resolvable_in_declared_zone` or `unparseable`. The value
+itself is not logged.
+
+### Evidence context of the support verifier
+
+Every claim is verified independently before it can be published. By default
+the verifier reads the claim and its one exact quote and nothing else, so a
+claim fails when the quote states the fact but the document names the subject
+in a heading or record header, or gives the date in a week heading, a date
+line or a weekday.
+
+`PIPELINE_SUPPORT_EVIDENCE_CONTEXT` selects what the verifier may read:
+
+| Value | Verifier input |
+|-------|----------------|
+| `quote` (default; unset or blank) | Each claim and its quote. Unchanged. |
+| `document` | Also the text of the same immutable revision (the whole revision when the extracted node is a part of it), the time the source declares for the document, the zone of `PIPELINE_SOURCE_LOCAL_TIMEZONE`, and the guidance the extractor was given, each piece with its origin: `operator_context` (purpose and extraction strategy bound by an operator), `source_selected_guidance` (an operator template that only metadata selected) and `source_metadata` (the document title, and a purpose taken from document or source metadata). |
+
+In `document` mode the verifier judges whether the claim is true of the
+document, with the quote as the pointer to where. The document must establish
+what is asserted and when: predicate, value, attribution, modality and time.
+Guidance is never evidence, and its origin decides its role. Only what an
+operator set independently of any document is trusted operator context that
+may settle whom a document concerns and which writing conventions apply: the
+purpose of the space configuration or of `PIPELINE_DEFAULT_EXTRACTION_PURPOSE`,
+and the extraction strategy when operator configuration independently binds
+its template to the space or input scope. The strategy text is always read
+from the operator's skill directory, but that an operator wrote a template
+does not establish that its roster or conventions apply to a given document.
+A template is bound when it is the template the operator assigned to the
+input: the outcome of the skill cascade with document and source metadata
+omitted, when the space configuration's `skill`,
+`PIPELINE_SKILL_BY_SOURCE_TYPE_JSON` for the source type or
+`PIPELINE_DEFAULT_EXTRACTION_SKILL` decides it. Only the level that applies
+to the input counts: in a space configured with one template, an overridden
+lower default that names another template binds nothing, and the built-in
+default of a source type is not an operator assignment. Document metadata
+that names the template the space is configured with is therefore bound,
+whatever level of the cascade selected it for the extractor. A
+template that only document or source metadata selected (by name or by
+domain) still guides the extraction agent, and the verifier still honours
+its writing conventions, but it reaches the verifier as
+`source_selected_guidance`, without the authority to settle whom a document
+concerns. The request names what selected the template in either case.
+Being listed in operator context proves no claim: it can only tell whom a
+reference that the document itself makes is about. The document title and
+a purpose resolved from document or source metadata arrived with the source:
+the verifier gets them as source metadata, context about the source without
+authority. A name that appears only in a title or in a source-supplied
+purpose does not make a claim about that one supported. To let a purpose
+settle whom documents concern, set it in the space configuration. Conventions
+of an application (how its documents date or name things) belong in the
+operator's extraction skill, not in the verifier's prompt. An entity id on a
+claim stays a hint. The exact check that every quote is a slice of the
+revision is unchanged. An unknown value is a configuration error and never
+selects the wider context.
+
+The quote is anchored in the text the verifier reads. The extracted node is
+one byte window of the revision. The request names that window
+(`document.selected_window`) and gives, for every claim, the byte position
+of its quote in the revision (`quote_start`, `quote_end`) and which
+occurrence of the same words it is (`quote_occurrence`), so an identical
+line under two headings is two different places. The revision is shown only
+when slicing it by the node's window yields the node text exactly; the node
+text is never searched for. A node that is the complete revision is its own
+document. An excerpt of a revision that is too large to be shown is not a
+document: its verification is quote-only, the extraction agent gets the
+quote-only instructions, and its requests stay correlated because the run
+is still under the new contract. Verification also narrows to quote-only
+when the window check fails, when the window is missing, or when the text
+is empty or larger than 256 KiB. A quote that cannot be placed at its position fails
+the verification; it is never approved.
+
+Receipts minted in `document` mode carry, in their verifier identity, the
+contract `document-context-v1`, the hash of the composed prompt and a digest
+of the evidence shown: the revision text, the node's window, the position
+of every quote of that verification, the declared time and zone, and the
+guidance.
+
+The same setting changes what the extraction agent is told: that the
+verifier reads the document and the guidance, its own document id for the
+document tools, the whole revision as context when its text is a part of it
+(with the byte window of its own text), and, in place of the fixed four-step
+workflow and three-tool list, an investigation workflow that names the full
+read-only tool set. The agent's instructions follow the context that is in
+effect for the extraction: when its verification narrows to quote-only, the
+agent gets exactly the quote-only instructions.
+
+### Verdict records
+
+The evidence context, the unsupported-claims policy and the occurrence rule
+(`EVENT_PROJECTION_REQUIRE_EVIDENCE`) are read once per extraction attempt,
+before the extractor is dispatched, and frozen as a versioned snapshot
+(`extraction-verification-settings-v1`). The extractor, verification,
+validation and publication of that attempt use the snapshot and never read
+the process settings again. The one repair of a rejected proposal runs under
+the snapshot of the attempt that produced the proposal.
+
+When any of the three settings is not at its default, the attempt is in the
+sealed format. Its snapshot is written to the work run (run metrics, key
+`extraction_verification_format`) before dispatch, and verification writes
+one record per proposed claim into the staged extraction payload under the
+key `_claim_verdicts` (an empty list when the extractor proposed nothing):
+the complete claim as the extractor proposed it, its proposed span and quote
+hash, the normalized span and quote the verifier was asked about, whether
+the evidence passed the exact checks, the verifier's factual decision as
+returned, the occurrence decision, the disposition (`accepted`,
+`refused_by_verifier`, `invalid_evidence`, `supported_without_receipt`), the
+evidence digest and the identity of the verification. `proposal_index`
+counts the claims of the proposal as parsed; rows the parser does not treat
+as claims (no object and no literal, or bookkeeping about the source
+itself) are not part of the proposal. A claim with invalid evidence has no
+verdict, which is not a refusal. With all three settings at their defaults
+nothing is frozen or recorded and the staged payload is unchanged.
+
+Every verifier request of a run under the new verification contract is
+correlated with its response. A run is under the new contract when any of
+the evidence context, the unsupported-claims policy and the occurrence rule
+is not at its default; this is decided from the settings the run starts
+with, before any request is sent, and does not change when a `document`
+verification narrows to quote-only. The pipeline generates an opaque id for each request (one batch of candidates)
+before it is sent, sends it as `request_id` with the candidates and requires
+the response to echo exactly that id. The echo is checked on the first
+response, before any decision of the response is read. A response without
+the id, with an id that is not a string, or with the id of another request
+is a protocol failure (`support_protocol_failure:`): the verification stops
+there. The request is not sent again, none of its decisions is applied, no
+receipt is minted, nothing is staged, and neither a grounding repair nor a
+fresh extraction is requested; the attempt fails terminally. This holds
+whatever else the response contains, also when its decisions are malformed:
+the echo is the first thing checked. To make that hold for every provider,
+a correlated request is sent without an output schema: with one, the agent
+validates the reply against the schema as the provider's adapter compiled it
+and asks the verifier again itself when that fails, before Recall has seen
+the reply. Without one, the reply comes back as text (the exact shape is
+stated in the verifier's instructions) and Recall reads it. A reply is a
+verdict envelope when it is a JSON object with a `request_id` member or a
+`decisions` member; its echo is checked on the spot, and only an envelope
+that echoed its id is then validated completely, against the same shape the
+uncorrelated schema enforces. Malformed output is invalid structured output
+in either form: a reply that is not a verdict envelope (not JSON, not an
+object, an object with neither member) and an envelope that echoed its id
+and has malformed decisions. The same request is sent again within ONE
+allowance of three physical requests per batch for both forms together;
+then the attempt fails with `structured_output_invalid`. A provider call
+that fails or returns nothing at all is repeated by the agent's own retry
+policy, with and without correlation. For a correlated request those
+repetitions are physical requests of the same allowance: each run's retry
+policy is capped to the slots the batch has left after the request itself,
+so with one slot left nothing is repeated and a fourth request is never
+sent. An empty response that ends the allowance after malformed output is
+`structured_output_invalid`; otherwise it remains the provider failure. The token and time budget is
+checked before every request and usage is accounted per request. An original request and a repair request never share an id, also
+when their batches are equal. Each record of a claim the verifier was asked
+about carries `verification_request`: the `id`, the `batch` position, the
+effective `evidence_context`, the `selected_window`, and `request_sha256`,
+which binds the id to the work run, revision and node, whether the request
+is a repair, the batch, the composed prompt, the exact input that was sent
+and the evidence digest. The verifier identity in the records and receipts
+carries `requests`, a digest over the ids and bindings of all requests of
+the verification, so the seal covers them through the records and the
+receipts. With all three settings at their defaults no id is sent and the
+verifier's prompt, schema and response are unchanged.
+
+The payload cannot vouch for itself, so the producer also seals the outcome
+its verdicts call for in the work run that owns the artifact (run metrics,
+key `extraction_verdict_seals`, one entry per artifact, written in the
+transaction that creates the artifact): the revision and node, the frozen settings, a digest of
+the records, the correlated verifier requests in batch order (id, binding,
+the evidence context in effect for the batch, which can be narrower than the
+configured one in the frozen settings, the selected window and the proposal
+positions the response decided), the proposal positions the verifier
+accepted, and whether the
+staged rows are exactly that accepted set (`accepted`) or the whole proposal
+of which the verifier did not accept every claim (`rejected_proposal`, the
+input of the one repair, never publishable). Every staged row is sealed by
+its proposal position, a digest of the complete row (claim, literal, entity
+ids, event time and title, evidence span and quote hash, support receipt,
+occurrence decision), the fingerprint of its receipt and a digest of its
+occurrence decision.
+
+The frozen format and every seal are write-once in the store. A seal is
+added only together with its artifact, in one transaction on both storage
+backends: either both are stored or neither is, the same write retried
+changes nothing, and a different seal for a sealed artifact is refused as an
+integrity failure. Each update of a work run compares the format and the
+seals inside its own transaction: a value the update lacks is carried over
+(an update built from an earlier read cannot lose it), and an update or a
+success settlement that would change a stored value, or add or replace a
+seal, is refused. Because no seal exists without its artifact, an
+interrupted attempt leaves either the sealed artifact, which is replayed
+without a second verification, or nothing, which is an ordinary retry.
+
+A new work run cannot be created with seals; a backend transfer imports
+sealed run history under its exclusive custody. Closing an attempt ends its
+right to seal for good: a run that was finished, also one that a stale
+writer or a restore from the archive made unfinished again, takes no further
+seal, and a producer that tries is treated as an attempt that lost its
+lease. Returned metrics cannot introduce the frozen format or the frozen
+extraction budget after execution, and cannot change them or add a seal. Such
+a result, and a run update that would change a seal or the format, is an
+`extraction_integrity:` failure: the attempt is settled once as a terminal
+failure with its stored authority and usage, and is neither retried nor
+repaired. Genuine transaction conflicts keep their retries.
+
+A staged artifact must agree with its run exactly: at first validation,
+when a previously validated artifact is resumed after a restart, and once
+more at the final bundle comparison before a new commit is written. Any of
+the following fails with a message that starts with `extraction_integrity:`:
+the producing run cannot be found or belongs to another space; its frozen
+format or its seals are unreadable; the run froze a format and holds no
+seal for the artifact; a seal exists without a frozen format; records,
+positions, rows, receipts or occurrence decisions differ from the seal; a
+proposal sealed as rejected is marked validated or reaches publication; the
+seal names another node or revision than the publication manifest expects.
+The artifact is refused as a whole: it is not recorded as a rejected
+proposal, not offered to grounding repair, not trimmed to the claims that
+still check out and not validated by its receipts alone. No new completion
+is written and the prior publication of the source stays current.
+
+Publication uses the sealed settings: claims verified with the occurrence
+rule on do not gain a timeline event from a process that has the rule off,
+and the reverse. Only a run that froze nothing and sealed nothing (earlier
+work, or an attempt with all three settings at their defaults) is read and
+published as before; its artifacts carry no records.
+
+### Extraction budget
+
+One extraction (agent turns, tool results and verification) is bounded by
+`PIPELINE_EXTRACT_MAX_TOKENS` (default 500000),
+`PIPELINE_EXTRACT_MAX_WALL_SECS` (default 600) and
+`PIPELINE_MAX_EXTRACT_TOOL_CALLS` (default 24). The work item deadline
+`PIPELINE_WORK_ITEM_TIMEOUT_SECS` (default 420) applies as well and should
+not be shorter than the wall-clock budget.
+
+### Unsupported claims
+
+`PIPELINE_UNSUPPORTED_CLAIMS` selects what happens to claims the verifier
+did not support:
+
+| Value | Behaviour |
+|-------|-----------|
+| `reject` (default; unset or blank) | One unsupported claim rejects the whole proposal of its text window. The extractor is asked once for a complete new proposal; a second rejection withholds the window. Unchanged. |
+| `drop_after_repair` | The first proposal is rejected and repaired as above. Claims still unsupported in the repair proposal are removed from it and the rest is published. |
+| `drop` | A claim the verifier explicitly refused is removed from the proposal and the rest is published, without a repair. A proposal the verifier did not decide in full takes the one repair as below; claims still unsupported in the repair proposal are removed from it. |
+
+A dropping policy never publishes an unsupported claim: a claim stays only
+when its own receipt validates against it. It does publish the supported
+claims of a window without the removed ones, so a qualification that was
+proposed as a separate claim and not supported is absent from the result.
+Choose it when losing every claim of a window is worse than that. Each
+removal is logged at warn as `unsupported_claims_dropped` with counts only.
+An unknown value is a configuration error and never selects a dropping
+policy.
+
+Only an explicit, well-formed refusal is dropped from a first proposal. A
+first proposal is kept whole, rejected and offered the one repair of the
+window (the same single, charged repair as under `reject`; no additional
+attempt exists) when: the verifier refused every claim; a claim's original
+evidence failed the exact checks, so the verifier was never asked about it
+(`invalid_evidence`); or the verifier supported a claim that then holds no
+valid receipt. The repair is requested from the trusted verdict records of
+the sealed proposal: a claim recorded as `invalid_evidence` has no span and
+no quote hash, which is its recorded outcome and does not disqualify the
+proposal. An artifact that disagrees with its seal, or whose source or
+authorization lineage changed, is never repair input. A verifier response
+that is malformed, incomplete, duplicated or about other claims fails the
+verification as a whole; nothing is dropped or published on it.
+
 ## Artifact Commit Boundary
 
 After extraction, Meerkat Recall does not write graph rows directly from raw assertions. Instead:

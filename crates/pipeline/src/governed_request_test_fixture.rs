@@ -118,6 +118,11 @@ impl RequestFixture {
         }
     }
 
+    /// The one physical request the governed client sent, as captured.
+    pub(crate) async fn captured_request(self) -> Value {
+        self.captured.await.expect("local request capture task")
+    }
+
     pub(crate) async fn assert_request(self, schema: &str, max_tokens: u32) -> Value {
         let body = self.captured.await.expect("local request capture task");
         assert_eq!(body["model"], "gpt-6.1-sol");

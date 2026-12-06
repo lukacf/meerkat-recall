@@ -2267,6 +2267,22 @@ fn pipeline_config_from_runtime(config: &ElephantConfig) -> PipelineConfig {
     pipeline_config
 }
 
+/// Report an invalid extraction configuration once per process. The
+/// readiness refresh keeps probing; the configuration cannot change without
+/// a restart, so repeating the report would only add noise.
+#[cfg(feature = "meerkat-extraction")]
+fn report_extraction_configuration_invalid_once(
+    configuration_error: &elephant_pipeline::error::PipelineError,
+) {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    REPORTED.call_once(|| {
+        tracing::error!(
+            %configuration_error,
+            "extraction_configuration_invalid: the extractor stays unready until the configuration is corrected and the process restarted"
+        );
+    });
+}
+
 #[allow(clippy::unused_async)]
 async fn extractor_ready(config: &ElephantConfig) -> bool {
     if !config.runtime.ingest_enabled {
@@ -2280,14 +2296,23 @@ async fn extractor_ready(config: &ElephantConfig) -> bool {
     }
     #[cfg(feature = "meerkat-extraction")]
     {
-        let extractor = AgenticExtractor::new(
+        // The same validated configuration path as the worker and its
+        // work-item factory: a configuration they reject is never reported
+        // ready here.
+        let extractor = match AgenticExtractor::try_new(
             AgenticExtractorConfig::new(
                 config.extractor.mcp_url.clone(),
                 config.extractor.model.clone(),
             )
             .with_connect_on_init(false)
             .with_readiness_space(config.extractor.readiness_space_id.clone()),
-        );
+        ) {
+            Ok(extractor) => extractor,
+            Err(configuration_error) => {
+                report_extraction_configuration_invalid_once(&configuration_error);
+                return false;
+            }
+        };
         return extractor.health_check().await.unwrap_or(false);
     }
     #[cfg(not(feature = "meerkat-extraction"))]

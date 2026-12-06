@@ -1,0 +1,25 @@
+diff --git a/src/http.rs b/src/http.rs
+--- a/src/http.rs
++++ b/src/http.rs
+@@ -122,13 +122,20 @@
+ /// goes only to the endpoint it was built for, and a 3xx answer comes back
+ /// to the provider as the configured endpoint's response. On wasm32 the
+ /// browser owns redirect handling.
++///
++/// Recall: native clients also never resend a request transparently. The
++/// default `reqwest` policy repeats an HTTP/2 request the peer refused
++/// (REFUSED_STREAM, a graceful GOAWAY) below every caller; one provider call
++/// must be one physical request, as on the checked client above.
+ #[allow(dead_code)]
+ pub fn build_http_client_for_base_url(
+     builder: reqwest::ClientBuilder,
+     base_url: &str,
+ ) -> Result<reqwest::Client, LlmError> {
+     #[cfg(not(target_arch = "wasm32"))]
+-    let builder = builder.redirect(reqwest::redirect::Policy::none());
++    let builder = builder
++        .redirect(reqwest::redirect::Policy::none())
++        .retry(reqwest::retry::never());
+     // no_proxy is not available on wasm32 (browser handles proxies)
+     #[cfg(not(target_arch = "wasm32"))]
+     let builder = {

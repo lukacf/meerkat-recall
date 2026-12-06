@@ -42,6 +42,27 @@ impl AssertionSupportVerifier for EventSupport {
     fn identity(&self) -> &str {
         "retained-event-known-answer-v1"
     }
+    fn occurrence_identity(&self) -> Option<&str> {
+        Some("retained-event-occurrence-known-answer-v1")
+    }
+    /// Every claim this oracle supports is a launch that took place: an
+    /// occurrence, dated or not.
+    async fn verify_with_occurrence(
+        &self,
+        candidates: &[SupportCandidate],
+    ) -> Result<Vec<elephant_pipeline::extraction::OccurrenceSupportVerdict>, PipelineError> {
+        Ok(self
+            .verify(candidates)
+            .await?
+            .iter()
+            .map(|verdict| {
+                elephant_pipeline::extraction::OccurrenceSupportVerdict::from_support(
+                    verdict,
+                    Some(verdict.supported),
+                )
+            })
+            .collect())
+    }
     async fn verify(
         &self,
         candidates: &[SupportCandidate],

@@ -196,7 +196,8 @@ class ArtifactTests(unittest.TestCase):
             (directory / "patched.rs").write_text("exact patched source fixture")
         # Enumerate release-critical repairs independently of the packager list.
         repair_records = []
-        for name in ("reblessive-0.4.3", "rmcp-1.8.0", "rusqlite-0.37.0"):
+        for name in ("reblessive-0.4.3", "rmcp-1.8.0", "rusqlite-0.37.0",
+                     "meerkat-llm-core-0.9.18"):
             directory = source / "vendor" / name
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "LICENSE").write_text("repair license: " + name)

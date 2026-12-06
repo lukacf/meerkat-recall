@@ -19,6 +19,189 @@ use crate::repository::Repository;
 mod trusted_proposal_context;
 pub use trusted_proposal_context::create_trusted_proposal_context;
 
+/// Custom metrics of a work run that are written once: a stored value is
+/// never replaced or lost by a later update of the run.
+pub const WRITE_ONCE_RUN_METRICS: [&str; 1] = ["extraction_verification_format"];
+
+/// Custom metric that records that a work run was closed and then written
+/// back as unfinished (by a writer holding an earlier copy of it, also
+/// after the run was archived).
+///
+/// Closing an attempt ends its right to add seals for good. A reopened run
+/// reads as unfinished, so the store sets this marker in the transaction
+/// that reopens it, and [`WorkRunRepository::create_sealed_artifact`]
+/// refuses a run that carries it. A run that was never reopened carries no
+/// marker.
+///
+/// Only the store establishes closure. The marker is first written by the
+/// update that reopens a closed run, or arrives with history imported under
+/// transfer custody. Ordinary creation, an ordinary update and metrics
+/// returned at settlement cannot supply it: a record that offers the key
+/// where the stored run has none is refused, so no caller can take the
+/// right to seal away from a live attempt. Once stored it is carried by
+/// every update and cannot be dropped or changed. Only the exact value the
+/// store writes (`true`) reads as closed.
+pub const SEALS_CLOSED_KEY: &str = "extraction_seals_closed";
+
+/// Custom metrics of a work run that are maps of write-once entries, one
+/// per work artifact id.
+///
+/// A stored entry is never replaced or lost, and an entry is only ever
+/// added by [`WorkRunRepository::create_sealed_artifact`], in the
+/// transaction that creates its artifact. No update of the run can add one.
+pub const WRITE_ONCE_RUN_METRIC_MAPS: [&str; 1] = ["extraction_verdict_seals"];
+
+/// Error text of an update that would change a write-once run metric or
+/// add an entry to a write-once map.
+pub const WRITE_ONCE_CONFLICT: &str = "work_run_write_once_metric_conflict";
+
+/// Error text of a paired write whose seal differs from the stored one, is
+/// stored without its artifact, or whose artifact already exists unsealed.
+pub const SEAL_CONFLICT: &str = "work_run_seal_conflict";
+
+/// Error text of a paired write offered to a run that is finished, or was
+/// finished and reopened: the attempt no longer has the right to seal.
+pub const SEAL_REFUSED: &str = "work_run_seal_refused";
+
+/// Carry the write-once metrics stored in `old` into `new`.
+///
+/// `new` is about to replace `old`. A value or entry that `new` lacks is
+/// restored from `old` (an update built from an earlier read of the run
+/// cannot lose it); one that `new` holds with a different value is a
+/// conflict. A write-once value that `old` lacks may be set once. A map
+/// entry that `old` lacks is a conflict: `new` may repeat stored entries,
+/// never add one.
+///
+/// # Errors
+///
+/// `StorageError::Conflict` with [`WRITE_ONCE_CONFLICT`].
+#[allow(
+    clippy::implicit_hasher,
+    reason = "The metrics map of a work run uses the default hasher."
+)]
+pub fn preserve_write_once_metrics(
+    old: &std::collections::HashMap<String, serde_json::Value>,
+    new: &mut std::collections::HashMap<String, serde_json::Value>,
+) -> StorageResult<()> {
+    let conflict = || StorageError::Conflict(WRITE_ONCE_CONFLICT.into());
+    // The closure marker: carried when stored, never supplied by a caller.
+    match (old.get(SEALS_CLOSED_KEY), new.get(SEALS_CLOSED_KEY)) {
+        (None, None) => {}
+        (Some(stored), None) => {
+            new.insert(SEALS_CLOSED_KEY.to_string(), stored.clone());
+        }
+        (Some(stored), Some(offered)) if offered == stored => {}
+        (None | Some(_), Some(_)) => return Err(conflict()),
+    }
+    for key in WRITE_ONCE_RUN_METRICS {
+        let Some(stored) = old.get(key) else { continue };
+        match new.get(key) {
+            None => {
+                new.insert(key.to_string(), stored.clone());
+            }
+            Some(value) if value == stored => {}
+            Some(_) => return Err(conflict()),
+        }
+    }
+    for key in WRITE_ONCE_RUN_METRIC_MAPS {
+        let Some(stored) = old.get(key) else {
+            // Nothing sealed: an update cannot be the first to seal. An
+            // empty map adds no entry and is dropped.
+            match new.get(key).map(serde_json::Value::as_object) {
+                None => {}
+                Some(Some(entries)) if entries.is_empty() => {
+                    new.remove(key);
+                }
+                Some(_) => return Err(conflict()),
+            }
+            continue;
+        };
+        let Some(stored_entries) = stored.as_object() else {
+            // Not a map: the whole value is write-once.
+            match new.get(key) {
+                None => {
+                    new.insert(key.to_string(), stored.clone());
+                }
+                Some(value) if value == stored => {}
+                Some(_) => return Err(conflict()),
+            }
+            continue;
+        };
+        let entries = new
+            .entry(key.to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(entries) = entries.as_object_mut() else {
+            return Err(conflict());
+        };
+        if entries
+            .keys()
+            .any(|name| !stored_entries.contains_key(name))
+        {
+            return Err(conflict());
+        }
+        for (name, value) in stored_entries {
+            match entries.get(name) {
+                None => {
+                    entries.insert(name.clone(), value.clone());
+                }
+                Some(current) if current == value => {}
+                Some(_) => return Err(conflict()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep the closure of `old` for seal eligibility in `new`, which is about
+/// to replace it: a closed run written back as unfinished is marked with
+/// [`SEALS_CLOSED_KEY`].
+pub(crate) fn preserve_seal_closure(old: &WorkRun, new: &mut WorkRun) {
+    if reopens(old, new) {
+        new.metrics
+            .custom
+            .insert(SEALS_CLOSED_KEY.to_string(), serde_json::Value::Bool(true));
+    }
+}
+
+/// Whether `new` would make the closed run `old` unfinished again.
+pub(crate) const fn reopens(old: &WorkRun, new: &WorkRun) -> bool {
+    old.completed_at.is_some() && new.completed_at.is_none()
+}
+
+/// Whether `run` can no longer take a seal: it is finished, or it was
+/// finished once and written back as unfinished.
+pub(crate) fn seals_closed(run: &WorkRun) -> bool {
+    run.completed_at.is_some()
+        || run.metrics.custom.get(SEALS_CLOSED_KEY) == Some(&serde_json::Value::Bool(true))
+}
+
+/// Whether `metrics` hold a verdict seal (anything but an absent or empty
+/// seals map).
+pub(crate) fn holds_seals(metrics: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+    WRITE_ONCE_RUN_METRIC_MAPS.iter().any(|key| {
+        metrics
+            .get(*key)
+            .is_some_and(|seals| seals.as_object().is_none_or(|entries| !entries.is_empty()))
+    })
+}
+
+/// Error text of an ordinary run creation that supplies verdict seals or
+/// the closure marker.
+pub const SEALS_ON_CREATE: &str = "work_run_created_with_seals";
+
+/// Whether either side holds a write-once run metric.
+fn holds_write_once_metric(metrics: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+    WRITE_ONCE_RUN_METRICS
+        .iter()
+        .chain(WRITE_ONCE_RUN_METRIC_MAPS.iter())
+        .chain(std::iter::once(&SEALS_CLOSED_KEY))
+        .any(|key| metrics.contains_key(*key))
+}
+
+pub(crate) fn involves_write_once_metric(old: &WorkRun, new: &WorkRun) -> bool {
+    holds_write_once_metric(&old.metrics.custom) || holds_write_once_metric(&new.metrics.custom)
+}
+
 pub(crate) const WORK_RUN_PROJECTION: &str = r"
     id,
     space_id,
@@ -154,6 +337,21 @@ impl WorkRunRepository {
     #[must_use]
     pub const fn new(client: StorageClient) -> Self {
         Self { client }
+    }
+
+    /// Preserve a historical run, with the verdict seals it holds, under
+    /// backend-transfer custody.
+    ///
+    /// Ordinary creation ([`Repository::create`]) refuses a run that
+    /// already holds seals, because a seal is only ever stored with its
+    /// artifact. A transfer copies history that was sealed that way in its
+    /// source store, so it keeps the record exactly as it was.
+    ///
+    /// # Errors
+    /// Requires exclusive backend-transfer custody and refuses an existing
+    /// hot or archived identity. The caller must reconcile the transfer.
+    pub async fn import_for_transfer(&self, record: WorkRun) -> StorageResult<WorkRun> {
+        crate::work_retention::import_run_for_transfer(&self.client, record).await
     }
 
     /// Converts a WorkRun to a SurrealDB value for insertion.
@@ -371,6 +569,63 @@ impl WorkRunRepository {
         })
     }
 
+    /// Create `artifact` and commit `seal` for it in its producing run, as
+    /// one transaction: both are stored or neither is. This is the only
+    /// way a seal entry is added to a run.
+    ///
+    /// The seal is kept in the run's `extraction_verdict_seals` custom
+    /// metric ([`WRITE_ONCE_RUN_METRIC_MAPS`]), keyed by the artifact id:
+    ///
+    /// - no entry for the artifact: the entry is added and the artifact is
+    ///   created (`Ok(true)`); if the artifact cannot be created the entry is
+    ///   not added either;
+    /// - the identical entry and the artifact are already stored (the same
+    ///   operation retried): nothing is written (`Ok(false)`);
+    /// - another entry is stored, the entry is stored without its artifact,
+    ///   or the artifact exists without an entry: refused, nothing is
+    ///   written.
+    ///
+    /// Crash recovery follows from the pairing. There is no stored state in
+    /// which a seal exists and its artifact does not, so an interrupted
+    /// producer leaves either the complete pair, which the producer replays
+    /// without verifying again, or nothing, which is an ordinary retry. A
+    /// failure after verification cannot leave a seal that blocks or
+    /// discards the verified proposal, and a seal can never wait for a
+    /// later, different candidate. The run must be the hot, unfinished run
+    /// the artifact links to, and it must never have been closed: closing
+    /// an attempt ends its right to seal for good, also when a writer
+    /// holding an earlier copy writes the run back as unfinished or
+    /// restores it from the archive ([`SEALS_CLOSED_KEY`]).
+    ///
+    /// The seal value and the artifact's type and status are opaque here: a
+    /// run may seal several artifacts, an empty proposal or a rejected one.
+    ///
+    /// # Errors
+    ///
+    /// `StorageError::DataIntegrityError` naming [`SEAL_CONFLICT`] for a
+    /// different seal, a seal stored without its artifact, an artifact that
+    /// already exists unsealed, or an artifact that does not belong to the
+    /// run: none of these is resolved by retrying.
+    /// `StorageError::Conflict` naming [`SEAL_REFUSED`] when the run is
+    /// finished or was finished before. `StorageError::NotFound` when the run is missing; other
+    /// storage failures.
+    pub async fn create_sealed_artifact(
+        &self,
+        space_id: &str,
+        run_id: &RecordId,
+        artifact: elephant_types::records::work::WorkArtifact,
+        seal: serde_json::Value,
+    ) -> StorageResult<bool> {
+        crate::work_retention::create_sealed_artifact(
+            &self.client,
+            space_id,
+            run_id,
+            artifact,
+            seal,
+        )
+        .await
+    }
+
     /// Finds all runs for a specific work item.
     ///
     /// # Errors
@@ -468,6 +723,10 @@ impl WorkRunRepository {
         Ok(closed)
     }
 }
+
+#[cfg(test)]
+#[path = "work_run_seal_tests.rs"]
+mod seal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -624,6 +883,126 @@ mod tests {
         let result = repo.update("test_space", &id, updated).await.unwrap();
         assert!(result.success);
         assert!(result.completed_at.is_some());
+    }
+
+    /// A run update is a whole-record replacement. Write-once metrics
+    /// stored by one writer survive a replacement built from an earlier
+    /// read by another and are never replaced; a seal is only added with
+    /// its artifact, never by an update.
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        clippy::significant_drop_in_scrutinee,
+        reason = "Keep each client and repo in scope through the assertions on its backend."
+    )]
+    async fn write_once_run_metrics_survive_stale_updates_and_refuse_replacement() {
+        use serde_json::json;
+        for client in [
+            StorageClient::new_memory().await.unwrap(),
+            StorageClient::new_embedded().await.unwrap(),
+        ] {
+            let repo = WorkRunRepository::new(client);
+            let created = repo.create(create_test_work_run()).await.unwrap();
+            let artifact = || elephant_types::records::work::WorkArtifact {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkArtifact),
+                    "test_space".to_string(),
+                    "test_agent".to_string(),
+                ),
+                work_run: Link::new(created.base.id.clone()),
+                artifact_type: "knowledge_candidates".to_string(),
+                data: json!({}),
+                status: elephant_types::records::work::ArtifactStatus::Draft,
+                validation_errors: None,
+                validated_at: None,
+                committed_at: None,
+            };
+            let (a, b) = (artifact(), artifact());
+            let (key_a, key_b) = (a.base.id.to_string(), b.base.id.to_string());
+            let id = created.base.id.clone();
+            let format_key = WRITE_ONCE_RUN_METRICS[0];
+            let seals_key = WRITE_ONCE_RUN_METRIC_MAPS[0];
+
+            // The settlement path read the run before anything was sealed.
+            let stale = repo.get("test_space", &id).await.unwrap().unwrap();
+
+            // The extraction freezes its format and seals one artifact.
+            let mut sealing = stale.clone();
+            sealing
+                .metrics
+                .custom
+                .insert(format_key.into(), json!({"version": "v1", "rule": true}));
+            repo.update("test_space", &id, sealing).await.unwrap();
+            assert!(repo
+                .create_sealed_artifact("test_space", &id, a, json!({"rows": 2}))
+                .await
+                .unwrap());
+
+            // The stale copy is written back with other changes: the
+            // interrupted writer cannot lose what was sealed in between.
+            let mut settled = stale.clone();
+            settled.success = true;
+            settled.metrics.tokens_used = 77;
+            settled
+                .metrics
+                .custom
+                .insert("other".into(), json!("kept as written"));
+            let written = repo.update("test_space", &id, settled).await.unwrap();
+            for run in [written, repo.get("test_space", &id).await.unwrap().unwrap()] {
+                assert!(run.success);
+                assert_eq!(run.metrics.tokens_used, 77);
+                assert_eq!(run.metrics.custom["other"], json!("kept as written"));
+                assert_eq!(
+                    run.metrics.custom[format_key],
+                    json!({"version": "v1", "rule": true})
+                );
+                assert_eq!(
+                    run.metrics.custom[seals_key],
+                    json!({ key_a.clone(): {"rows": 2} })
+                );
+            }
+
+            // A second artifact can be sealed with its artifact; the first
+            // entry stays.
+            assert!(repo
+                .create_sealed_artifact("test_space", &id, b, json!({"rows": 0}))
+                .await
+                .unwrap());
+            let both = json!({ key_a.clone(): {"rows": 2}, key_b.clone(): {"rows": 0} });
+
+            // Conflicting writes: another seal for a sealed artifact, a seal
+            // added by an update, another format, a seal map replaced by
+            // something that is not a map.
+            for (key, value) in [
+                (seals_key, json!({ key_a.clone(): {"rows": 3} })),
+                (
+                    seals_key,
+                    json!({ key_a.clone(): {"rows": 2}, key_b.clone(): {"rows": 0}, "work_artifact:c": {"rows": 1} }),
+                ),
+                (format_key, json!({"version": "v1", "rule": false})),
+                (seals_key, json!("lost")),
+            ] {
+                let mut conflicting = repo.get("test_space", &id).await.unwrap().unwrap();
+                conflicting.metrics.custom.insert(key.into(), value);
+                conflicting.metrics.tokens_used = 1;
+                let error = repo
+                    .update("test_space", &id, conflicting)
+                    .await
+                    .expect_err("a write-once metric cannot be replaced");
+                assert!(
+                    matches!(&error, StorageError::Conflict(reason) if reason == WRITE_ONCE_CONFLICT),
+                    "{error}"
+                );
+            }
+            // Nothing of the refused writes was stored.
+            let stored = repo.get("test_space", &id).await.unwrap().unwrap();
+            assert_eq!(stored.metrics.tokens_used, 77);
+            assert_eq!(stored.metrics.custom[seals_key], both);
+            assert_eq!(
+                stored.metrics.custom[format_key],
+                json!({"version": "v1", "rule": true})
+            );
+        }
     }
 
     #[tokio::test]

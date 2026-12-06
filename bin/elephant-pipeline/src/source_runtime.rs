@@ -341,7 +341,7 @@ pub(super) async fn record_failed_execution(
         if diagnostic.kind == "extraction" || diagnostic.code == "embedding_input_too_large" {
             diagnostic.summary()
         } else {
-            error.to_string()
+            elephant_pipeline::scheduler::execution_contract::durable_failure_text(error)
         },
     );
     run.metrics.wall_time_ms = wall_time_ms;
@@ -463,8 +463,14 @@ pub(super) async fn apply_failed_disposition(
     if action != RetryAction::Fail {
         record_operation_failure(storage, item, class, RetryAction::Fail).await?;
     }
+    // An integrity failure is kept as its stage and a content-free code,
+    // so that it is still told apart after a restart.
     queue
-        .fail(&item.base.space_id, &item.base.id, error.to_string())
+        .fail(
+            &item.base.space_id,
+            &item.base.id,
+            elephant_pipeline::scheduler::execution_contract::durable_failure_text(error),
+        )
         .await?;
     if item.kind == "execute_reprocess_job" {
         let original = elephant_storage::work_attempt_repository::fence_from_claim(item)?;

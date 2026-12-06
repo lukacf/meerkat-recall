@@ -13,11 +13,19 @@ used by this release candidate, including upstream copyright/license texts:
   Their complete patched source trees, LICENSE files, backport descriptions,
   exact patches and upstream checksum inventories accompany this archive.
   The backport descriptions state the repair scope and remaining limitations.
-- Meerkat 0.9.18 provider crates are unmodified registry dependencies under
-  MIT OR Apache-2.0. meerkat-provider-upstream.json records the published source
-  and package checksums whose defensive transport behavior replaces the three
-  historical Recall HTTP backports. Those old patched trees are not used or
-  bundled by this release. The exact published upstream LICENSE-MIT and
+- meerkat-llm-core 0.9.18: MIT OR Apache-2.0, MODIFIED by Recall. This release
+  is built against the accompanying copy, not the published crate. Its complete
+  source tree with LICENSE-MIT and LICENSE-APACHE, the backport description,
+  the exact patch (one file, src/http.rs) and the checksum inventory of the
+  original archive (SHA-256 6ac53d4c0138bdca7986181d5e165bad63d506c68a145cd9e62731e45919ad45)
+  accompany this archive. The one change makes provider HTTP clients never
+  resend a request transparently.
+- The other Meerkat 0.9.18 provider crates are unmodified registry dependencies
+  under MIT OR Apache-2.0. meerkat-provider-upstream.json records the published
+  source and package checksums, marks meerkat-llm-core as modified and names
+  its patch; the upstream defensive transport behavior replaces the three
+  historical Recall HTTP backports. Those old 0.8.51 patched trees are not
+  used or bundled by this release. The exact published upstream LICENSE-MIT and
   LICENSE-APACHE texts are retained under licenses/meerkat-0.9.18 in native
   archives and /usr/share/licenses/meerkat-recall/meerkat-0.9.18 in containers.
 

@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.9.4] - Candidate
 
+### Extraction
+
+- Set `PIPELINE_SUPPORT_EVIDENCE_CONTEXT=document` to let the verifier read
+  the source revision alongside each quoted passage. The default is `quote`.
+- Set `PIPELINE_UNSUPPORTED_CLAIMS=drop` to publish supported claims from a
+  mixed proposal when the verifier has decided every claim. If it rejects every
+  claim in the first proposal, the extractor gets one repair. The default is
+  `reject`. Repair and publication use the original attempt's verification settings.
+- Set `EVENT_PROJECTION_REQUIRE_EVIDENCE=1` to require a verified occurrence
+  before creating a timeline event. Supported standing facts remain available
+  as assertions. For sources that share a time zone, `PIPELINE_SOURCE_LOCAL_TIMEZONE`
+  can supply the IANA zone for times written without an offset.
+
 ### Fixes
 
 - Assertion extraction can use a source's declared time before ingestion has
@@ -24,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   SDK's visible retry policy. The other Meerkat crates stay unmodified registry
   dependencies. The original archive checksum, the patch and the file inventory
   are recorded beside the copy and in `vendor/meerkat-provider-upstream.json`.
+
+### Container image
+
+- Include the patched reblessive, rmcp and rusqlite source trees, their
+  backport notes and patches, and their upstream checksums in the runtime image.
 
 ## [0.9.3] - Candidate
 

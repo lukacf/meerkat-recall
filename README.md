@@ -43,8 +43,9 @@ For a persistent native service, follow [service setup](docs/operations/service-
 Select its TOML explicitly with `serve --config /absolute/runtime.toml` and use
 the same file for `migrate`; `ELEPHANT_CONFIG` provides the service environment
 equivalent. Missing or malformed selected files fail without fallback.
-The current checkout exact-pins the published Meerkat 0.9.18 family. The SDK includes
-the native provider transport protections previously carried as Recall patches.
+The current checkout pins the Meerkat 0.9.18 family. Recall builds its provider
+adapters with a patched copy of `meerkat-llm-core` so an HTTP/2 refusal reaches
+the SDK retry policy. The SDK includes the earlier native transport protections.
 The v0.1.0 artifacts continue using their original Meerkat 0.8.51 dependencies.
 Consult the release notes for tested behavior and remaining limits.
 

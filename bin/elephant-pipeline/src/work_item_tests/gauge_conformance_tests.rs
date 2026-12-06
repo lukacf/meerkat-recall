@@ -8,10 +8,14 @@
 //! are the production code. The answers are fixed test input and say nothing
 //! about model quality.
 //!
-//! The opt-in extraction settings are process environment variables. Every
-//! test here takes [`Settings`], which serializes the tests of this module
-//! and restores the environment; under nextest each test also has its own
-//! process.
+//! The opt-in extraction settings are process environment variables, read
+//! by the production code where it freezes them. No test of this module
+//! changes the environment of the process it is started in: every test
+//! runs its case in a child process of its own ([`isolated`]), and only
+//! there are the settings applied and switched ([`Settings`]). A test of
+//! another module that runs in the same process at the same time, as the
+//! threads of a `cargo test` run do, therefore always reads the settings
+//! the process was started with.
 #![expect(
     clippy::significant_drop_tightening,
     reason = "Each scenario keeps its attempt and fixture alive through its assertions"
@@ -52,33 +56,92 @@ const OPT_IN: [(&str, &str); 4] = [
 /// Every setting unset: the behaviour of main.
 const GATES_OFF: [(&str, &str); 0] = [];
 
-static SETTINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Names the case a child process runs; set only for that child.
+const CASE_ENV: &str = "RECALL_GAUGE_CASE";
 
-/// The process settings of one test, restored when it ends.
+/// Run the case `name` in a child process of its own: this test binary
+/// again, restricted to [`gauge_case_in_child_process`], with the case
+/// named in [`CASE_ENV`] and none of the managed settings inherited. The
+/// calling process changes nothing of its own environment.
+///
+/// # Panics
+/// With the child's output when the case fails there, so that a test
+/// expecting a panic message finds it.
+fn isolated(name: &str) {
+    assert!(
+        CASES.iter().any(|(case, _)| *case == name),
+        "gauge case {name} is not registered in CASES"
+    );
+    assert!(
+        std::env::var_os(CASE_ENV).is_none(),
+        "a gauge case never starts another case"
+    );
+    let dispatcher = format!(
+        "{}::gauge_case_in_child_process",
+        module_path!()
+            .split_once("::")
+            .expect("module inside the crate")
+            .1
+    );
+    let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    child
+        .args(["--exact", &dispatcher, "--nocapture", "--test-threads", "1"])
+        .env(CASE_ENV, name);
+    for setting in GATES {
+        child.env_remove(setting);
+    }
+    let output = child.output().expect("gauge case process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "gauge case {name} failed in its own process:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "gauge case {name} did not run in its own process:\n{stdout}\n{stderr}"
+    );
+}
+
+/// The one test a child process runs: the case named in [`CASE_ENV`]. In a
+/// process that was not started for a case it does nothing.
+#[test]
+fn gauge_case_in_child_process() {
+    let Ok(name) = std::env::var(CASE_ENV) else {
+        return;
+    };
+    let (_, case) = CASES
+        .iter()
+        .find(|(case, _)| *case == name)
+        .unwrap_or_else(|| panic!("unknown gauge case {name}"));
+    case();
+}
+
+/// The settings of the case this child process runs.
 struct Settings {
-    _serial: std::sync::MutexGuard<'static, ()>,
     previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 impl Settings {
     fn apply(values: &[(&'static str, &str)]) -> Self {
-        let serial = SETTINGS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = GATES
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
             .collect();
         Self::switch(values);
-        Self {
-            _serial: serial,
-            previous,
-        }
+        Self { previous }
     }
 
     /// Replace the whole setting set, as a restart with other settings does.
-    /// Only for a test that holds a [`Settings`].
+    ///
+    /// # Panics
+    /// Outside the child process of a case: the settings of a process that
+    /// other tests share are never changed.
     fn switch(values: &[(&'static str, &str)]) {
+        assert!(
+            std::env::var_os(CASE_ENV).is_some(),
+            "settings are changed only in the child process of a gauge case"
+        );
         for name in GATES {
             std::env::remove_var(name);
         }
@@ -675,12 +738,21 @@ async fn mixed_opt_in(restart: bool) {
 #[test]
 fn mixed_gauge_publishes_exactly_the_two_supported_claims_and_keeps_them_across_replay_restart_and_withdrawal(
 ) {
+    isolated("mixed_gauge_publishes_exactly_the_two_supported_claims_and_keeps_them_across_replay_restart_and_withdrawal");
+}
+
+fn case_mixed_gauge_publishes_exactly_the_two_supported_claims_and_keeps_them_across_replay_restart_and_withdrawal(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| Box::pin(mixed_opt_in(true)));
 }
 
 #[test]
 fn mixed_gauge_publishes_exactly_the_two_supported_claims_on_the_native_store() {
+    isolated("mixed_gauge_publishes_exactly_the_two_supported_claims_on_the_native_store");
+}
+
+fn case_mixed_gauge_publishes_exactly_the_two_supported_claims_on_the_native_store() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| Box::pin(mixed_opt_in(false)));
 }
@@ -690,6 +762,10 @@ fn mixed_gauge_publishes_exactly_the_two_supported_claims_on_the_native_store() 
 /// the bare candidate list and is not asked about occurrences.
 #[test]
 fn mixed_gauge_with_every_setting_off_is_rejected_whole_and_repaired_once_as_on_main() {
+    isolated("mixed_gauge_with_every_setting_off_is_rejected_whole_and_repaired_once_as_on_main");
+}
+
+fn case_mixed_gauge_with_every_setting_off_is_rejected_whole_and_repaired_once_as_on_main() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         let gauge = Gauge::synthetic();
@@ -928,6 +1004,12 @@ async fn all_negative(values: &'static [(&'static str, &'static str)]) -> String
 
 #[test]
 fn all_negative_gauge_keeps_the_one_bounded_repair_and_the_prior_publication_until_it_ends() {
+    isolated(
+        "all_negative_gauge_keeps_the_one_bounded_repair_and_the_prior_publication_until_it_ends",
+    );
+}
+
+fn case_all_negative_gauge_keeps_the_one_bounded_repair_and_the_prior_publication_until_it_ends() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         // Under the dropping policy the refused repair proposal is emptied,
@@ -941,6 +1023,10 @@ fn all_negative_gauge_keeps_the_one_bounded_repair_and_the_prior_publication_unt
 
 #[test]
 fn all_negative_gauge_with_every_setting_off_is_repaired_once_and_withheld_as_on_main() {
+    isolated("all_negative_gauge_with_every_setting_off_is_repaired_once_and_withheld_as_on_main");
+}
+
+fn case_all_negative_gauge_with_every_setting_off_is_repaired_once_and_withheld_as_on_main() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         assert_eq!(
@@ -1027,12 +1113,22 @@ async fn inconsistent_indices(values: &'static [(&'static str, &'static str)]) {
 
 #[test]
 fn duplicate_foreign_or_missing_verifier_index_publishes_nothing() {
+    isolated("duplicate_foreign_or_missing_verifier_index_publishes_nothing");
+}
+
+fn case_duplicate_foreign_or_missing_verifier_index_publishes_nothing() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| Box::pin(inconsistent_indices(&OPT_IN)));
 }
 
 #[test]
 fn duplicate_foreign_or_missing_verifier_index_publishes_nothing_with_every_setting_off() {
+    isolated(
+        "duplicate_foreign_or_missing_verifier_index_publishes_nothing_with_every_setting_off",
+    );
+}
+
+fn case_duplicate_foreign_or_missing_verifier_index_publishes_nothing_with_every_setting_off() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| Box::pin(inconsistent_indices(&GATES_OFF)));
 }
@@ -1087,6 +1183,10 @@ async fn assert_nothing_applied(fixture: &Fixture, attempt: &StageAttempt) {
 /// call; nothing is staged or published and nothing is retried or repaired.
 #[test]
 fn a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_nothing() {
+    isolated("a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_nothing");
+}
+
+fn case_a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_nothing() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let gauge = Gauge::synthetic();
@@ -1193,6 +1293,10 @@ const ASKED: usize = 3;
 /// (`with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains`).
 #[test]
 fn a_missing_or_unusable_request_id_stops_on_the_first_verifier_response() {
+    isolated("a_missing_or_unusable_request_id_stops_on_the_first_verifier_response");
+}
+
+fn case_a_missing_or_unusable_request_id_stops_on_the_first_verifier_response() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         for (name, request_id, reason) in unusable_ids() {
@@ -1381,6 +1485,10 @@ async fn a_bad_echo_with_invalid_decisions_stops_on_the_first_response(rule: boo
 /// response, with the occurrence rule on: 18 cases.
 #[test]
 fn a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response() {
+    isolated("a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response");
+}
+
+fn case_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| Box::pin(a_bad_echo_with_invalid_decisions_stops_on_the_first_response(true)));
 }
@@ -1388,6 +1496,11 @@ fn a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response() {
 /// As above with the occurrence rule off.
 #[test]
 fn a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_without_the_occurrence_rule(
+) {
+    isolated("a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_without_the_occurrence_rule");
+}
+
+fn case_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_without_the_occurrence_rule(
 ) {
     let _settings = Settings::apply(&NO_OCCURRENCE_RULE);
     scenario(|| Box::pin(a_bad_echo_with_invalid_decisions_stops_on_the_first_response(false)));
@@ -1401,6 +1514,10 @@ fn a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_withou
 /// under a new id, whose answer publishes.
 #[test]
 fn the_right_request_id_with_invalid_decisions_keeps_the_structured_output_handling() {
+    isolated("the_right_request_id_with_invalid_decisions_keeps_the_structured_output_handling");
+}
+
+fn case_the_right_request_id_with_invalid_decisions_keeps_the_structured_output_handling() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let gauge = Gauge::synthetic();
@@ -1632,6 +1749,10 @@ const VERIFIED_OCCURRENCE: [&str; 1] = ["Evening firing reading of the upper she
 
 #[test]
 fn staged_claims_are_promoted_as_recorded_after_a_restart_with_the_same_settings() {
+    isolated("staged_claims_are_promoted_as_recorded_after_a_restart_with_the_same_settings");
+}
+
+fn case_staged_claims_are_promoted_as_recorded_after_a_restart_with_the_same_settings() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         assert_eq!(
@@ -1643,6 +1764,11 @@ fn staged_claims_are_promoted_as_recorded_after_a_restart_with_the_same_settings
 
 #[test]
 fn claims_staged_under_drop_are_promoted_as_recorded_after_a_restart_with_the_rejecting_policy() {
+    isolated("claims_staged_under_drop_are_promoted_as_recorded_after_a_restart_with_the_rejecting_policy");
+}
+
+fn case_claims_staged_under_drop_are_promoted_as_recorded_after_a_restart_with_the_rejecting_policy(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         // Rejecting would have refused the whole five-claim proposal. The
@@ -1658,6 +1784,11 @@ fn claims_staged_under_drop_are_promoted_as_recorded_after_a_restart_with_the_re
 #[test]
 fn claims_verified_with_the_document_are_promoted_as_recorded_after_a_restart_with_the_quote_context(
 ) {
+    isolated("claims_verified_with_the_document_are_promoted_as_recorded_after_a_restart_with_the_quote_context");
+}
+
+fn case_claims_verified_with_the_document_are_promoted_as_recorded_after_a_restart_with_the_quote_context(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         assert_eq!(
@@ -1669,6 +1800,11 @@ fn claims_verified_with_the_document_are_promoted_as_recorded_after_a_restart_wi
 
 #[test]
 fn claims_staged_under_the_opt_in_settings_are_promoted_as_recorded_after_a_restart_with_every_setting_off(
+) {
+    isolated("claims_staged_under_the_opt_in_settings_are_promoted_as_recorded_after_a_restart_with_every_setting_off");
+}
+
+fn case_claims_staged_under_the_opt_in_settings_are_promoted_as_recorded_after_a_restart_with_every_setting_off(
 ) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
@@ -1685,6 +1821,12 @@ fn claims_staged_under_the_opt_in_settings_are_promoted_as_recorded_after_a_rest
 /// verification.
 #[test]
 fn an_occurrence_refusal_recorded_at_verification_holds_when_the_rule_is_off_at_publication() {
+    isolated(
+        "an_occurrence_refusal_recorded_at_verification_holds_when_the_rule_is_off_at_publication",
+    );
+}
+
+fn case_an_occurrence_refusal_recorded_at_verification_holds_when_the_rule_is_off_at_publication() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let events = Box::pin(promote_after_restart(&GATES_OFF)).await;
@@ -1705,6 +1847,11 @@ fn an_occurrence_refusal_recorded_at_verification_holds_when_the_rule_is_off_at_
 /// The rejected proposal stays unchanged history.
 #[test]
 fn a_proposal_rejected_under_main_settings_is_repaired_under_main_settings_after_a_restart_with_dropping(
+) {
+    isolated("a_proposal_rejected_under_main_settings_is_repaired_under_main_settings_after_a_restart_with_dropping");
+}
+
+fn case_a_proposal_rejected_under_main_settings_is_repaired_under_main_settings_after_a_restart_with_dropping(
 ) {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
@@ -1826,6 +1973,11 @@ fn a_proposal_rejected_under_main_settings_is_repaired_under_main_settings_after
 #[test]
 fn a_repair_owed_under_the_opt_in_settings_runs_under_them_after_a_restart_with_every_setting_off()
 {
+    isolated("a_repair_owed_under_the_opt_in_settings_runs_under_them_after_a_restart_with_every_setting_off");
+}
+
+fn case_a_repair_owed_under_the_opt_in_settings_runs_under_them_after_a_restart_with_every_setting_off(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let gauge = Gauge::dated();
@@ -2031,6 +2183,10 @@ async fn restore_and_recover(fixture: &Fixture) {
 
 #[test]
 fn withdrawal_during_verification_publishes_nothing_and_a_restore_resurrects_nothing() {
+    isolated("withdrawal_during_verification_publishes_nothing_and_a_restore_resurrects_nothing");
+}
+
+fn case_withdrawal_during_verification_publishes_nothing_and_a_restore_resurrects_nothing() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let InFlight {
@@ -2047,6 +2203,10 @@ fn withdrawal_during_verification_publishes_nothing_and_a_restore_resurrects_not
 
 #[test]
 fn withdrawal_during_verification_publishes_nothing_with_every_setting_off() {
+    isolated("withdrawal_during_verification_publishes_nothing_with_every_setting_off");
+}
+
+fn case_withdrawal_during_verification_publishes_nothing_with_every_setting_off() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         let InFlight {
@@ -2082,6 +2242,11 @@ fn withdrawal_during_verification_publishes_nothing_with_every_setting_off() {
 #[test]
 #[should_panic(expected = "the restored source is extracted again")]
 fn expected_failure_a_source_withdrawn_during_verification_and_restored_is_never_extracted_again() {
+    isolated("expected_failure_a_source_withdrawn_during_verification_and_restored_is_never_extracted_again");
+}
+
+fn case_expected_failure_a_source_withdrawn_during_verification_and_restored_is_never_extracted_again(
+) {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         let InFlight {
@@ -2206,12 +2371,22 @@ async fn replaced_during_verification(values: &'static [(&'static str, &'static 
 
 #[test]
 fn replacement_during_verification_publishes_only_the_replacement() {
+    isolated("replacement_during_verification_publishes_only_the_replacement");
+}
+
+fn case_replacement_during_verification_publishes_only_the_replacement() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| Box::pin(replaced_during_verification(&OPT_IN)));
 }
 
 #[test]
 fn replacement_during_verification_publishes_only_the_replacement_with_every_setting_off() {
+    isolated(
+        "replacement_during_verification_publishes_only_the_replacement_with_every_setting_off",
+    );
+}
+
+fn case_replacement_during_verification_publishes_only_the_replacement_with_every_setting_off() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| Box::pin(replaced_during_verification(&GATES_OFF)));
 }
@@ -2430,6 +2605,12 @@ fn allowance(
 
 #[test]
 fn every_physical_retry_of_one_extraction_draws_on_one_allowance_across_a_crash_and_restart() {
+    isolated(
+        "every_physical_retry_of_one_extraction_draws_on_one_allowance_across_a_crash_and_restart",
+    );
+}
+
+fn case_every_physical_retry_of_one_extraction_draws_on_one_allowance_across_a_crash_and_restart() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         // 1000 tokens. The first attempt spends 300 (its extraction call and
@@ -2450,6 +2631,11 @@ fn every_physical_retry_of_one_extraction_draws_on_one_allowance_across_a_crash_
 
 #[test]
 fn every_physical_retry_draws_on_one_allowance_across_a_crash_and_restart_with_every_setting_off() {
+    isolated("every_physical_retry_draws_on_one_allowance_across_a_crash_and_restart_with_every_setting_off");
+}
+
+fn case_every_physical_retry_draws_on_one_allowance_across_a_crash_and_restart_with_every_setting_off(
+) {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         assert_eq!(
@@ -2492,12 +2678,20 @@ async fn repair_gets_the_remainder(values: &'static [(&'static str, &'static str
 
 #[test]
 fn a_repair_is_handed_only_the_tokens_the_first_attempt_left() {
+    isolated("a_repair_is_handed_only_the_tokens_the_first_attempt_left");
+}
+
+fn case_a_repair_is_handed_only_the_tokens_the_first_attempt_left() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| Box::pin(repair_gets_the_remainder(&OPT_IN)));
 }
 
 #[test]
 fn a_repair_is_handed_only_the_tokens_the_first_attempt_left_with_every_setting_off() {
+    isolated("a_repair_is_handed_only_the_tokens_the_first_attempt_left_with_every_setting_off");
+}
+
+fn case_a_repair_is_handed_only_the_tokens_the_first_attempt_left_with_every_setting_off() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| Box::pin(repair_gets_the_remainder(&GATES_OFF)));
 }
@@ -2567,12 +2761,21 @@ async fn allowance_equal_to_first_use(values: &'static [(&'static str, &'static 
 
 #[test]
 fn an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally_as_on_main() {
+    isolated("an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally_as_on_main");
+}
+
+fn case_an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally_as_on_main()
+{
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| Box::pin(allowance_equal_to_first_use(&GATES_OFF)));
 }
 
 #[test]
 fn an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally() {
+    isolated("an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally");
+}
+
+fn case_an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| Box::pin(allowance_equal_to_first_use(&OPT_IN)));
 }
@@ -2726,6 +2929,11 @@ async fn integrity_rejected_replacement(
 /// verifier refused is added, wearing an accepted claim's receipt.
 #[test]
 fn an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication_keeps_serving() {
+    isolated("an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication_keeps_serving");
+}
+
+fn case_an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication_keeps_serving(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
         Box::pin(integrity_rejected_replacement(
@@ -2747,6 +2955,11 @@ fn an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication
 #[test]
 fn a_replacement_whose_verdict_records_were_stripped_completes_nothing_and_the_prior_publication_keeps_serving(
 ) {
+    isolated("a_replacement_whose_verdict_records_were_stripped_completes_nothing_and_the_prior_publication_keeps_serving");
+}
+
+fn case_a_replacement_whose_verdict_records_were_stripped_completes_nothing_and_the_prior_publication_keeps_serving(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
         Box::pin(integrity_rejected_replacement(
@@ -2767,6 +2980,11 @@ fn a_replacement_whose_verdict_records_were_stripped_completes_nothing_and_the_p
 /// is no longer the reading the verifier accepted.
 #[test]
 fn a_replacement_with_a_row_edited_after_verification_completes_nothing_and_the_prior_publication_keeps_serving(
+) {
+    isolated("a_replacement_with_a_row_edited_after_verification_completes_nothing_and_the_prior_publication_keeps_serving");
+}
+
+fn case_a_replacement_with_a_row_edited_after_verification_completes_nothing_and_the_prior_publication_keeps_serving(
 ) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
@@ -2796,6 +3014,11 @@ const OTHER_DEFAULTS: [(&str, &str); 4] = [
 #[test]
 fn a_validated_bundle_not_yet_committed_is_published_as_sealed_after_a_restart_with_other_defaults()
 {
+    isolated("a_validated_bundle_not_yet_committed_is_published_as_sealed_after_a_restart_with_other_defaults");
+}
+
+fn case_a_validated_bundle_not_yet_committed_is_published_as_sealed_after_a_restart_with_other_defaults(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let gauge = Gauge::dated();
@@ -2997,6 +3220,11 @@ async fn repair_and_publish(case: &Malformed) -> Vec<elephant_types::records::As
 #[test]
 fn a_malformed_original_quote_gets_the_one_charged_repair_and_a_corrected_repair_publishes_both_claims(
 ) {
+    isolated("a_malformed_original_quote_gets_the_one_charged_repair_and_a_corrected_repair_publishes_both_claims");
+}
+
+fn case_a_malformed_original_quote_gets_the_one_charged_repair_and_a_corrected_repair_publishes_both_claims(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let gauge = Gauge::synthetic();
@@ -3014,6 +3242,12 @@ fn a_malformed_original_quote_gets_the_one_charged_repair_and_a_corrected_repair
 
 #[test]
 fn a_quote_still_malformed_in_the_repair_is_dropped_and_only_the_valid_claim_is_published() {
+    isolated(
+        "a_quote_still_malformed_in_the_repair_is_dropped_and_only_the_valid_claim_is_published",
+    );
+}
+
+fn case_a_quote_still_malformed_in_the_repair_is_dropped_and_only_the_valid_claim_is_published() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let gauge = Gauge::synthetic();
@@ -3117,6 +3351,10 @@ async fn damaged_rejection_is_terminal(
 
 #[test]
 fn an_integrity_error_on_the_rejected_proposal_stays_terminal_and_is_never_repaired() {
+    isolated("an_integrity_error_on_the_rejected_proposal_stays_terminal_and_is_never_repaired");
+}
+
+fn case_an_integrity_error_on_the_rejected_proposal_stays_terminal_and_is_never_repaired() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         // The verdict record of the valid claim is rewritten to say invalid
@@ -3136,6 +3374,10 @@ fn an_integrity_error_on_the_rejected_proposal_stays_terminal_and_is_never_repai
 
 #[test]
 fn damage_outside_the_recorded_invalid_claim_stays_terminal_and_is_never_repaired() {
+    isolated("damage_outside_the_recorded_invalid_claim_stays_terminal_and_is_never_repaired");
+}
+
+fn case_damage_outside_the_recorded_invalid_claim_stays_terminal_and_is_never_repaired() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         // The valid claim's span is moved: its record says its evidence was
@@ -3154,6 +3396,12 @@ fn damage_outside_the_recorded_invalid_claim_stays_terminal_and_is_never_repaire
 
 #[test]
 fn an_authorization_change_on_the_rejected_proposal_stays_terminal_and_is_never_repaired() {
+    isolated(
+        "an_authorization_change_on_the_rejected_proposal_stays_terminal_and_is_never_repaired",
+    );
+}
+
+fn case_an_authorization_change_on_the_rejected_proposal_stays_terminal_and_is_never_repaired() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         // The artifact leaves its source's authorization partition.
@@ -3173,6 +3421,11 @@ fn an_authorization_change_on_the_rejected_proposal_stays_terminal_and_is_never_
 /// attempt fails terminally and nothing is published.
 #[test]
 fn a_malformed_original_quote_with_every_setting_off_fails_terminally_without_repair_as_on_main() {
+    isolated("a_malformed_original_quote_with_every_setting_off_fails_terminally_without_repair_as_on_main");
+}
+
+fn case_a_malformed_original_quote_with_every_setting_off_fails_terminally_without_repair_as_on_main(
+) {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         let gauge = Gauge::synthetic();
@@ -3266,6 +3519,10 @@ fn is_direct(body: &Value) -> bool {
 /// direct-extraction threshold at `threshold` tokens and a source dated
 /// [`SOURCE_TIME`] or undated. Returns the one extraction request.
 async fn extraction_request(threshold: usize, dated: bool) -> Value {
+    assert!(
+        std::env::var_os(CASE_ENV).is_some(),
+        "the threshold is changed only in the child process of a gauge case"
+    );
     std::env::set_var(DIRECT_THRESHOLD, threshold.to_string());
     let gauge = Gauge::synthetic();
     let kept = gauge.supported();
@@ -3302,6 +3559,12 @@ async fn extraction_request(threshold: usize, dated: bool) -> Value {
 /// paths.
 #[test]
 fn the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the_agentic_prompt() {
+    isolated(
+        "the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the_agentic_prompt",
+    );
+}
+
+fn case_the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the_agentic_prompt() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         let large = Box::pin(extraction_request(kiln_tokens(), true)).await;
@@ -3442,6 +3705,10 @@ async fn all_empty_agentic_answers() -> AllEmpty {
 /// and nothing is staged or published.
 #[test]
 fn four_all_empty_answers_stay_on_the_agentic_path_and_fail_without_a_direct_request() {
+    isolated("four_all_empty_answers_stay_on_the_agentic_path_and_fail_without_a_direct_request");
+}
+
+fn case_four_all_empty_answers_stay_on_the_agentic_path_and_fail_without_a_direct_request() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         let AllEmpty {
@@ -3487,6 +3754,11 @@ fn four_all_empty_answers_stay_on_the_agentic_path_and_fail_without_a_direct_req
 #[test]
 #[should_panic(expected = "after four empty agentic answers the fallback sends one direct request")]
 fn expected_failure_four_all_empty_agentic_answers_do_not_reach_the_empty_output_fallback_prompt() {
+    isolated("expected_failure_four_all_empty_agentic_answers_do_not_reach_the_empty_output_fallback_prompt");
+}
+
+fn case_expected_failure_four_all_empty_agentic_answers_do_not_reach_the_empty_output_fallback_prompt(
+) {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         let AllEmpty {
@@ -3675,6 +3947,10 @@ const MAIN_GATES_OFF_OBSERVATION: &str =
 /// rows and the timeline are exactly main's.
 #[test]
 fn with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains() {
+    isolated("with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains");
+}
+
+fn case_with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains() {
     let _settings = Settings::apply(&GATES_OFF);
     scenario(|| async {
         let observed = stable(
@@ -3804,6 +4080,11 @@ async fn assert_verification_accounting(fixture: &Fixture, run: &RecordId, reque
 /// original attempt, the second reply never requested, nothing applied.
 #[test]
 fn a_foreign_echo_with_an_extra_member_stops_on_the_first_response_behind_both_governed_clients() {
+    isolated("a_foreign_echo_with_an_extra_member_stops_on_the_first_response_behind_both_governed_clients");
+}
+
+fn case_a_foreign_echo_with_an_extra_member_stops_on_the_first_response_behind_both_governed_clients(
+) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
         for (values, embedded) in governed_cases() {
@@ -3836,6 +4117,11 @@ fn a_foreign_echo_with_an_extra_member_stops_on_the_first_response_behind_both_g
 /// extraction, which is a first proposal with its own id and allowance.
 #[test]
 fn both_forms_of_malformed_verifier_output_share_one_allowance_of_three_requests_behind_both_governed_clients(
+) {
+    isolated("both_forms_of_malformed_verifier_output_share_one_allowance_of_three_requests_behind_both_governed_clients");
+}
+
+fn case_both_forms_of_malformed_verifier_output_share_one_allowance_of_three_requests_behind_both_governed_clients(
 ) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
@@ -3968,6 +4254,11 @@ fn both_forms_of_malformed_verifier_output_share_one_allowance_of_three_requests
 /// all-default request keeps the bare candidate list, no id and its schema.
 #[test]
 fn a_valid_verifier_reply_commits_after_one_request_and_after_an_empty_reply_after_two_as_with_every_setting_off(
+) {
+    isolated("a_valid_verifier_reply_commits_after_one_request_and_after_an_empty_reply_after_two_as_with_every_setting_off");
+}
+
+fn case_a_valid_verifier_reply_commits_after_one_request_and_after_an_empty_reply_after_two_as_with_every_setting_off(
 ) {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| async {
@@ -4261,6 +4552,12 @@ async fn an_empty_response_counts_against_the_allowance(script: EmptyScript) {
 /// the third request and committed.
 #[test]
 fn a_valid_verdict_after_an_array_and_an_empty_response_is_accepted_on_the_third_request() {
+    isolated(
+        "a_valid_verdict_after_an_array_and_an_empty_response_is_accepted_on_the_third_request",
+    );
+}
+
+fn case_a_valid_verdict_after_an_array_and_an_empty_response_is_accepted_on_the_third_request() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
         Box::pin(an_empty_response_counts_against_the_allowance(
@@ -4277,6 +4574,11 @@ fn a_valid_verdict_after_an_array_and_an_empty_response_is_accepted_on_the_third
 /// extraction then asks under a new id and publishes.
 #[test]
 fn an_empty_third_response_spends_the_allowance_and_the_valid_fourth_reply_is_never_requested() {
+    isolated("an_empty_third_response_spends_the_allowance_and_the_valid_fourth_reply_is_never_requested");
+}
+
+fn case_an_empty_third_response_spends_the_allowance_and_the_valid_fourth_reply_is_never_requested()
+{
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
         Box::pin(an_empty_response_counts_against_the_allowance(
@@ -4290,6 +4592,10 @@ fn an_empty_third_response_spends_the_allowance_and_the_valid_fourth_reply_is_ne
 /// (`provider_retries_exhausted`), not a failure of the node's content.
 #[test]
 fn three_empty_verifier_responses_spend_the_allowance_as_a_provider_failure() {
+    isolated("three_empty_verifier_responses_spend_the_allowance_as_a_provider_failure");
+}
+
+fn case_three_empty_verifier_responses_spend_the_allowance_as_a_provider_failure() {
     let _settings = Settings::apply(&OPT_IN);
     scenario(|| {
         Box::pin(an_empty_response_counts_against_the_allowance(
@@ -4297,3 +4603,182 @@ fn three_empty_verifier_responses_spend_the_allowance_as_a_provider_failure() {
         ))
     });
 }
+
+// Isolation. While a case holds the opt-in settings in its child process,
+// a reader of the settings in THIS process, which every other test of the
+// binary shares under `cargo test`, reads what the process was started
+// with.
+
+/// What a default-settings reader of this process sees: the production
+/// snapshot of the three verification settings and the zone, and the
+/// direct-extraction threshold setting.
+fn process_settings() -> (
+    elephant_pipeline::extraction::VerificationSnapshot,
+    Option<std::ffi::OsString>,
+) {
+    (
+        elephant_pipeline::extraction::VerificationSnapshot::from_env()
+            .expect("the settings of this process"),
+        std::env::var_os(DIRECT_THRESHOLD),
+    )
+}
+
+/// The case of the isolation test: apply the opt-in settings and the
+/// threshold, switch them as the restart cases do, prove with the
+/// production reader that they are in force here, say so, and hold them
+/// until the parent closes this process's input.
+fn case_holds_the_opt_in_settings_until_released() {
+    use std::io::{BufRead, Write};
+    let _settings = Settings::apply(&GATES_OFF);
+    Settings::switch(&OPT_IN);
+    std::env::set_var(DIRECT_THRESHOLD, "1");
+    let (held, threshold) = process_settings();
+    assert_eq!(json!(held)["evidence_context"], "document");
+    assert_eq!(json!(held)["unsupported_claims"], "drop");
+    assert!(held.occurrence_rule);
+    assert_eq!(held.local_timezone.as_deref(), Some("Europe/Stockholm"));
+    assert!(held.sealed_format());
+    assert_eq!(threshold.as_deref(), Some(std::ffi::OsStr::new("1")));
+    println!("{HOLDING}");
+    std::io::stdout().flush().expect("holding line");
+    let mut released = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut released);
+}
+
+/// The line the holding case prints once its settings are in force.
+const HOLDING: &str = "gauge case holds the opt-in settings";
+
+/// While a gauge case is active with the opt-in settings (applied,
+/// switched and with the prompt threshold set), a default-settings reader
+/// in this process observes exactly what it observed before and observes
+/// afterwards; when the process was started without any of the settings
+/// that is quote, reject, no occurrence rule, no zone and no threshold.
+#[test]
+fn a_gauge_case_holding_the_opt_in_settings_is_invisible_to_a_reader_in_the_same_test_process() {
+    use std::io::BufRead;
+    let before = process_settings();
+    let started_clean = GATES.iter().all(|name| std::env::var_os(name).is_none());
+    let dispatcher = format!(
+        "{}::gauge_case_in_child_process",
+        module_path!()
+            .split_once("::")
+            .expect("module inside the crate")
+            .1
+    );
+    let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    child
+        .args(["--exact", &dispatcher, "--nocapture", "--test-threads", "1"])
+        .env(CASE_ENV, "holds_the_opt_in_settings_until_released")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for setting in GATES {
+        child.env_remove(setting);
+    }
+    let mut child = child.spawn().expect("holding gauge case");
+    // The case's output, read on a thread so that a case that never holds
+    // its settings ends this test instead of blocking it.
+    let mut output = std::io::BufReader::new(child.stdout.take().expect("case output"));
+    let (lines, read) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        while output.read_line(&mut line).is_ok_and(|read| read > 0) {
+            if lines.send(std::mem::take(&mut line)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = String::new();
+    let mut holding = false;
+    while let Ok(line) = read.recv_timeout(std::time::Duration::from_secs(120)) {
+        seen.push_str(&line);
+        // The test harness prints the name of the running test first, on
+        // the same line.
+        if line.contains(HOLDING) {
+            holding = true;
+            break;
+        }
+    }
+    if !holding {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the case never held its settings:\n{seen}");
+    }
+
+    // The case is active with document, drop, the occurrence rule, a zone
+    // and the threshold. This process still reads its own settings.
+    let during = process_settings();
+    assert_eq!(during, before, "a reader of this process sees no change");
+    if started_clean {
+        let (snapshot, threshold) = &during;
+        assert_eq!(json!(snapshot)["evidence_context"], "quote");
+        assert_eq!(json!(snapshot)["unsupported_claims"], "reject");
+        assert!(!snapshot.occurrence_rule);
+        assert_eq!(snapshot.local_timezone, None);
+        assert!(!snapshot.sealed_format(), "the all-default contract");
+        assert_eq!(threshold, &None);
+    }
+
+    drop(child.stdin.take());
+    let status = child.wait().expect("holding gauge case ends");
+    reader.join().expect("case output reader");
+    let rest: String = read.try_iter().collect();
+    assert!(status.success(), "{seen}{rest}");
+    assert!(rest.contains("test result: ok. 1 passed"), "{seen}{rest}");
+    assert_eq!(process_settings(), before, "and none after the case ended");
+}
+
+/// Every case of this module by the name of its test.
+const CASES: &[(&str, fn())] = &[
+    ("mixed_gauge_publishes_exactly_the_two_supported_claims_and_keeps_them_across_replay_restart_and_withdrawal", case_mixed_gauge_publishes_exactly_the_two_supported_claims_and_keeps_them_across_replay_restart_and_withdrawal),
+    ("mixed_gauge_publishes_exactly_the_two_supported_claims_on_the_native_store", case_mixed_gauge_publishes_exactly_the_two_supported_claims_on_the_native_store),
+    ("mixed_gauge_with_every_setting_off_is_rejected_whole_and_repaired_once_as_on_main", case_mixed_gauge_with_every_setting_off_is_rejected_whole_and_repaired_once_as_on_main),
+    ("all_negative_gauge_keeps_the_one_bounded_repair_and_the_prior_publication_until_it_ends", case_all_negative_gauge_keeps_the_one_bounded_repair_and_the_prior_publication_until_it_ends),
+    ("all_negative_gauge_with_every_setting_off_is_repaired_once_and_withheld_as_on_main", case_all_negative_gauge_with_every_setting_off_is_repaired_once_and_withheld_as_on_main),
+    ("duplicate_foreign_or_missing_verifier_index_publishes_nothing", case_duplicate_foreign_or_missing_verifier_index_publishes_nothing),
+    ("duplicate_foreign_or_missing_verifier_index_publishes_nothing_with_every_setting_off", case_duplicate_foreign_or_missing_verifier_index_publishes_nothing_with_every_setting_off),
+    ("a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_nothing", case_a_verifier_response_with_the_id_of_another_request_is_refused_and_publishes_nothing),
+    ("a_missing_or_unusable_request_id_stops_on_the_first_verifier_response", case_a_missing_or_unusable_request_id_stops_on_the_first_verifier_response),
+    ("a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response", case_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response),
+    ("a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_without_the_occurrence_rule", case_a_bad_echo_with_invalid_decisions_stops_on_the_first_verifier_response_without_the_occurrence_rule),
+    ("the_right_request_id_with_invalid_decisions_keeps_the_structured_output_handling", case_the_right_request_id_with_invalid_decisions_keeps_the_structured_output_handling),
+    ("staged_claims_are_promoted_as_recorded_after_a_restart_with_the_same_settings", case_staged_claims_are_promoted_as_recorded_after_a_restart_with_the_same_settings),
+    ("claims_staged_under_drop_are_promoted_as_recorded_after_a_restart_with_the_rejecting_policy", case_claims_staged_under_drop_are_promoted_as_recorded_after_a_restart_with_the_rejecting_policy),
+    ("claims_verified_with_the_document_are_promoted_as_recorded_after_a_restart_with_the_quote_context", case_claims_verified_with_the_document_are_promoted_as_recorded_after_a_restart_with_the_quote_context),
+    ("claims_staged_under_the_opt_in_settings_are_promoted_as_recorded_after_a_restart_with_every_setting_off", case_claims_staged_under_the_opt_in_settings_are_promoted_as_recorded_after_a_restart_with_every_setting_off),
+    ("an_occurrence_refusal_recorded_at_verification_holds_when_the_rule_is_off_at_publication", case_an_occurrence_refusal_recorded_at_verification_holds_when_the_rule_is_off_at_publication),
+    ("a_proposal_rejected_under_main_settings_is_repaired_under_main_settings_after_a_restart_with_dropping", case_a_proposal_rejected_under_main_settings_is_repaired_under_main_settings_after_a_restart_with_dropping),
+    ("a_repair_owed_under_the_opt_in_settings_runs_under_them_after_a_restart_with_every_setting_off", case_a_repair_owed_under_the_opt_in_settings_runs_under_them_after_a_restart_with_every_setting_off),
+    ("withdrawal_during_verification_publishes_nothing_and_a_restore_resurrects_nothing", case_withdrawal_during_verification_publishes_nothing_and_a_restore_resurrects_nothing),
+    ("withdrawal_during_verification_publishes_nothing_with_every_setting_off", case_withdrawal_during_verification_publishes_nothing_with_every_setting_off),
+    ("expected_failure_a_source_withdrawn_during_verification_and_restored_is_never_extracted_again", case_expected_failure_a_source_withdrawn_during_verification_and_restored_is_never_extracted_again),
+    ("replacement_during_verification_publishes_only_the_replacement", case_replacement_during_verification_publishes_only_the_replacement),
+    ("replacement_during_verification_publishes_only_the_replacement_with_every_setting_off", case_replacement_during_verification_publishes_only_the_replacement_with_every_setting_off),
+    ("every_physical_retry_of_one_extraction_draws_on_one_allowance_across_a_crash_and_restart", case_every_physical_retry_of_one_extraction_draws_on_one_allowance_across_a_crash_and_restart),
+    ("every_physical_retry_draws_on_one_allowance_across_a_crash_and_restart_with_every_setting_off", case_every_physical_retry_draws_on_one_allowance_across_a_crash_and_restart_with_every_setting_off),
+    ("a_repair_is_handed_only_the_tokens_the_first_attempt_left", case_a_repair_is_handed_only_the_tokens_the_first_attempt_left),
+    ("a_repair_is_handed_only_the_tokens_the_first_attempt_left_with_every_setting_off", case_a_repair_is_handed_only_the_tokens_the_first_attempt_left_with_every_setting_off),
+    ("an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally_as_on_main", case_an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally_as_on_main),
+    ("an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally", case_an_allowance_equal_to_the_first_attempts_use_fails_the_first_attempt_terminally),
+    ("an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication_keeps_serving", case_an_integrity_rejected_replacement_completes_nothing_and_the_prior_publication_keeps_serving),
+    ("a_replacement_whose_verdict_records_were_stripped_completes_nothing_and_the_prior_publication_keeps_serving", case_a_replacement_whose_verdict_records_were_stripped_completes_nothing_and_the_prior_publication_keeps_serving),
+    ("a_replacement_with_a_row_edited_after_verification_completes_nothing_and_the_prior_publication_keeps_serving", case_a_replacement_with_a_row_edited_after_verification_completes_nothing_and_the_prior_publication_keeps_serving),
+    ("a_validated_bundle_not_yet_committed_is_published_as_sealed_after_a_restart_with_other_defaults", case_a_validated_bundle_not_yet_committed_is_published_as_sealed_after_a_restart_with_other_defaults),
+    ("a_malformed_original_quote_gets_the_one_charged_repair_and_a_corrected_repair_publishes_both_claims", case_a_malformed_original_quote_gets_the_one_charged_repair_and_a_corrected_repair_publishes_both_claims),
+    ("a_quote_still_malformed_in_the_repair_is_dropped_and_only_the_valid_claim_is_published", case_a_quote_still_malformed_in_the_repair_is_dropped_and_only_the_valid_claim_is_published),
+    ("an_integrity_error_on_the_rejected_proposal_stays_terminal_and_is_never_repaired", case_an_integrity_error_on_the_rejected_proposal_stays_terminal_and_is_never_repaired),
+    ("damage_outside_the_recorded_invalid_claim_stays_terminal_and_is_never_repaired", case_damage_outside_the_recorded_invalid_claim_stays_terminal_and_is_never_repaired),
+    ("an_authorization_change_on_the_rejected_proposal_stays_terminal_and_is_never_repaired", case_an_authorization_change_on_the_rejected_proposal_stays_terminal_and_is_never_repaired),
+    ("a_malformed_original_quote_with_every_setting_off_fails_terminally_without_repair_as_on_main", case_a_malformed_original_quote_with_every_setting_off_fails_terminally_without_repair_as_on_main),
+    ("the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the_agentic_prompt", case_the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the_agentic_prompt),
+    ("four_all_empty_answers_stay_on_the_agentic_path_and_fail_without_a_direct_request", case_four_all_empty_answers_stay_on_the_agentic_path_and_fail_without_a_direct_request),
+    ("expected_failure_four_all_empty_agentic_answers_do_not_reach_the_empty_output_fallback_prompt", case_expected_failure_four_all_empty_agentic_answers_do_not_reach_the_empty_output_fallback_prompt),
+    ("with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains", case_with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains),
+    ("a_foreign_echo_with_an_extra_member_stops_on_the_first_response_behind_both_governed_clients", case_a_foreign_echo_with_an_extra_member_stops_on_the_first_response_behind_both_governed_clients),
+    ("both_forms_of_malformed_verifier_output_share_one_allowance_of_three_requests_behind_both_governed_clients", case_both_forms_of_malformed_verifier_output_share_one_allowance_of_three_requests_behind_both_governed_clients),
+    ("a_valid_verifier_reply_commits_after_one_request_and_after_an_empty_reply_after_two_as_with_every_setting_off", case_a_valid_verifier_reply_commits_after_one_request_and_after_an_empty_reply_after_two_as_with_every_setting_off),
+    ("a_valid_verdict_after_an_array_and_an_empty_response_is_accepted_on_the_third_request", case_a_valid_verdict_after_an_array_and_an_empty_response_is_accepted_on_the_third_request),
+    ("an_empty_third_response_spends_the_allowance_and_the_valid_fourth_reply_is_never_requested", case_an_empty_third_response_spends_the_allowance_and_the_valid_fourth_reply_is_never_requested),
+    ("three_empty_verifier_responses_spend_the_allowance_as_a_provider_failure", case_three_empty_verifier_responses_spend_the_allowance_as_a_provider_failure),
+    ("holds_the_opt_in_settings_until_released", case_holds_the_opt_in_settings_until_released),
+];

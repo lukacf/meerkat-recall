@@ -502,13 +502,13 @@ impl AgentToolDispatcher for NoExternalTools {
 
 /// This adapter substitutes only external tools. Real `run_agent` builds the
 /// governed SDK clients, parses the response and independently verifies support.
-struct GovernedExtractor {
+pub(super) struct GovernedExtractor {
     inner: AgenticExtractor,
     contexts: Arc<Mutex<Vec<(ExtractionBudget, bool)>>>,
     block_completed_repair: bool,
 }
 impl GovernedExtractor {
-    fn new(model: &str, budget: ExtractionBudget) -> Self {
+    pub(super) fn new(model: &str, budget: ExtractionBudget) -> Self {
         Self {
             inner: AgenticExtractor::new(
                 AgenticExtractorConfig::new("http://127.0.0.1:1/unused-tools", model)
@@ -518,6 +518,12 @@ impl GovernedExtractor {
             contexts: Arc::new(Mutex::new(Vec::new())),
             block_completed_repair: false,
         }
+    }
+}
+impl GovernedExtractor {
+    /// The budget and repair flag of every extraction context so far.
+    pub(super) fn contexts(&self) -> Vec<(ExtractionBudget, bool)> {
+        self.contexts.lock().expect("context observer").clone()
     }
 }
 #[async_trait::async_trait]
@@ -556,14 +562,14 @@ impl Extractor for GovernedExtractor {
 
 /// An exact claimed attempt. Keeping execute and settlement separate exposes
 /// the requested durable interruption boundaries without inventing a new worker.
-struct StageAttempt {
-    item: WorkItem,
-    run_id: RecordId,
+pub(super) struct StageAttempt {
+    pub(super) item: WorkItem,
+    pub(super) run_id: RecordId,
     observer: Arc<elephant_pipeline::provider_usage::DurableUsageObserver>,
 }
 
 impl StageAttempt {
-    async fn claim(fixture: &Fixture, id: &RecordId, lease_seconds: i64) -> Self {
+    pub(super) async fn claim(fixture: &Fixture, id: &RecordId, lease_seconds: i64) -> Self {
         repair_phase("attempt.claim.enter");
         let items = WorkItemRepository::new(fixture.storage.clone());
         let item = items
@@ -644,7 +650,7 @@ impl StageAttempt {
         }
     }
 
-    async fn execute(
+    pub(super) async fn execute(
         &self,
         fixture: &Fixture,
         extractor: &dyn Extractor,
@@ -682,7 +688,7 @@ impl StageAttempt {
         clippy::significant_drop_tightening,
         reason = "Keep the run repository scope through original usage and attempt settlement assertions"
     )]
-    async fn settle(
+    pub(super) async fn settle(
         &self,
         fixture: &Fixture,
         result: anyhow::Result<WorkRunMetrics>,
@@ -761,7 +767,7 @@ impl StageAttempt {
         }
     }
 
-    async fn run(&self, fixture: &Fixture) -> WorkRun {
+    pub(super) async fn run(&self, fixture: &Fixture) -> WorkRun {
         WorkRunRepository::new(fixture.storage.clone())
             .get(fixture.space(), &self.run_id)
             .await
@@ -769,7 +775,7 @@ impl StageAttempt {
             .expect("retained original run")
     }
 
-    async fn candidate(&self, fixture: &Fixture) -> WorkArtifact {
+    pub(super) async fn candidate(&self, fixture: &Fixture) -> WorkArtifact {
         let artifacts = WorkArtifactRepository::new(fixture.storage.clone())
             .find_by_work_run(&self.run_id)
             .await
@@ -786,7 +792,7 @@ impl StageAttempt {
     }
 
     /// The candidate this run recorded for a withheld node.
-    async fn withheld(&self, fixture: &Fixture) -> WorkArtifact {
+    pub(super) async fn withheld(&self, fixture: &Fixture) -> WorkArtifact {
         let artifacts = WorkArtifactRepository::new(fixture.storage.clone())
             .find_by_work_run(&self.run_id)
             .await
@@ -848,7 +854,7 @@ async fn repair_fixture(
     (fixture, transport, extractor, item.base.id)
 }
 
-async fn operation(fixture: &Fixture) -> elephant_types::publication::OperationReceipt {
+pub(super) async fn operation(fixture: &Fixture) -> elephant_types::publication::OperationReceipt {
     SourcePublicationRepository::new(fixture.storage.clone())
         .operation(fixture.space(), &fixture.accepted.operation.operation_id)
         .await

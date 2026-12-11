@@ -52,6 +52,26 @@ build commit, preserve its explicit mapping rather than relabeling the binary. I
 environment names, database identities and HTTP/MCP wire names retain their
 existing spelling. No automatic data relocation is part of this rename.
 
+### Integrating applications
+
+Applications pin the same published Recall tag and the checksum of the archive
+for their platform. Each release has its own Linux and macOS binaries. Record
+the release URL, target and archive SHA-256 in the application's deployment
+configuration. Use the same verified archive for acceptance and installation.
+
+Bring shared fixes to `main` with a minimal regression test. Keep application
+prompts, credentials and deployment settings in the application. An application
+can validate a proposed fix against a temporary build while the fix is under
+review. Once it ships, replace the temporary build and its patch pin with the
+official release.
+
+When moving an existing store from a downstream build, inventory its schema
+receipts, extensions and retained data before selecting a release. Exercise
+the official archive on a copy, including startup, migration, representative
+reads and writes, and recovery. If the archive cannot open the store or
+preserve its behavior, bring the compatibility change upstream first. Keep
+the working binary and its matching restore point through acceptance.
+
 ## Build candidates
 
 Manually run `.github/workflows/release.yml` (**Build release candidates**) for

@@ -190,9 +190,12 @@ pub(crate) async fn claim(
 }
 
 fn observed_unchanged(current: &WorkItem, observed: &WorkItem) -> bool {
+    current.base.updated_at == observed.base.updated_at && same_work_input(current, observed)
+}
+
+fn same_work_input(current: &WorkItem, observed: &WorkItem) -> bool {
     current.base.id == observed.base.id
         && current.base.space_id == observed.base.space_id
-        && current.base.updated_at == observed.base.updated_at
         && current.base.created_by == observed.base.created_by
         && current.base.provenance == observed.base.provenance
         && crate::lifecycle_guard::base_envelope_unchanged(&current.base, &observed.base)
@@ -367,6 +370,7 @@ pub(crate) async fn transition(
         error,
         refund_retry,
         None,
+        false,
     )
     .await
 }
@@ -386,6 +390,7 @@ pub(crate) async fn transition_observed(
     error: Option<String>,
     refund_retry: bool,
     observed: Option<&WorkItem>,
+    yield_priority: bool,
 ) -> StorageResult<Option<WorkItem>> {
     if let Some(store) = client.embedded_store() {
         return store
@@ -397,8 +402,15 @@ pub(crate) async fn transition_observed(
                 let Some(mut row) = read_attempt(tx, id)? else {
                     return Ok(None);
                 };
-                if observed.is_some_and(|old| !observed_unchanged(&item, old))
-                    || item.status != WorkItemStatus::Running
+                // The original worker may have renewed its lease during a long
+                // publication. A heartbeat changes updated_at, not its input.
+                if observed.is_some_and(|old| {
+                    if yield_priority {
+                        !same_work_input(&item, old)
+                    } else {
+                        !observed_unchanged(&item, old)
+                    }
+                }) || item.status != WorkItemStatus::Running
                     || item.leased_by.as_deref() != Some(token)
                     || item.lease_expires_at.is_none_or(|until| until <= now)
                     || row.space_id != space
@@ -416,6 +428,9 @@ pub(crate) async fn transition_observed(
                     ));
                 }
                 item.status = status;
+                if yield_priority {
+                    item.priority = item.priority.saturating_sub(1);
+                }
                 if refund_retry {
                     item.attempts = item.attempts.saturating_sub(1);
                 }
@@ -435,10 +450,10 @@ pub(crate) async fn transition_observed(
       LET $item = SELECT * FROM ONLY $id;
       LET $attempt = SELECT * FROM ONLY $attempt_id;
       LET $updated = IF $item IS NOT NONE AND $item.space_id = $space AND $item.deleted_at IS NONE AND $item.status = 'running' AND $item.leased_by = $work_lease_token AND $item.lease_expires_at > time::now()
-      AND $attempt IS NOT NONE AND $attempt.space_id = $space AND $attempt.work_item_id = $id AND $attempt.status = 'running' AND $attempt.lease_token = $work_lease_token AND $attempt.lease_expires_at > time::now() AND ($observed = NONE OR ($item.updated_at = $observed.updated_at AND $item.security = $observed.security AND $item.subjects = $observed.subjects AND $item.subjects_state = $observed.subjects_state AND $item.created_by = $observed.created_by AND $item.provenance = $observed.provenance AND $item.kind = $observed.kind AND $item.payload = $observed.payload AND $item.idempotency_key = $observed.idempotency_key)) {{
+      AND $attempt IS NOT NONE AND $attempt.space_id = $space AND $attempt.work_item_id = $id AND $attempt.status = 'running' AND $attempt.lease_token = $work_lease_token AND $attempt.lease_expires_at > time::now() AND ($observed = NONE OR (($yield_priority OR $item.updated_at = $observed.updated_at) AND $item.security = $observed.security AND $item.subjects = $observed.subjects AND $item.subjects_state = $observed.subjects_state AND $item.created_by = $observed.created_by AND $item.provenance = $observed.provenance AND $item.kind = $observed.kind AND $item.payload = $observed.payload AND $item.idempotency_key = $observed.idempotency_key)) {{
         IF $status = 'running' AND ($expires IS NONE OR $expires <= time::now()) {{ THROW 'invalid_lease_expiry'; }};
         UPDATE $attempt_id SET status = $status, lease_expires_at = $expires;
-        UPDATE $id SET attempts = IF $refund_retry {{ math::max([attempts - 1, 0]) }} ELSE {{ attempts }}, status = $status, leased_by = IF $status = 'running' {{ $work_lease_token }} ELSE {{ NONE }}, lease_expires_at = $expires, run_after = $run_after, last_error = $error, updated_at = time::now();
+        UPDATE $id SET priority = IF $yield_priority {{ math::max([priority - 1, -2147483648]) }} ELSE {{ priority }}, attempts = IF $refund_retry {{ math::max([attempts - 1, 0]) }} ELSE {{ attempts }}, status = $status, leased_by = IF $status = 'running' {{ $work_lease_token }} ELSE {{ NONE }}, lease_expires_at = $expires, run_after = $run_after, last_error = $error, updated_at = time::now();
         RETURN (SELECT {WORK_ITEM_PROJECTION} FROM $id);
       }} ELSE {{ RETURN []; }};
       RETURN $updated; COMMIT TRANSACTION;");
@@ -450,7 +465,7 @@ pub(crate) async fn transition_observed(
     let mut response = client.query_bind_checked(&sql, crate::bindings! {
         "id" => crate::surreal::thing_from_record_id(id), "attempt_id" => attempt_id(id), "space" => space,
         "work_lease_token" => token, "status" => status.to_string(), "expires" => optional_time(expires),
-        "run_after" => optional_time(run_after), "error" => error, "refund_retry" => refund_retry,
+        "run_after" => optional_time(run_after), "error" => error, "refund_retry" => refund_retry, "yield_priority" => yield_priority,
         "observed" => observed.map(crate::WorkItemRepository::work_item_to_value).transpose()?.map_or(surrealdb::sql::Value::None, crate::canonical_commit::native_expected_fields),
     }).await?;
     let rows: Vec<WorkItemDb> = response

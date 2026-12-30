@@ -2224,6 +2224,7 @@ mod tests {
             revision_id: Some(revision.into()),
             idempotency_key: Some(revision.into()),
             expected_generation: Some(operation.source_generation.clone()),
+            decision: None,
         };
         match &mut request {
             SourceIngestRequest::Normalized(input) => input.intake = control,
@@ -2528,22 +2529,35 @@ mod tests {
             "normalized-source".to_string(),
         );
 
+        let mut input = normalized_ingest_request(
+            &source,
+            Some("Observed frame"),
+            Some("Operator reviewed the dashboard"),
+            Vec::new(),
+            Some("frames"),
+            Some(IngestMode::Graph),
+            false,
+        );
+        if let SourceIngestRequest::Normalized(body) = &mut input {
+            body.intake.revision_id = Some("reviewed-frame".into());
+            body.intake.decision = Some(serde_json::from_value(serde_json::json!({"statement_class":"dated_occurrence","review_by":"2001-01-01T00:00:00Z","review_basis":"Check the recorded occurrence.","committed_by":"tester","committed_at":"2000-01-01T00:00:00Z","decision_revision":"reviewed-frame"})).expect("typed decision"));
+        }
         let (_, Json(result)) = ingest_source(
             State(state.clone()),
             axum::Extension(principal),
-            Json(normalized_ingest_request(
-                &source,
-                Some("Observed frame"),
-                Some("Operator reviewed the dashboard"),
-                Vec::new(),
-                Some("frames"),
-                Some(IngestMode::Graph),
-                false,
-            )),
+            Json(input),
         )
         .await
         .expect("normalized source ingest");
 
+        let decision = elephant_storage::SourcePublicationRepository::new(storage.clone())
+            .revision("default", &result.operation.source_id, "reviewed-frame")
+            .await
+            .expect("read revision")
+            .expect("revision")
+            .review
+            .expect("stored decision");
+        assert_eq!(decision.committed_by, "tester");
         let doc_id = RecordId::from_str(&result.doc_id.expect("doc id")).expect("parse doc id");
         let persisted = elephant_storage::DocRepository::new(storage)
             .get("default", &doc_id)
@@ -2913,6 +2927,7 @@ mod tests {
                     revision_id: Some("attempt-1".into()),
                     idempotency_key: Some("attempt-1".into()),
                     expected_generation: None,
+                    decision: None,
                 },
             }),
         )
@@ -2973,6 +2988,7 @@ mod tests {
                 revision_id: Some("attempt-2".into()),
                 idempotency_key: Some("attempt-2".into()),
                 expected_generation: Some(original.source_generation.clone()),
+                decision: None,
             },
         };
         let mut forbidden = principal.clone();
@@ -3956,6 +3972,7 @@ mod tests {
                 expected_generation: Some(first.operation.source_generation),
                 idempotency_key: Some("delete".into()),
                 revision_id: None,
+                decision: None,
             }),
         )
         .await
@@ -3973,6 +3990,7 @@ mod tests {
                 ),
                 idempotency_key: Some("restore".into()),
                 revision_id: Some("restored".into()),
+                decision: None,
             }),
         )
         .await
@@ -4031,6 +4049,7 @@ mod tests {
                 expected_generation: Some(first.operation.source_generation),
                 idempotency_key: Some("delete".into()),
                 revision_id: None,
+                decision: None,
             }),
         )
         .await
@@ -4048,6 +4067,7 @@ mod tests {
                 ),
                 idempotency_key: Some("restore".into()),
                 revision_id: Some("restored".into()),
+                decision: None,
             }),
         )
         .await

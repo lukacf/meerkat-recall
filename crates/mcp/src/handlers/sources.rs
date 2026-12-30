@@ -2456,29 +2456,66 @@ mod tests {
             sha256_hex_prefixed("normalized-source-first-doc"),
         );
 
-        let response = handler
-            .execute(
-                &ctx,
-                json!({
-                    "source": source,
-                    "title": "Source-first multimodal doc",
-                    "text": "Caller note for staged doc",
-                    "media": [{
-                        "kind": "image",
-                        "media_type": "image/jpeg",
-                        "inline_base64": "AAEC"
-                    }],
-                    "collection": "observations",
-                    "extraction_skill": "extraction/example-observations",
-                    "ingest_mode": "graph"
-                }),
-            )
+        let claims: elephant_auth::Claims = serde_json::from_value(json!({
+            "sub":"review-author","space_id":"test_space", "exp":chrono::Utc::now().timestamp()+3600
+        }))
+        .expect("fixture claims");
+        let secret = "local-source-decision-test-secret";
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .expect("fixture token");
+        let caller = elephant_auth::LegacyVerifier {
+            secret,
+            algorithm: jsonwebtoken::Algorithm::HS256,
+            audience: None,
+            issuer: None,
+            mappings: None,
+        }
+        .verify(&token)
+        .expect("fixture verification");
+        let input = json!({
+            "intake":{
+               "revision_id":"reviewed-frame",
+               "decision":{"committed_by":"review-author","committed_at":"2000-01-01T00:00:00Z",
+                   "decision_revision":"reviewed-frame","review_by":"2001-01-01T00:00:00Z",
+                   "statement_class":"dated_occurrence","review_basis":"Review this observation."}
+            },
+            "source": source,
+            "title": "Source-first multimodal doc",
+            "text": "Caller note for staged doc",
+            "media": [{
+                "kind": "image",
+                "media_type": "image/jpeg",
+                "inline_base64": "AAEC"
+            }],
+            "collection": "observations",
+            "extraction_skill": "extraction/example-observations",
+            "ingest_mode": "graph"
+        });
+        handler
+            .execute(&ctx, input.clone())
             .await
-            .expect("execute");
+            .expect_err("an unverified MCP caller cannot attest a decision");
+        let response = handler
+            .execute(&ctx.with_verified_caller(Some(caller)), input)
+            .await
+            .expect("verified intake");
 
         let decoded: ToolResponse<SourceIngestOutput> =
             serde_json::from_value(response).expect("decode");
         let output = decoded.data.expect("output");
+        let revision = elephant_storage::SourcePublicationRepository::new(storage.clone())
+            .revision("test_space", &output.operation.source_id, "reviewed-frame")
+            .await
+            .expect("read revision")
+            .expect("stored revision");
+        assert_eq!(
+            revision.review.expect("stored decision").committed_by,
+            "review-author"
+        );
         let doc_id = RecordId::from_str(&output.doc_id.expect("doc id")).expect("parse doc id");
         let persisted = DocRepository::new(storage)
             .get("test_space", &doc_id)

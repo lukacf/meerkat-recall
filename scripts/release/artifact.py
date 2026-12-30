@@ -28,11 +28,9 @@ PATCHED_SOURCE_TREES = (
     "surrealdb-core-2.6.5", "surrealdb-2.6.5",
     "tokenizers-0.22.2", "rav1e-0.8.1",
     "reblessive-0.4.3", "rmcp-1.8.0", "rusqlite-0.37.0",
-    "meerkat-llm-core-0.9.18",
 )
 BACKPORT_RECORD_TREES = (
     "reblessive-0.4.3", "rmcp-1.8.0", "rusqlite-0.37.0",
-    "meerkat-llm-core-0.9.18",
 )
 OPERATIONAL_DOCUMENTS = (
     "docs/snapshot-durability.md", "docs/embedded-durable-commits.md",
@@ -308,7 +306,7 @@ def package(root: Path, binary: Path, target: str, output: Path, receipt: Path) 
             shutil.copyfile(root / "vendor" / name, bundle / "third-party" / name)
         (bundle / "licenses").mkdir()
         shutil.copytree(root / "scripts/release/meerkat-notices",
-                        bundle / "licenses/meerkat-0.9.18")
+                        bundle / "licenses/meerkat-0.9.40")
         if target == "x86_64-unknown-linux-gnu":
             shutil.copytree(root / "scripts/release/onnxruntime-notices",
                             bundle / "licenses/onnxruntime-1.24.2")

@@ -12,13 +12,19 @@ use serde::{Deserialize, Serialize};
 use surrealdb::sql::Value;
 
 use crate::canonical_commit::{
-    causal_source_ids, CanonicalCommit, CanonicalEffect, CanonicalRecord, CanonicalRepository,
+    causal_source_ids, receipt_authority, CanonicalCommit, CanonicalEffect, CanonicalRecord,
+    CanonicalRepository, PublishedSourceFence, SourceEffectSupport,
 };
 use crate::source_publication::{
     control_thing, control_value, integrity, read_control_tx, stable_key, write_control_tx,
     SourcePublicationRepository,
 };
 use crate::{EmbeddedMutation, StorageClient, StorageResult};
+
+#[path = "source_decision_vocabulary.rs"]
+mod vocabulary;
+
+pub(crate) type VocabularyRestamps = BTreeMap<RecordId, vocabulary::Restamp>;
 
 /// Payload-bearing causal metadata; physical erasure removes the complete row.
 pub const DECISION_TABLE: &str = "source_decision_receipt";
@@ -306,6 +312,12 @@ pub struct SourceDecisionInvalidation {
     pub effects: Vec<CanonicalEffect>,
     /// Native extension inverses, committed with the typed effects.
     pub extension_effects: Vec<crate::canonical_extension::CanonicalExtensionEffect>,
+    /// Surviving logical references from other published sources.
+    pub(crate) retained_vocabulary: BTreeSet<RecordId>,
+    /// Exact vocabulary before/after fingerprints for native support checks.
+    pub(crate) restamps: VocabularyRestamps,
+    /// Sole native supports whose decision image differs only by a verified refresh.
+    pub(crate) refreshed: BTreeMap<RecordId, SourceEffectSupport>,
     /// Opaque decision control keys to physically remove with the inverses.
     pub decision_keys: Vec<String>,
     /// Canonical receipt keys containing now-invalid successor payloads.
@@ -379,9 +391,8 @@ impl SourceDecisionRepository {
         space: &str,
         source_id: &RecordId,
     ) -> StorageResult<SourceDecisionInvalidation> {
-        let observed_epoch = CanonicalRepository::new(self.client.clone())
-            .epoch(space)
-            .await?;
+        let canonical = CanonicalRepository::new(self.client.clone());
+        let observed_epoch = canonical.epoch(space).await?;
         let decisions = self.ordered_decision_receipts(space).await?;
         let invalidated = invalidated_decisions(decisions, source_id);
         let contact_survival = crate::source_contact_survival_proof::prepare_contact_survival(
@@ -395,10 +406,23 @@ impl SourceDecisionRepository {
             SourcePublicationRepository::new(self.client.clone())
                 .list_controls("source_effect_support", Some(space))
                 .await?;
+        let retiring = invalidated
+            .iter()
+            .map(|decision| decision.commit_id.clone())
+            .collect();
+        let mut by_record = BTreeMap::<_, Vec<_>>::new();
+        for support in &supports {
+            by_record
+                .entry(&support.record_id)
+                .or_default()
+                .push(support);
+        }
         let mut current = BTreeMap::<RecordId, Option<CanonicalRecord>>::new();
         let mut original = BTreeMap::<RecordId, Option<CanonicalRecord>>::new();
         let mut extension_current = BTreeMap::new();
         let mut extension_original = BTreeMap::new();
+        let mut refreshed = BTreeMap::new();
+        let mut restamps = BTreeMap::new();
         let mut decision_keys = Vec::new();
         let mut receipt_keys = Vec::new();
         let mut outbox_ids = BTreeSet::new();
@@ -432,8 +456,26 @@ impl SourceDecisionRepository {
                     .or(effect.before.as_ref())
                     .ok_or_else(|| integrity("empty decision inverse"))?;
                 let id = row.base().id.clone();
+                let proofs = by_record.get(&id).map_or(&[][..], Vec::as_slice);
                 if !current.contains_key(&id) {
                     let loaded = CanonicalRecord::load(&self.client, space, &id).await?;
+                    if let (Some(written), Some(observed)) =
+                        (effect.after.as_ref(), loaded.as_ref())
+                    {
+                        if let Some(restamp) = vocabulary::Restamp::verify(written, observed)? {
+                            restamps.insert(id.clone(), restamp);
+                        } else if let [proof] = proofs {
+                            if witnesses_refresh(
+                                proof,
+                                source_id,
+                                &decision.commit_id,
+                                written,
+                                observed,
+                            )? {
+                                refreshed.insert(id.clone(), (*proof).clone());
+                            }
+                        }
+                    }
                     original.insert(id.clone(), loaded.clone());
                     current.insert(id.clone(), loaded);
                 }
@@ -453,23 +495,26 @@ impl SourceDecisionRepository {
                     current.insert(id, restored);
                     continue;
                 }
-                let preserve_independent = effect.before.is_none()
-                    && supports
-                        .iter()
-                        .any(|support| support.record_id == id && support.independent);
-                if preserve_independent {
+                if effect.before.is_none()
+                    && !proofs.is_empty()
+                    && Box::pin(surviving_contribution(
+                        &canonical, space, source_id, proofs, &retiring,
+                    ))
+                    .await?
+                {
                     let observed = original
                         .get(&id)
                         .and_then(Option::as_ref)
                         .ok_or_else(|| integrity("independent decision baseline missing"))?;
                     let fingerprint = observed.fingerprint()?;
-                    if supports
-                        .iter()
-                        .filter(|support| support.record_id == id)
-                        .any(|support| fingerprint != support.record_fingerprint)
-                    {
+                    if proofs.iter().any(|support| {
+                        fingerprint != support.record_fingerprint
+                            && !restamps
+                                .get(&id)
+                                .is_some_and(|stamp| stamp.covers(support, &fingerprint))
+                    }) {
                         return Err(crate::source_publication::conflict(
-                            "decision_independent_support_changed",
+                            crate::error::DECISION_SUPPORT_CHANGED,
                         ));
                     }
                     current.insert(id, existing);
@@ -477,6 +522,20 @@ impl SourceDecisionRepository {
                     current.insert(id, inverse_effect(existing, effect)?);
                 }
             }
+        }
+        let retained_vocabulary = Box::pin(vocabulary::retained(
+            &self.client,
+            space,
+            source_id,
+            &original,
+            &current,
+            &by_record,
+        ))
+        .await?;
+        // Lifecycle will scrub the retiring lineage from the actual stored
+        // row, including any run links reached by the full reverse closure.
+        for id in &retained_vocabulary {
+            current.remove(id);
         }
         let effects = changed_canonical_rows(current, original)?;
         let mut extension_effects = Vec::new();
@@ -492,8 +551,12 @@ impl SourceDecisionRepository {
                 });
             }
         }
+        drop(canonical);
         Ok(SourceDecisionInvalidation {
             contact_survival,
+            retained_vocabulary,
+            restamps,
+            refreshed,
             observed_epoch,
             effects,
             extension_effects,
@@ -502,6 +565,55 @@ impl SourceDecisionRepository {
             outbox_ids: outbox_ids.into_iter().collect(),
         })
     }
+}
+
+// Every source of a derived decision is required. A second input to that
+// decision is not a second contribution. Require a separate surviving writer
+// that actually certified this row under the other published revision.
+async fn surviving_contribution(
+    canonical: &CanonicalRepository,
+    space: &str,
+    source: &RecordId,
+    supports: &[&SourceEffectSupport],
+    retiring: &BTreeSet<String>,
+) -> StorageResult<bool> {
+    for support in supports {
+        if support.independent {
+            return Ok(true);
+        }
+        if support.source_id == *source || support.historical_unknown.is_some() {
+            continue;
+        }
+        let Some(writer) = support
+            .last_commit_id
+            .as_deref()
+            .filter(|id| !retiring.contains(*id))
+        else {
+            continue;
+        };
+        // receipt() rechecks the generation, revision, and active source.
+        let receipt = match canonical.receipt(space, writer).await {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => continue,
+            Err(crate::StorageError::Conflict(code)) if code == "receipt_source_not_current" => {
+                continue
+            }
+            Err(err) => return Err(err),
+        };
+        if receipt.space_id == space
+            && receipt.commit_id == writer
+            && receipt.historical_import.is_none()
+            && receipt.effect_ids.contains(&support.record_id)
+            && !receipt.source_ids.contains(source)
+            && receipt.source_ids.contains(&support.source_id)
+            && receipt_authority(&receipt).iter().any(|fence| matches!(fence,
+                PublishedSourceFence::Head { source_id, published_revision, .. }
+                    if *source_id == support.source_id && *published_revision == support.source_revision))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn changed_canonical_rows(
@@ -522,6 +634,127 @@ fn changed_canonical_rows(
     Ok(effects)
 }
 
+// Only the newest receipt for a row can witness its persisted image.
+// The proof may be consumed only by a deletion, never by a surviving write.
+fn witnesses_refresh(
+    proof: &SourceEffectSupport,
+    source_id: &RecordId,
+    writer: &str,
+    written: &CanonicalRecord,
+    observed: &CanonicalRecord,
+) -> StorageResult<bool> {
+    Ok(proof.source_id == *source_id
+        && !proof.independent
+        && proof.historical_unknown.is_none()
+        && proof.historical_origin.is_none()
+        && proof.last_commit_id.as_deref() == Some(writer)
+        && proof.record_fingerprint != observed.fingerprint()?
+        && proof.record_fingerprint == written.fingerprint()?
+        && derived_refresh_only(written, observed)?)
+}
+
+// Compare the full domain row after undoing only writes made outside
+// the decision ledger. Never omit security, evidence, review, or provenance
+// from the support fingerprint. Unknown fields remain protected by default.
+fn derived_refresh_only(after: &CanonicalRecord, current: &CanonicalRecord) -> StorageResult<bool> {
+    let mut normalized = current.clone();
+    match (after, &mut normalized) {
+        (CanonicalRecord::PredicateRegistry(_), row @ CanonicalRecord::PredicateRegistry(_))
+        | (CanonicalRecord::PredicateAlias(_), row @ CanonicalRecord::PredicateAlias(_)) => {
+            let written = &after.base().provenance;
+            let provenance = &mut row.base_mut().provenance;
+            provenance.work_run_id.clone_from(&written.work_run_id);
+            provenance.run_id.clone_from(&written.run_id);
+        }
+        (CanonicalRecord::Entity(written), CanonicalRecord::Entity(row)) => {
+            // The embedded legacy name-vector writer stores exactly three
+            // metadata entries. Profile vectors use separate storage.
+            let expected = crate::entity_profile_embedding_repository::entity_input_hash(written);
+            let (Some(old), Some(fields)) =
+                (written.metadata.as_object(), row.metadata.as_object_mut())
+            else {
+                return Ok(false);
+            };
+            if fields
+                .get("name_embedding_text_hash")
+                .and_then(serde_json::Value::as_str)
+                != Some(expected.as_str())
+                || !fields
+                    .get("name_embedding_model")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|model| !model.is_empty() && !model.starts_with("recall:"))
+                || !fields
+                    .get("name_embedding")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|v| !v.is_empty() && v.iter().all(serde_json::Value::is_number))
+            {
+                return Ok(false);
+            }
+            for key in [
+                "name_embedding",
+                "name_embedding_model",
+                "name_embedding_text_hash",
+            ] {
+                if let Some(value) = old.get(key) {
+                    fields.insert(key.to_owned(), value.clone());
+                } else {
+                    fields.remove(key);
+                }
+            }
+        }
+        (CanonicalRecord::ConflictGroup(written), CanonicalRecord::ConflictGroup(row))
+            if !written.resolved && !row.resolved =>
+        {
+            // merge_unresolved_claim_ids is additive. A removal or an
+            // adjudication is not a membership refresh.
+            let members = row.claim_ids.iter().collect::<BTreeSet<_>>();
+            if members.len() != row.claim_ids.len()
+                || members.len() <= written.claim_ids.len()
+                || !written.claim_ids.iter().all(|id| members.contains(id))
+                || !members.iter().all(|id| {
+                    id.parse::<RecordId>()
+                        .is_ok_and(|claim| claim.table().as_str() == row.slot_type)
+                })
+            {
+                return Ok(false);
+            }
+            row.claim_ids.clone_from(&written.claim_ids);
+        }
+        (CanonicalRecord::Freshness(written), CanonicalRecord::Freshness(row))
+            if row.computed_at > written.computed_at
+                && row.next_review_at.is_some()
+                && row.rationale.is_some() =>
+        {
+            // FreshnessSweepWorker advances the clock and recomputes outputs.
+            // Keep the target, model, policy inputs and assertion review exact.
+            row.factors.evidence_age_days = written.factors.evidence_age_days;
+            row.computed_at = written.computed_at;
+            row.next_review_at = written.next_review_at;
+            row.score = written.score;
+            row.confidence = written.confidence;
+            row.rationale.clone_from(&written.rationale);
+            row.demote = written.demote;
+            row.demotion_threshold = written.demotion_threshold;
+        }
+        (CanonicalRecord::TruthSlot(written), CanonicalRecord::TruthSlot(row))
+            if row.stale && row.stale_reason.is_some() =>
+        {
+            row.stale = written.stale;
+            row.stale_reason.clone_from(&written.stale_reason);
+        }
+        (CanonicalRecord::Assertion(written), CanonicalRecord::Assertion(row))
+            if written.resolution_status
+                == elephant_types::records::assertion::ResolutionStatus::Resolved
+                && written.lifecycle_tier == "active"
+                && row.lifecycle_tier == "archived" =>
+        {
+            row.lifecycle_tier.clone_from(&written.lifecycle_tier);
+        }
+        _ => return Ok(false),
+    }
+    Ok(normalized.fingerprint()? == after.fingerprint()?)
+}
+
 /// Reverses only fields still equal to the invalidated decision's output.
 /// Independent later edits to other fields survive. Call newest decision first.
 pub(crate) fn inverse_effect(
@@ -530,9 +763,16 @@ pub(crate) fn inverse_effect(
 ) -> StorageResult<Option<CanonicalRecord>> {
     match (&effect.before, &effect.after, current) {
         (None, Some(after), Some(current)) => {
-            if current.fingerprint()? != after.fingerprint()? {
+            if current.fingerprint()? != after.fingerprint()?
+                && !derived_refresh_only(after, &current)?
+            {
+                tracing::warn!(
+                    table = current.base().id.table().as_str(),
+                    reason = crate::error::DECISION_BASELINE_REQUIRED,
+                    "decision output changed"
+                );
                 return Err(crate::source_publication::conflict(
-                    "decision_inverse_requires_independent_baseline",
+                    crate::error::DECISION_BASELINE_REQUIRED,
                 ));
             }
             Ok(None)
@@ -543,6 +783,18 @@ pub(crate) fn inverse_effect(
         (Some(before), Some(after), Some(current)) => {
             if before.base().id != after.base().id || current.base().id != after.base().id {
                 return Err(integrity("decision inverse identity changed"));
+            }
+            // Recomputed projections can regenerate creation metadata. Rewind
+            // only a witnessed projection, never a substituted contact baseline.
+            if matches!(
+                after,
+                CanonicalRecord::Freshness(_) | CanonicalRecord::TruthSlot(_)
+            ) && (current.fingerprint()? == after.fingerprint()?
+                || derived_refresh_only(after, &current)?)
+            {
+                let mut restored = before.clone();
+                restored.base_mut().updated_at = Utc::now();
+                return Ok(Some(restored));
             }
             let before = serde_json::to_value(before).map_err(|e| integrity(&e.to_string()))?;
             let after = serde_json::to_value(after).map_err(|e| integrity(&e.to_string()))?;

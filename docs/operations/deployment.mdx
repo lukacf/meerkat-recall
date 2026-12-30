@@ -130,6 +130,12 @@ Configure the same backend, namespace and database for explicit `migrate` and
 `ELEPHANT_CONFIG` to that path; invalid explicit configuration fails without
 fallback. Loaded-file precedence is described in [service setup](/operations/service-setup). The server verifies schema; it does not silently migrate a store.
 
+On macOS, keep the launchd template's `ProcessType` set to `Interactive`.
+Use `sudo launchctl print system/org.meerkat.recall` to find the service PID,
+then run `sudo taskinfo PID` with that number. A `req qos clamp` value of
+`THREAD_QOS_UTILITY` can slow requests under contention. Check the installed
+plist, reload the job during a planned restart and verify the new PID.
+
 `deploy/kubernetes/recall.yaml` contains a single-replica StatefulSet with separate
 RWOP data, recovery-journal and backup claims. It uses an explicit schema init
 container, authenticated readiness and a rotating scoped probe token. Render
@@ -606,7 +612,8 @@ The approved profile also selects the [summary output and thinking policy](/pipe
 | `PIPELINE_MAINTENANCE_MCP_URL` | `http://127.0.0.1:3000/mcp/maintenance` | MCP URL for maintenance agent |
 | `PIPELINE_MAINTENANCE_MODEL` | `gpt-6.1-sol` | LLM model for maintenance decisions |
 | `PIPELINE_MAINTENANCE_AUTO_MERGE_THRESHOLD` | `0.9` | Confidence threshold for auto-merging entities |
-| `PIPELINE_MAINTENANCE_MAX_CANDIDATES` | `50` | Max candidate pairs per sweep |
+| `PIPELINE_MAINTENANCE_MAX_CANDIDATES` | `50` | Max candidate pairs per sweep. Zero also disables currentness reviews. |
+| `PIPELINE_MAINTENANCE_REVIEWS_PER_ROUND` | `1` | Currentness targets per space per sweep. Each takes up to two review passes using the space’s `truth_maintenance` binding. Zero disables currentness reviews. |
 
 ### Pipeline: Agentic Extraction
 

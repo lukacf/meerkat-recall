@@ -216,6 +216,7 @@ fn make_event_assertion(confidence: f64, event_time: chrono::DateTime<Utc>) -> R
         source_event_time: Some(event_time),
         source_event_time_precision: Some(elephant_types::records::TimePrecision::Exact),
         event_title: Some("Alice announced Project Phoenix".to_string()),
+        temporal_scope: None,
         event_lineage_key: None,
         subject_entity_id: None,
         subject_entity_type: Some("person".to_string()),

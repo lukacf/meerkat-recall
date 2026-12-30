@@ -15,6 +15,7 @@
 #![allow(clippy::doc_markdown)]
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
+mod assertion_predicates;
 mod durable_commit;
 mod erasure_guard;
 #[cfg(test)]
@@ -22,6 +23,7 @@ mod erasure_guard_tests;
 pub use durable_commit::KernelMutation;
 pub use erasure_guard::ReferenceTokenNormalizer;
 mod completion_coverage_projection;
+mod identity_discovery;
 mod index_generation;
 #[doc(hidden)]
 pub use index_generation::control_visibility_changed;
@@ -29,7 +31,7 @@ pub use index_generation::control_visibility_changed;
 mod publication_tests;
 mod support_index;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 
 use chrono::{DateTime, Utc};
@@ -152,11 +154,33 @@ impl_elephant_db_record!(
 );
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SnapshotPayload {
+struct SnapshotPayload<Row = serde_json::Value> {
     backend: String,
     version: u32,
     exported_at: DateTime<Utc>,
-    tables: HashMap<String, Vec<serde_json::Value>>,
+    tables: HashMap<String, Vec<Row>>,
+}
+
+/// Keep only row references in the sorted export. Compacting an embedding
+/// needs a private copy of that one row for the duration of serialization.
+struct SnapshotRow<'a> {
+    value: &'a serde_json::Value,
+    compact: bool,
+}
+
+impl Serialize for SnapshotRow<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if self.compact {
+            let mut value = self.value.clone();
+            ElephantDbState::compact_embedding_vector_row(&mut value);
+            value.serialize(serializer)
+        } else {
+            self.value.serialize(serializer)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,11 +193,30 @@ struct ElephantDbState {
 
 #[derive(Debug, Clone, Default)]
 struct IndexState {
+    active_assertions: HashMap<String, BTreeSet<RecordId>>,
+    assertion_predicates: assertion_predicates::PredicateIndex,
     graph_by_space: HashMap<String, GraphSpaceIndex>,
     docs_by_space: HashMap<String, DocSpaceIndex>,
     vector_partitions: HashMap<String, VectorPartitionIndex>,
     unique: UniqueIndexState,
     source_support: support_index::SourceSupportIndex,
+    identity: identity_discovery::DiscoveryIndexes,
+}
+
+impl IndexState {
+    fn index_assertion(&mut self, id: &RecordId, value: &serde_json::Value) -> Result<()> {
+        if !json_deleted(value) {
+            let space = json_string_field(value, "space_id").ok_or_else(|| {
+                ElephantDbError::DataIntegrity("assertion missing space_id".to_owned())
+            })?;
+            self.assertion_predicates.insert(space, id, value);
+            self.active_assertions
+                .entry(space.to_owned())
+                .or_default()
+                .insert(id.clone());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -507,19 +550,23 @@ impl ElephantDb {
 
     /// Exports a JSON snapshot to bytes.
     pub fn export_snapshot_bytes(&self) -> Result<Vec<u8>> {
-        let payload = self.read_state().snapshot_payload();
-        serde_json::to_vec_pretty(&payload)
-            .map_err(|err| ElephantDbError::Serialization(err.to_string()))
+        let state = self.read_state();
+        let payload = state.snapshot_payload();
+        let bytes = serde_json::to_vec_pretty(&payload);
+        drop(state);
+        bytes.map_err(|err| ElephantDbError::Serialization(err.to_string()))
     }
 
     /// Exports an ordinary backup without private erasure membership tokens.
     /// The anchor/count remain so importing without independent journal replay
     /// cannot admit writes. Private live checkpoints use `export_snapshot_bytes`.
     pub fn export_backup_snapshot_bytes(&self) -> Result<Vec<u8>> {
-        let mut payload = self.read_state().snapshot_payload();
+        let state = self.read_state();
+        let mut payload = state.snapshot_payload();
         payload.tables.remove("source_erasure_membership");
-        serde_json::to_vec_pretty(&payload)
-            .map_err(|error| ElephantDbError::Serialization(error.to_string()))
+        let bytes = serde_json::to_vec_pretty(&payload);
+        drop(state);
+        bytes.map_err(|error| ElephantDbError::Serialization(error.to_string()))
     }
 
     /// Writes a snapshot to an arbitrary writer.
@@ -605,7 +652,7 @@ impl ElephantDb {
         if !allow_running {
             state.ensure_no_running_work_items()?;
         }
-        state.validate_unique_constraints()?;
+        // Rebuilding the unique indexes also validates every key before installation.
         state.rebuild_all_indexes_with_options(options.rebuild_vector_indexes)?;
 
         let mut guard = self.write_state();
@@ -682,13 +729,14 @@ impl ElephantDb {
             tx.rollback();
             return Err(E::from(error));
         }
-        let dirty_tables = tx.dirty_tables.clone();
-        let revert_tables = dirty_tables.clone();
-        let undo_log = tx.undo_log.clone();
-        drop(tx);
+        let ElephantDbTx {
+            dirty_tables,
+            undo_log,
+            ..
+        } = tx;
         if let Err(err) = guard.rebuild_for_tables(&dirty_tables) {
             ElephantDbTx::rollback_state(&mut guard, &undo_log);
-            guard.rebuild_for_tables(&revert_tables).map_err(E::from)?;
+            guard.rebuild_for_tables(&dirty_tables).map_err(E::from)?;
             drop(guard);
             return Err(E::from(err));
         }
@@ -696,7 +744,7 @@ impl ElephantDb {
         if !delta.is_empty() {
             if let Err(error) = commit(&delta) {
                 ElephantDbTx::rollback_state(&mut guard, &undo_log);
-                guard.rebuild_for_tables(&revert_tables).map_err(E::from)?;
+                guard.rebuild_for_tables(&dirty_tables).map_err(E::from)?;
                 return Err(error);
             }
         }
@@ -802,6 +850,35 @@ impl ElephantDb {
             return Ok(None);
         };
         state.get_visible_record::<Assertion>(space_id, id, false)
+    }
+
+    /// Reads a keyset page of active assertions without decoding preceding rows or other spaces.
+    pub fn assertion_page(
+        &self,
+        space_id: &str,
+        limit: usize,
+        cursor: Option<&RecordId>,
+    ) -> Result<Vec<Assertion>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let state = self.read_state();
+        let Some(ids) = state.indexes.active_assertions.get(space_id) else {
+            return Ok(Vec::new());
+        };
+        let page = ids
+            .range((cursor.map_or(Unbounded, Excluded), Unbounded))
+            .take(limit)
+            .map(|id| {
+                state
+                    .get_visible_record::<Assertion>(space_id, id, false)?
+                    .ok_or_else(|| {
+                        ElephantDbError::DataIntegrity(format!(
+                            "Invalid active assertion index entry {id}"
+                        ))
+                    })
+            })
+            .collect();
+        drop(state);
+        page
     }
 
     /// Scans a logical table.
@@ -1061,6 +1138,26 @@ impl ElephantDb {
         let page = page.into_iter().cloned().collect();
         drop(state);
         Ok(page)
+    }
+
+    /// Read endpoint hints without copying histories, reviews or document text.
+    pub fn identity_pair_hints(&self, space: &str) -> Vec<(String, String)> {
+        let state = self.read_state();
+        let Some(table) = state.extension_tables.get("canonical_human_identity_pair") else {
+            return Vec::new();
+        };
+        let pairs = table
+            .values()
+            .filter(|row| row["space_id"] == space)
+            .filter_map(|row| {
+                Some((
+                    row["left"].as_str()?.to_owned(),
+                    row["right"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        drop(state);
+        pairs
     }
 
     /// Reads a bounded page of opaque extension rows in stable key order.
@@ -1958,37 +2055,30 @@ impl ElephantDbState {
         }
     }
 
-    fn snapshot_payload(&self) -> SnapshotPayload {
-        let mut table_names: Vec<_> = self.tables.keys().copied().collect();
-        table_names.sort_by_key(|table| table.as_str().to_string());
-
+    fn snapshot_payload(&self) -> SnapshotPayload<SnapshotRow<'_>> {
         let compact_vectors = Self::compact_vector_export_enabled();
         let mut tables = HashMap::new();
-        for table in table_names {
-            let Some(rows) = self.tables.get(&table) else {
-                continue;
-            };
-            let mut values: Vec<_> = rows.values().cloned().collect();
-            if compact_vectors && table == TableName::ChunkEmbedding {
-                for value in &mut values {
-                    Self::compact_embedding_vector_row(value);
-                }
-            }
-            values.sort_by_key(snapshot_sort_key);
-            let _ = tables.insert(table.as_str().to_string(), values);
+        for (table, rows) in &self.tables {
+            let compact = compact_vectors && *table == TableName::ChunkEmbedding;
+            let mut values: Vec<_> = rows
+                .values()
+                .map(|value| SnapshotRow { value, compact })
+                .collect();
+            values.sort_by_key(|row| snapshot_sort_key(row.value));
+            tables.insert(table.as_str().to_owned(), values);
         }
-
-        let mut extension_table_names: Vec<_> = self.extension_tables.keys().cloned().collect();
-        extension_table_names.sort();
-        for table_name in extension_table_names {
-            let Some(rows) = self.extension_tables.get(&table_name) else {
-                continue;
-            };
-            let mut values: Vec<_> = rows.values().cloned().collect();
-            values.sort_by_key(|value| {
-                extension_row_key_from_value(&table_name, value).unwrap_or_default()
+        for (table, rows) in &self.extension_tables {
+            let mut values: Vec<_> = rows
+                .values()
+                .map(|value| SnapshotRow {
+                    value,
+                    compact: false,
+                })
+                .collect();
+            values.sort_by_key(|row| {
+                extension_row_key_from_value(table, row.value).unwrap_or_default()
             });
-            let _ = tables.insert(table_name, values);
+            tables.insert(table.clone(), values);
         }
 
         SnapshotPayload {
@@ -2080,6 +2170,7 @@ impl ElephantDbState {
         id: &RecordId,
         value: &serde_json::Value,
     ) -> Result<()> {
+        self.indexes.identity.invalidate(table);
         match table {
             TableName::Doc => {
                 self.insert_unique_string_index_entry(
@@ -2097,9 +2188,14 @@ impl ElephantDbState {
                 })
             }
             TableName::Assertion => {
-                self.insert_unique_string_index_entry(table, id, value, "assertion_key", |unique| {
-                    &mut unique.assertion_key
-                })
+                self.insert_unique_string_index_entry(
+                    table,
+                    id,
+                    value,
+                    "assertion_key",
+                    |unique| &mut unique.assertion_key,
+                )?;
+                self.indexes.index_assertion(id, value)
             }
             TableName::PredicateRegistry => {
                 self.insert_unique_string_index_entry(table, id, value, "predicate_id", |unique| {
@@ -2839,9 +2935,20 @@ impl ElephantDbState {
         (scored_ids.into_iter().map(|(id, _)| id).collect(), total)
     }
 
+    fn rebuild_assertion_indexes(&mut self) -> Result<()> {
+        self.indexes.active_assertions.clear();
+        self.indexes.assertion_predicates = assertion_predicates::PredicateIndex::default();
+        for (id, value) in self.tables.get(&TableName::Assertion).into_iter().flatten() {
+            self.indexes.index_assertion(id, value)?;
+        }
+        Ok(())
+    }
+
     fn rebuild_all_indexes_with_options(&mut self, rebuild_vector_indexes: bool) -> Result<()> {
+        self.indexes.identity = identity_discovery::DiscoveryIndexes::default();
         self.rebuild_source_support_index();
         self.rebuild_unique_indexes()?;
+        self.rebuild_assertion_indexes()?;
         self.rebuild_graph_indexes()?;
         self.rebuild_doc_indexes()?;
         if rebuild_vector_indexes {
@@ -2850,23 +2957,18 @@ impl ElephantDbState {
         Ok(())
     }
 
-    fn validate_unique_constraints(&self) -> Result<()> {
-        let mut state = Self {
-            tables: self.tables.clone(),
-            extension_tables: self.extension_tables.clone(),
-            indexes: IndexState::default(),
-            reference_guard: self.reference_guard.clone(),
-        };
-        state.rebuild_unique_indexes()?;
-        Ok(())
-    }
-
     fn rebuild_for_tables(&mut self, dirty_tables: &HashSet<TableName>) -> Result<()> {
         if dirty_tables.is_empty() {
             return Ok(());
         }
 
+        for table in dirty_tables {
+            self.indexes.identity.invalidate(*table);
+        }
         self.rebuild_unique_indexes_for_tables(dirty_tables)?;
+        if dirty_tables.contains(&TableName::Assertion) {
+            self.rebuild_assertion_indexes()?;
+        }
 
         if dirty_tables.contains(&TableName::Rel) {
             self.rebuild_graph_indexes()?;
@@ -2969,17 +3071,17 @@ impl ElephantDbState {
     where
         F: Fn(&mut UniqueIndexState) -> &mut HashMap<(String, String), RecordId>,
     {
-        let rows = self.tables.get(&table).cloned().unwrap_or_default();
+        let rows = self.tables.get(&table).into_iter().flatten();
         let index = index_map(&mut self.indexes.unique);
         index.clear();
         for (id, value) in rows {
-            if json_deleted(&value) {
+            if json_deleted(value) {
                 continue;
             }
-            let space_id = json_string_field(&value, "space_id").ok_or_else(|| {
+            let space_id = json_string_field(value, "space_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity(format!("{table} missing space_id"))
             })?;
-            let field_value = json_string_field(&value, field_name).ok_or_else(|| {
+            let field_value = json_string_field(value, field_name).ok_or_else(|| {
                 ElephantDbError::DataIntegrity(format!("{table} missing {field_name}"))
             })?;
             let key = (space_id.to_string(), field_value.to_string());
@@ -3001,17 +3103,17 @@ impl ElephantDbState {
     where
         F: Fn(&mut UniqueIndexState) -> &mut HashMap<(String, i64), RecordId>,
     {
-        let rows = self.tables.get(&table).cloned().unwrap_or_default();
+        let rows = self.tables.get(&table).into_iter().flatten();
         let index = index_map(&mut self.indexes.unique);
         index.clear();
         for (id, value) in rows {
-            if json_deleted(&value) {
+            if json_deleted(value) {
                 continue;
             }
-            let space_id = json_string_field(&value, "space_id").ok_or_else(|| {
+            let space_id = json_string_field(value, "space_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity(format!("{table} missing space_id"))
             })?;
-            let field_value = json_i64_field(&value, field_name).ok_or_else(|| {
+            let field_value = json_i64_field(value, field_name).ok_or_else(|| {
                 ElephantDbError::DataIntegrity(format!("{table} missing {field_name}"))
             })?;
             let key = (space_id.to_string(), field_value);
@@ -3025,23 +3127,19 @@ impl ElephantDbState {
     }
 
     fn rebuild_unique_id_map_index(&mut self) -> Result<()> {
-        let rows = self
-            .tables
-            .get(&TableName::IdMap)
-            .cloned()
-            .unwrap_or_default();
+        let rows = self.tables.get(&TableName::IdMap).into_iter().flatten();
         self.indexes.unique.id_map_lookup.clear();
         for (id, value) in rows {
-            if json_deleted(&value) {
+            if json_deleted(value) {
                 continue;
             }
-            let space_id = json_string_field(&value, "space_id").ok_or_else(|| {
+            let space_id = json_string_field(value, "space_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity("id_map missing space_id".to_string())
             })?;
-            let source_system = json_string_field(&value, "source_system").ok_or_else(|| {
+            let source_system = json_string_field(value, "source_system").ok_or_else(|| {
                 ElephantDbError::DataIntegrity("id_map missing source_system".to_string())
             })?;
-            let legacy_id = json_string_field(&value, "legacy_id").ok_or_else(|| {
+            let legacy_id = json_string_field(value, "legacy_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity("id_map missing legacy_id".to_string())
             })?;
             let key = (
@@ -3062,14 +3160,14 @@ impl ElephantDbState {
         let rows = self
             .tables
             .get(&TableName::SpaceConfig)
-            .cloned()
-            .unwrap_or_default();
+            .into_iter()
+            .flatten();
         self.indexes.unique.space_config.clear();
         for (id, value) in rows {
-            if json_deleted(&value) {
+            if json_deleted(value) {
                 continue;
             }
-            let space_id = json_string_field(&value, "space_id").ok_or_else(|| {
+            let space_id = json_string_field(value, "space_id").ok_or_else(|| {
                 ElephantDbError::DataIntegrity("space_config missing space_id".to_string())
             })?;
             if let Some(existing) = self

@@ -88,7 +88,24 @@ async fn a_support_row_change_during_a_read_refuses_it() {
         let key = support_key("s", &added.source_id, &added.source_revision, &record);
         let read = with_read_fence(f.client.clone(), async {
             let reader = ReadEligibility::new(f.client.clone());
+            let epoch = reader.observe_support_epoch("s").await?.unwrap();
+            reader.support_memo.seed_originals(
+                f.client.incarnation_id(),
+                "s",
+                &epoch,
+                BTreeMap::from([(record.clone(), Vec::new())]),
+            );
             let before = reader.current_support("s", &record).await?;
+            assert!(before.is_empty());
+            let review = ReadEligibility::review_input(f.client.clone());
+            assert_eq!(
+                review
+                    .support_memo
+                    .original(f.client.incarnation_id(), "s", &record),
+                Some((epoch.clone(), Vec::new()))
+            );
+            assert!(review.current_support("s", &record).await?.is_empty());
+            assert_eq!(review.support_memo.stats().computed, 1);
             put(
                 &f.client,
                 "source_effect_support",
@@ -97,6 +114,16 @@ async fn a_support_row_change_during_a_read_refuses_it() {
                 &added.source_id,
             )
             .await;
+            // Neither a fresh projection nor the fence may reuse the
+            // prefetched absence once the record has gained support.
+            assert_eq!(
+                reader.projection_support("s", &record, None).await?.len(),
+                1
+            );
+            assert_eq!(
+                review.projection_support("s", &record, None).await?.len(),
+                1
+            );
             reader.verify_current().await?;
             StorageResult::Ok(before.len())
         })
@@ -138,6 +165,36 @@ async fn a_returned_row_edited_during_a_read_refuses_it() {
         assert!(
             refused.to_string().contains("changed during read"),
             "{embedded}: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ranked_discovery_fences_an_edit_before_projection() {
+    for embedded in [false, true] {
+        let f = fixture(embedded).await;
+        let entities = EntityRepository::new(f.storage.clone());
+        let mut native = entity("Stored candidate");
+        native.base.provenance.sources = vec![f.manual.base.id.clone()];
+        let candidate = entities.create(native).await.unwrap();
+        let read = with_read_fence(f.storage.clone(), async {
+            ReadEligibility::new(f.storage.clone())
+                .observe_snapshot_epoch(SPACE)
+                .await?;
+            let mut edited = candidate.clone();
+            edited.display_name = "Changed during discovery".into();
+            entities.update(SPACE, &candidate.base.id, edited).await?;
+            // The projection adapter constructs its own reader after ranking.
+            ReadEligibility::new(f.storage.clone())
+                .project_in_batch(candidate, &allow_all)
+                .await
+        })
+        .await
+        .and_then(|result| result);
+        let refused = read.expect_err("a stored candidate changed before projection");
+        assert!(
+            refused.to_string().contains("changed during read"),
+            "{refused}"
         );
     }
 }

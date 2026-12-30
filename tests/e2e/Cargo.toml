@@ -32,7 +32,7 @@ elephant-knowledge-views = { path = "../../crates/knowledge-views" }
 elephant-migrations = { path = "../../crates/migrations" }
 elephant-api = { path = "../../bin/elephant-api" }
 elephant-outbox = { path = "../../crates/outbox" }
-elephant-pipeline = { path = "../../crates/pipeline", features = ["meerkat-extraction"] }
+elephant-pipeline = { path = "../../crates/pipeline", features = ["meerkat-extraction", "test-utils"] }
 elephant-pipeline-bin = { path = "../../bin/elephant-pipeline", features = ["test-utils"] }
 meerkat = { workspace = true }
 meerkat-core = { workspace = true }

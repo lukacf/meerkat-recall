@@ -1170,6 +1170,45 @@ async fn imported_source_retract_restore_round_trip_over_http() {
         ..Default::default()
     };
     let authz = Arc::new(crate::authz::AuthzService::new());
+    let mut viewer = owner.clone();
+    viewer.scopes = vec!["read:entity".into()];
+    let viewer_routes = crate::routes::entity_routes()
+        .with_state(Arc::new(crate::routes::entities::AppState::new(
+            storage.clone(),
+            authz.clone(),
+        )))
+        .merge(crate::routes::viewer_disclosure::router(
+            storage.clone(),
+            authz.clone(),
+        ))
+        .layer(axum::Extension(viewer));
+    let check = |path: &'static str, json: serde_json::Value| {
+        let viewer_routes = viewer_routes.clone();
+        async move {
+            let response = viewer_routes
+                .oneshot(
+                    HttpRequest::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(json.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                    .unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let initial = check("/v1/entities/search", serde_json::json!({"entity_type":"project","include_disclosure":true,"include_total":false})).await;
+    assert_eq!(
+        initial["results"][0]["id"],
+        fact.base.id.to_string(),
+        "{initial}"
+    );
+    let recheck = "/v1/viewer/entities/recheck";
     let docs = crate::routes::docs::doc_routes()
         .layer(axum::Extension(owner.clone()))
         .with_state(Arc::new(crate::routes::docs::DocsState::new(
@@ -1235,6 +1274,15 @@ async fn imported_source_retract_restore_round_trip_over_http() {
         .await
         .unwrap()
         .is_empty());
+    let removed = check(
+        recheck,
+        serde_json::json!({"receipt":initial["disclosure"]}),
+    )
+    .await;
+    assert_eq!(
+        removed["records"],
+        serde_json::json!([{"kind":"gone","id":fact.base.id}])
+    );
     let retracted = repository.head(SPACE, &source).await.unwrap().unwrap();
     let (status, body) = call(
         "POST",
@@ -1251,6 +1299,12 @@ async fn imported_source_retract_restore_round_trip_over_http() {
         "a published revision owes no work: {body}"
     );
     assert_eq!(doc_status().await, StatusCode::OK);
+    let restored = check(recheck, serde_json::json!({"receipt":removed["receipt"]})).await;
+    assert_eq!(restored["records"][0]["kind"], "upsert", "{restored}");
+    assert_eq!(
+        restored["records"][0]["row"]["id"],
+        fact.base.id.to_string()
+    );
     let head = repository.head(SPACE, &source).await.unwrap().unwrap();
     assert_eq!(head.generation, active.generation);
     assert_eq!(head.operation_id, active.operation_id);
@@ -1407,5 +1461,25 @@ async fn imported_source_retract_restore_round_trip_over_http() {
         item.payload["_publication"]["operation_id"],
         serde_json::Value::from(pending.operation_id.clone())
     );
+    let head = repository.head(SPACE, &source).await.unwrap().unwrap();
+    let erase = elephant_storage::source_publication::SourceMutation {
+        space_id: SPACE.into(),
+        source_id: source.clone(),
+        expected: elephant_types::publication::SourcePrecondition::Generation(head.generation),
+        idempotency_key: "viewer-erase".into(),
+        request_fingerprint: "viewer-erase".into(),
+        actor: "authenticated-owner".into(),
+        authorized: repository
+            .authorization_snapshot(SPACE, &source)
+            .await
+            .unwrap()
+            .unwrap(),
+        authorized_document: None,
+    };
+    Box::pin(repository.erase_live(erase)).await.unwrap();
+    let erased = check(recheck, serde_json::json!({"receipt":restored["receipt"]})).await;
+    assert_eq!(erased["records"], removed["records"]);
+    let quiet = check(recheck, serde_json::json!({"receipt":erased["receipt"]})).await;
+    assert_eq!(quiet["records"], serde_json::json!([]));
     let _ = std::fs::remove_dir_all(directory);
 }

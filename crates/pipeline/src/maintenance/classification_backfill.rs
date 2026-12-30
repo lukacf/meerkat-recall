@@ -606,6 +606,8 @@ mod tests {
                 subject_entity_type: None,
                 object_entity_type: None,
                 significance: Some("high".to_string()),
+                temporal_scope: None,
+                currentness: None,
                 lifecycle_tier: "active".to_string(),
             })
             .await

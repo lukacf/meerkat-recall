@@ -9,13 +9,133 @@ use std::str::FromStr;
 use crate::error::TypeError;
 use crate::records::base::BaseFields;
 use crate::records::entity::Entity;
-use crate::Link;
+use crate::{Link, RecordId};
 
 use super::doc_node::DocNode;
 use super::doc_revision::DocRevision;
 
+/// Temporal meaning of this particular cited claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalKind {
+    /// A fact described as holding, with no asserted end.
+    StandingFact,
+    /// Something that happened or was scheduled.
+    Occurrence,
+    /// A state whose duration is bounded by time or a condition.
+    TimeLimitedState,
+    /// An instruction, request, or obligation whose completion is unknown.
+    Task,
+}
+
+impl From<TemporalKind> for crate::publication::StatementClass {
+    fn from(kind: TemporalKind) -> Self {
+        match kind {
+            TemporalKind::StandingFact => Self::StandingFact,
+            TemporalKind::Occurrence => Self::DatedOccurrence,
+            TemporalKind::TimeLimitedState => Self::TimeLimitedState,
+            TemporalKind::Task => Self::Task,
+        }
+    }
+}
+
+/// Source-supported temporal scope. Dates and conditions stay in the source's words.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemporalScope {
+    /// Meaning of the supported claim.
+    pub kind: TemporalKind,
+    /// Verbatim basis within the assertion's existing citation.
+    pub basis: String,
+    /// Source-declared end date or condition, if stated.
+    pub expected_end: Option<String>,
+    /// Uncertainty of this claim, independently supported by its quotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<bool>,
+}
+
+impl TemporalScope {
+    /// Both the classification and any stated ending must be grounded in this quote.
+    #[must_use]
+    pub fn grounded_in(&self, quote: &str) -> bool {
+        !self.basis.trim().is_empty()
+            && self.basis.len() <= 4096
+            && quote.contains(&self.basis)
+            && self.expected_end.as_deref().is_none_or(|end| {
+                matches!(
+                    self.kind,
+                    TemporalKind::TimeLimitedState | TemporalKind::Task
+                ) && !end.trim().is_empty()
+                    && self.basis.contains(end)
+            })
+    }
+}
+
+/// A reviewer's present judgment. None of these outcomes closes an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Currentness {
+    /// Current evidence supports continued applicability.
+    #[serde(alias = "still_current", alias = "current")]
+    LikelyCurrent,
+    /// Current evidence supports reduced reliance on this claim.
+    LikelyLapsed,
+    /// The reviewer found insufficient evidence to choose.
+    NeedsConfirmation,
+}
+
+/// Authorized read projection of the latest applicable assessment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrentnessAssessment {
+    /// Opaque revision used to replace this review.
+    pub version: String,
+    /// Review conclusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Currentness>,
+    /// Grounded classification of this claim. A document decision is contextual only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_class: Option<crate::publication::StatementClass>,
+    /// Per-claim uncertainty, independently agreed from the cited passages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<bool>,
+    /// Agreed next review instant for this claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_by: Option<DateTime<Utc>>,
+    /// Source-owned context verified against the exact published input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<ReviewDocument>,
+    /// Authenticated reviewer.
+    pub reviewer: String,
+    /// Time to which the assessment applies.
+    pub as_of: DateTime<Utc>,
+    /// Explanation of the judgement.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+    /// Assertions supplying the reviewer's evidence.
+    pub evidence: Vec<crate::RecordId>,
+}
+
+/// Typed parts of the decision on the published document supporting a claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDocument {
+    /// Physical source owning this decision.
+    pub source_id: crate::RecordId,
+    /// Published source input, as distinct from the extracted document revision.
+    pub decision_revision: String,
+    /// Authenticated principal that committed the decision.
+    pub committed_by: String,
+    /// Primary class of the document.
+    pub statement_class: crate::publication::StatementClass,
+    /// Time to ask for a decision.
+    pub review_by: DateTime<Utc>,
+    /// End declared by the source.
+    pub source_declared_end: Option<DateTime<Utc>>,
+    /// Document-level uncertainty; the claim has its own assessment.
+    pub unconfirmed: bool,
+}
+
 /// Resolution status of an assertion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolutionStatus {
     /// Not yet attempted resolution.
@@ -217,6 +337,14 @@ pub struct Assertion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub significance: Option<String>,
 
+    /// Temporal scope supported by this assertion's quoted source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_scope: Option<Box<TemporalScope>>,
+
+    /// Computed on authorized reads. Never accepted from a stored or supplied assertion.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub currentness: Option<Box<CurrentnessAssessment>>,
+
     /// Lifecycle tier for assertion archival: "active" or "archived".
     /// Assertions older than a configurable threshold with `resolution_status` = resolved
     /// get moved to "archived". Archived assertions are excluded from default queries
@@ -227,6 +355,44 @@ pub struct Assertion {
 
 fn default_lifecycle_tier() -> String {
     "active".to_string()
+}
+
+/// Identifies the occurrence and supporting passage when comparing assertions.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AssertionCitationKey {
+    event_time: Option<DateTime<Utc>>,
+    sources: Vec<RecordId>,
+    revision: RecordId,
+    node: Option<RecordId>,
+    start: u32,
+    end: u32,
+    quote_hash: String,
+}
+
+impl Assertion {
+    /// Two extractions may cite the same occurrence even across different runs.
+    #[must_use]
+    pub fn citation_key(&self) -> AssertionCitationKey {
+        let EvidenceSpan {
+            revision,
+            node,
+            start,
+            end,
+            quote_hash,
+        } = &self.evidence;
+        let mut sources = self.base.provenance.sources.clone();
+        sources.sort_unstable();
+        sources.dedup();
+        AssertionCitationKey {
+            event_time: self.source_event_time,
+            sources,
+            revision: revision.id().clone(),
+            node: node.as_ref().map(|link| link.id().clone()),
+            start: *start,
+            end: *end,
+            quote_hash: quote_hash.clone(),
+        }
+    }
 }
 
 #[cfg(test)]

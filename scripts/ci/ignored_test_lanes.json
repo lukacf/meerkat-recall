@@ -2,6 +2,26 @@
   "format": "recall-ignored-test-lanes/v1",
   "tests": [
     {
+      "path": "bin/elephant-api/src/routes/assertions_test.rs",
+      "test": "assertion_inventory_walks_a_restored_household_size_fixture",
+      "lane": "deterministic-scale"
+    },
+    {
+      "path": "bin/elephant-api/src/routes/assertions_test.rs",
+      "test": "selective_resolved_text_scale",
+      "lane": "deterministic-scale"
+    },
+    {
+      "path": "bin/elephant-api/src/routes/household_scale_tests.rs",
+      "test": "household_scale",
+      "lane": "deterministic-scale"
+    },
+    {
+      "path": "crates/mcp/src/handlers/assertions.rs",
+      "test": "sparse_predicate_scale",
+      "lane": "deterministic-scale"
+    },
+    {
       "path": "crates/pipeline/src/provider_dispatch_local_resource_tests.rs",
       "test": "fresh_contexts_reuse_actual_model_constructor_and_keep_request_receipts_separate",
       "lane": "provisioned-model"

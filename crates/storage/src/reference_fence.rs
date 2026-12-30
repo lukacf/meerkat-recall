@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use surrealdb::sql::{Array, Thing, Value};
+use surrealdb::sql::{Thing, Value};
 
 use crate::embedded::EmbeddedMutation;
 use crate::source_publication::{control_thing, stable_key};
@@ -66,6 +66,23 @@ fn integrity(message: &str) -> StorageError {
     StorageError::DataIntegrityError(message.into())
 }
 
+fn normalization_error(error: &surrealdb::error::Db) -> StorageError {
+    tracing::debug!(target: "recall_reference_guard", reason = normalization_reason(error), "Reference normalization failed");
+    integrity(normalization_message(error))
+}
+
+fn normalization_message(error: &surrealdb::error::Db) -> &str {
+    if let surrealdb::error::Db::InvalidArguments { name, message } = error {
+        if name == "recall::reference_tokens"
+            && message.starts_with("reference node limit exceeded table=")
+        {
+            return message;
+        }
+    }
+    "private reference normalization failed"
+}
+
+#[cfg(test)]
 pub fn reference_tokens(
     journal_id: &str,
     space: &str,
@@ -78,7 +95,58 @@ pub fn reference_tokens(
         .collect::<Vec<_>>();
     surrealdb::recall_reference_tokens(journal_id, space, key, &tables, value)
         .map(|tokens| tokens.into_iter().collect())
-        .map_err(|_| integrity("private reference normalization failed"))
+        .map_err(|error| normalization_error(&error))
+}
+
+// Only fixed categories leave this boundary. A future engine error can contain
+// user values even when it has the same InvalidArguments variant.
+fn normalization_reason(error: &surrealdb::error::Db) -> &'static str {
+    let surrealdb::error::Db::InvalidArguments { name, message } = error else {
+        return "other";
+    };
+    if name != "recall::reference_tokens" {
+        return "other";
+    }
+    match message.as_str() {
+        "reference nesting limit exceeded" => "nesting_limit",
+        "reference node limit exceeded" => "node_limit",
+        value if value.starts_with("reference node limit exceeded table=") => "node_limit",
+        "encoded reference byte limit exceeded" => "encoded_byte_limit",
+        "encoded reference nesting limit exceeded" => "encoded_nesting_limit",
+        "unevaluated reference value is unsupported" => "unsupported_value",
+        "unevaluated record identity is unsupported"
+        | "unevaluated record identity component is unsupported"
+        | "non-finite record identity component is unsupported"
+        | "invalid geometry identity"
+        | "empty record table is unsupported" => "unsupported_identity",
+        "invalid journal identity"
+        | "invalid journal identity or space"
+        | "invalid typed table configuration"
+        | "invalid reference key" => "invalid_configuration",
+        _ => "other",
+    }
+}
+
+fn normalization_table_family(table: &str) -> &'static str {
+    if crate::source_lifecycle::retained_control_table(table) {
+        return "retained_control";
+    }
+    TYPED_UUID_TABLES
+        .iter()
+        .copied()
+        .chain([
+            "source_commit_receipt",
+            "source_effect_support",
+            crate::source_decision::DECISION_TABLE,
+            crate::source_publication::REVISION_TABLE,
+            crate::source_publication_manifest::MANIFEST_TABLE,
+            crate::source_publication_manifest::REGISTRATION_TABLE,
+            crate::source_publication_manifest::COMPLETION_TABLE,
+            crate::source_publication_manifest::DOCUMENT_TABLE,
+            crate::source_publication_manifest::REVISION_TABLE,
+        ])
+        .find(|&known| known == table)
+        .unwrap_or("other_extension")
 }
 
 /// Exact virtual `[Thing(identity), row]` normalization without cloning the row.
@@ -89,13 +157,23 @@ pub fn reference_row_tokens(
     identity: &Thing,
     row: &Value,
 ) -> StorageResult<BTreeSet<String>> {
+    normalize_row(journal_id, space, key, identity, row)
+        .map_err(|error| normalization_error(&error))
+}
+
+fn normalize_row(
+    journal_id: &str,
+    space: &str,
+    key: &[u8; 32],
+    identity: &Thing,
+    row: &Value,
+) -> Result<BTreeSet<String>, surrealdb::error::Db> {
     let tables = TYPED_UUID_TABLES
         .iter()
         .map(|table| (*table).to_owned())
         .collect::<Vec<_>>();
     surrealdb::recall_reference_row_tokens(journal_id, space, key, &tables, identity, row)
         .map(|tokens| tokens.into_iter().collect())
-        .map_err(|_| integrity("private reference normalization failed"))
 }
 
 /// Tokenize only the deleted physical identity, never independent identities
@@ -159,16 +237,16 @@ impl elephant_db::ReferenceTokenNormalizer for KernelReferenceNormalizer {
                 "invalid private reference postimage".into(),
             )
         })?;
-        reference_tokens(
-            &self.journal_id,
-            space,
-            &self.key,
-            &Value::Array(Array::from(vec![Value::Thing(identity), postimage])),
-        )
-        .map_err(|_| {
-            elephant_db::ElephantDbError::DataIntegrity(
-                "private reference normalization failed".into(),
-            )
+        normalize_row(&self.journal_id, space, &self.key, &identity, &postimage).map_err(|error| {
+            tracing::warn!(
+                parent: None,
+                backend = "embedded",
+                phase = "reference_normalization",
+                table_family = normalization_table_family(table),
+                reason = normalization_reason(&error),
+                "Embedded reference normalization failed"
+            );
+            elephant_db::ElephantDbError::DataIntegrity(normalization_message(&error).to_owned())
         })
     }
 }
@@ -418,6 +496,21 @@ pub struct ReferenceGuardRevision {
     revision: Option<u64>,
 }
 
+impl ReferenceGuardRevision {
+    // Only advance an observation across the exact private review transaction
+    // that read both values. A gap means another writer intervened.
+    pub(crate) fn after_review(&self, space: &str, prior: u64, current: u64) -> Option<Self> {
+        (self.space == space && self.revision == Some(prior) && current > prior).then(|| Self {
+            space: self.space.clone(),
+            revision: Some(current),
+        })
+    }
+
+    pub(crate) const fn initialized(&self) -> bool {
+        self.revision.is_some()
+    }
+}
+
 fn checked_revision(row: &serde_json::Value) -> StorageResult<u64> {
     row.get("revision")
         .and_then(serde_json::Value::as_u64)
@@ -512,13 +605,27 @@ pub fn append_reference_guard_revision_sql(
     bindings: &mut BTreeMap<String, Value>,
     observed: &ReferenceGuardRevision,
 ) -> StorageResult<()> {
-    bindings.extend(crate::bindings! {
-        "inventory_guard_id" => control_thing(GUARD_TABLE,&observed.space),
-        "inventory_guard_space" => observed.space.clone(),
-        "inventory_guard_revision" => observed.revision.map_or(Value::None, Value::from),
-    });
-    sql.push_str("LET $inventory_guard = SELECT * FROM ONLY $inventory_guard_id;\nIF $inventory_guard_revision = NONE { IF $inventory_guard != NONE { THROW 'publication:stale_erasure_inventory'; }; } ELSE { IF $inventory_guard = NONE OR $inventory_guard.space_id != $inventory_guard_space OR $inventory_guard.revision != $inventory_guard_revision { THROW 'publication:stale_erasure_inventory'; }; };\nfn::recall_reference_guard({id:$inventory_guard_id,space_id:$inventory_guard_space}, false);\n");
+    observed.append_guard_sql(sql, bindings, "publication:stale_erasure_inventory");
     Ok(())
+}
+
+impl ReferenceGuardRevision {
+    /// Compare and advance the same fenced writer revision for a paged
+    /// observation. The caller supplies its operation's fixed stale-input code.
+    pub(crate) fn append_guard_sql(
+        &self,
+        sql: &mut String,
+        bindings: &mut BTreeMap<String, Value>,
+        stale: &'static str,
+    ) {
+        bindings.extend(crate::bindings! {
+            "inventory_guard_id" => control_thing(GUARD_TABLE,&self.space),
+            "inventory_guard_conflict" => stale,
+            "inventory_guard_space" => self.space.clone(),
+            "inventory_guard_revision" => self.revision.map_or(Value::None, Value::from),
+        });
+        sql.push_str("LET $inventory_guard = SELECT * FROM ONLY $inventory_guard_id;\nIF $inventory_guard_revision = NONE { IF $inventory_guard != NONE { THROW $inventory_guard_conflict; }; } ELSE { IF $inventory_guard = NONE OR $inventory_guard.space_id != $inventory_guard_space OR $inventory_guard.revision != $inventory_guard_revision { THROW $inventory_guard_conflict; }; };\nfn::recall_reference_guard({id:$inventory_guard_id,space_id:$inventory_guard_space}, false);\n");
+    }
 }
 
 fn require_reservation_scope(journal_id: &str, intent_id: &str) -> StorageResult<()> {

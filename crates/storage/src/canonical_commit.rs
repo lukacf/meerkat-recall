@@ -289,6 +289,16 @@ pub struct CanonicalPlan {
     /// Declared extension records, under the same predicate and before-image fence.
     #[serde(default)]
     pub extension_effects: Vec<crate::canonical_extension::CanonicalExtensionEffect>,
+    /// Private, grant-checked decisions for exact pairs. No public graph mutation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_reviews: Vec<crate::identity_review::PairWrite>,
+    /// Derived assessments requiring a live pair decision at read time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_reviews: Vec<crate::identity_review::linked::LinkedReview>,
+    /// Exact physical writes attributable to identity merges in this plan.
+    /// The versioned key participates in plan identity only when present.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub merge_unbound_v1: std::collections::BTreeSet<String>,
     /// Durable events written in the same transaction; sequence is allocated here.
     pub outbox: Vec<SystemEvent>,
 }
@@ -306,6 +316,24 @@ fn effect_event_sequence_floor(plan: &CanonicalPlan) -> i64 {
 }
 
 impl CanonicalPlan {
+    pub(crate) fn physical_write_ids(&self) -> std::collections::BTreeSet<String> {
+        self.effects
+            .iter()
+            .filter_map(|effect| effect.after.as_ref().or(effect.before.as_ref()))
+            .map(|row| crate::surreal::thing_from_record_id(&row.base().id).to_string())
+            .chain(
+                self.extension_effects
+                    .iter()
+                    .map(|effect| effect.id.to_string()),
+            )
+            .chain(
+                self.outbox
+                    .iter()
+                    .map(|event| crate::surreal::thing_from_record_id(&event.base.id).to_string()),
+            )
+            .collect()
+    }
+
     /// Adds an effect or coalesces a later mutation of the same prepared row.
     pub fn push(
         &mut self,
@@ -333,6 +361,11 @@ impl CanonicalPlan {
 /// Storage-owned prepared retirement; callers cannot supply control deletions.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceReplacementPlan {
+    pub restamps: crate::source_decision::VocabularyRestamps,
+    /// Derived refresh proofs usable only when deleting the exact row and support.
+    pub refreshed_deletes: std::collections::BTreeMap<RecordId, SourceEffectSupport>,
+    /// Unmodified source supports from the plan's original canonical epoch.
+    pub supports: Option<std::sync::Arc<Vec<SourceEffectSupport>>>,
     pub plan: CanonicalPlan,
     pub contact_survival: Option<crate::source_contact_survival_proof::PreparedContactSurvival>,
     /// Full normalized control keys paired with their exact table.
@@ -558,6 +591,9 @@ impl CanonicalRepository {
                 return Err(integrity("receipt_identity_mismatch"));
             }
             for fence in receipt_authority(receipt) {
+                // A household proof also depends on the source behind the
+                // review receipt, including a missing or retired source.
+                crate::identity_review::household::changes::record(fence.source_id());
                 let source = crate::SourceRepository::new(self.client.clone())
                     .get(space, fence.source_id())
                     .await?
@@ -861,6 +897,31 @@ impl CanonicalRepository {
             }
             return Ok(old);
         }
+        // Old committed plans replay above. An unfinished legacy merge must be
+        // prepared again so a composed plan retains the merge-specific writes.
+        if self.client.embedded_store().is_none()
+            && request.plan.merge_unbound_v1.is_empty()
+            && request
+                .plan
+                .effects
+                .iter()
+                .any(|effect| matches!(effect.after, Some(CanonicalRecord::EntityMerge(_))))
+            && request
+                .plan
+                .outbox
+                .iter()
+                .any(|event| event.event_type == "entity.merged")
+        {
+            return Err(conflict("identity_merge_requires_repreparation"));
+        }
+        if !request.plan.merge_unbound_v1.is_empty()
+            && !request
+                .plan
+                .merge_unbound_v1
+                .is_subset(&request.plan.physical_write_ids())
+        {
+            return Err(integrity("invalid identity merge write set"));
+        }
         // A job spawned by queued work must retain that exact execution's
         // private ancestry. The selected source revision is content provenance,
         // not a substitute parent or a veto from an unrelated historical Watch.
@@ -932,7 +993,8 @@ impl CanonicalRepository {
         if let Some(contact) = &accepted_contact {
             contact.validate_plan(&request.plan)?;
         }
-        let (retired_controls, contact_survival) = self
+        crate::source_publication_window::publication_progress();
+        let (retired_controls, contact_survival, supports, restamps) = self
             .prepare_retirement(&mut request, accepted_contact.as_ref())
             .await?;
         let replacement_continuations =
@@ -940,8 +1002,10 @@ impl CanonicalRepository {
                 &self.client,
                 &mut request,
                 &retired_controls,
+                &restamps,
             )
             .await?;
+        crate::source_publication_window::publication_progress();
         // Retirement can append effects, so bind the final prepared read/write
         // population to every original ceiling only after that expansion.
         let standing_documents = match standing_authority.as_mut() {
@@ -950,7 +1014,8 @@ impl CanonicalRepository {
             }
             None => Vec::new(),
         };
-        let (support_updates, retired_supports) = self.prepare_support_updates(&request).await?;
+        let (support_updates, retired_supports) =
+            self.prepare_support_updates(&request, supports).await?;
         let mut retired_controls = retired_controls;
         for control in retired_supports {
             if !retired_controls.contains(&control) {
@@ -1134,6 +1199,12 @@ impl CanonicalRepository {
                             return Err(integrity("injected canonical fault after first effect"));
                         }
                     }
+                    for review in &request.plan.linked_reviews {
+                        review.apply(tx,&request.space_id)?;
+                    }
+                    for review in &request.plan.identity_reviews {
+                        review.apply(tx,&request.space_id)?;
+                    }
                     crate::canonical_extension::apply_extension_effects_tx(
                         tx,
                         &request.space_id,
@@ -1258,6 +1329,41 @@ impl CanonicalRepository {
             "receipt_record" => control_value(&request.space_id, receipt_source, &definition_lineage.seal_receipt(crate::source_contact_lineage::stored_receipt(receipt, contact_lineage)?)?)?,
         };
         let mut sql = String::from("BEGIN TRANSACTION;\nIF (SELECT VALUE version FROM ONLY publication_schema:canonical) != 1 { THROW 'publication:canonical_schema_missing'; };\nIF (SELECT VALUE epoch FROM ONLY $epoch_id) != $observed_epoch { THROW 'publication:canonical_inputs_changed'; };\nUPDATE $epoch_id SET epoch = <string>rand::uuid();\nLET $spaces = SELECT id FROM space_config WHERE space_id = $space AND deleted_at IS NONE;\nIF array::len($spaces) != 1 { THROW 'publication:unknown_space'; };\nIF (SELECT * FROM ONLY $receipt_id) != NONE { THROW 'publication:duplicate_commit'; };\n");
+        // A review-only commit changes pair rows and creates exactly one
+        // new receipt. Observe both writer revisions inside this transaction
+        // so another writer's changes can never be mistaken for this round.
+        let plan = &request.plan;
+        Box::pin(crate::identity_review::household::witness::attach(
+            &self.client,
+            &request.space_id,
+            &plan.identity_reviews,
+            &mut bindings,
+        ))
+        .await?;
+        let carry_reviews = !plan.identity_reviews.is_empty()
+            && plan.effects.is_empty()
+            && plan.extension_effects.is_empty()
+            && plan.linked_reviews.is_empty()
+            && plan.outbox.is_empty()
+            && plan.merge_unbound_v1.is_empty()
+            && request.publication.is_none()
+            && request.finalization.is_none()
+            && request.maintenance.is_some()
+            && retired_controls.is_empty()
+            && support_updates.is_empty()
+            && self.client.household_cache.has_proofs(&plan.observed_epoch);
+        if carry_reviews {
+            sql.push_str("LET $prior_review_revision = SELECT VALUE revision FROM ONLY type::thing('source_erasure_guard',$space);\n");
+        }
+        if !request.plan.merge_unbound_v1.is_empty() {
+            let custody = crate::historical_source_pair::observe_merge_custody(
+                &self.client,
+                &request.space_id,
+                &request.plan.merge_unbound_v1,
+            )
+            .await?;
+            custody.append_guard(&mut sql, &mut bindings);
+        }
         definition_lineage.append_guard_sql(&mut sql, &mut bindings, &request.space_id);
         if let Some(authority) = standing_authority {
             authority.append_guard_sql(&mut sql, &mut bindings)?;
@@ -1418,6 +1524,12 @@ impl CanonicalRepository {
                 sql.push_str("THROW 'injected canonical fault after first effect';\n");
             }
         }
+        for (index, review) in request.plan.linked_reviews.iter().enumerate() {
+            review.append(&mut sql, &mut bindings, &request.space_id, index)?;
+        }
+        for (index, review) in request.plan.identity_reviews.iter().enumerate() {
+            review.append(&mut sql, &mut bindings, &request.space_id, index)?;
+        }
         crate::canonical_extension::append_extension_effects_sql(
             &mut sql,
             &mut bindings,
@@ -1489,12 +1601,29 @@ impl CanonicalRepository {
             request,
             accepted_contact,
         )?;
-        sql.push_str("CREATE $receipt_id CONTENT $receipt_record;\nCOMMIT TRANSACTION;");
-        if let Err(error) = self.client.query_bind_checked(&sql, bindings).await {
-            if let Some(old) = self.receipt(&request.space_id, &request.commit_id).await? {
-                return check_replayed_commit(old, receipt);
+        sql.push_str("CREATE $receipt_id CONTENT $receipt_record;\n");
+        if carry_reviews {
+            sql.push_str("SELECT $prior_review_revision AS prior_revision, revision AS current_revision, (SELECT VALUE epoch FROM ONLY $epoch_id) AS current_epoch FROM ONLY type::thing('source_erasure_guard',$space) WHERE space_id=$space;\n");
+        }
+        sql.push_str("COMMIT TRANSACTION;");
+        match self.client.query_bind_checked(&sql, bindings).await {
+            Ok(mut response) if carry_reviews => {
+                // Failure to decode this optional observation is a cache miss.
+                if let Some(last) = response.num_statements().checked_sub(1) {
+                    if let Ok(Some(transition)) = response.take(last) {
+                        self.client
+                            .household_cache
+                            .after_reviews(request, &transition);
+                    }
+                }
             }
-            return Err(publication_error(error));
+            Ok(_) => {}
+            Err(error) => {
+                if let Some(old) = self.receipt(&request.space_id, &request.commit_id).await? {
+                    return check_replayed_commit(old, receipt);
+                }
+                return Err(publication_error(error));
+            }
         }
         Ok(receipt.clone())
     }
@@ -1668,6 +1797,30 @@ fn validate_commit(request: &CanonicalCommit) -> StorageResult<()> {
 }
 
 fn validate_commit_effects(request: &CanonicalCommit) -> StorageResult<()> {
+    for row in &request.plan.linked_reviews {
+        if request
+            .maintenance
+            .as_ref()
+            .is_none_or(|m| m.origin != CanonicalMaintenanceOrigin::Derived)
+            || row.review.receipt_id != request.commit_id
+            || row.links.is_empty()
+            || row.target.table() != elephant_types::TableName::Assertion
+            || crate::assertion_review::review_version(&row.target, &row.review)?
+                != row.review.assessment.version
+        {
+            return Err(integrity("invalid linked review"));
+        }
+    }
+    for review in &request.plan.identity_reviews {
+        if request
+            .maintenance
+            .as_ref()
+            .is_none_or(|m| m.origin != CanonicalMaintenanceOrigin::Derived)
+        {
+            return Err(integrity("identity reviews require derived maintenance"));
+        }
+        review.validate(&request.space_id, &request.commit_id)?;
+    }
     let mut ids = std::collections::HashSet::new();
     for effect in &request.plan.effects {
         let row = effect.row()?;
@@ -2334,7 +2487,7 @@ impl CanonicalRepository {
 }
 
 pub(crate) fn canonical_plan_fingerprint(request: &CanonicalCommit) -> StorageResult<String> {
-    let semantic = serde_json::json!({
+    let mut semantic = serde_json::json!({
         "source": request.publication.as_ref().map(|context| &context.source),
         "published_support": request.maintenance.as_ref().map(|context| &context.sources),
         "maintenance_origin":request.maintenance.as_ref().map(|context|context.origin),
@@ -2345,6 +2498,15 @@ pub(crate) fn canonical_plan_fingerprint(request: &CanonicalCommit) -> StorageRe
         "outbox": &request.plan.outbox,
         "replay_output": &request.replay_output,
     });
+    if !request.plan.merge_unbound_v1.is_empty() {
+        semantic["merge_unbound_v1"] = serde_json::json!(&request.plan.merge_unbound_v1);
+    }
+    if !request.plan.linked_reviews.is_empty() {
+        semantic["linked_reviews"] = serde_json::json!(&request.plan.linked_reviews);
+    }
+    if !request.plan.identity_reviews.is_empty() {
+        semantic["identity_reviews"] = serde_json::json!(&request.plan.identity_reviews);
+    }
     Ok(stable_key(&[&encode_payload(&semantic)?]))
 }
 
@@ -2656,14 +2818,23 @@ impl CanonicalRepository {
     ) -> StorageResult<(
         Vec<(String, String)>,
         Option<crate::source_contact_survival_proof::PreparedContactSurvival>,
+        Option<std::sync::Arc<Vec<SourceEffectSupport>>>,
+        crate::source_decision::VocabularyRestamps,
     )> {
         let Some(publication) = request
             .publication
             .as_ref()
             .map(|context| context.source.clone())
         else {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, None, std::collections::BTreeMap::new()));
         };
+        // A retired request cannot use a newly prepared plan. Avoid another
+        // inventory when the original epoch already lost the race.
+        if self.observe_epoch(&request.space_id).await?.as_deref()
+            != Some(&request.plan.observed_epoch)
+        {
+            return Err(conflict("canonical_inputs_changed"));
+        }
         let repository = SourcePublicationRepository::new(self.client.clone());
         let mut required = repository
             .prepare_source_replacement(&request.space_id, &publication)
@@ -2690,9 +2861,14 @@ impl CanonicalRepository {
                     .map(|row| row.base().id.clone())
             })
             .collect::<std::collections::HashSet<_>>();
-        let supports: Vec<SourceEffectSupport> = repository
-            .list_controls("source_effect_support", Some(&request.space_id))
-            .await?;
+        let mut supports = match required.supports {
+            Some(supports) => supports,
+            None => std::sync::Arc::new(
+                repository
+                    .list_controls("source_effect_support", Some(&request.space_id))
+                    .await?,
+            ),
+        };
         for effect in &request.plan.effects {
             if !required_ids.contains(&effect.row()?.base().id)
                 && !accepted_contact
@@ -2771,8 +2947,35 @@ impl CanonicalRepository {
         required.control_deletes.retain(|(table, key)| {
             table != "source_effect_support" || !republished_supports.contains(key)
         });
+        // The exact before-image and retirement effect were checked above.
+        // Retiring a refreshed projection consumes its sole obsolete proof.
+        // Never authorize a dependency, surviving row, or new write with it.
+        if !required.refreshed_deletes.is_empty() {
+            std::sync::Arc::make_mut(&mut supports).retain(|support| {
+                let id = &support.record_id;
+                !(required.refreshed_deletes.get(id) == Some(support)
+                    && required.control_deletes.contains(&support_control(support))
+                    && !request
+                        .plan
+                        .dependencies
+                        .iter()
+                        .any(|row| &row.base().id == id)
+                    && request.plan.effects.iter().any(|effect| {
+                        effect.after.is_none()
+                            && effect
+                                .before
+                                .as_ref()
+                                .is_some_and(|row| &row.base().id == id)
+                    }))
+            });
+        }
         drop(repository);
-        Ok((required.control_deletes, required.contact_survival))
+        Ok((
+            required.control_deletes,
+            required.contact_survival,
+            Some(supports),
+            required.restamps,
+        ))
     }
 
     async fn append_replacement_event(
@@ -3383,6 +3586,7 @@ impl CanonicalRepository {
     async fn prepare_support_updates(
         &self,
         request: &CanonicalCommit,
+        prepared: Option<std::sync::Arc<Vec<SourceEffectSupport>>>,
     ) -> StorageResult<(Vec<SourceEffectSupport>, Vec<(String, String)>)> {
         if request
             .maintenance
@@ -3391,10 +3595,14 @@ impl CanonicalRepository {
         {
             return Ok((Vec::new(), Vec::new()));
         }
-        let supports: Vec<SourceEffectSupport> =
-            SourcePublicationRepository::new(self.client.clone())
-                .list_controls("source_effect_support", Some(&request.space_id))
-                .await?;
+        let supports = match prepared {
+            Some(supports) => supports,
+            None => std::sync::Arc::new(
+                SourcePublicationRepository::new(self.client.clone())
+                    .list_controls("source_effect_support", Some(&request.space_id))
+                    .await?,
+            ),
+        };
         for observed in request.plan.dependencies.iter().chain(
             request
                 .plan
@@ -3472,7 +3680,7 @@ impl CanonicalRepository {
     }
 }
 
-fn receipt_authority(receipt: &CanonicalCommitReceipt) -> Vec<PublishedSourceFence> {
+pub(crate) fn receipt_authority(receipt: &CanonicalCommitReceipt) -> Vec<PublishedSourceFence> {
     let mut authority = receipt.maintenance_authority.clone();
     if let Some(publication) = &receipt.publication_authority {
         authority.push(PublishedSourceFence::Head {
@@ -3543,6 +3751,11 @@ pub async fn ensure_extension_epoch_guards(
 ) -> StorageResult<()> {
     let mut names = std::collections::BTreeSet::new();
     for table in tables {
+        if table == crate::historical_source_pair::TABLE {
+            return Err(integrity(
+                "historical source pair storage cannot be extension-owned",
+            ));
+        }
         crate::canonical_extension::validate_extension_table(table)?;
         names.insert(table);
     }

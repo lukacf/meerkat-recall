@@ -219,6 +219,7 @@ impl Gauge {
                 "event_title": null,
                 "subject_entity_id": null,
                 "object_entity_id": null,
+                "temporal_scope": null,
                 "significance": null
             })
         };
@@ -595,6 +596,7 @@ async fn withdraw(fixture: &Fixture, key: &str) -> elephant_types::publication::
             revision_id: None,
             idempotency_key: Some(key.into()),
             expected_generation: Some(head.generation),
+            decision: None,
         },
         "gauge-oracle",
     ))
@@ -1038,7 +1040,7 @@ fn case_all_negative_gauge_with_every_setting_off_is_repaired_once_and_withheld_
 
 /// A verifier answer whose indices are not exactly the asked ones can never
 /// publish, whatever it marks as supported: the extraction fails as a whole,
-/// terminally, after its one verification call.
+/// with one fresh queue attempt before terminal failure.
 async fn inconsistent_indices(values: &'static [(&'static str, &'static str)]) {
     let rule = occurrence_rule(values);
     let gauge = Gauge::synthetic();
@@ -1065,49 +1067,63 @@ async fn inconsistent_indices(values: &'static [(&'static str, &'static str)]) {
             memory(true).await,
             true,
             &gauge,
-            vec![Reply::Output(gauge.proposal.clone())],
-            vec![verdicts(&decisions, rule)],
+            vec![
+                Reply::Output(gauge.proposal.clone()),
+                Reply::Output(gauge.proposal.clone()),
+            ],
+            vec![verdicts(&decisions, rule), verdicts(&decisions, rule)],
         ))
         .await;
-        let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
-        let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
-        assert_eq!(
-            classify_failure(result.as_ref().expect_err("inconsistent answer refused")),
-            FailureClass::Terminal,
-            "{name}"
-        );
-        assert!(
-            WorkArtifactRepository::new(fixture.storage.clone())
-                .find_by_work_run(&attempt.run_id)
-                .await
-                .expect("run artifacts")
-                .iter()
-                .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE),
-            "{name}: nothing is staged, not even the claims marked supported"
-        );
-        assert_eq!(
-            Box::pin(attempt.settle(&fixture, result)).await,
-            Err(FailureClass::Terminal),
-            "{name}"
-        );
-        assert_eq!(
-            operation(&fixture).await.state,
-            OperationState::FailedTerminal,
-            "{name}"
-        );
-        assert!(published(&fixture).await.is_empty(), "{name}");
-        assert_eq!(entities(&fixture).await, 0, "{name}");
-        assert_eq!(
-            WorkItemRepository::new(fixture.storage.clone())
-                .get(fixture.space(), &item)
-                .await
-                .expect("queue lookup")
-                .expect("extraction work retained")
-                .status,
-            WorkItemStatus::Failed,
-            "{name}: no retry"
-        );
-        assert_eq!(provider.counts(), (1, 1), "{name}");
+        for (class, state, status, calls) in [
+            (
+                FailureClass::Transient,
+                OperationState::FailedRetryable,
+                WorkItemStatus::Runnable,
+                1,
+            ),
+            (
+                FailureClass::Terminal,
+                OperationState::FailedTerminal,
+                WorkItemStatus::Failed,
+                2,
+            ),
+        ] {
+            let attempt = Box::pin(StageAttempt::claim(&fixture, &item, 90)).await;
+            let result = Box::pin(attempt.execute(&fixture, &extractor)).await;
+            assert_eq!(
+                classify_failure(result.as_ref().expect_err("inconsistent answer refused")),
+                class,
+                "{name}"
+            );
+            assert!(
+                WorkArtifactRepository::new(fixture.storage.clone())
+                    .find_by_work_run(&attempt.run_id)
+                    .await
+                    .expect("run artifacts")
+                    .iter()
+                    .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE),
+                "{name}: nothing is staged, not even the claims marked supported"
+            );
+            assert_eq!(
+                Box::pin(attempt.settle(&fixture, result)).await,
+                Err(class),
+                "{name}"
+            );
+            assert_eq!(operation(&fixture).await.state, state, "{name}");
+            assert!(published(&fixture).await.is_empty(), "{name}");
+            assert_eq!(entities(&fixture).await, 0, "{name}");
+            assert_eq!(
+                WorkItemRepository::new(fixture.storage.clone())
+                    .get(fixture.space(), &item)
+                    .await
+                    .expect("queue lookup")
+                    .expect("extraction work retained")
+                    .status,
+                status,
+                "{name}: attempt {calls}"
+            );
+            assert_eq!(provider.counts(), (calls, calls), "{name}");
+        }
     }
 }
 
@@ -2165,6 +2181,7 @@ async fn restore_and_recover(fixture: &Fixture) {
             revision_id: None,
             idempotency_key: Some("gauge-restore".into()),
             expected_generation: Some(head.generation),
+            decision: None,
         },
         "gauge-oracle",
     )
@@ -3931,20 +3948,18 @@ async fn gates_off_observation() -> Value {
     })
 }
 
-/// SHA-256 of the observation ([`stable`] text of the pretty JSON) on MAIN:
-/// computed on 2026-12-05 by running this test, with this module's support
-/// files and the loopback provider copied over, on main at 3b1cb22 ("Give
-/// extraction the source's declared time before normalization", the merge
-/// base of the change). To derive it again after main legitimately changes
-/// a prompt or a schema: do the same on the new main with
-/// `RECALL_GATES_OFF_CAPTURE=<file>` and take the digest the failure prints.
-const MAIN_GATES_OFF_OBSERVATION: &str =
-    "994cf4d1790b7d7997f51929e2f5fb751a9dfbdac5343d7015f13b1989541030";
+/// SHA-256 of the normalized default extraction capture, including temporal
+/// classification. Removing just the temporal schema property, its required
+/// entry, and the extractor and verifier instructions reproduces the prior
+/// 3b1cb22 baseline 994cf4d1790b7d7997f51929e2f5fb751a9dfbdac5343d7015f13b1989541030.
+/// Use `RECALL_GATES_OFF_CAPTURE` to compare the full wire and stored values.
+const EXPECTED_GATES_OFF_OBSERVATION: &str =
+    "09f4124ed09f93fa9971ccbf0992f7958df58ec6ea0baab82be646d27094e44e";
 
 /// With every setting at its default, both extraction requests, both
 /// verifier requests (prompt, schema, candidates, parameters), the rejected
 /// and the validated artifact, the metric keys of both runs, the published
-/// rows and the timeline are exactly main's.
+/// rows and the timeline match the default extraction contract.
 #[test]
 fn with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains() {
     isolated("with_every_setting_off_the_requests_prompts_schemas_and_stored_results_equal_mains");
@@ -3975,8 +3990,8 @@ fn case_with_every_setting_off_the_requests_prompts_schemas_and_stored_results_e
         }
         assert_eq!(
             AssertionValidator::hash_quote(&observed),
-            MAIN_GATES_OFF_OBSERVATION,
-            "the gates-off observation differs from main's"
+            EXPECTED_GATES_OFF_OBSERVATION,
+            "the gates-off observation differs from the default extraction contract"
         );
     });
 }

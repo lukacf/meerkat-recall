@@ -472,6 +472,7 @@ impl Fixture {
             revision_id: Some("employment-v1".into()),
             idempotency_key: Some(format!("stage-oracle:{}", uuid::Uuid::new_v4())),
             expected_generation: None,
+            decision: None,
         };
         let submitted = (source.clone(), control.clone());
         let prepared = Box::pin(PreparedSourceIntake::prepare(&storage, source, control))
@@ -566,6 +567,7 @@ impl Fixture {
             revision_id: Some(revision.into()),
             idempotency_key: Some(format!("stage-oracle:{}", uuid::Uuid::new_v4())),
             expected_generation: Some(current.publication.generation.clone()),
+            decision: None,
         };
         let submitted = (changed.clone(), control.clone());
         let prepared = Box::pin(PreparedSourceIntake::prepare(storage, changed, control))

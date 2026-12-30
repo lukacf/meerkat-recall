@@ -1382,6 +1382,8 @@ async fn manual_assertion(client: &StorageClient) -> (Assertion, Entity) {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".into(),
     };
     let assertion = elephant_storage::AssertionRepository::new(client.clone())

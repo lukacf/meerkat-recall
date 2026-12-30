@@ -44,6 +44,7 @@ async fn attempt(
         expected_generation: Some(generation.into()),
         idempotency_key: Some(key.into()),
         revision_id: None,
+        decision: None,
     };
     match adapter {
         Adapter::Http => {

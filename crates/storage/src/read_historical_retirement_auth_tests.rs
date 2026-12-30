@@ -62,6 +62,7 @@ async fn commit(
                         after: Some(after),
                     })
                     .collect(),
+                ..CanonicalPlan::default()
             },
         })
         .await

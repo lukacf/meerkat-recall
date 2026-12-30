@@ -400,7 +400,7 @@ impl Repository<EntityIdentityKey> for EntityIdentityKeyRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {ENTITY_IDENTITY_KEY_PROJECTION} FROM entity_identity_key WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {ENTITY_IDENTITY_KEY_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'entity_identity_key'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

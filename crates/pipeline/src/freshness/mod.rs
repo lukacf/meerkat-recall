@@ -16,8 +16,7 @@ use std::collections::HashMap;
 use elephant_storage::{FreshnessRepository, Repository};
 use elephant_types::records::base::BaseFields;
 use elephant_types::records::freshness::{DecayModel, Freshness, FreshnessFactors};
-use elephant_types::{RecordId, TableName};
-use uuid::Uuid;
+use elephant_types::RecordId;
 
 use crate::error::{PipelineError, PipelineResult};
 
@@ -215,11 +214,7 @@ pub fn prepare_claim_freshness(
         &decay_config,
     ));
 
-    let deterministic_key = format!("{}:{target_id}", target_base.space_id);
-    let deterministic_id = RecordId::new(
-        TableName::Freshness,
-        Uuid::new_v5(&Uuid::NAMESPACE_URL, deterministic_key.as_bytes()),
-    );
+    let deterministic_id = Freshness::for_target_id(&target_base.space_id, target_id);
     let mut base = existing.map_or_else(
         || {
             BaseFields::new(
@@ -252,6 +247,7 @@ pub fn prepare_claim_freshness(
         computed_at: now,
         next_review_at,
         demote: demotion.demote,
+        assertion_review: None,
         demotion_threshold: demotion.threshold,
     };
 
@@ -1407,6 +1403,7 @@ mod tests {
             computed_at: Utc::now() - Duration::days(10),
             next_review_at: None,
             demote: false,
+            assertion_review: None,
             demotion_threshold: None,
         }
     }

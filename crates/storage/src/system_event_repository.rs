@@ -297,7 +297,9 @@ impl SystemEventRepository {
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {SYSTEM_EVENT_PROJECTION} FROM system_event WHERE id = $id"),
+                &format!(
+                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM $id WHERE meta::tb(id) = 'system_event'"
+                ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id) },
             )
             .await?;
@@ -546,7 +548,7 @@ impl SystemEventRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM system_event WHERE id = $id AND space_id = $space_id"
+                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'system_event'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),
@@ -635,7 +637,9 @@ impl Repository<SystemEvent> for SystemEventRepository {
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {SYSTEM_EVENT_PROJECTION} FROM system_event WHERE id = $id"),
+                &format!(
+                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM $id WHERE meta::tb(id) = 'system_event'"
+                ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(&record.base.id) },
             )
             .await?;
@@ -658,7 +662,7 @@ impl Repository<SystemEvent> for SystemEventRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM system_event WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'system_event'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),
@@ -745,7 +749,7 @@ impl Repository<SystemEvent> for SystemEventRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM system_event WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'system_event'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),
@@ -997,7 +1001,7 @@ impl SystemEventRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM system_event WHERE id = $id AND space_id = $space_id"
+                    "SELECT {SYSTEM_EVENT_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'system_event'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),

@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 use elephant_embeddings::EmbeddingProviderCache;
@@ -17,7 +18,7 @@ use elephant_storage::{
     SearchRepository, SpaceConfigRepository, StorageClient,
 };
 use elephant_types::ids::TableName;
-use elephant_types::records::assertion::{Assertion, ResolutionStatus};
+use elephant_types::records::assertion::{Assertion, AssertionCitationKey, ResolutionStatus};
 use elephant_types::records::entity::Entity;
 use elephant_types::{Link, RecordId};
 
@@ -34,6 +35,9 @@ use super::{ToolContext, ToolHandler};
 /// Input for `list_assertions` tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListAssertionsInput {
+    /// Include authorized likely-lapsed assertions in historical discovery.
+    #[serde(default)]
+    pub include_lapsed: bool,
     /// Filter by resolution status.
     #[serde(default)]
     pub status: Option<String>,
@@ -78,6 +82,11 @@ pub struct GetAssertionInput {
 // Tool Handlers
 // ============================================================================
 
+#[cfg(test)]
+thread_local! {
+    static LIST_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Handler for `list_assertions` tool.
 pub struct ListAssertionsHandler {
     repo: AssertionRepository,
@@ -112,6 +121,7 @@ impl ToolHandler for ListAssertionsHandler {
             "type": "object",
             "required": [],
             "properties": {
+                "include_lapsed": {"type":"boolean","default":false,"description":"Include assertions reviewed as likely lapsed"},
                 "status": {
                     "type": "string",
                     "description": "Filter by resolution status (pending, resolved, failed, skipped)",
@@ -168,6 +178,13 @@ impl ToolHandler for ListAssertionsHandler {
             None
         };
 
+        // Unknown statuses historically bypass all list filters, including the predicate.
+        let predicate = input.predicate.as_deref().filter(|_| {
+            input
+                .status
+                .as_deref()
+                .is_none_or(|status| assertion_status(status).is_some())
+        });
         let page_limit = input.limit.min(100);
         let fetch_limit = page_limit.saturating_add(1);
         let mut scan_cursor = cursor;
@@ -176,7 +193,7 @@ impl ToolHandler for ListAssertionsHandler {
         loop {
             let items = self
                 .repo
-                .list(&space_id, fetch_limit, scan_cursor.as_ref())
+                .list_page(&space_id, fetch_limit, scan_cursor.as_ref(), predicate)
                 .await
                 .map_err(|e| McpError::ExecutionError(e.to_string()))?;
             if items.is_empty() {
@@ -184,6 +201,8 @@ impl ToolHandler for ListAssertionsHandler {
             }
 
             let batch_len = items.len();
+            #[cfg(test)]
+            LIST_CANDIDATES.with(|count| count.set(count.get() + batch_len));
             scan_cursor = items.last().map(|a| a.base.id.clone());
             // Project only stored rows that pass the list filters, and only
             // until enough visible matches are found. Projection keeps or
@@ -198,9 +217,16 @@ impl ToolHandler for ListAssertionsHandler {
                 })
                 .collect();
             let wanted = page_limit.saturating_add(1).saturating_sub(filtered.len());
-            let items =
-                crate::current_read::filter_first(ctx, candidates, "read:assertion", wanted)
-                    .await?;
+            let items = crate::current_read::filter_view(
+                ctx,
+                candidates,
+                "read:assertion",
+                wanted,
+                None,
+                input.include_lapsed,
+            )
+            .await?
+            .0;
 
             for assertion in items {
                 if !assertion_matches_list_filter(&assertion, &input) {
@@ -249,14 +275,8 @@ impl ToolHandler for ListAssertionsHandler {
 
 fn assertion_matches_list_filter(assertion: &Assertion, input: &ListAssertionsInput) -> bool {
     if let Some(ref status) = input.status {
-        let expected = match status.as_str() {
-            "pending" => ResolutionStatus::Pending,
-            "resolved" => ResolutionStatus::Resolved,
-            "failed" => ResolutionStatus::Failed,
-            "abstained" => ResolutionStatus::Abstained,
-            "partial" => ResolutionStatus::Partial,
-            "superseded" => ResolutionStatus::Superseded,
-            _ => return true,
+        let Some(expected) = assertion_status(status) else {
+            return true;
         };
         if assertion.resolution_status != expected {
             return false;
@@ -374,6 +394,9 @@ impl ToolHandler for GetAssertionHandler {
 /// Input for `search_assertions` tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchAssertionsInput {
+    /// Include authorized likely-lapsed assertions in historical discovery.
+    #[serde(default)]
+    pub include_lapsed: bool,
     /// Free-text search query (searches `subject_text`, `predicate_raw`, `object_text`).
     /// Optional when `entity_id` is given.
     #[serde(default)]
@@ -452,12 +475,10 @@ pub struct SearchAssertionsInput {
 /// Search filters for assertions.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AssertionSearchFilters {
-    /// Filter by attribution. Assertions carry no attribution themselves —
-    /// they filter via their linked entities: an assertion passes when its
-    /// resolved subject or object entity has `metadata.angel_protectees`
-    /// containing this value, or has no `angel_protectees` key at all
-    /// (legacy/family-wide). Assertions with no resolved entity links are
-    /// unattributed and pass every filter, mirroring the entity union rule.
+    /// An assertion passes if a current subject or object visible under
+    /// `read:entity` lists this value in `metadata.angel_protectees` or is
+    /// family-wide (no key). Redirects require both readable entities.
+    /// Assertions with no resolved entity links pass every attribution filter.
     #[serde(default)]
     pub attributed_to: Option<String>,
 }
@@ -501,6 +522,25 @@ pub struct SearchAssertionsHandler {
     scan_window: usize,
     /// Rows the fallback table scan reads per batch.
     scan_batch: usize,
+}
+
+// Aggregate per search so concurrent requests never have to be reconstructed
+// by matching interleaved candidate and projection log lines.
+#[derive(Default)]
+struct SearchTimings {
+    projection: Duration,
+    scan_read: Duration,
+    provider: Duration,
+    embedding: Duration,
+    vector_search: Duration,
+    linked_read: Duration,
+}
+
+async fn timed<T>(total: &mut Duration, work: impl std::future::Future<Output = T>) -> T {
+    let start = Instant::now();
+    let result = work.await;
+    *total += start.elapsed();
+    result
 }
 
 /// Rows the fallback table scan reads per batch.
@@ -561,37 +601,43 @@ impl SearchAssertionsHandler {
         &self,
         space_id: &str,
         query: &str,
+        timings: &mut SearchTimings,
     ) -> McpResult<Option<Vec<(RecordId, f32)>>> {
-        let (policy, provider) =
-            super::docs::resolve_query_embedding(&self.space_config_repo, space_id).await?;
-        let vectors = match provider.embed(&[query.to_string()]).await {
-            Ok(vectors) => vectors,
-            Err(err) => {
-                if err.to_string().contains("provider_authorization") {
-                    return Err(McpError::Public(
-                        elephant_types::public_error::PublicError::new(
-                            elephant_types::public_error::ErrorCode::ProviderUnapproved,
-                            "Approved query embedding is unavailable",
-                        ),
-                    ));
+        let (policy, provider) = timed(
+            &mut timings.provider,
+            super::docs::resolve_query_embedding(&self.space_config_repo, space_id),
+        )
+        .await?;
+        let vectors =
+            match timed(&mut timings.embedding, provider.embed(&[query.to_string()])).await {
+                Ok(vectors) => vectors,
+                Err(err) => {
+                    if err.to_string().contains("provider_authorization") {
+                        return Err(McpError::Public(
+                            elephant_types::public_error::PublicError::new(
+                                elephant_types::public_error::ErrorCode::ProviderUnapproved,
+                                "Approved query embedding is unavailable",
+                            ),
+                        ));
+                    }
+                    warn!("Semantic assertion recall unavailable (embed): {err}");
+                    return Ok(None);
                 }
-                warn!("Semantic assertion recall unavailable (embed): {err}");
-                return Ok(None);
-            }
-        };
+            };
         let Some(vector) = vectors.into_iter().next() else {
             return Ok(None);
         };
-        let hits = match self
-            .entity_repo
-            .vector_search_entities_for_policy(
+        let hits = match timed(
+            &mut timings.vector_search,
+            self.entity_repo.vector_search_entities_for_policy(
                 &self.entity_vectors,
                 space_id,
                 &policy,
                 &vector,
                 SEMANTIC_ANCHOR_ENTITIES,
-            )
-            .await
+            ),
+        )
+        .await
         {
             Ok(hits) => hits,
             Err(err) => {
@@ -641,7 +687,7 @@ impl ToolHandler for SearchAssertionsHandler {
             "Search assertions by text query across subject, predicate, and object fields, ",
             "or fetch assertions linked to a resolved entity via entity_id (much faster when ",
             "the entity is already known — prefer it over query whenever you have the id). ",
-            "filters.attributed_to scopes results via the linked entities' ",
+            "filters.attributed_to scopes results via entities visible under read:entity and their ",
             "metadata.angel_protectees (assertions carry no attribution of their own). ",
             "Text queries also recall assertions whose linked entities match the query ",
             "semantically when entity embeddings are available; text matches rank first.\n\n",
@@ -657,6 +703,7 @@ impl ToolHandler for SearchAssertionsHandler {
             "type": "object",
             "required": [],
             "properties": {
+                "include_lapsed": {"type":"boolean","default":false,"description":"Include assertions reviewed as likely lapsed"},
                 "use_vector": { "type": "boolean", "default": true },
                 "query": {
                     "type": "string",
@@ -677,7 +724,7 @@ impl ToolHandler for SearchAssertionsHandler {
                     "properties": {
                         "attributed_to": {
                             "type": "string",
-                            "description": "Assertions filter via their linked entities: return assertions whose resolved subject or object entity has metadata.angel_protectees containing this value; entities without an angel_protectees key — and assertions with no resolved entity links — are also included"
+                            "description": "Includes assertions with a subject or object visible under read:entity whose metadata.angel_protectees contains this value or has no such key, plus assertions with no resolved entity links."
                         }
                     }
                 },
@@ -704,6 +751,16 @@ impl ToolHandler for SearchAssertionsHandler {
         let input: SearchAssertionsInput = serde_json::from_value(params)
             .map_err(|e| McpError::InvalidParameters(e.to_string()))?;
 
+        let discover = |rows, deadline| {
+            crate::current_read::filter_view(
+                ctx,
+                rows,
+                "read:assertion",
+                usize::MAX,
+                deadline,
+                input.include_lapsed,
+            )
+        };
         if let Err(message) =
             crate::authz::authorize_preflight_scope(&ctx.authz, &ctx.principal, "read:assertion")
         {
@@ -744,7 +801,7 @@ impl ToolHandler for SearchAssertionsHandler {
                 .find_by_resolved_entity(&space_id, &entity_id, fetch_limit)
                 .await
                 .map_err(|e| McpError::ExecutionError(e.to_string()))?;
-            let assertions = crate::current_read::filter(ctx, assertions, "read:assertion").await?;
+            let assertions = discover(assertions, None).await?.0;
             let mut entity_link_cache: HashMap<RecordId, CachedEntityLink> = HashMap::new();
             let mut items = Vec::new();
             for assertion in assertions {
@@ -753,7 +810,7 @@ impl ToolHandler for SearchAssertionsHandler {
                 }
                 let Some(assertion) = self
                     .canonicalize_and_filter_assertion(
-                        &space_id,
+                        ctx,
                         assertion,
                         attributed_to,
                         &mut entity_link_cache,
@@ -829,25 +886,31 @@ impl ToolHandler for SearchAssertionsHandler {
             // fallback. The complete path keeps the count and that fallback.
             criteria = criteria.without_total();
         }
-        let index_failed = match self.repo.search(&criteria).await {
+        let mut timings = SearchTimings::default();
+        let started = Instant::now();
+        let indexed = self.repo.search(&criteria).await;
+        let index_time = started.elapsed();
+        let index_failed = match indexed {
             Ok(page) => {
+                tracing::info!(target: "recall_assertion_search", surface = "mcp",
+                    index_us = index_time.as_micros(), candidates = page.results.len(),
+                    partial, "assertion candidates");
                 let mut complete = Some(page.results);
                 if partial {
                     let candidates = complete.clone().unwrap_or_default();
-                    let collection = self
-                        .collect_in_result_order(
-                            ctx,
-                            &space_id,
-                            candidates,
-                            &query_lower,
-                            &query_terms,
-                            input.status.as_deref(),
-                            attributed_to,
-                            output_limit,
-                            validation_deadline,
-                            &mut entity_link_cache,
-                        )
-                        .await?;
+                    let collection = Box::pin(self.collect_in_result_order(
+                        ctx,
+                        candidates,
+                        &query_lower,
+                        &query_terms,
+                        &input,
+                        attributed_to,
+                        output_limit,
+                        validation_deadline,
+                        &mut entity_link_cache,
+                        &mut timings,
+                    ))
+                    .await?;
                     // Either way the partial pass is the text answer. When it
                     // evaluated every text and status match, that answer is
                     // complete: projecting the non-matches as well (the
@@ -878,13 +941,10 @@ impl ToolHandler for SearchAssertionsHandler {
                                     )
                             })
                             .collect();
-                        let (visible, cut) = crate::current_read::filter_bounded(
-                            ctx,
-                            candidates,
-                            "read:assertion",
-                            usize::MAX,
-                            budget_deadline,
-                        )
+                        let (visible, cut) = Box::pin(timed(
+                            &mut timings.projection,
+                            discover(candidates, budget_deadline),
+                        ))
                         .await?;
                         if cut {
                             stopped_early = true;
@@ -893,10 +953,13 @@ impl ToolHandler for SearchAssertionsHandler {
                         visible
                     }
                     Some(results) => {
-                        crate::current_read::filter(ctx, results, "read:assertion").await?
+                        Box::pin(timed(&mut timings.projection, discover(results, None)))
+                            .await?
+                            .0
                     }
                     None => Vec::new(),
                 };
+                let resolving = std::time::Instant::now();
                 // Text score and status first: they need no reads. Then load
                 // every linked entity the survivors need in one batch.
                 let mut matched: Vec<(usize, Assertion)> = Vec::new();
@@ -916,12 +979,12 @@ impl ToolHandler for SearchAssertionsHandler {
                 }
                 let refs: Vec<&Assertion> =
                     matched.iter().map(|(_, assertion)| assertion).collect();
-                self.prefetch_entity_links(&space_id, &refs, attributed_to, &mut entity_link_cache)
+                self.prefetch_entity_links(ctx, &refs, attributed_to, &mut entity_link_cache)
                     .await?;
                 for (score, assertion) in matched {
                     if let Some(assertion) = self
                         .canonicalize_and_filter_assertion(
-                            &space_id,
+                            ctx,
                             assertion,
                             attributed_to,
                             &mut entity_link_cache,
@@ -931,6 +994,8 @@ impl ToolHandler for SearchAssertionsHandler {
                         scored.push((score, assertion));
                     }
                 }
+                tracing::info!(target: "recall_assertion_search", surface = "mcp",
+                    resolve_us = resolving.elapsed().as_micros(), "assertion scoring and entity links");
                 false
             }
             Err(err) => {
@@ -952,11 +1017,12 @@ impl ToolHandler for SearchAssertionsHandler {
             let mut scan_cursor: Option<RecordId> = None;
             let mut scanned = 0usize;
             loop {
-                let page = self
-                    .repo
-                    .list(&space_id, fetch_limit, scan_cursor.as_ref())
-                    .await
-                    .map_err(|e| McpError::ExecutionError(e.to_string()))?;
+                let page = timed(
+                    &mut timings.scan_read,
+                    self.repo.list(&space_id, fetch_limit, scan_cursor.as_ref()),
+                )
+                .await
+                .map_err(|e| McpError::ExecutionError(e.to_string()))?;
                 if page.is_empty() {
                     break;
                 }
@@ -988,13 +1054,10 @@ impl ToolHandler for SearchAssertionsHandler {
                 } else {
                     page
                 };
-                let (items, cut) = crate::current_read::filter_bounded(
-                    ctx,
-                    page,
-                    "read:assertion",
-                    usize::MAX,
-                    budget_deadline,
-                )
+                let (items, cut) = Box::pin(timed(
+                    &mut timings.projection,
+                    discover(page, budget_deadline),
+                ))
                 .await?;
                 if cut {
                     stopped_early = true;
@@ -1007,7 +1070,7 @@ impl ToolHandler for SearchAssertionsHandler {
                     }
                     if let Some(hit) = self
                         .score_search_candidate(
-                            &space_id,
+                            ctx,
                             assertion,
                             &query_lower,
                             &query_terms,
@@ -1061,8 +1124,15 @@ impl ToolHandler for SearchAssertionsHandler {
         // entity similarity. With no stored embeddings (or provider down)
         // `semantic_entity_anchors` is None and this block is a no-op,
         // leaving today's behavior untouched.
-        if use_vector && items.len() < output_limit && !budget_exhausted {
-            if let Some(anchors) = self.semantic_entity_anchors(&space_id, query).await? {
+        let text_hits = items.len();
+        let semantic_attempted = use_vector && text_hits < output_limit && !budget_exhausted;
+        let mut anchor_count = 0;
+        if semantic_attempted {
+            if let Some(anchors) = self
+                .semantic_entity_anchors(&space_id, query, &mut timings)
+                .await?
+            {
+                anchor_count = anchors.len();
                 let mut present: HashSet<String> = items
                     .iter()
                     .map(|assertion| assertion.base.id.to_string())
@@ -1074,10 +1144,15 @@ impl ToolHandler for SearchAssertionsHandler {
                         budget_exhausted = true;
                         break;
                     }
-                    let linked = match self
-                        .repo
-                        .find_by_resolved_entity(&space_id, &entity_id, SEMANTIC_LINK_FETCH_LIMIT)
-                        .await
+                    let linked = match timed(
+                        &mut timings.linked_read,
+                        self.repo.find_by_resolved_entity(
+                            &space_id,
+                            &entity_id,
+                            SEMANTIC_LINK_FETCH_LIMIT,
+                        ),
+                    )
+                    .await
                     {
                         Ok(linked) => linked,
                         Err(err) => {
@@ -1085,7 +1160,9 @@ impl ToolHandler for SearchAssertionsHandler {
                             continue;
                         }
                     };
-                    let linked = crate::current_read::filter(ctx, linked, "read:assertion").await?;
+                    let linked = Box::pin(timed(&mut timings.projection, discover(linked, None)))
+                        .await?
+                        .0;
                     for assertion in linked {
                         if !present.insert(assertion.base.id.to_string()) {
                             continue;
@@ -1098,7 +1175,7 @@ impl ToolHandler for SearchAssertionsHandler {
                         }
                         let Some(assertion) = self
                             .canonicalize_and_filter_assertion(
-                                &space_id,
+                                ctx,
                                 assertion,
                                 attributed_to,
                                 &mut entity_link_cache,
@@ -1120,6 +1197,25 @@ impl ToolHandler for SearchAssertionsHandler {
             }
         }
 
+        let elapsed = started.elapsed();
+        // Disjoint wall times. The remainder covers ranking, entity resolution,
+        // deduplication and time between batches. The outer read fence runs later.
+        let measured = index_time
+            + timings.scan_read
+            + timings.projection
+            + timings.provider
+            + timings.embedding
+            + timings.vector_search
+            + timings.linked_read;
+        tracing::info!(target: "recall_assertion_search", surface = "mcp",
+            elapsed_us = elapsed.as_micros(), index_failed, stopped_early,
+            limit = output_limit, partial_validation = input.partial_validation, budget_exhausted,
+            use_vector, semantic_attempted, anchor_count, text_hits, returned = items.len(),
+            index_us = index_time.as_micros(), scan_read_us = timings.scan_read.as_micros(),
+            projection_us = timings.projection.as_micros(), provider_us = timings.provider.as_micros(),
+            embed_us = timings.embedding.as_micros(), vector_us = timings.vector_search.as_micros(),
+            linked_read_us = timings.linked_read.as_micros(),
+            other_us = elapsed.saturating_sub(measured).as_micros(), "assertion search");
         let output = SearchAssertionsOutput {
             items,
             total,
@@ -1163,15 +1259,15 @@ impl SearchAssertionsHandler {
     async fn collect_in_result_order(
         &self,
         ctx: &ToolContext,
-        space_id: &str,
         candidates: Vec<Assertion>,
         query_lower: &str,
         query_terms: &[String],
-        status: Option<&str>,
+        input: &SearchAssertionsInput,
         attributed_to: Option<&str>,
         limit: usize,
         deadline: Option<std::time::Instant>,
         entity_link_cache: &mut HashMap<RecordId, CachedEntityLink>,
+        timings: &mut SearchTimings,
     ) -> McpResult<Collection> {
         let mut ids = HashSet::new();
         let mut ranked: Vec<(usize, usize, Assertion)> = candidates
@@ -1182,7 +1278,7 @@ impl SearchAssertionsHandler {
                     return None;
                 }
                 let score = search_assertion_score_if_match(&assertion, query_lower, query_terms)?;
-                assertion_matches_search_status(&assertion, status)
+                assertion_matches_search_status(&assertion, input.status.as_deref())
                     .then_some((score, index, assertion))
             })
             .collect();
@@ -1219,9 +1315,21 @@ impl SearchAssertionsHandler {
                 .into_iter()
                 .map(|(_, _, assertion)| assertion)
                 .collect();
-            let visible = crate::current_read::filter(ctx, records, "read:assertion").await?;
+            let visible = Box::pin(timed(
+                &mut timings.projection,
+                crate::current_read::filter_view(
+                    ctx,
+                    records,
+                    "read:assertion",
+                    usize::MAX,
+                    None,
+                    input.include_lapsed,
+                ),
+            ))
+            .await?
+            .0;
             let refs: Vec<&Assertion> = visible.iter().collect();
-            self.prefetch_entity_links(space_id, &refs, attributed_to, entity_link_cache)
+            self.prefetch_entity_links(ctx, &refs, attributed_to, entity_link_cache)
                 .await?;
             let mut visible = visible.into_iter();
             while let Some(assertion) = visible.next() {
@@ -1231,7 +1339,7 @@ impl SearchAssertionsHandler {
                     .unwrap_or_default();
                 let Some(assertion) = self
                     .canonicalize_and_filter_assertion(
-                        space_id,
+                        ctx,
                         assertion,
                         attributed_to,
                         entity_link_cache,
@@ -1284,12 +1392,12 @@ const SEMANTIC_LINK_FETCH_LIMIT: usize = 500;
 /// Per-call cache entry for a resolved assertion entity link: the merge
 /// redirect (if any) plus whether the canonical entity passes the requested
 /// `attributed_to` filter. One entity fetch per distinct link id per call.
-#[derive(Clone)]
+#[derive(Default)]
 struct CachedEntityLink {
     /// Survivor id when the linked entity is merged into a live survivor.
     redirect: Option<RecordId>,
     /// Whether the canonical (post-redirect) entity passes the
-    /// `attributed_to` filter. Always `true` when no filter was requested.
+    /// `attributed_to` filter. An unavailable entity cannot establish attribution.
     attributed: bool,
 }
 
@@ -1300,7 +1408,7 @@ impl SearchAssertionsHandler {
     #[allow(clippy::too_many_arguments)]
     async fn score_search_candidate(
         &self,
-        space_id: &str,
+        ctx: &ToolContext,
         assertion: Assertion,
         query_lower: &str,
         query_terms: &[String],
@@ -1316,205 +1424,107 @@ impl SearchAssertionsHandler {
             return Ok(None);
         }
         Ok(self
-            .canonicalize_and_filter_assertion(
-                space_id,
-                assertion,
-                attributed_to,
-                entity_link_cache,
-            )
+            .canonicalize_and_filter_assertion(ctx, assertion, attributed_to, entity_link_cache)
             .await?
             .map(|assertion| (score, assertion)))
     }
 
-    /// Warms `entity_link_cache` for every entity the given assertions link
-    /// to, with one query for the entities and one for merge survivors, so
-    /// canonicalising a page of candidates does not read entities one at a
-    /// time. Fills exactly what [`Self::resolve_entity_link`] would.
+    /// Load only the caller's current entity projections. An assertion can be
+    /// readable even when its linked entity or a merge survivor is unavailable.
+    async fn visible_link_entities(
+        &self,
+        ctx: &ToolContext,
+        ids: &[RecordId],
+    ) -> McpResult<Vec<Entity>> {
+        if ids.is_empty()
+            || crate::authz::authorize_preflight_scope(&ctx.authz, &ctx.principal, "read:entity")
+                .is_err()
+        {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .entity_repo
+            .get_many(&ctx.principal.space_id, ids, false)
+            .await
+            .map_err(|error| McpError::ExecutionError(error.to_string()))?;
+        crate::current_read::filter(ctx, rows, "read:entity").await
+    }
+
     async fn prefetch_entity_links(
         &self,
-        space_id: &str,
+        ctx: &ToolContext,
         assertions: &[&Assertion],
         attributed_to: Option<&str>,
-        entity_link_cache: &mut HashMap<RecordId, CachedEntityLink>,
+        cache: &mut HashMap<RecordId, CachedEntityLink>,
     ) -> McpResult<()> {
-        let mut wanted: Vec<RecordId> = Vec::new();
-        let mut seen: HashSet<RecordId> = HashSet::new();
+        let mut wanted = Vec::new();
         for assertion in assertions {
             for link in [&assertion.subject_entity, &assertion.object_entity]
                 .into_iter()
                 .flatten()
             {
-                let id = link.id();
-                if !entity_link_cache.contains_key(id) && seen.insert(id.clone()) {
-                    wanted.push(id.clone());
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    cache.entry(link.id().clone())
+                {
+                    wanted.push(link.id().clone());
+                    entry.insert(CachedEntityLink::default());
                 }
             }
         }
         if wanted.is_empty() {
             return Ok(());
         }
-        let entities = self
-            .entity_repo
-            .get_many(space_id, &wanted, false)
-            .await
-            .map_err(|e| McpError::ExecutionError(e.to_string()))?;
-        let survivor_ids: Vec<RecordId> = entities
+        let entities = Box::pin(self.visible_link_entities(ctx, &wanted)).await?;
+        let survivor_ids: Vec<_> = entities
             .iter()
             .filter(|entity| entity.is_merged())
             .filter_map(|entity| entity.redirect_to.as_ref().map(|link| link.id().clone()))
             .collect();
-        let survivors: HashMap<RecordId, Entity> = self
-            .entity_repo
-            .get_many(space_id, &survivor_ids, false)
-            .await
-            .map_err(|e| McpError::ExecutionError(e.to_string()))?
+        let survivors: HashMap<_, _> = Box::pin(self.visible_link_entities(ctx, &survivor_ids))
+            .await?
             .into_iter()
             .map(|entity| (entity.base.id.clone(), entity))
             .collect();
-        let found: HashMap<RecordId, Entity> = entities
-            .into_iter()
-            .map(|entity| (entity.base.id.clone(), entity))
-            .collect();
-        for id in wanted {
-            let cached = found.get(&id).map_or(
-                // Dangling link: visible (unattributed), as in resolve_entity_link.
-                CachedEntityLink {
-                    redirect: None,
-                    attributed: true,
-                },
-                |entity| {
-                    entity
-                        .redirect_to
-                        .as_ref()
-                        .filter(|_| entity.is_merged())
-                        .and_then(|link| survivors.get(link.id()))
-                        .map_or_else(
-                            || CachedEntityLink {
-                                redirect: None,
-                                attributed: entity_passes_attribution(entity, attributed_to),
-                            },
-                            |survivor| CachedEntityLink {
-                                redirect: Some(survivor.base.id.clone()),
-                                attributed: entity_passes_attribution(survivor, attributed_to),
-                            },
-                        )
-                },
-            );
-            entity_link_cache.insert(id, cached);
+        for entity in entities {
+            let mut cached = CachedEntityLink::default();
+            if let Some(target) = entity.redirect_to.as_ref().filter(|_| entity.is_merged()) {
+                if let Some(survivor) = survivors.get(target.id()) {
+                    cached.redirect = Some(survivor.base.id.clone());
+                    cached.attributed = entity_passes_attribution(survivor, attributed_to);
+                }
+            } else {
+                cached.attributed = entity_passes_attribution(&entity, attributed_to);
+            }
+            cache.insert(entity.base.id, cached);
         }
         Ok(())
     }
 
-    /// Canonicalizes both entity links and applies the `attributed_to`
-    /// filter. Returns `None` when a filter is present and no linked entity
-    /// passes it. An assertion with no resolved entity links is unattributed
-    /// and passes every filter — the same union semantics as an entity
-    /// without an `angel_protectees` key.
+    /// Keep links already present on an admitted assertion. Enrich them with
+    /// redirects and attribution only from readable, current entities.
     async fn canonicalize_and_filter_assertion(
         &self,
-        space_id: &str,
+        ctx: &ToolContext,
         mut assertion: Assertion,
         attributed_to: Option<&str>,
-        entity_link_cache: &mut HashMap<RecordId, CachedEntityLink>,
+        cache: &mut HashMap<RecordId, CachedEntityLink>,
     ) -> McpResult<Option<Assertion>> {
-        let subject = self
-            .resolve_entity_link(
-                space_id,
-                assertion.subject_entity.as_ref(),
-                attributed_to,
-                entity_link_cache,
-            )
+        self.prefetch_entity_links(ctx, &[&assertion], attributed_to, cache)
             .await?;
-        let object = self
-            .resolve_entity_link(
-                space_id,
-                assertion.object_entity.as_ref(),
-                attributed_to,
-                entity_link_cache,
-            )
-            .await?;
-
-        if attributed_to.is_some() && (subject.is_some() || object.is_some()) {
-            let passes = subject.as_ref().is_some_and(|(_, attributed)| *attributed)
-                || object.as_ref().is_some_and(|(_, attributed)| *attributed);
-            if !passes {
-                return Ok(None);
-            }
-        }
-
-        assertion.subject_entity = subject.map(|(link, _)| link);
-        assertion.object_entity = object.map(|(link, _)| link);
-        Ok(Some(assertion))
-    }
-
-    /// Resolves a link to its canonical (post-merge) form and evaluates the
-    /// `attributed_to` filter against the canonical entity.
-    async fn resolve_entity_link(
-        &self,
-        space_id: &str,
-        link: Option<&Link<Entity>>,
-        attributed_to: Option<&str>,
-        entity_link_cache: &mut HashMap<RecordId, CachedEntityLink>,
-    ) -> McpResult<Option<(Link<Entity>, bool)>> {
-        let Some(link) = link else {
-            return Ok(None);
-        };
-        if let Some(cached) = entity_link_cache.get(link.id()) {
-            let canonical = cached
-                .redirect
-                .as_ref()
-                .map_or_else(|| link.clone(), |entity_id| Link::new(entity_id.clone()));
-            return Ok(Some((canonical, cached.attributed)));
-        }
-        let entity = self
-            .entity_repo
-            .get(space_id, link.id())
-            .await
-            .map_err(|e| McpError::ExecutionError(e.to_string()))?;
-        let Some(entity) = entity else {
-            // Dangling link: nothing to evaluate attribution against, so it
-            // stays visible (unattributed), matching the entity union rule.
-            entity_link_cache.insert(
-                link.id().clone(),
-                CachedEntityLink {
-                    redirect: None,
-                    attributed: true,
-                },
-            );
-            return Ok(Some((link.clone(), true)));
-        };
-        if entity.is_merged() {
-            if let Some(redirect_to) = entity.redirect_to.as_ref() {
-                if let Some(survivor_entity) = self
-                    .entity_repo
-                    .get(space_id, redirect_to.id())
-                    .await
-                    .map_err(|e| McpError::ExecutionError(e.to_string()))?
-                {
-                    // Attribution follows the survivor — that is the entity
-                    // the returned link points at.
-                    let attributed = entity_passes_attribution(&survivor_entity, attributed_to);
-                    let survivor = redirect_to.id().clone();
-                    entity_link_cache.insert(
-                        link.id().clone(),
-                        CachedEntityLink {
-                            redirect: Some(survivor.clone()),
-                            attributed,
-                        },
-                    );
-                    return Ok(Some((Link::new(survivor), attributed)));
+        let linked = assertion.subject_entity.is_some() || assertion.object_entity.is_some();
+        let mut attributed = false;
+        for link in [&mut assertion.subject_entity, &mut assertion.object_entity]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(entry) = cache.get(link.id()) {
+                attributed |= entry.attributed;
+                if let Some(survivor) = &entry.redirect {
+                    *link = Link::new(survivor.clone());
                 }
             }
         }
-        let attributed = entity_passes_attribution(&entity, attributed_to);
-        entity_link_cache.insert(
-            link.id().clone(),
-            CachedEntityLink {
-                redirect: None,
-                attributed,
-            },
-        );
-        Ok(Some((link.clone(), attributed)))
+        Ok((attributed_to.is_none() || !linked || attributed).then_some(assertion))
     }
 }
 
@@ -1568,20 +1578,22 @@ fn assertion_search_text(assertion: &Assertion) -> String {
     parts.join(" ").to_lowercase()
 }
 
-fn assertion_matches_search_status(assertion: &Assertion, status: Option<&str>) -> bool {
-    let Some(status) = status else {
-        return true;
-    };
-    let expected = match status {
+fn assertion_status(status: &str) -> Option<ResolutionStatus> {
+    Some(match status {
         "pending" => ResolutionStatus::Pending,
         "resolved" => ResolutionStatus::Resolved,
         "failed" => ResolutionStatus::Failed,
         "abstained" => ResolutionStatus::Abstained,
         "partial" => ResolutionStatus::Partial,
         "superseded" => ResolutionStatus::Superseded,
-        _ => return true,
-    };
-    assertion.resolution_status == expected
+        _ => return None,
+    })
+}
+
+fn assertion_matches_search_status(assertion: &Assertion, status: Option<&str>) -> bool {
+    status
+        .and_then(assertion_status)
+        .is_none_or(|expected| assertion.resolution_status == expected)
 }
 
 fn normalize_assertion_label(value: &str) -> String {
@@ -1672,38 +1684,50 @@ fn assertion_search_score(text: &str, query: &str, terms: &[String]) -> usize {
         .count()
 }
 
-fn assertion_search_result_key(assertion: &Assertion) -> String {
-    [
-        assertion.subject_entity.as_ref().map_or_else(
+#[derive(PartialEq, Eq, Hash)]
+enum AssertionSearchObject {
+    Entity(RecordId),
+    Unlinked {
+        text: String,
+        literal: Option<Value>,
+    },
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct AssertionSearchResultKey {
+    subject: String,
+    predicate: String,
+    object: AssertionSearchObject,
+    status: ResolutionStatus,
+    citation: AssertionCitationKey,
+}
+
+fn assertion_search_result_key(assertion: &Assertion) -> AssertionSearchResultKey {
+    AssertionSearchResultKey {
+        subject: assertion.subject_entity.as_ref().map_or_else(
             || normalize_assertion_label(&assertion.subject_text),
             |entity| entity.id().to_string(),
         ),
-        normalize_predicate_key(
+        predicate: normalize_predicate_key(
             assertion
                 .predicate_id
                 .as_deref()
                 .unwrap_or(&assertion.predicate_raw),
         ),
-        assertion
-            .object_entity
-            .as_ref()
-            .map(|entity| entity.id().to_string())
-            .or_else(|| {
-                assertion
+        object: assertion.object_entity.as_ref().map_or_else(
+            || AssertionSearchObject::Unlinked {
+                text: assertion
                     .object_text
                     .as_deref()
                     .map(normalize_assertion_label)
-            })
-            .unwrap_or_else(|| {
-                assertion
-                    .object_literal
-                    .as_ref()
-                    .map(Value::to_string)
-                    .unwrap_or_default()
-            }),
-        format!("{:?}", assertion.resolution_status),
-    ]
-    .join("\u{1f}")
+                    .unwrap_or_default(),
+                literal: assertion.object_literal.clone(),
+            },
+            |entity| AssertionSearchObject::Entity(entity.id().clone()),
+        ),
+        status: assertion.resolution_status,
+        citation: assertion.citation_key(),
+    }
 }
 
 fn normalize_predicate_key(value: &str) -> String {
@@ -1838,6 +1862,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         repo.create(assertion).await.expect("create assertion")
@@ -1896,6 +1922,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         let mut ordinary = inventory.clone();
@@ -1987,6 +2015,8 @@ mod tests {
                 subject_entity_type: None,
                 object_entity_type: None,
                 significance: None,
+                temporal_scope: None,
+                currentness: None,
                 lifecycle_tier: "active".to_string(),
             };
             repo.create(assertion).await.expect("create assertion")
@@ -2023,6 +2053,7 @@ mod tests {
             },
         );
 
+        LIST_CANDIDATES.with(|count| count.set(0));
         let response = handler
             .execute(
                 &ctx,
@@ -2040,6 +2071,7 @@ mod tests {
         let data = response.data.expect("tool data");
         assert_eq!(data.items.len(), 1);
         assert_eq!(data.items[0].predicate_raw, "depends_on");
+        assert_eq!(LIST_CANDIDATES.with(std::cell::Cell::get), 1);
     }
 
     #[tokio::test]
@@ -2085,6 +2117,8 @@ mod tests {
                 subject_entity_type: None,
                 object_entity_type: None,
                 significance: None,
+                temporal_scope: None,
+                currentness: None,
                 lifecycle_tier: "active".to_string(),
             };
             repo.create(assertion).await.expect("create assertion");
@@ -2304,6 +2338,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         repo.create(assertion).await.expect("create assertion");
@@ -2397,6 +2433,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         repo.create(assertion).await.expect("create assertion");
@@ -2479,6 +2517,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         repo.create(assertion).await.expect("create assertion");
@@ -2529,7 +2569,7 @@ mod tests {
         let handler = SearchAssertionsHandler::new(storage.clone());
         let repo = FixtureAssertions::new(storage.clone());
 
-        create_test_assertion(
+        let service = create_test_assertion(
             &repo,
             "assertion:00000000-0000-0000-0000-000000000101",
             "Service A",
@@ -2537,14 +2577,12 @@ mod tests {
             "Platform B",
         )
         .await;
-        create_test_assertion(
-            &repo,
-            "assertion:00000000-0000-0000-0000-000000000103",
-            "Service A",
-            "depends on",
-            "Platform B",
-        )
-        .await;
+        let mut retry = reextract(&service, service.base.created_at);
+        retry.predicate_raw = "depends on".into();
+        AssertionRepository::new(storage.clone())
+            .create(retry)
+            .await
+            .expect("store the alternative predicate spelling for the same passage");
         create_test_assertion(
             &repo,
             "assertion:00000000-0000-0000-0000-000000000102",
@@ -2636,30 +2674,27 @@ mod tests {
         )
         .await;
         merged_link_assertion.object_entity = Some(Link::new(merged_platform_id));
+        let mut canonical_link_assertion = reextract(
+            &merged_link_assertion,
+            merged_link_assertion.base.created_at,
+        );
         let merged_assertion_id = merged_link_assertion.base.id.clone();
         repo.update("default", &merged_assertion_id, merged_link_assertion)
             .await
             .expect("update merged assertion");
 
-        let mut canonical_link_assertion = create_test_assertion(
-            &repo,
-            "assertion:00000000-0000-0000-0000-000000000302",
-            "Service A",
-            "depends on",
-            "Platform B",
-        )
-        .await;
+        canonical_link_assertion.predicate_raw = "depends on".to_string();
         canonical_link_assertion.object_entity = Some(Link::new(canonical_platform_id.clone()));
-        let canonical_assertion_id = canonical_link_assertion.base.id.clone();
-        repo.update("default", &canonical_assertion_id, canonical_link_assertion)
+        AssertionRepository::new(storage.clone())
+            .create(canonical_link_assertion)
             .await
-            .expect("update canonical assertion");
+            .expect("create canonical assertion over the same passage");
 
         let ctx = ToolContext::new(
             storage,
             elephant_policy::Principal {
                 space_id: "default".to_string(),
-                scopes: std::iter::once("read:assertion".to_string()).collect(),
+                scopes: ["read:assertion", "read:entity"].map(str::to_owned).into(),
                 clearances: vec![elephant_policy::Clearance {
                     policy_id: "default".to_string(),
                     max_level: 0,
@@ -2710,6 +2745,119 @@ mod tests {
                 purpose: std::collections::HashSet::new(),
             },
         )
+    }
+
+    async fn assert_search_redirect(
+        handler: &SearchAssertionsHandler,
+        ctx: &ToolContext,
+        original: &RecordId,
+        visible_survivor: Option<&RecordId>,
+    ) {
+        // Text search prefetches the entities as a batch. Entity lookup starts
+        // with a cold cache and the link carried by the admitted assertion.
+        for params in [
+            json!({"query":"observation", "use_vector":false}),
+            json!({"query":"observation", "use_vector":false, "partial_validation":true}),
+            json!({"entity_id":original.to_string()}),
+        ] {
+            for filtered in [false, true] {
+                let mut params = params.clone();
+                if filtered {
+                    params["filters"] = json!({"attributed_to":"child-a"});
+                }
+                let response = handler.execute(ctx, params).await.expect("search");
+                let output: ToolResponse<SearchAssertionsOutput> =
+                    serde_json::from_value(response).expect("decode response");
+                let data = output.data.expect("assertion search is authorized");
+                if filtered && visible_survivor.is_none() {
+                    assert_eq!(data.total, 0);
+                    assert!(data.items.is_empty());
+                } else {
+                    assert_eq!(data.total, 1);
+                    assert_eq!(data.items.len(), 1);
+                    assert_eq!(
+                        data.items[0].object_entity.as_ref().map(Link::id),
+                        Some(visible_survivor.unwrap_or(original))
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture and its repository handles alive through all assertions"
+    )]
+    async fn search_assertions_redirects_require_current_entities_and_entity_scope() {
+        let storage = indexed_memory_storage().await;
+        let original = RecordId::new_v4(TableName::Entity);
+        let target = RecordId::new_v4(TableName::Entity);
+        let mut alias = create_test_entity(&original.to_string(), "Old name");
+        alias.status = EntityStatus::Merged;
+        alias.redirect_to = Some(Link::new(target.clone()));
+        alias.base.security.labels.push("original".into());
+        let mut survivor = create_test_entity(&target.to_string(), "Current name");
+        survivor.base.security.labels.push("survivor".into());
+        survivor.metadata = json!({"angel_protectees":["child-a"]});
+        let entities = EntityRepository::new(storage.clone());
+        entities.create(alias.clone()).await.expect("alias");
+        entities.create(survivor.clone()).await.expect("survivor");
+        let mut assertion = ranked_fixture_assertion(
+            "Field observation",
+            "Old name",
+            ResolutionStatus::Resolved,
+            0,
+            Utc::now(),
+        );
+        assertion.object_entity = Some(Link::new(original.clone()));
+        FixtureAssertions::new(storage.clone())
+            .create(assertion)
+            .await
+            .expect("assertion");
+        let handler = SearchAssertionsHandler::new(storage.clone());
+
+        for (entity_scope, visible_labels) in [
+            (false, &["original", "survivor"][..]),
+            (true, &["original"][..]),
+            (true, &["survivor"][..]),
+            (true, &["original", "survivor"][..]),
+        ] {
+            let mut ctx = read_assertion_ctx(storage.clone());
+            if entity_scope {
+                ctx.principal.scopes.insert("read:entity".into());
+            }
+            ctx.principal.clearances[0].labels = visible_labels
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect();
+            let visible = (entity_scope && visible_labels.len() == 2).then_some(&target);
+            assert_search_redirect(&handler, &ctx, &original, visible).await;
+        }
+
+        // Even a principal cleared for both rows loses the redirect when
+        // either one's claimed source support cannot be established.
+        let mut ctx = read_assertion_ctx(storage);
+        ctx.principal.scopes.insert("read:entity".into());
+        ctx.principal.clearances[0].labels = ["original", "survivor"].map(str::to_owned).into();
+        let missing_source = RecordId::new_v4(TableName::Source);
+        alias.base.provenance.sources.push(missing_source.clone());
+        entities
+            .update("default", &original, alias.clone())
+            .await
+            .expect("stale alias");
+        assert_search_redirect(&handler, &ctx, &original, None).await;
+        alias.base.provenance.sources.clear();
+        entities
+            .update("default", &original, alias)
+            .await
+            .expect("restore alias");
+        survivor.base.provenance.sources.push(missing_source);
+        entities
+            .update("default", &target, survivor)
+            .await
+            .expect("stale survivor");
+        assert_search_redirect(&handler, &ctx, &original, None).await;
     }
 
     /// Fixture for the attribution filter tests. Entities:
@@ -2821,7 +2969,8 @@ mod tests {
     )]
     async fn search_with_params(storage: StorageClient, params: Value) -> SearchAssertionsOutput {
         let handler = SearchAssertionsHandler::new(storage.clone());
-        let ctx = read_assertion_ctx(storage);
+        let mut ctx = read_assertion_ctx(storage);
+        ctx.principal.scopes.insert("read:entity".into());
         let response = handler.execute(&ctx, params).await.expect("tool response");
         let response: ToolResponse<SearchAssertionsOutput> =
             serde_json::from_value(response).expect("decode response");
@@ -2985,6 +3134,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         repo.create(assertion).await.expect("create assertion");
@@ -3264,8 +3415,20 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         }
+    }
+
+    fn reextract(original: &Assertion, created_at: chrono::DateTime<Utc>) -> Assertion {
+        let mut assertion = original.clone();
+        assertion.base.id = RecordId::new_v4(TableName::Assertion);
+        assertion.assertion_key = format!("reextract-{}", assertion.base.id);
+        assertion.base.created_at = created_at;
+        assertion.observed_at = created_at;
+        assertion.asserted_at = created_at;
+        assertion
     }
 
     /// Thirty candidates with different text scores, ties on score and on
@@ -3280,6 +3443,7 @@ mod tests {
         let fixtures = FixtureAssertions::new(storage.clone());
         let epoch = Utc::now();
         let objects = ["wonder rabbit hole", "wonder rabbit", "rabbit", "wonder"];
+        let mut originals = Vec::new();
         for index in 0..30_i64 {
             let i = usize::try_from(index).unwrap();
             let subject = if i % 6 == 5 {
@@ -3297,32 +3461,31 @@ mod tests {
             let assertion =
                 ranked_fixture_assertion(&subject, objects[i % 4], status, level, created_at);
             let source = (i % 9 == 8).then(|| RecordId::new_v4(TableName::Source));
-            fixtures
+            let stored = fixtures
                 .create_with_source(assertion, source)
                 .await
                 .unwrap();
+            if i < 5 {
+                originals.push(stored);
+            }
         }
-        // A denied duplicate that leads its key: it must not take the key from
-        // the eligible representative after it.
-        let leading = ranked_fixture_assertion(
-            "Person 0",
-            objects[0],
-            ResolutionStatus::Resolved,
-            5,
-            epoch + chrono::Duration::minutes(5),
-        );
-        fixtures.create(leading).await.unwrap();
-        // Visible duplicates of earlier result keys, older and newer.
-        for (index, minutes) in [(0_usize, 7_i64), (1, -3), (2, 2), (4, 0)] {
-            let subject = format!("Person {}", index % 11);
-            let assertion = ranked_fixture_assertion(
-                &subject,
-                objects[index % 4],
-                ResolutionStatus::Resolved,
-                0,
+        // Reuse each cited passage for its retries. The first is a denied
+        // duplicate ranking ahead of its eligible representative.
+        let repository = AssertionRepository::new(storage.clone());
+        for (index, minutes, level) in [
+            (0_usize, -5_i64, 5),
+            (0, 7, 0),
+            (1, -3, 0),
+            (2, 2, 0),
+            (4, 0, 0),
+        ] {
+            let mut assertion = reextract(
+                &originals[index],
                 epoch - chrono::Duration::minutes(minutes),
             );
-            fixtures.create(assertion).await.unwrap();
+            assertion.resolution_status = ResolutionStatus::Resolved;
+            assertion.base.security.level = level;
+            repository.create(assertion).await.unwrap();
         }
     }
 
@@ -3360,6 +3523,91 @@ mod tests {
         let response: ToolResponse<SearchAssertionsOutput> =
             serde_json::from_value(response).expect("decode response");
         Ok(response.data.expect("tool data"))
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture and its repository handles alive through all assertions"
+    )]
+    async fn text_search_preserves_distinct_citations_and_events_across_retries() {
+        let storage = indexed_memory_storage().await;
+        let fixtures = FixtureAssertions::new(storage.clone());
+        let repository = AssertionRepository::new(storage.clone());
+        let epoch = Utc::now();
+        let mut first = ranked_fixture_assertion(
+            "Alice",
+            "wonder rabbit hole",
+            ResolutionStatus::Resolved,
+            0,
+            epoch,
+        );
+        first.source_event_time = Some(epoch - chrono::Duration::days(7));
+        let first = fixtures.create(first).await.unwrap();
+
+        // Same claim and event in an independently stored immutable revision.
+        let mut independent = reextract(&first, epoch + chrono::Duration::minutes(1));
+        independent.evidence.revision = Link::new(RecordId::new_v4(TableName::DocRevision));
+        let independent = fixtures.create(independent).await.unwrap();
+
+        // The same passage also supports a separately dated occurrence.
+        let mut later_event = reextract(&first, epoch + chrono::Duration::minutes(2));
+        later_event.source_event_time = Some(epoch - chrono::Duration::days(1));
+        let later_event = repository.create(later_event).await.unwrap();
+
+        // A re-extraction of the original occurrence wins its rank tie on recency.
+        let retry = reextract(&first, epoch + chrono::Duration::minutes(3));
+        let retry = repository.create(retry).await.unwrap();
+
+        let expected = [retry.base.id, later_event.base.id, independent.base.id];
+        for (limit, partial, expected_total, exact) in [
+            (10, None, 3, None),
+            (10, Some(true), 3, None),
+            (2, None, 3, None),
+            (2, Some(true), 2, Some(false)),
+        ] {
+            let result = ranked_search(&storage, limit, partial).await.unwrap();
+            let ids: Vec<_> = result.items.into_iter().map(|item| item.base.id).collect();
+            assert_eq!(ids, expected[..limit.min(expected.len())]);
+            assert_eq!((result.total, result.total_exact), (expected_total, exact));
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture and its repository handles alive through all assertions"
+    )]
+    async fn ranked_search_distinguishes_literals_with_the_same_label_and_citation() {
+        let storage = indexed_memory_storage().await;
+        let fixtures = FixtureAssertions::new(storage.clone());
+        let repository = AssertionRepository::new(storage.clone());
+        let epoch = Utc::now();
+        let mut first = ranked_fixture_assertion(
+            "Field report",
+            "estimate between ten and twenty",
+            ResolutionStatus::Resolved,
+            0,
+            epoch,
+        );
+        first.object_literal = Some(serde_json::json!(10));
+        let first = fixtures.create(first).await.unwrap();
+        let mut second = reextract(&first, epoch + chrono::Duration::minutes(1));
+        second.object_literal = Some(serde_json::json!(20));
+        let second = repository.create(second).await.unwrap();
+        let retry = repository
+            .create(reextract(&first, epoch + chrono::Duration::minutes(2)))
+            .await
+            .unwrap();
+
+        for partial in [None, Some(true)] {
+            let result = ranked_query(&storage, "estimate", 10, partial, None)
+                .await
+                .unwrap();
+            let ids: Vec<_> = result.items.iter().map(|row| &row.base.id).collect();
+            assert_eq!(ids, [&retry.base.id, &second.base.id]);
+            assert_eq!(result.total, 2);
+        }
     }
 
     /// Early termination returns exactly the complete path's items, byte for
@@ -3596,6 +3844,231 @@ mod tests {
         }
     }
 
+    // Seed through the real repositories, then clone native rows in batches.
+    // The first and last IDs are always a miss and a hit, respectively.
+    async fn sparse_native_fixture(tail: bool) -> (StorageClient, Vec<String>) {
+        use elephant_storage::surreal::thing_from_record_id;
+        use surrealdb::sql::Value as Sql;
+        let storage = StorageClient::new_memory().await.unwrap();
+        crate::retrieval_test_support::initialize_source_support(&storage)
+            .await
+            .unwrap();
+        let fixtures = FixtureAssertions::new(storage.clone());
+        let record = |table, i: u32| RecordId::new(table, uuid::Uuid::from_u128(u128::from(i)));
+        for (i, predicate) in [(1, "visits"), (14_000, "requires_action")] {
+            let mut row = ranked_fixture_assertion(
+                predicate,
+                "task",
+                ResolutionStatus::Resolved,
+                0,
+                Utc::now(),
+            );
+            row.base.id = record(TableName::Assertion, i);
+            row.predicate_raw = predicate.into();
+            fixtures.create(row).await.unwrap();
+        }
+        drop(fixtures);
+        for (table, sort) in [
+            (TableName::Doc, "text"),
+            (TableName::DocRevision, "text"),
+            (TableName::Assertion, "predicate_raw"),
+        ] {
+            let mut response = storage
+                .query_checked(&format!("SELECT * FROM {table} ORDER BY {sort} DESC"))
+                .await
+                .unwrap();
+            let raw: surrealdb::Value = response.take(0).unwrap();
+            let Sql::Array(templates) = raw.into_inner() else {
+                panic!("missing templates");
+            };
+            assert_eq!(templates.len(), 2);
+            let mut rows = Vec::new();
+            for i in 2..14_000 {
+                let Sql::Object(mut row) = templates[usize::from(sparse_hit(i, tail))].clone()
+                else {
+                    panic!("missing row");
+                };
+                row.insert("id".into(), thing_from_record_id(&record(table, i)).into());
+                match table {
+                    TableName::Doc => {
+                        row.insert(
+                            "rendition_key".into(),
+                            record(TableName::Assertion, i).to_string().into(),
+                        );
+                    }
+                    TableName::DocRevision => {
+                        row.insert(
+                            "doc".into(),
+                            thing_from_record_id(&record(TableName::Doc, i)).into(),
+                        );
+                    }
+                    _ => {
+                        row.insert("assertion_key".into(), format!("fixture-{i}").into());
+                        let Some(Sql::Object(evidence)) = row.get_mut("evidence") else {
+                            panic!("missing evidence");
+                        };
+                        evidence.insert(
+                            "revision".into(),
+                            record(TableName::DocRevision, i).to_string().into(),
+                        );
+                    }
+                }
+                rows.push(Sql::Object(row));
+                if rows.len() == 256 || i == 13_999 {
+                    storage
+                        .query_bind_checked(
+                            &format!("INSERT INTO {table} $rows RETURN NONE"),
+                            elephant_storage::bindings! {
+                                "rows" => Sql::Array(std::mem::take(&mut rows).into())
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        let expected: Vec<_> = (1..=14_000)
+            .filter(|i| sparse_hit(*i, tail))
+            .map(|i| record(TableName::Assertion, i).to_string())
+            .collect();
+        assert_eq!(expected.len(), 600);
+        (storage, expected)
+    }
+
+    fn sparse_hit(i: u32, tail: bool) -> bool {
+        if tail {
+            i > 13_400
+        } else {
+            i * 600 / 14_000 != (i - 1) * 600 / 14_000
+        }
+    }
+
+    // Expand two real, verified passages into distinct doc/revision/assertion
+    // triples via the managed snapshot path, outside the timed read.
+    async fn sparse_embedded_fixture(tail: bool) -> (StorageClient, Vec<String>) {
+        use sha2::{Digest, Sha256};
+        let storage = StorageClient::new_embedded().await.unwrap();
+        let fixtures = FixtureAssertions::new(storage.clone());
+        for predicate in ["visits", "requires_action"] {
+            let mut row = ranked_fixture_assertion(
+                predicate,
+                "task",
+                ResolutionStatus::Resolved,
+                0,
+                Utc::now(),
+            );
+            row.predicate_raw = predicate.to_owned();
+            fixtures.create(row).await.unwrap();
+        }
+        drop(fixtures);
+        let path = std::env::temp_dir().join(format!("sparse-{}.json", uuid::Uuid::new_v4()));
+        storage.export_snapshot(&path).await.unwrap();
+        let mut live: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut snapshot: Value = serde_json::from_str(live["data"].as_str().unwrap()).unwrap();
+        let tables = &mut snapshot["tables"];
+        let mut expected = Vec::new();
+        for table in ["assertion", "doc", "doc_revision"] {
+            let mut templates = tables[table].take().as_array().unwrap().clone();
+            templates.sort_by_key(|row| {
+                row["predicate_raw"] == "requires_action"
+                    || row["text"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("requires_action "))
+            });
+            assert_eq!(templates.len(), 2);
+            let mut rows = Vec::new();
+            for i in 1_u32..=14_000 {
+                let hit = sparse_hit(i, tail);
+                let mut row = templates[usize::from(hit)].clone();
+                let id = uuid::Uuid::from_u128(u128::from(i));
+                row["id"] = json!(format!("{table}:{id}"));
+                match table {
+                    "assertion" => {
+                        row["assertion_key"] = json!(format!("fixture-{id}"));
+                        row["evidence"]["revision"] = json!(format!("doc_revision:{id}"));
+                        if hit {
+                            expected.push(format!("assertion:{id}"));
+                        }
+                    }
+                    "doc" => row["rendition_key"] = json!(format!("assertion:{id}")),
+                    _ => row["doc"] = json!(format!("doc:{id}")),
+                }
+                rows.push(row);
+            }
+            tables[table] = Value::Array(rows);
+        }
+        let data = serde_json::to_string(&snapshot).unwrap();
+        drop(snapshot);
+        live["sha256"] = json!(hex::encode(Sha256::digest(data.as_bytes())));
+        live["data"] = Value::String(data);
+        std::fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+        drop(live);
+        let imported = storage.import_snapshot(&path).await;
+        std::fs::remove_file(path).unwrap();
+        imported.unwrap();
+        assert_eq!(expected.len(), 600);
+        (storage, expected)
+    }
+
+    #[tokio::test]
+    #[ignore = "14,000 assertions with distinct backing documents per layout"]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "The dispatcher owns the context and serves all six pages of each fixture."
+    )]
+    async fn sparse_predicate_scale() {
+        for (native, tail) in [(false, false), (false, true), (true, false), (true, true)] {
+            eprintln!("starting native={native} tail={tail}");
+            let (storage, expected) = if native {
+                sparse_native_fixture(tail).await
+            } else {
+                sparse_embedded_fixture(tail).await
+            };
+            let ctx = read_assertion_ctx(storage.clone())
+                .with_read_deadline(std::time::Duration::from_secs(40));
+            let mut dispatcher = crate::handlers::ToolDispatcher::new(ctx);
+            dispatcher.register(ListAssertionsHandler::new(storage));
+            let mut params = json!({"predicate":"requires_action", "limit":100});
+            for (page, ids) in expected.chunks(100).enumerate() {
+                let before = crate::current_read::PROJECTED.with(std::cell::Cell::get);
+                LIST_CANDIDATES.with(|count| count.set(0));
+                let started = std::time::Instant::now();
+                let result = Box::pin(dispatcher.execute("list_assertions", params.clone())).await;
+                let elapsed = started.elapsed();
+                let projected = crate::current_read::PROJECTED.with(std::cell::Cell::get) - before;
+                let candidates = LIST_CANDIDATES.with(std::cell::Cell::get);
+                eprintln!(
+                    "native={native} tail={tail} page={page} candidates={candidates} elapsed={elapsed:?} projected={projected} error={:?}",
+                    result.as_ref().err()
+                );
+
+                let response: ToolResponse<ListAssertionsOutput> =
+                    serde_json::from_value(result.unwrap()).unwrap();
+                let output = response.data.unwrap();
+                assert_eq!(
+                    output
+                        .items
+                        .iter()
+                        .map(|a| a.base.id.to_string())
+                        .collect::<Vec<_>>(),
+                    ids
+                );
+                assert_eq!(output.has_more, page < 5);
+                assert_eq!(
+                    output.next_cursor.as_deref(),
+                    if page < 5 {
+                        ids.last().unwrap().strip_prefix("assertion:")
+                    } else {
+                        None
+                    }
+                );
+                assert_eq!(candidates, projected);
+                assert_eq!(projected, ids.len() + usize::from(output.has_more));
+                params["cursor"] = json!(output.next_cursor);
+            }
+        }
+    }
+
     /// `list_assertions` as it was before rows were filtered before
     /// projection: project every row of each page, then filter.
     #[expect(
@@ -3737,6 +4210,9 @@ mod tests {
         let mut fewer = 0;
         for filters in [
             serde_json::json!({ "predicate": "requires_action" }),
+            serde_json::json!({ "predicate": "action" }),
+            serde_json::json!({ "predicate": "ACTION" }),
+            serde_json::json!({ "predicate": "absent", "status": "unknown" }),
             serde_json::json!({ "status": "resolved" }),
             serde_json::json!({ "predicate": "requires_action", "status": "resolved" }),
             serde_json::json!({}),

@@ -311,7 +311,8 @@ pub fn durable_failure_text(error: &anyhow::Error) -> String {
 #[must_use]
 pub fn classify_extraction_code(code: &str) -> Option<FailureClass> {
     match code {
-        "provider_server_error"
+        "first_extraction_output_invalid"
+        | "provider_server_error"
         | "provider_connection_reset"
         | "provider_response_incomplete"
         | "provider_stream_stalled"
@@ -321,7 +322,8 @@ pub fn classify_extraction_code(code: &str) -> Option<FailureClass> {
             Some(FailureClass::ConfigurationBlocked)
         }
         // The node's own content: never retried on words in the provider body.
-        "provider_request_invalid"
+        "extraction_output_invalid"
+        | "provider_request_invalid"
         | "provider_request_too_large"
         | "provider_context_limit"
         | "content_filtered"
@@ -370,6 +372,7 @@ fn classify_storage(error: &StorageError) -> FailureClass {
         StorageError::ErasureInProgress
         | StorageError::ConnectionError(_)
         | StorageError::TransactionError(_) => FailureClass::Transient,
+        error if error.publication_refusal_code().is_some() => FailureClass::Terminal,
         StorageError::Conflict(_) => FailureClass::Transient,
         // The embedded standing-authority fence returns Conflict, which already
         // receives bounded retries. Preserve that policy for the two exact native

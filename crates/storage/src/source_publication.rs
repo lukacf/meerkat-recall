@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use chrono::Utc;
 use elephant_types::publication::{
     OperationReceipt, OperationState, SourceAuthorizationEnvelope, SourceAuthorizationSnapshot,
-    SourceHead, SourcePrecondition, SourceRevision, SourceVisibility, MAX_SOURCE_TEXT_BYTES,
+    SourceHead, SourcePrecondition, SourceReview, SourceRevision, SourceVisibility,
+    MAX_SOURCE_TEXT_BYTES,
 };
 use elephant_types::records::{Source, SourceType, SpaceConfig};
 use elephant_types::{RecordId, TableName};
@@ -28,7 +29,7 @@ struct ControlPayloadDb {
 
 pub(crate) const HEAD_TABLE: &str = "source_head";
 /// Control rows per batched fresh read.
-const CONTROL_READ_BATCH: usize = 512;
+pub(crate) const CONTROL_READ_BATCH: usize = 512;
 pub(crate) const REVISION_TABLE: &str = "source_revision";
 pub(crate) const OPERATION_TABLE: &str = "source_operation";
 
@@ -132,6 +133,8 @@ pub(crate) struct SourceIdentity {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredOperation {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) has_review_record: bool,
     pub receipt: OperationReceipt,
     pub request_fingerprint: String,
     pub input_fingerprint: String,
@@ -179,6 +182,13 @@ impl SourceAcceptanceOutcome {
 #[derive(Debug, Clone)]
 pub struct SourcePublicationRepository {
     pub(crate) client: StorageClient,
+}
+
+/// Internal replay retains the immutable decision; a caller submitting a revision owns its decision.
+#[derive(Debug, Clone)]
+pub(crate) enum RevisionDecision {
+    Retain,
+    Submitted(Option<SourceReview>),
 }
 
 impl SourcePublicationRepository {
@@ -295,13 +305,40 @@ impl SourcePublicationRepository {
         revision_id: &str,
     ) -> StorageResult<Option<SourceRevision>> {
         Ok(self
-            .read_control::<StoredRevision>(
-                REVISION_TABLE,
-                &revision_key(space_id, source_id, revision_id),
-                space_id,
-            )
+            .immutable_revision(space_id, source_id, revision_id)
             .await?
             .map(|row| row.revision))
+    }
+
+    /// Most recently accepted decision for this content revision, including an explicit absence.
+    /// Immutable graph certificates continue to use [`Self::revision`].
+    ///
+    /// # Errors
+    /// Rejects inconsistent generation authority and propagates storage failures.
+    pub async fn latest_decided_revision(
+        &self,
+        space: &str,
+        source: &RecordId,
+        revision: &str,
+    ) -> StorageResult<Option<SourceRevision>> {
+        let Some(row) = self.immutable_revision(space, source, revision).await? else {
+            return Ok(None);
+        };
+        self.latest_revision(space, row).await
+    }
+
+    pub(crate) async fn immutable_revision(
+        &self,
+        space: &str,
+        source: &RecordId,
+        revision: &str,
+    ) -> StorageResult<Option<StoredRevision>> {
+        self.read_control(
+            REVISION_TABLE,
+            &revision_key(space, source, revision),
+            space,
+        )
+        .await
     }
 
     /// Atomically accepts immutable input, a desired head, and an operation.
@@ -312,6 +349,33 @@ impl SourcePublicationRepository {
     ) -> impl std::future::Future<Output = StorageResult<OperationReceipt>> + '_ {
         // Keep the owned request and acceptance state off the caller's future.
         Box::pin(self.accept_inner(request, None, None, None, None, None, None))
+    }
+
+    /// Accept an authenticated consumer decision alongside its immutable source revision.
+    /// A replay may supply a later decision time while preserving the original observation.
+    pub async fn accept_with_decision(
+        &self,
+        mut request: AcceptSourceRevision,
+        decision: Option<SourceReview>,
+        actor: &str,
+    ) -> StorageResult<OperationReceipt> {
+        if let Some(review) = &decision {
+            review.validate(actor, &request.revision_id)?;
+        }
+        request.request_fingerprint =
+            decision_fingerprint(request.request_fingerprint, decision.as_ref())?;
+        Box::pin(self.accept_inner_outcome(
+            request,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            RevisionDecision::Submitted(decision),
+        ))
+        .await
+        .map(SourceAcceptanceOutcome::into_receipt)
     }
 
     /// Accepts the current revision of a source again as a new operation, after
@@ -465,6 +529,7 @@ impl SourcePublicationRepository {
             producer,
             documents,
             watch,
+            RevisionDecision::Retain,
         ))
         .await
         .map(SourceAcceptanceOutcome::into_receipt)
@@ -487,6 +552,7 @@ impl SourcePublicationRepository {
         producer: Option<&crate::source_producer::PreparedSourceProducer>,
         documents: Option<&crate::source_document_guards::PreparedDocGuards>,
         watch: Option<&crate::source_watch_producer::PreparedSourceWatchProducer>,
+        decision: RevisionDecision,
     ) -> StorageResult<SourceAcceptanceOutcome> {
         validate_request(&request)?;
         if watch.is_some() && (producer.is_some() || attempt.is_some()) {
@@ -562,6 +628,69 @@ impl SourcePublicationRepository {
         {
             return Err(conflict("immutable_revision_conflict"));
         }
+        let earlier_review = if let Some(old) = &observed_revision {
+            self.latest_revision(space, old.clone())
+                .await?
+                .ok_or_else(|| integrity("previous revision review unavailable"))?
+                .review
+        } else {
+            None
+        };
+        let same_revision = old_head.as_ref().is_some_and(|head| {
+            head.desired_revision.as_deref() == Some(request.revision_id.as_str())
+        });
+        let restoring = same_revision
+            && request.reactivate
+            && old_head
+                .as_ref()
+                .is_some_and(|head| head.lifecycle == SourceVisibility::Retracted);
+        let accepted_review = match &decision {
+            RevisionDecision::Retain => earlier_review.clone(),
+            RevisionDecision::Submitted(None) if restoring => earlier_review.clone(),
+            RevisionDecision::Submitted(proposed) => {
+                if same_revision
+                    && proposed.as_ref().map(SourceReview::intent).transpose()?
+                        != earlier_review
+                            .as_ref()
+                            .map(SourceReview::intent)
+                            .transpose()?
+                {
+                    return Err(conflict("immutable_revision_decision_conflict"));
+                }
+                proposed.clone()
+            }
+        };
+        if let RevisionDecision::Submitted(Some(review)) = &decision {
+            if let Some(earlier) = &review.decision_renewed_from {
+                let prior = self
+                    .latest_decided_revision(space, source_id, earlier)
+                    .await?
+                    .ok_or_else(|| conflict("renewal_source_revision_missing"))?;
+                if earlier == &request.revision_id
+                    || prior.revision_id != *earlier
+                    || prior.source_id != *source_id
+                    || prior.space_id != *space
+                    || SourceAuthorizationEnvelope::from(&prior.source)
+                        != SourceAuthorizationEnvelope::from(&request.source)
+                {
+                    return Err(conflict("renewal_source_authority_changed"));
+                }
+                let mut expected = prior
+                    .review
+                    .ok_or_else(|| conflict("renewal_source_decision_missing"))?;
+                expected.committed_by.clone_from(&review.committed_by);
+                expected.committed_at = review.committed_at;
+                expected
+                    .decision_revision
+                    .clone_from(&review.decision_revision);
+                expected
+                    .decision_renewed_from
+                    .clone_from(&review.decision_renewed_from);
+                if expected != *review {
+                    return Err(conflict("renewal_decision_changed"));
+                }
+            }
+        }
         check_precondition(old_head.as_ref(), &request.expected)?;
         let observed_authorization = self
             .authorization_snapshot(space, &expected_source_id)
@@ -632,7 +761,24 @@ impl SourcePublicationRepository {
             completed_at: None,
             error_code: None,
         };
+        // A missing decision on returning content is an explicit new decision state.
+        // Unclassified sources keep the original lightweight acceptance path.
+        let review_record = (accepted_review.is_some()
+            || earlier_review.is_some()
+            || observed_revision
+                .as_ref()
+                .is_some_and(|old| old.revision.review.is_some()))
+        .then(|| crate::source_revision_decisions::AcceptedReview {
+            publication: elephant_types::publication::PublicationFence {
+                source_id: source_id.clone(),
+                generation: head.generation.clone(),
+                operation_id: operation_id.clone(),
+                revision_id: request.revision_id.clone(),
+            },
+            decision: accepted_review.clone(),
+        });
         let operation = StoredOperation {
+            has_review_record: review_record.is_some(),
             receipt: receipt.clone(),
             request_fingerprint: request.request_fingerprint.clone(),
             input_fingerprint: input_fingerprint.clone(),
@@ -648,6 +794,7 @@ impl SourcePublicationRepository {
                 revision_id: request.revision_id.clone(),
                 content_hash: request.source.hash.clone(),
                 accepted_at: now,
+                review: accepted_review,
                 source: request.source.clone(),
             },
             operation_id: operation_id.clone(),
@@ -793,6 +940,9 @@ impl SourcePublicationRepository {
                         source_id,
                         &operation,
                     )?;
+                    if let Some(review) = &review_record {
+                        review.write_tx(tx, space)?;
+                    }
                     if let Some(contact) = &accepted_contact {
                         contact.write_tx(tx)?;
                     }
@@ -833,6 +983,11 @@ impl SourcePublicationRepository {
             "authorized_envelope_payload" => optional_payload(observed_authorization.as_ref().map(|row| &row.envelope))?,
             "old_source_updated" => existing.as_ref().map_or(Value::None, |source| crate::surreal::datetime_from_chrono(source.base.updated_at).into()),
         };
+        let write_review = review_record
+            .as_ref()
+            .map(|record| record.bind(space, &mut bindings))
+            .transpose()?
+            .unwrap_or("");
         let mut supersede = String::new();
         if let Some(previous) = old_head.as_ref() {
             let mut old: StoredOperation = self
@@ -911,6 +1066,7 @@ UPSERT $next_head CONTENT $head_record;
 UPSERT $authorization CONTENT $authorization_record;
 IF $observed_revision_payload = NONE {{ CREATE $revision CONTENT $revision_record; }};
 CREATE $operation CONTENT $operation_record;
+{write_review}
 {contact_write}
 COMMIT TRANSACTION;"
         );
@@ -952,9 +1108,8 @@ COMMIT TRANSACTION;"
             .transpose()
     }
 
-    /// One control row's payload. Inside a fenced read request, commit
-    /// receipts and publication manifests are the request's first read of the
-    /// row, rechecked by its final fence (see [`crate::read_control_cache`]).
+    /// The first payload of a retained control row in a fenced read request
+    /// is rechecked at its final fence (see [`crate::read_control_cache`]).
     pub(crate) async fn read_control_payload(
         &self,
         table: &str,
@@ -1013,6 +1168,11 @@ COMMIT TRANSACTION;"
                 found.insert(row.key, row.payload);
             }
         }
+        // Prefetch and final-fence batches are sorted and distinct. Move
+        // their payloads out, keeping repeated-key semantics for other callers.
+        if keys.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Ok(keys.iter().map(|key| found.remove(key)).collect());
+        }
         Ok(keys.iter().map(|key| found.get(key).cloned()).collect())
     }
 
@@ -1064,6 +1224,18 @@ fn validate_request(request: &AcceptSourceRevision) -> StorageResult<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn decision_fingerprint(
+    base: String,
+    review: Option<&SourceReview>,
+) -> StorageResult<String> {
+    let Some(review) = review else {
+        return Ok(base);
+    };
+    let fields =
+        serde_json::to_string(&review.intent()?).map_err(|error| integrity(&error.to_string()))?;
+    Ok(stable_key(&[&base, &fields]))
 }
 
 pub(crate) fn input_fingerprint(

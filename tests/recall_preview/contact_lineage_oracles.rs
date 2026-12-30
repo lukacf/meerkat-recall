@@ -385,6 +385,7 @@ async fn same_revision_plain_acceptance_never_inherits_old_contact_seal(
         &storage,
         immutable.source.clone(),
         IntakeControl {
+            decision: None,
             revision_id: Some(revision.into()),
             idempotency_key: Some("independent-new-explicit-plain-intent".into()),
             expected_generation: Some(accepted.publication.generation.clone()),
@@ -539,6 +540,7 @@ async fn erased_a_cannot_revive_completed_plain_b_contact_authority(
         &storage,
         immutable.source.clone(),
         IntakeControl {
+            decision: None,
             revision_id: Some(second.publication.revision_id.clone()),
             idempotency_key: Some("independent-survivor-b-new-plain-operation".into()),
             expected_generation: Some(second.publication.generation.clone()),

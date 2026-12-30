@@ -138,6 +138,59 @@ impl IdentityCandidateRepository {
         Self { client }
     }
 
+    /// Return the first matching readable candidates after the supplied ID. The limit
+    /// counts visible matches. Read each batch under the caller's current predicate.
+    ///
+    /// # Errors
+    /// Returns storage errors or a non-advancing cursor error.
+    pub async fn list_matching(
+        &self,
+        space: &str,
+        after: Option<&RecordId>,
+        limit: usize,
+        matches: impl Fn(&IdentityCandidate) -> bool + Send + Sync,
+    ) -> StorageResult<Vec<IdentityCandidate>> {
+        const PAGE: usize = 128;
+        let mut cursor = after.cloned();
+        let mut visible = Vec::new();
+        while visible.len() < limit {
+            let (page, next, count) = if let Some(store) = self.client.embedded_store() {
+                let ids = store
+                    .physical_record_ids_page(
+                        TableName::IdentityCandidate,
+                        space,
+                        cursor.as_ref(),
+                        PAGE,
+                    )
+                    .await?;
+                let rows = store
+                    .get_many::<IdentityCandidate>(space, &ids, false)
+                    .await?;
+                (rows, ids.last().cloned(), ids.len())
+            } else {
+                let rows = self.list(space, PAGE, cursor.as_ref()).await?;
+                let next = rows.last().map(|row| row.base.id.clone());
+                let count = rows.len();
+                (rows, next, count)
+            };
+            visible.extend(
+                page.into_iter()
+                    .filter(&matches)
+                    .take(limit - visible.len()),
+            );
+            if count < PAGE {
+                break;
+            }
+            if next <= cursor {
+                return Err(StorageError::DataIntegrityError(
+                    "identity candidate cursor did not advance".into(),
+                ));
+            }
+            cursor = next;
+        }
+        Ok(visible)
+    }
+
     /// Gets pending candidates for a space.
     ///
     /// # Errors
@@ -421,7 +474,7 @@ impl Repository<IdentityCandidate> for IdentityCandidateRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {IDENTITY_CANDIDATE_PROJECTION} FROM identity_candidate WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {IDENTITY_CANDIDATE_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'identity_candidate'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -504,37 +557,19 @@ impl Repository<IdentityCandidate> for IdentityCandidateRepository {
                 .await;
         }
 
-        let query = if cursor.is_some() {
-            format!(
-                "SELECT {IDENTITY_CANDIDATE_PROJECTION} FROM identity_candidate WHERE space_id = $space_id AND deleted_at IS NONE AND id > $cursor ORDER BY id LIMIT {limit}"
-            )
-        } else {
-            format!(
-                "SELECT {IDENTITY_CANDIDATE_PROJECTION} FROM identity_candidate WHERE space_id = $space_id AND deleted_at IS NONE ORDER BY id LIMIT {limit}"
-            )
-        };
-
-        let mut response = self
-            .client
-            .query_bind(
-                &query,
-                crate::bindings! {
-                    "cursor" => cursor.map_or(surrealdb::sql::Value::None, |r| {
-                        surrealdb::sql::Value::from(crate::surreal::thing_from_record_id(r))
-                    }),
-                    "space_id" => space_id
-                },
-            )
-            .await?;
-
-        let candidates: Vec<IdentityCandidateDb> = response.take(0).map_err(|e| {
-            StorageError::QueryError(format!("Failed to parse identity_candidates: {e}"))
-        })?;
-
-        candidates
-            .into_iter()
-            .map(IdentityCandidate::try_from)
-            .collect()
+        crate::table_keyset_page::logical_id_page(
+            &self.client,
+            crate::table_keyset_page::LogicalTable::IdentityCandidates,
+            IDENTITY_CANDIDATE_PROJECTION,
+            space_id,
+            limit,
+            cursor,
+            |row: &IdentityCandidateDb| &row.id,
+        )
+        .await?
+        .into_iter()
+        .map(IdentityCandidate::try_from)
+        .collect()
     }
 }
 

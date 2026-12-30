@@ -723,3 +723,47 @@ inventory, token caches, parser and allocator remain. It is an allocation
 reduction, not evidence that existing heap corruption is repaired. Differential
 regressions cover native/encoded references, composite IDs, invalid values,
 exact budget consumption, nesting boundaries and concurrent borrowed reads.
+
+## Encoded JSON in native reference extraction
+
+The v1 extractor consumes successfully decoded JSON with one owning iterator
+per open array or object. It classifies each object before its fields and each
+field name before its value. On the first classification error it releases the
+remaining children iteratively and returns that error. Nested encoded strings
+use the same parser and share the invocation's node, depth and decoded-byte
+budgets. The Rust and SQL token entry points both use this traversal.
+The parser owns cleanup of partially decoded invalid JSON. Lifecycle UUID and
+key searches also have their own JSON readers.
+
+The non-physical full-scan lifecycle memo prepares UUID and key searches on
+workers. It caches exact native tokens on first use by the closure, after a
+row misses the cheaper searches and there are removed identity tokens to test.
+This avoids speculative token allocation for rows that never need an exact
+membership check. Plans that need many exact checks may spend more time on
+the planning thread.
+
+In 0.9.4, `RECALL_LIFECYCLE_REFERENCE_MEMO` is a process-start opt-in
+(`1` or `true`). Leaving it unset uses the direct scan. With the memo
+enabled, `PIPELINE_FINALIZE_EXTRACTION_THREADS=1` caps preparation at one
+worker. Both modes perform exact native checks when required for erasure.
+
+A Linux differential check compared the retained and candidate row extractors
+on 4,608 synthetic inputs containing nested encodings, field-name references,
+composite IDs, duplicate object keys and ordinary invalid reference objects.
+The 3,840 returned token lists and 768 returned errors matched byte for byte.
+
+The two reported macOS allocator aborts establish where the allocator stopped.
+The source changes above address speculative work and recursive decoded-tree
+destruction. Allocator cause, peak memory impact and installed stability remain
+open. Qualify an identified macOS candidate over repeated inventory and
+invalidation cycles for at least 24 hours with ordinary concurrent ingest,
+recording restarts, completion/errors, idle and peak physical footprint.
+
+## Large publication rows
+
+Exact reference extraction permits 16,000,000 visits per invocation across
+native values and decoded JSON. The depth limit of 128 and decoded byte budget
+of 64 MiB still apply. Exceeding the visit budget rejects the entire operation.
+The error reports the physical table when available and the first refused
+visit. It omits record keys and payloads. The optional candidate index keeps
+its one-million-visit budget and marks incomplete rows for exact checking.

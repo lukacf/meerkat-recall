@@ -643,7 +643,7 @@ mod tests {
             query: &str,
             limit: usize,
             offset: usize,
-        ) -> (Vec<String>, bool, usize) {
+        ) -> (Vec<Doc>, bool, usize) {
             let tokens = lexical_query_tokens(query);
             let mut bindings = std::collections::BTreeMap::new();
             bindings.insert(
@@ -678,12 +678,12 @@ mod tests {
                 .await
                 .unwrap();
             let rows: Vec<DocDb> = response.take(0).unwrap();
-            let mut ids: Vec<String> = rows
+            let mut docs: Vec<Doc> = rows
                 .into_iter()
-                .map(|row| Doc::try_from(row).unwrap().base.id.to_string())
+                .map(|row| Doc::try_from(row).unwrap())
                 .collect();
-            let has_more = ids.len() > limit;
-            ids.truncate(limit);
+            let has_more = docs.len() > limit;
+            docs.truncate(limit);
             let mut count = repo
                 .client
                 .query_bind(
@@ -698,7 +698,7 @@ mod tests {
                 .and_then(|row| row["total"].as_u64())
                 .unwrap_or(0);
             let total = usize::try_from(total).unwrap();
-            (ids, has_more, total)
+            (docs, has_more, total)
         }
         let mut compared = 0;
         for query in [
@@ -715,15 +715,18 @@ mod tests {
                         .with_limit(limit)
                         .with_cursor(offset.to_string());
                     let new = repo.search(&criteria).await.unwrap();
-                    let new_ids: Vec<String> =
-                        new.results.iter().map(|d| d.base.id.to_string()).collect();
+                    let page = repo.search(&criteria.without_total()).await.unwrap();
+                    assert_eq!(page.results, new.results);
+                    assert_eq!(page.cursor, new.cursor);
+                    assert_eq!(page.has_more, new.has_more);
+                    assert_eq!(page.total, page.results.len());
                     let old = old_search(&repo, query, limit, offset).await;
+                    compared += new.results.len();
                     assert_eq!(
-                        (new_ids.clone(), new.has_more, new.total),
+                        (new.results, new.has_more, new.total),
                         old,
                         "{query} {limit} {offset}"
                     );
-                    compared += new_ids.len();
                 }
             }
         }
@@ -2139,6 +2142,9 @@ impl SearchRepository<Doc> for DocRepository {
                 if criteria.query.is_some() {
                     let offset = ranked_search_offset(criteria.cursor.as_deref())?;
                     if criteria.limit == 0 {
+                        if criteria.without_total {
+                            return Ok(PaginatedResult::new(Vec::new(), None, false, 0));
+                        }
                         let (_, total) = store
                             .search_doc_ids_page(
                                 space_id,
@@ -2173,6 +2179,11 @@ impl SearchRepository<Doc> for DocRepository {
                     let docs = store
                         .get_many(space_id, &ids, criteria.include_deleted)
                         .await?;
+                    let total = if criteria.without_total {
+                        docs.len()
+                    } else {
+                        total
+                    };
                     return Ok(PaginatedResult::new(docs, next_cursor, has_more, total));
                 }
 
@@ -2314,10 +2325,12 @@ impl SearchRepository<Doc> for DocRepository {
             );
             let offset = ranked_search_offset(criteria.cursor.as_deref())?;
 
+            // Project provenance and links only for the page and its lookahead.
+            // Keep the matched rows in this statement so no second fetch can
+            // pair an earlier rank with a newer version of the document.
             let query = format!(
-                "SELECT {DOC_PROJECTION}, lexical_score \
-                 FROM ({matches}) {filter} \
-                 ORDER BY lexical_score DESC, id ASC START {offset} LIMIT {}",
+                "SELECT {DOC_PROJECTION} FROM (SELECT * FROM ({matches}) {filter} \
+                 ORDER BY lexical_score DESC, id ASC START {offset} LIMIT {})",
                 criteria.limit + 1
             );
 
@@ -2339,6 +2352,10 @@ impl SearchRepository<Doc> for DocRepository {
 
                 let next_cursor = has_more.then(|| (offset + criteria.limit).to_string());
 
+                if criteria.without_total {
+                    let returned = docs.len();
+                    return Ok(PaginatedResult::new(docs, next_cursor, has_more, returned));
+                }
                 // The count reads the matches' fields its conditions name.
                 let count_fields = if criteria.collection.is_some() {
                     "space_id, deleted_at, metadata.collection"
@@ -2363,9 +2380,16 @@ impl SearchRepository<Doc> for DocRepository {
             match indexed_search {
                 Ok(result) => return Ok(result),
                 Err(StorageError::QueryError(message)) if missing_doc_search_index(&message) => {
-                    return self
+                    let start = std::time::Instant::now();
+                    let page = self
                         .fallback_lexical_search(criteria, &conditions, bindings, &tokens)
-                        .await;
+                        .await?;
+                    tracing::info!(
+                        target: "recall_doc_search",
+                        scan_us = start.elapsed().as_micros(),
+                        "missing document index, lexical fallback scan"
+                    );
+                    return Ok(page);
                 }
                 Err(error) => return Err(error),
             }
@@ -2496,6 +2520,11 @@ impl DocRepository {
 
         let next_cursor = has_more.then(|| (offset + criteria.limit).to_string());
 
+        let total = if criteria.without_total {
+            docs.len()
+        } else {
+            total
+        };
         Ok(PaginatedResult::new(docs, next_cursor, has_more, total))
     }
 }
@@ -2555,7 +2584,12 @@ async fn embedded_collection_page(
         let offset = ranked_search_offset(criteria.cursor.as_deref())?;
         let has_more = total > offset.saturating_add(criteria.limit);
         let next_cursor = has_more.then(|| (offset + criteria.limit).to_string());
-        let page = docs.into_iter().skip(offset).take(criteria.limit).collect();
+        let page: Vec<_> = docs.into_iter().skip(offset).take(criteria.limit).collect();
+        let total = if criteria.without_total {
+            page.len()
+        } else {
+            total
+        };
         return Ok(PaginatedResult::new(page, next_cursor, has_more, total));
     }
     let after = match criteria.cursor.as_ref() {

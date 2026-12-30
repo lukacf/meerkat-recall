@@ -1543,6 +1543,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         }
     }
@@ -2758,6 +2760,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         assertion_repo.create(old_assertion).await.unwrap();
@@ -2796,6 +2800,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         assertion_repo.create(new_assertion).await.unwrap();

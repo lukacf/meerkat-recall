@@ -68,6 +68,8 @@ fn assertion(
         subject_entity_type: Some("person".into()),
         object_entity_type: Some("org".into()),
         significance: Some("high".into()),
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".into(),
     }
 }

@@ -469,6 +469,7 @@ impl SourcePublicationRepository {
         let mut restored_head = head.clone();
         restored_head.updated_at = now;
         let operation = StoredOperation {
+            has_review_record: false,
             receipt: OperationReceipt {
                 space_id: space.to_owned(),
                 operation_id,

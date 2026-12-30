@@ -23,6 +23,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use elephant_storage::identity_review::household::{self, EntityView, Household};
 use elephant_storage::public_mutation::PublicMutation;
 use elephant_storage::{
     parse_id, EntityRepository, EntityWithRelations, PaginatedResult, RelRepository,
@@ -397,6 +398,8 @@ impl Serialize for ApiError {
             "NOT_FOUND" => ErrorCode::NotFound,
             "UNKNOWN_SPACE" => ErrorCode::UnknownSpace,
             "CONFLICT" => ErrorCode::ConflictGeneration,
+            "IDENTITY_DECISION_STALE" => ErrorCode::IdentityDecisionStale,
+            "IDENTITY_DECISION_NOT_OWNED" => ErrorCode::IdentityDecisionNotOwned,
             "SOURCE_HAS_DEPENDENTS" => ErrorCode::SourceHasDependents,
             "RETRACTION_NOT_REVERSIBLE" => ErrorCode::RetractionNotReversible,
             "RESTORE_WINDOW_EXPIRED" => ErrorCode::RestoreWindowExpired,
@@ -546,12 +549,33 @@ pub struct UpdateEntityRequest {
 /// Entity query parameters.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EntityQuery {
+    /// Fetch the physical record even when it has a current household link.
+    #[serde(default)]
+    pub original: bool,
     /// Include soft-deleted entities.
     #[serde(default)]
     pub include_deleted: bool,
 }
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+
+pub(super) fn identity_reader<'a>(
+    authz: &'a AuthzState,
+    principal: &'a AuthPrincipal,
+) -> impl Fn(&elephant_types::records::BaseFields) -> bool + Send + Sync + 'a {
+    move |base| {
+        household::authorized(base, |row, scope| {
+            super::current_read::authorized(authz, principal, row, scope)
+        })
+    }
+}
+
+pub(super) fn identity_unavailable(_: StorageError) -> (StatusCode, Json<ApiError>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ApiError::internal("Current identity unavailable")),
+    )
+}
 
 fn normalize_entity_query(query: Option<String>) -> Option<String> {
     query.and_then(|query| {
@@ -571,13 +595,88 @@ fn entity_cursor(entity: &Entity) -> String {
         .map_or_else(|| id.clone(), str::to_string)
 }
 
+struct EntityDisclosure {
+    key: elephant_storage::viewer_rows::ViewerCursorKey,
+    binding: String,
+    kind: Option<EntityType>,
+}
+
+impl EntityDisclosure {
+    #[expect(
+        clippy::result_large_err,
+        reason = "The entity API preserves its established authorization error envelope."
+    )]
+    fn begin(
+        state: &AppState,
+        principal: &AuthPrincipal,
+        space_id: &str,
+        req: &mut EntitySearchRequest,
+    ) -> Result<Self, (StatusCode, Json<ApiError>)> {
+        if req.query.is_some()
+            || req.include_deleted
+            || !(1..=elephant_storage::viewer_rows::MAX_ROWS).contains(&req.limit)
+        {
+            return Err(super::viewer_disclosure::invalid_selection().into());
+        }
+        state
+            .authz
+            .authorize_space_scope(principal, space_id, "read:entity")
+            .map_err(entity_authz_error)?;
+        let key = super::viewer_disclosure::space_key(state.storage.as_ref(), space_id)?;
+        let binding = super::viewer_disclosure::reader_binding(
+            principal,
+            "recall.viewer.entity_page.v1",
+            &req.entity_type,
+        )
+        .map_err(|_| super::viewer_disclosure::unavailable())?;
+        req.cursor = req
+            .cursor
+            .as_deref()
+            .map(|token| super::viewer_disclosure::page_after(&key, &binding, token))
+            .transpose()?;
+        Ok(Self {
+            key,
+            binding,
+            kind: req.entity_type.clone(),
+        })
+    }
+}
+
+async fn directory_entity_batch(
+    state: &AppState,
+    space_id: &str,
+    scan_cursor: Option<&str>,
+    scan_limit: usize,
+    kind: Option<&EntityType>,
+) -> Result<PaginatedResult<Entity>, super::viewer_disclosure::Failure> {
+    let after = scan_cursor
+        .map(|s| parse_id(s, TableName::Entity))
+        .transpose()
+        .map_err(|_| super::viewer_disclosure::unavailable())?;
+    let mut candidates = elephant_storage::viewer_rows::entity_directory_page(
+        state
+            .storage
+            .as_ref()
+            .ok_or_else(super::viewer_disclosure::unavailable)?,
+        space_id,
+        after.as_ref(),
+        scan_limit,
+    )
+    .await
+    .map_err(|_| super::viewer_disclosure::unavailable())?;
+    candidates
+        .results
+        .retain(|row| super::viewer_disclosure::matches_entity(row, kind));
+    Ok(candidates)
+}
+
 /// POST /v1/entities/search - Search entities.
 async fn search_entities(
     State(state): State<Arc<AppState>>,
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
     Json(page): Json<super::SearchPageRequest<EntitySearchRequest>>,
-) -> ApiResult<super::SearchPage<Entity>> {
-    let req = page.filters;
+) -> ApiResult<super::SearchPage<EntityView>> {
+    let mut req = page.filters;
     let space_id = require_space_id(&principal)?;
 
     // Cross-space search validation.
@@ -590,9 +689,17 @@ async fn search_entities(
         }
     }
 
+    let disclosure_key = if page.include_disclosure {
+        Some(EntityDisclosure::begin(
+            &state, &principal, &space_id, &mut req,
+        )?)
+    } else {
+        None
+    };
+
     let mut criteria = SearchCriteria::new()
         .with_limit(req.limit)
-        .with_space_id(space_id);
+        .with_space_id(space_id.clone());
 
     if let Some(q) = normalize_entity_query(req.query) {
         criteria = criteria.with_query(q);
@@ -607,14 +714,90 @@ async fn search_entities(
         criteria = criteria.with_cursor(c.clone());
     }
 
-    let mut collected: Vec<Entity> = Vec::new();
+    let mut result = scan_entity_search(
+        &state,
+        &principal,
+        &space_id,
+        criteria,
+        page.include_total,
+        page.include_disclosure,
+    )
+    .await?;
+    if let Some(EntityDisclosure { key, binding, kind }) = disclosure_key {
+        result.cursor = result
+            .cursor
+            .filter(|_| result.has_more)
+            .map(|after| super::viewer_disclosure::page_next(&key, binding, after))
+            .transpose()?;
+        result.disclosure = Some(super::viewer_disclosure::issue(
+            &key,
+            &principal,
+            super::viewer_disclosure::Selection::Entities(kind),
+            &result
+                .results
+                .iter()
+                .map(|view| view.entity.clone())
+                .collect::<Vec<_>>(),
+        )?);
+    }
+    Ok(Json(result))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "One scan owns pagination, disclosure and the final identity check"
+)]
+async fn scan_entity_search(
+    state: &AppState,
+    principal: &AuthPrincipal,
+    space_id: &str,
+    criteria: SearchCriteria,
+    include_total: bool,
+    include_disclosure: bool,
+) -> Result<super::SearchPage<EntityView>, (StatusCode, Json<ApiError>)> {
+    // Disclosure tokens attest physical rows for the directory viewer.
+    let allowed = identity_reader(&state.authz, principal);
+    let (mut people, mut ties) = {
+        let storage = state
+            .storage
+            .as_ref()
+            .filter(|_| !include_disclosure && !criteria.include_deleted);
+        let mut people = Household::open(storage, space_id, &allowed, None)
+            .await
+            .map_err(identity_unavailable)?;
+        let candidates = people
+            .tie_candidates(&criteria)
+            .await
+            .map_err(identity_unavailable)?;
+        let ties = if candidates.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            let visible = super::current_read::filter(
+                storage,
+                &state.authz,
+                principal,
+                candidates,
+                "read:entity",
+            )
+            .await?;
+            people
+                .tie_order(visible, &criteria)
+                .await
+                .map_err(identity_unavailable)?
+        };
+        (people, ties)
+    };
+    let mut collected = Vec::new();
     let mut total_authorized = 0usize;
-    let mut scan_cursor = req.cursor.clone();
+    let mut deferred = false;
+    let mut scan_cursor = people.scan_cursor(criteria.cursor.clone());
     let mut next_cursor: Option<String> = None;
     let mut safety_limit = 0usize;
-    // Keep storage pagination identical for both modes, including when many
-    // consecutive candidates are hidden. Bound the authorization work below.
-    let scan_limit = req.limit.max(500);
+    let mut scan_limit = if include_disclosure || (people.active() && !include_total) {
+        criteria.limit.saturating_add(1).min(500)
+    } else {
+        criteria.limit.max(500)
+    };
 
     loop {
         safety_limit += 1;
@@ -628,50 +811,82 @@ async fn search_entities(
         }
 
         let mut page_criteria = criteria.clone().with_limit(scan_limit);
-        if let Some(cursor) = scan_cursor.clone() {
-            page_criteria = page_criteria.with_cursor(cursor);
-        }
+        page_criteria.cursor.clone_from(&scan_cursor);
 
-        let result = state
-            .entity_repo
-            .search(&page_criteria)
+        let result = if include_disclosure {
+            let candidates = directory_entity_batch(
+                state,
+                space_id,
+                scan_cursor.as_deref(),
+                scan_limit,
+                criteria.entity_type.as_ref(),
+            )
+            .await?;
+            scan_limit = (scan_limit * 2).min(128);
+            candidates
+        } else {
+            state
+                .entity_repo
+                .search(&page_criteria)
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ApiError::internal(e.to_string())),
+                    )
+                })?
+        };
+
+        let mut rows = result.results;
+        people
+            .omit_promoted_copies(&mut rows)
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiError::internal(e.to_string())),
-                )
-            })?;
-
-        let lookahead = if page.include_total {
+            .map_err(identity_unavailable)?;
+        if people.partial_prefix() {
+            deferred = true;
+            rows.clear();
+        }
+        let lookahead = if include_total || people.active() {
             usize::MAX
         } else {
-            req.limit.saturating_add(1).saturating_sub(total_authorized)
+            criteria
+                .limit
+                .saturating_add(1)
+                .saturating_sub(total_authorized)
         };
         let filtered = super::current_read::filter_up_to(
             state.storage.as_ref(),
             &state.authz,
-            &principal,
-            result.results,
+            principal,
+            rows,
             "read:entity",
             lookahead,
         )
         .await?;
-        total_authorized += filtered.len();
-
-        if collected.len() < req.limit {
-            for entity in filtered {
-                if collected.len() >= req.limit {
-                    break;
-                }
-                collected.push(entity);
+        for entity in people.ordered_page(filtered) {
+            let cursor = entity_cursor(&entity);
+            let entity = ties.remove(&entity.base.id).unwrap_or(entity);
+            let id = entity.base.id.clone();
+            let view = people
+                .resolve_search(entity)
+                .await
+                .map_err(identity_unavailable)?;
+            if !view.linked_records.is_empty() && people.first_hit(&view, &criteria) != Some(&id) {
+                continue;
             }
-            if collected.len() >= req.limit && next_cursor.is_none() {
-                next_cursor = collected.last().map(entity_cursor);
+            total_authorized += 1;
+            if collected.len() < criteria.limit {
+                collected.push(view);
+                if deferred || collected.len() == criteria.limit {
+                    next_cursor = Some(cursor);
+                }
+            } else if !include_total {
+                break;
             }
         }
 
-        if (!page.include_total && total_authorized > req.limit)
+        if deferred
+            || (!include_total && total_authorized > criteria.limit)
             || !result.has_more
             || result.cursor.is_none()
         {
@@ -679,16 +894,22 @@ async fn search_entities(
         }
 
         scan_cursor = result.cursor;
+        if people.active() && !include_total {
+            scan_limit = scan_limit.saturating_mul(2).min(500);
+        }
     }
 
-    let has_more = total_authorized > collected.len();
+    people.verify().await.map_err(identity_unavailable)?;
+    drop(people);
+    let has_more = deferred || total_authorized > collected.len();
 
-    Ok(Json(super::SearchPage {
+    Ok(super::SearchPage {
+        disclosure: None,
         results: collected,
         cursor: next_cursor,
         has_more,
-        total: page.include_total.then_some(total_authorized),
-    }))
+        total: (include_total && !deferred).then_some(total_authorized),
+    })
 }
 
 /// GET /v1/entities/{id} - Get entity by ID.
@@ -697,7 +918,7 @@ async fn get_entity(
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Query(query): Query<EntityQuery>,
-) -> ApiResult<Entity> {
+) -> ApiResult<EntityView> {
     let space_id = require_space_id(&principal)?;
     let rid = parse_id(&id, TableName::Entity).map_err(|e| {
         (
@@ -727,16 +948,25 @@ async fn get_entity(
                         }),
                     )
                 })?;
-            Ok(Json(
-                super::current_read::require(
-                    state.storage.as_ref(),
-                    &state.authz,
-                    &principal,
-                    entity,
-                    "read:entity",
-                )
-                .await?,
-            ))
+            let row = super::current_read::require(
+                state.storage.as_ref(),
+                &state.authz,
+                &principal,
+                entity,
+                "read:entity",
+            )
+            .await?;
+            if query.original || query.include_deleted {
+                return Ok(Json(row.into()));
+            }
+            let allowed = identity_reader(&state.authz, &principal);
+            let mut people = Household::open(state.storage.as_ref(), &space_id, &allowed, None)
+                .await
+                .map_err(identity_unavailable)?;
+            let view = people.resolve(row).await.map_err(identity_unavailable)?;
+            people.verify().await.map_err(identity_unavailable)?;
+            drop(people);
+            Ok(Json(view))
         }
         Ok(None) => Err((
             StatusCode::NOT_FOUND,
@@ -754,7 +984,7 @@ async fn batch_get_entities(
     State(state): State<Arc<AppState>>,
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
     Json(req): Json<EntityBatchGetRequest>,
-) -> ApiResult<BatchResponse<Entity>> {
+) -> ApiResult<BatchResponse<EntityView>> {
     let space_id = require_space_id(&principal)?;
     let mut succeeded = Vec::new();
     let mut failed = Vec::new();
@@ -797,6 +1027,15 @@ async fn batch_get_entities(
         .map(|entity| (entity.base.id.clone(), entity))
         .collect();
 
+    let allowed = identity_reader(&state.authz, &principal);
+    let mut people = Household::open(
+        state.storage.as_ref().filter(|_| !req.include_deleted),
+        &space_id,
+        &allowed,
+        None,
+    )
+    .await
+    .map_err(identity_unavailable)?;
     for (index, original_id, rid) in requested {
         let Some(entity) = by_id.remove(&rid) else {
             failed.push(BatchError {
@@ -815,9 +1054,11 @@ async fn batch_get_entities(
             });
             continue;
         }
-        succeeded.push(entity);
+        succeeded.push(people.resolve(entity).await.map_err(identity_unavailable)?);
     }
 
+    people.verify().await.map_err(identity_unavailable)?;
+    drop(people);
     Ok(Json(BatchResponse { succeeded, failed }))
 }
 
@@ -1054,12 +1295,14 @@ async fn get_entity_context(
         .await
     {
         Err(_) => vec![],
-        Ok(events) => super::current_read::filter(
+        Ok(events) => super::current_read::filter_prepared_view(
             state.storage.as_ref(),
             &state.authz,
-            &principal,
+            &state.authz.prepare(&principal),
             events,
             "read:event",
+            usize::MAX,
+            false,
         )
         .await?
         .into_iter()

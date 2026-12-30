@@ -48,12 +48,22 @@ pub struct ManifestEntry {
     payload: Box<str>,
     manifest: SourcePublicationManifest,
     validated: OnceLock<()>,
+    digest: OnceLock<String>,
     provenance: OnceLock<HistoricalCommitProvenance>,
 }
 
 impl ManifestEntry {
     pub const fn manifest(&self) -> &SourcePublicationManifest {
         &self.manifest
+    }
+
+    /// The content digest depends only on this exact decoded payload.
+    pub fn digest(&self) -> StorageResult<&str> {
+        if let Some(digest) = self.digest.get() {
+            return Ok(digest);
+        }
+        let digest = self.manifest.digest()?;
+        Ok(self.digest.get_or_init(|| digest))
     }
 
     /// [`SourcePublicationManifest::validate`], run once per exact payload.
@@ -127,6 +137,7 @@ impl PureMemo {
             payload: payload.into_boxed_str(),
             manifest,
             validated: OnceLock::new(),
+            digest: OnceLock::new(),
             provenance: OnceLock::new(),
         });
         self.retain(&entry.payload, |entries| {

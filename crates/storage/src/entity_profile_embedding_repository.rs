@@ -8,7 +8,7 @@ use elephant_types::RecordId;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{StorageBackend, SurrealStorageBackend};
-use crate::{StorageClient, StorageError, StorageResult};
+use crate::{EntityRepository, EntitySearchHit, StorageClient, StorageError, StorageResult};
 
 #[derive(Deserialize)]
 struct HashDb {
@@ -18,12 +18,50 @@ struct HashDb {
 
 #[derive(Deserialize)]
 struct VectorDb {
-    entity_id: String,
+    entity_id: RecordId,
+    // The availability check omits vector payloads before query inference.
+    #[serde(default)]
     vector: Vec<f32>,
     text_hash: String,
-    current_display_name: String,
-    current_aliases: Vec<String>,
-    current_summary: Option<String>,
+    entity_version: chrono::DateTime<chrono::Utc>,
+    #[serde(skip)]
+    score: f32,
+}
+
+impl VectorDb {
+    fn matches(&self, entity: &Entity, space: &str) -> bool {
+        entity.base.id == self.entity_id
+            && entity.base.space_id == space
+            && entity.base.deleted_at.is_none()
+            && entity.base.updated_at == self.entity_version
+            && entity.status != elephant_types::records::entity::EntityStatus::Merged
+            && !crate::entity_repository::is_source_inventory_entity(entity)
+            && entity_input_hash(entity) == self.text_hash
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    All,
+    Any,
+    Nearest(&'a [f32], usize),
+}
+
+impl Selection<'_> {
+    fn order(self, rows: &mut [VectorDb]) -> usize {
+        match self {
+            Self::All => rows.len(),
+            Self::Any => 1,
+            Self::Nearest(query, limit) => {
+                for row in rows.iter_mut() {
+                    row.score = crate::embedded::cosine_similarity(&row.vector, query);
+                }
+                // Preserve the original partition order on equal scores.
+                rows.sort_by(|a, b| b.score.total_cmp(&a.score));
+                limit
+            }
+        }
+    }
 }
 
 /// Canonical text preprocessing shared by embedding/reindex and stale-input checks.
@@ -513,6 +551,60 @@ impl<B: StorageBackend> EntityProfileEmbeddingRepository<B> {
         model: &str,
         dims: usize,
     ) -> StorageResult<Vec<(RecordId, Vec<f32>)>> {
+        Ok(self
+            .live_vectors(space, model, dims, Selection::All)
+            .await?
+            .into_iter()
+            .map(|row| (row.entity_id, row.vector))
+            .collect())
+    }
+
+    /// Whether inference can use a live vector in the approved partition.
+    /// Discard this result before ranking against fresh rows after inference.
+    ///
+    /// # Errors
+    /// Returns authorization, storage and decoding failures.
+    pub async fn has_live(&self, space: &str, model: &str, dims: usize) -> StorageResult<bool> {
+        Ok(!self
+            .live_vectors(space, model, dims, Selection::Any)
+            .await?
+            .is_empty())
+    }
+
+    /// Rank the exact partition by cosine, then validate entities in descending score order.
+    ///
+    /// # Errors
+    /// Rejects a different profile or dimension and propagates storage errors.
+    pub async fn nearest(
+        &self,
+        space: &str,
+        model: &str,
+        dims: usize,
+        embedding: &[f32],
+        limit: usize,
+    ) -> StorageResult<Vec<EntitySearchHit>> {
+        if embedding.len() != dims {
+            return Err(StorageError::DataIntegrityError(
+                "query vector does not match approved dimensions".into(),
+            ));
+        }
+        Ok(self
+            .live_vectors(space, model, dims, Selection::Nearest(embedding, limit))
+            .await?
+            .into_iter()
+            .map(|row| EntitySearchHit {
+                entity_id: row.entity_id,
+                score: row.score,
+            })
+            .collect())
+    }
+
+    async fn approved_config(
+        &self,
+        space: &str,
+        model: &str,
+        dims: usize,
+    ) -> StorageResult<SpaceConfig> {
         let config = self.current_config(space).await?;
         let processing = config.processing.as_ref().ok_or_else(|| {
             StorageError::Conflict("provider_authorization: entity query approval missing".into())
@@ -542,6 +634,20 @@ impl<B: StorageBackend> EntityProfileEmbeddingRepository<B> {
                 "provider_authorization: stale query profile".into(),
             ));
         }
+        Ok(config)
+    }
+
+    async fn live_vectors(
+        &self,
+        space: &str,
+        model: &str,
+        dims: usize,
+        selection: Selection<'_>,
+    ) -> StorageResult<Vec<VectorDb>> {
+        let config = self.approved_config(space, model, dims).await?;
+        if matches!(selection, Selection::Nearest(_, 0)) {
+            return Ok(Vec::new());
+        }
         if let Some(store) = self.backend.embedded_store() {
             return store
                 .mutate(|tx| {
@@ -555,63 +661,90 @@ impl<B: StorageBackend> EntityProfileEmbeddingRepository<B> {
                     }
                     let mut rows = Vec::new();
                     for (_, value) in tx.scan_extension_rows(ENTITY_PROFILE_EMBEDDING_TABLE)? {
-                        let row: EntityProfileVector = serde_json::from_value(value)
-                            .map_err(|error| StorageError::DataIntegrityError(error.to_string()))?;
-                        if row.space_id != space || row.model != model || row.vector.len() != dims {
+                        if value["space_id"] != space || value["model"] != model {
                             continue;
                         }
-                        let entity_id: RecordId = row.entity_id.parse().map_err(|error| {
-                            StorageError::DataIntegrityError(format!(
-                                "invalid entity vector ID: {error}"
-                            ))
-                        })?;
-                        if tx
-                            .get::<Entity>(space, &entity_id, false)?
-                            .is_some_and(|entity| {
-                                entity.status
-                                    != elephant_types::records::entity::EntityStatus::Merged
-                                    && !crate::entity_repository::is_source_inventory_entity(
-                                        &entity,
-                                    )
-                                    && entity_input_hash(&entity) == row.text_hash
-                            })
+                        let row: VectorDb = serde_json::from_value(value)
+                            .map_err(|e| StorageError::DataIntegrityError(e.to_string()))?;
+                        if row.vector.len() == dims
+                            && row.entity_id.table() == elephant_types::TableName::Entity
                         {
-                            rows.push((entity_id, row.vector));
+                            rows.push(row);
                         }
                     }
-                    Ok(rows)
+                    let limit = selection.order(&mut rows);
+                    let mut hits = Vec::new();
+                    for row in rows {
+                        if tx
+                            .get::<Entity>(space, &row.entity_id, false)?
+                            .is_some_and(|entity| row.matches(&entity, space))
+                        {
+                            hits.push(row);
+                            if hits.len() == limit {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(hits)
                 })
                 .await;
         }
-        // A trusted content update can preserve updated_at. Read the current
-        // preimage with each vector, then use the same canonical hash as store
-        // and the embedded backend; timestamps alone cannot prove freshness.
+        let fields = match selection {
+            Selection::Any => "entity_id, text_hash, entity_version",
+            _ => "entity_id, vector, text_hash, entity_version",
+        };
         let mut response = self.backend.query_bind(
-            "SELECT entity_id, vector, text_hash, entity.display_name AS current_display_name, IF entity.aliases IS NOT NONE THEN entity.aliases ELSE [] END AS current_aliases, entity.summary AS current_summary FROM entity_profile_embedding WHERE space_id = $space AND model = $model AND array::len(vector) = $dims AND entity.deleted_at IS NONE AND entity.space_id = $space AND entity.updated_at = entity_version AND entity.status != 'merged'",
+            &format!("SELECT {fields} FROM entity_profile_embedding WHERE space_id = $space AND model = $model AND array::len(vector) = $dims"),
             crate::bindings! { "space" => space, "model" => model, "dims" => i64::try_from(dims).map_err(|_| StorageError::DataIntegrityError("dimensions overflow".into()))? },
         ).await?;
-        let rows: Vec<VectorDb> = response
+        let mut rows: Vec<VectorDb> = response
             .take(0)
             .map_err(|error| StorageError::QueryError(error.to_string()))?;
-        rows.into_iter()
-            .filter(|row| {
-                entity_input_hash_fields(
-                    &row.current_display_name,
-                    &row.current_aliases,
-                    row.current_summary.as_deref(),
-                ) == row.text_hash
-            })
-            .map(|row| {
-                Ok((
-                    row.entity_id.parse().map_err(|error| {
-                        StorageError::DataIntegrityError(format!(
-                            "invalid entity vector ID: {error}"
-                        ))
-                    })?,
-                    row.vector,
-                ))
-            })
-            .collect()
+        rows.retain(|row| row.entity_id.table() == elephant_types::TableName::Entity);
+        let limit = selection.order(&mut rows);
+        let hits = self.live_prefix(space, rows, limit).await?;
+        // A profile can change while the separate record batches are being read.
+        let current = self.current_config(space).await?;
+        if current.base.id != config.base.id || current.processing != config.processing {
+            return Err(StorageError::Conflict(
+                "provider_authorization: query approval changed".into(),
+            ));
+        }
+        Ok(hits)
+    }
+
+    async fn live_prefix(
+        &self,
+        space: &str,
+        rows: Vec<VectorDb>,
+        limit: usize,
+    ) -> StorageResult<Vec<VectorDb>> {
+        const BATCH: usize = 48;
+        let entities = EntityRepository::new_with_backend(self.backend.clone());
+        let mut hits = Vec::new();
+        let mut pending = rows.into_iter();
+        while hits.len() < limit && pending.len() > 0 {
+            let batch: Vec<_> = pending.by_ref().take(BATCH).collect();
+            let ids: Vec<_> = batch.iter().map(|row| row.entity_id.clone()).collect();
+            let live = entities.get_many(space, &ids, false).await?;
+            // Missing and deleted entities leave gaps. Match by ID, never by position.
+            let by_id: std::collections::HashMap<_, _> = live
+                .iter()
+                .map(|entity| (&entity.base.id, entity))
+                .collect();
+            for row in batch {
+                if by_id
+                    .get(&row.entity_id)
+                    .is_some_and(|entity| row.matches(entity, space))
+                {
+                    hits.push(row);
+                    if hits.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(hits)
     }
 }
 

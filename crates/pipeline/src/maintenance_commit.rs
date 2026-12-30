@@ -265,7 +265,16 @@ impl PlanningTruthMaintenanceStorage {
         let observed_epoch = CanonicalRepository::new(client.clone())
             .epoch(space_id)
             .await?;
-        Ok(Self {
+        Ok(Self::at_epoch(client, space_id, attempt, observed_epoch))
+    }
+
+    pub(crate) fn at_epoch(
+        client: StorageClient,
+        space_id: &str,
+        attempt: Option<AttemptFence>,
+        observed_epoch: String,
+    ) -> Self {
+        Self {
             reader: RepositoryTruthMaintenanceStorage::new(client.clone()),
             client,
             space_id: space_id.to_owned(),
@@ -278,7 +287,7 @@ impl PlanningTruthMaintenanceStorage {
             import_certifications: Mutex::new(HashMap::new()),
             live_truth_slots: Mutex::new(None),
             cancel: None,
-        })
+        }
     }
 
     /// Honour `cancel` within evidence validation and around the canonical commit.
@@ -761,6 +770,22 @@ impl PlanningTruthMaintenanceStorage {
         Ok(after)
     }
 
+    /// An empty sweep still has a read set. Inspect the write lists under
+    /// the lock without copying that read set into the commit future.
+    pub(crate) fn has_pending_writes(&self) -> Result<bool, PipelineError> {
+        let plan = self.lock()?;
+        Ok(!plan.effects.is_empty()
+            || !plan.extension_effects.is_empty()
+            || !plan.identity_reviews.is_empty()
+            || !plan.linked_reviews.is_empty()
+            || !plan.outbox.is_empty())
+    }
+
+    /// Snapshot just the effects for passes that also mutate the overlay.
+    pub(crate) fn prepared_effects(&self) -> Result<Vec<CanonicalEffect>, PipelineError> {
+        Ok(self.lock()?.effects.clone())
+    }
+
     /// Return a coherent typed plan for storage-owner validation or fault tests.
     pub fn prepared_plan(&self) -> Result<CanonicalPlan, PipelineError> {
         Ok(self.lock()?.clone())
@@ -778,6 +803,12 @@ impl PlanningTruthMaintenanceStorage {
             return Err(invalid(
                 "maintenance overlay changed during owner preparation",
             ));
+        }
+        if !guard
+            .merge_unbound_v1
+            .is_subset(&replacement.merge_unbound_v1)
+        {
+            return Err(invalid("owner preparation dropped identity merge custody"));
         }
         for dependency in &guard.dependencies {
             let retained = replacement
@@ -1568,10 +1599,12 @@ impl TruthMaintenanceStorage for PlanningTruthMaintenanceStorage {
     async fn create_audit_log(&self, mut log: AuditLog) -> Result<AuditLog, PipelineError> {
         // Audit payloads can retain a source removed from the current aggregate.
         // Derive their envelope from both trusted target images, not just after.
-        elephant_storage::canonical_commit::inherit_maintenance_audit_authority(
-            &self.prepared_plan()?,
-            &mut log,
-        )?;
+        {
+            let plan = self.lock()?;
+            elephant_storage::canonical_commit::inherit_maintenance_audit_authority(
+                &plan, &mut log,
+            )?;
+        }
         self.stage(None, log)
     }
 
@@ -1769,25 +1802,28 @@ impl PlanningTruthMaintenanceStorage {
         if !row.confidence.is_finite() || !(0.0..=1.0).contains(&row.confidence) {
             return Err(invalid("structured contact confidence is invalid"));
         }
-        let plan = self.prepared_plan()?;
-        let originals = plan.dependencies.iter().chain(
-            plan.effects
-                .iter()
-                .filter_map(|effect| effect.before.as_ref()),
-        );
-        let mut rels = BTreeMap::new();
-        let mut entities = BTreeMap::new();
-        for original in originals {
-            match original {
-                CanonicalRecord::Rel(rel) => {
-                    rels.insert(rel.base.id.clone(), (**rel).clone());
+        let (mut rels, entities) = {
+            let plan = self.lock()?;
+            let originals = plan.dependencies.iter().chain(
+                plan.effects
+                    .iter()
+                    .filter_map(|effect| effect.before.as_ref()),
+            );
+            let mut rels = BTreeMap::new();
+            let mut entities = BTreeMap::new();
+            for original in originals {
+                match original {
+                    CanonicalRecord::Rel(rel) => {
+                        rels.insert(rel.base.id.clone(), (**rel).clone());
+                    }
+                    CanonicalRecord::Entity(entity) => {
+                        entities.insert(entity.base.id.clone(), (**entity).clone());
+                    }
+                    _ => {}
                 }
-                CanonicalRecord::Entity(entity) => {
-                    entities.insert(entity.base.id.clone(), (**entity).clone());
-                }
-                _ => {}
             }
-        }
+            (rels, entities)
+        };
         if !rels.contains_key(&row.base.id) {
             if let Some(original) = elephant_storage::RelRepository::new(self.client.clone())
                 .get(&self.space_id, &row.base.id)
@@ -2487,7 +2523,7 @@ impl PlanningTruthMaintenanceStorage {
         } else {
             "maintenance_worker"
         };
-        let effects = self.prepared_plan()?.effects;
+        let effects = self.prepared_effects()?;
         for effect in effects {
             let Some(row) = effect.after.as_ref().or(effect.before.as_ref()) else {
                 return Err(invalid("empty maintenance effect"));
@@ -2647,16 +2683,15 @@ impl PlanningTruthMaintenanceStorage {
     /// Add audit rows for prepared domain effects that their owner has not
     /// already audited. The rows inherit the affected record's full envelope.
     pub(crate) async fn audit_pending_effects(&self, reason: &str) -> Result<(), PipelineError> {
-        let plan = self.prepared_plan()?;
-        let audited: std::collections::BTreeSet<_> = plan
-            .effects
+        let effects = self.prepared_effects()?;
+        let audited: std::collections::BTreeSet<_> = effects
             .iter()
             .filter_map(|effect| match &effect.after {
                 Some(CanonicalRecord::AuditLog(row)) => Some(row.record.clone()),
                 _ => None,
             })
             .collect();
-        for effect in plan.effects {
+        for effect in effects {
             let record = effect
                 .after
                 .as_ref()

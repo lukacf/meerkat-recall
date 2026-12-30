@@ -22,6 +22,7 @@ use elephant_storage::StorageClient;
 pub mod auth;
 pub mod authz;
 pub mod config;
+mod decision_trust;
 pub mod mcp;
 mod mcp_output;
 mod private_primary_evidence;
@@ -79,7 +80,8 @@ pub fn authenticated_data_routes(
     auth_state
         .validate_server_config()
         .map_err(anyhow::Error::msg)?;
-    Ok(routes
+    let decision_trust = decision_trust::configured(&auth_state)?;
+    let routes = routes
         .layer(middleware::from_fn_with_state(
             runtime.clone(),
             space_grants::enforce_space_grant,
@@ -88,7 +90,11 @@ pub fn authenticated_data_routes(
             runtime,
             runtime_access::enforce_runtime_access,
         ))
-        .layer(middleware::from_fn_with_state(auth_state, jwt_auth)))
+        .layer(middleware::from_fn_with_state(auth_state, jwt_auth));
+    Ok(match decision_trust {
+        Some(trust) => routes.layer(axum::Extension(trust)),
+        None => routes,
+    })
 }
 
 /// Runs the API server with an already-constructed storage client.
@@ -133,9 +139,10 @@ fn managed_storage_routes(
         storage_client.clone(),
         authz_service.clone(),
     ));
-    let identity_state = Arc::new(IdentityState::new(
+    let identity_state = Arc::new(IdentityState::with_decision_secret(
         storage_client.clone(),
         authz_service.clone(),
+        inventory_cursor_secret.clone(),
     ));
     let system_state = Arc::new(
         SystemState::new(storage_client.clone(), authz_service.clone())
@@ -146,8 +153,12 @@ fn managed_storage_routes(
         authz_service.clone(),
     ));
     let assertions_state = Arc::new(
-        AssertionsState::new(storage_client.clone(), authz_service.clone())
-            .with_legacy_policy_join(legacy_policy_join()?),
+        AssertionsState::with_inventory_cursor_secret(
+            storage_client.clone(),
+            authz_service.clone(),
+            inventory_cursor_secret.clone(),
+        )
+        .with_legacy_policy_join(legacy_policy_join()?),
     );
     let predicates_state = Arc::new(PredicatesState::new(
         storage_client.clone(),
@@ -181,6 +192,10 @@ fn managed_storage_routes(
         .merge(routes::system_routes().with_state(system_state))
         .merge(routes::events_routes().with_state(events_state))
         .merge(routes::assertion_routes().with_state(assertions_state))
+        .merge(routes::viewer_disclosure::router(
+            storage_client.clone(),
+            authz_service.clone(),
+        ))
         .merge(routes::predicate_routes().with_state(predicates_state))
         .merge(routes::space_routes().with_state(space_state))
         .merge(routes::truth_slot_routes().with_state(truth_slots_state))
@@ -354,6 +369,7 @@ async fn managed_api_router(
     auth_config
         .validate_server_config()
         .map_err(anyhow::Error::msg)?;
+    decision_trust::configured(&auth_config)?;
     let auth_state: AuthState = Arc::new(auth_config.clone());
     let authz_service = Arc::new(authz::AuthzService::new());
     let runtime_state = Arc::new(RuntimeState::new(runtime.clone()));
@@ -643,6 +659,10 @@ pub async fn run_api_with_client_and_shutdown(
         .merge(routes::system_routes().with_state(system_state))
         .merge(routes::events_routes().with_state(events_state))
         .merge(routes::assertion_routes().with_state(assertions_state))
+        .merge(routes::viewer_disclosure::router(
+            storage_client.clone(),
+            authz_service.clone(),
+        ))
         .merge(routes::predicate_routes().with_state(predicates_state))
         .merge(routes::space_routes().with_state(space_state))
         .merge(routes::truth_slot_routes().with_state(truth_slots_state))

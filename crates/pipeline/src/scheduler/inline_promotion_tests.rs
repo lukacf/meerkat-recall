@@ -167,6 +167,7 @@ impl Fixture {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: Some("person".into()),
@@ -1104,6 +1105,32 @@ async fn serialized_verifier_identity_cannot_be_changed_without_invalidating_sup
     receipt["model"] = serde_json::json!("another-model-that-never-verified-this");
     raw.support_verification = Some(serde_json::from_value(receipt).unwrap());
     assert!(raw.validate_support().is_err());
+}
+
+#[tokio::test]
+async fn temporal_scope_is_part_of_assertion_identity() {
+    use elephant_types::records::assertion::{TemporalKind, TemporalScope};
+    let fixture = Fixture::new().await;
+    let keys = |raw: &RawAssertion| {
+        (
+            build_assertion_key(&fixture.lineage.node.base.id, &raw.predicate_text, raw),
+            AssertionValidator::generate_assertion_key(raw, "revision"),
+        )
+    };
+    let mut claim = fixture.raw;
+    let legacy = keys(&claim);
+    claim.temporal_scope = Some(TemporalScope {
+        unconfirmed: None,
+        kind: TemporalKind::StandingFact,
+        basis: QUOTE.into(),
+        expected_end: None,
+    });
+    let classified = keys(&claim);
+    assert_ne!(legacy.0, classified.0);
+    assert_ne!(legacy.1, classified.1);
+    assert_eq!(classified, keys(&claim));
+    claim.temporal_scope = None;
+    assert_eq!(keys(&claim), legacy);
 }
 
 #[tokio::test]

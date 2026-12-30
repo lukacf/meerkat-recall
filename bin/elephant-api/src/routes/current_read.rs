@@ -8,7 +8,7 @@ use axum::{http::StatusCode, Json};
 use elephant_policy::RecordView;
 use elephant_storage::{
     read_eligibility::{
-        count_integrity_withheld, withhold_on_integrity, CurrentRead, ReadEligibility,
+        count_integrity_withheld, withhold_on_integrity, CurrentRead, ReadEligibility, ReadView,
     },
     StorageClient,
 };
@@ -128,10 +128,6 @@ pub(super) async fn filter_up_to<T: CurrentRead + HasSecurity>(
 }
 
 /// [`filter_up_to`] for a principal prepared once for the request.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "Retain guard, repository and runtime owners through the original response or state transition scope"
-)]
 pub(super) async fn filter_prepared_up_to<T: CurrentRead + HasSecurity>(
     storage: Option<&StorageClient>,
     authz: &AuthzState,
@@ -140,10 +136,35 @@ pub(super) async fn filter_prepared_up_to<T: CurrentRead + HasSecurity>(
     scope: &str,
     limit: usize,
 ) -> ReadResult<Vec<T>> {
+    filter_prepared_view(storage, authz, principal, records, scope, limit, true).await
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Retain guard, repository and runtime owners through the original response or state transition scope"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the batch visibility pass and its final fence together"
+)]
+pub(super) async fn filter_prepared_view<T: CurrentRead + HasSecurity>(
+    storage: Option<&StorageClient>,
+    authz: &AuthzState,
+    principal: &PreparedPrincipal,
+    records: Vec<T>,
+    scope: &str,
+    limit: usize,
+    view: impl Into<ReadView>,
+) -> ReadResult<Vec<T>> {
+    let view = view.into();
     if let Some(storage) = storage {
         // Top-level records skip the per-record trailing recheck; the check after
         // the loop covers every observation of the batch before any record is used.
         let reader = ReadEligibility::new(storage.clone());
+        // Share verified closure nodes only within this principal's assertion batch.
+        let scoped = (scope == "read:assertion")
+            .then(|| reader.with_closure_scope(&format!("rest:{scope}:{}", uuid::Uuid::new_v4())));
+        let projection = scoped.as_ref().unwrap_or(&reader);
         let unavailable = |_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -151,10 +172,27 @@ pub(super) async fn filter_prepared_up_to<T: CurrentRead + HasSecurity>(
             )
         };
         let mut visible = Vec::with_capacity(records.len().min(limit));
-        for record in records {
+        let start = std::time::Instant::now();
+        let mut reviews = std::time::Duration::ZERO;
+        let count = records.len();
+        // A window can never pass the visible prefix, even if every review passes.
+        let batch_reviews = scope == "read:assertion" && limit > 1 && !storage.is_embedded();
+        let mut pending = Vec::new();
+        let authorize_dependency = |base: &BaseFields| {
+            let scope = elephant_storage::action_disposition::dependency_scope(base.id.table());
+            authorized_prepared(authz, principal, base, scope)
+        };
+        let mut remaining = records.into_iter();
+        for index in 0..count {
             if visible.len() == limit {
                 break;
             }
+            if scope == "read:assertion" && index % 32 == 0 && limit > 1 {
+                Box::pin(reader.prefetch_assertion_support(remaining.as_slice())).await;
+            }
+            let Some(record) = remaining.next() else {
+                break;
+            };
             let root = record.read_base().clone();
             let root_allowed = authz
                 .authorize_prepared_read(principal, &record, scope)
@@ -176,34 +214,54 @@ pub(super) async fn filter_prepared_up_to<T: CurrentRead + HasSecurity>(
                     authorized_prepared(authz, principal, base, scope)
                 }
             };
-            // One record's integrity verdict withholds that record only; the
-            // rest of the page is returned (see `withhold_on_integrity`).
-            match reader.project_in_batch(record, &authorize).await {
-                Ok(Some(mut record)) => {
-                    match record
-                        .project_action_state(&reader, &|base| {
-                            authorized_prepared(
-                                authz,
-                                principal,
-                                base,
-                                elephant_storage::action_disposition::dependency_scope(
-                                    base.id.table(),
-                                ),
-                            )
-                        })
-                        .await
-                    {
-                        Ok(()) => visible.push(record),
+            let failure = match projection.project_in_batch(record, &authorize).await {
+                Ok(Some(record)) => {
+                    pending.push(record);
+                    None
+                }
+                Ok(None) => None,
+                Err(error) => Some(error),
+            };
+            // Finish preceding reviews before handling a later eligibility failure.
+            if batch_reviews
+                && failure.is_none()
+                && pending.len() < limit - visible.len()
+                && (index + 1) % 32 != 0
+                && remaining.len() != 0
+            {
+                continue;
+            }
+            if !pending.is_empty() {
+                let review_start = std::time::Instant::now();
+                let reviewed = reader
+                    .project_reviews(std::mem::take(&mut pending), &authorize_dependency, view)
+                    .await;
+                for (record, result) in reviewed {
+                    match result {
+                        Ok(true) => visible.push(record),
+                        Ok(false) => {}
                         Err(error) => {
-                            withhold_on_integrity(error, "rest", &root).map_err(unavailable)?;
+                            withhold_on_integrity(error, "rest", record.read_base())
+                                .map_err(unavailable)?;
                         }
                     }
                 }
-                Ok(None) => {}
-                Err(error) => withhold_on_integrity(error, "rest", &root).map_err(unavailable)?,
+                reviews += review_start.elapsed();
+            }
+            if let Some(error) = failure {
+                withhold_on_integrity(error, "rest", &root).map_err(unavailable)?;
             }
         }
-        reader.verify_current().await.map_err(unavailable)?;
+        let projected = start.elapsed();
+        let verified = reader.verify_current().await;
+        if scope == "read:assertion" {
+            tracing::info!(target: "recall_assertion_search", surface = "rest",
+                candidates = count, examined = count - remaining.len(), visible = visible.len(),
+                eligibility_us = projected.saturating_sub(reviews).as_micros(),
+                review_us = reviews.as_micros(), verify_us = start.elapsed().saturating_sub(projected).as_micros(),
+                fence_ok = verified.is_ok(), "assertion projection");
+        }
+        verified.map_err(unavailable)?;
         return Ok(visible);
     }
     #[cfg(test)]

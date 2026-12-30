@@ -377,6 +377,7 @@ fn missing_private_producer_field_remains_unknown() {
         SourcePrecondition::Absent,
     );
     let operation = StoredOperation {
+        has_review_record: false,
         predecessor_publication: None,
         receipt: OperationReceipt {
             space_id: "business-a".into(),

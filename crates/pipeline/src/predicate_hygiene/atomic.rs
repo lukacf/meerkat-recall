@@ -226,7 +226,13 @@ pub(crate) async fn prepare_predicate_hygiene_sweep(
         |row: &PredicateRegistry| row.status == "active",
     )
     .await?;
-    predicates.sort_by(|a, b| a.base.id.cmp(&b.base.id));
+    // The exact predicate name is unique within this space. Newly discovered
+    // rows get fresh record IDs on replan, so use those only to break ties.
+    predicates.sort_unstable_by(|a, b| {
+        a.predicate_id
+            .cmp(&b.predicate_id)
+            .then_with(|| a.base.id.cmp(&b.base.id))
+    });
     predicates.truncate(config.max_predicates);
     let mut aliases = rows(
         planning,

@@ -292,3 +292,79 @@ async fn profile_embeddings_refuse_stale_items_alone_and_fall_back_per_row() {
         assert!(!stored.contains_key(&fixture.entities[2].base.id.to_string()));
     }
 }
+
+#[tokio::test]
+async fn nearest_fills_past_an_invalid_batch_in_score_order() {
+    for embedded in [false, true] {
+        let mut f = fixture(embedded, 54).await;
+        let repo = EntityProfileEmbeddingRepository::new(f.client.clone());
+        let entities = EntityRepository::new(f.client.clone());
+        // All the best scores are hidden inventory rows, including a complete batch.
+        for (i, entity) in f.entities.iter_mut().take(49).enumerate() {
+            if i < 48 {
+                entity.display_name = format!("Email message {i}");
+            } else {
+                entity.status = elephant_types::records::entity::EntityStatus::Merged;
+            }
+            *entity = entities
+                .update(SPACE, &entity.base.id, entity.clone())
+                .await
+                .unwrap();
+        }
+        // Entity writes advance the space's indexing generation.
+        f.config = SpaceConfigRepository::new(f.client.clone())
+            .get_by_space_id(SPACE)
+            .await
+            .unwrap()
+            .unwrap();
+        repo.store_batch(&f.config, &f.model, &f.items())
+            .await
+            .unwrap();
+        entities
+            .delete(SPACE, &f.entities[49].base.id)
+            .await
+            .unwrap();
+        let mut changed = f.entities[50].clone();
+        changed.summary = Some("different input".into());
+        entities
+            .update(SPACE, &f.entities[50].base.id, changed)
+            .await
+            .unwrap();
+        let mut newer = f.entities[51].clone();
+        newer.base.updated_at += chrono::Duration::seconds(1);
+        entities
+            .update(SPACE, &f.entities[51].base.id, newer)
+            .await
+            .unwrap();
+
+        let query = [1.0, 0.0];
+        assert!(repo.has_live(SPACE, &f.model, 2).await.unwrap());
+        assert!(repo
+            .nearest(SPACE, &f.model, 2, &query, 0)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(repo.nearest(SPACE, &f.model, 2, &[1.0], 2).await.is_err());
+        let hits = repo.nearest(SPACE, &f.model, 2, &query, 2).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        for (n, hit) in hits.iter().enumerate() {
+            assert_eq!(hit.entity_id, f.entities[52 + n].base.id);
+            assert_eq!(
+                hit.score.to_bits(),
+                crate::embedded::cosine_similarity(&vector(52 + n), &query).to_bits()
+            );
+        }
+        let best = repo.nearest(SPACE, &f.model, 2, &query, 1).await.unwrap();
+        assert_eq!(best.len(), 1);
+        assert_eq!(best[0].entity_id, hits[0].entity_id);
+        for hit in hits {
+            entities.delete(SPACE, &hit.entity_id).await.unwrap();
+        }
+        assert!(!repo.has_live(SPACE, &f.model, 2).await.unwrap());
+        assert!(repo
+            .nearest(SPACE, &f.model, 2, &query, 2)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}

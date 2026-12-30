@@ -114,6 +114,8 @@ async fn scenario_s4_7_abstention_retry() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     let created_assertion_1 = assertion_repo.create(assertion_1).await?;
@@ -272,6 +274,8 @@ async fn scenario_s4_7_abstention_retry() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     let created_assertion_2 = assertion_repo.create(assertion_2).await?;
@@ -339,6 +343,8 @@ async fn scenario_s4_7_abstention_retry() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     let created_assertion_3 = assertion_repo.create(assertion_3).await?;

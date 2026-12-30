@@ -1038,6 +1038,25 @@ impl WorkItemRepository {
             .map_err(|_| StorageError::QueryError("Running count exceeds u32 range".into()))
     }
 
+    /// Whether a producer-backed item of this kind is due or being processed
+    /// in this space. A future retry alone does not block other work.
+    ///
+    /// # Errors
+    /// Propagates queue and producer lookup failures.
+    pub async fn has_ready_or_running(&self, space: &str, kind: &str) -> StorageResult<bool> {
+        for status in [WorkItemStatus::Running, WorkItemStatus::Runnable] {
+            if self
+                .schedulable_work(Some(space), Some(kind), status, 1, false)
+                .await?
+                .1
+                != 0
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Counts all currently runnable work without the claim candidate limit.
     /// Future scheduled and soft-deleted items are excluded on both backends.
     ///
@@ -1306,6 +1325,7 @@ impl WorkItemRepository {
             error,
             false,
             Some(observed),
+            false,
         )
         .await
     }
@@ -1382,6 +1402,41 @@ impl WorkItemRepository {
             token,
             delay,
             format!("configuration_blocked: {message}"),
+        )
+        .await
+    }
+
+    /// Move a contended finalizer behind its peers in the same transition
+    /// that releases the lease and refunds the provider-free attempt. Unlike
+    /// a delay alone, the new order survives another long-running claim.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid claim or failed storage operation.
+    pub async fn yield_publication(
+        &self,
+        item: &WorkItem,
+        delay_secs: i64,
+        message: String,
+    ) -> StorageResult<Option<WorkItem>> {
+        let fence = crate::work_attempt_repository::fence_from_claim(item)?;
+        if item.kind != "finalize_source_revision" {
+            return Err(StorageError::DataIntegrityError(
+                "Expected a source finalizer".into(),
+            ));
+        }
+        let delay = chrono::Duration::seconds(delay_secs.clamp(1, 60));
+        crate::work_attempt_repository::transition_observed(
+            &self.client,
+            &item.base.space_id,
+            &item.base.id,
+            &fence.lease_token,
+            WorkItemStatus::Runnable,
+            None,
+            Some(Utc::now() + delay),
+            Some(format!("pending_dependencies: {message}")),
+            true,
+            Some(item),
+            true,
         )
         .await
     }
@@ -2636,6 +2691,74 @@ mod tests {
                     .expect("future work stays deferred")
                     .is_none());
             }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture and its repository handles alive through all assertions"
+    )]
+    async fn publication_contention_yields_priority_under_the_original_lease() {
+        let kind = "finalize_source_revision";
+        let clients = [
+            StorageClient::new_embedded().await.expect("embedded"),
+            StorageClient::new_memory().await.expect("memory"),
+        ];
+        for client in clients {
+            let repo = WorkItemRepository::new(client);
+            let first = charged_cadence_claim(&repo, kind).await;
+            assert!(repo
+                .has_ready_or_running("test_space", kind)
+                .await
+                .expect("running"));
+            assert!(!repo
+                .has_ready_or_running("other", kind)
+                .await
+                .expect("space"));
+            repo.renew_lease(
+                "test_space",
+                &first.base.id,
+                first.leased_by.as_deref().expect("original token"),
+                Utc::now() + chrono::Duration::minutes(10),
+            )
+            .await
+            .expect("heartbeat")
+            .expect("still leased");
+            let mut changed = first.clone();
+            changed.payload["changed"] = serde_json::json!(true);
+            assert!(repo
+                .yield_publication(&changed, 1, "wrong input".into())
+                .await
+                .expect("mismatched payload")
+                .is_none());
+            let yielded = repo
+                .yield_publication(&first, 1, "epoch race".into())
+                .await
+                .expect("release")
+                .expect("owner");
+            assert_eq!(yielded.priority, first.priority - 1);
+            assert_eq!(yielded.attempts, first.attempts - 1);
+            assert!(repo
+                .yield_publication(&first, 1, "stale".into())
+                .await
+                .expect("stale")
+                .is_none());
+            assert!(!repo
+                .has_ready_or_running("test_space", kind)
+                .await
+                .expect("delayed"));
+            let mut peer = create_test_work_item(kind);
+            peer.status = WorkItemStatus::Runnable;
+            let peer = repo.create(peer).await.expect("peer");
+            tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+            let ready = repo
+                .find_runnable_by_kind_all_spaces(kind, 2)
+                .await
+                .expect("ready");
+            assert_eq!(ready.len(), 2);
+            assert_eq!(ready[0].base.id, peer.base.id);
+            assert_eq!(ready[1].base.id, first.base.id);
         }
     }
 

@@ -312,6 +312,7 @@ impl SourcePublicationManifestRepository {
                 "historical adoption requires exclusive offline import",
             ));
         }
+        let _staging = Box::pin(self.client.source_staging_window(&manifest.space_id)).await;
         let mut standing_watch = Box::pin(
             PreparedStandingWatchAuthority::capture_for_source_operation(
                 &self.client,
@@ -385,6 +386,7 @@ impl SourcePublicationManifestRepository {
         if attempt.space_id != space || attempt.generation == 0 || attempt.lease_token.is_empty() {
             return Err(conflict("source_registration_attempt_mismatch"));
         }
+        let _staging = Box::pin(self.client.source_staging_window(space)).await;
         let mut standing_watch = Box::pin(
             PreparedStandingWatchAuthority::capture_for_source_operation(
                 &self.client,
@@ -658,6 +660,7 @@ impl SourcePublicationManifestRepository {
         if attempt.space_id != space || new_work_run_id.table() != TableName::WorkRun {
             return Err(conflict("source_plan_attempt_mismatch"));
         }
+        let _staging = Box::pin(self.client.source_staging_window(space)).await;
         let mut standing_watch = Box::pin(
             PreparedStandingWatchAuthority::capture_for_source_operation(
                 &self.client,
@@ -1479,7 +1482,7 @@ pub(crate) fn manifest_key(space: &str, publication: &PublicationFence) -> Strin
     ])
 }
 
-fn mapping_key(space: &str, id: &RecordId) -> String {
+pub(crate) fn mapping_key(space: &str, id: &RecordId) -> String {
     stable_key(&[space, &id.to_string()])
 }
 
@@ -3179,6 +3182,10 @@ fn append_committed_effects_sql(
         IF $sf_done_source = NONE OR $sf_done_source.current_ingest_mode != $sf_completed_mode OR $sf_done_source.lifecycle_status != $sf_completed_lifecycle { THROW 'publication:source_plan_omitted_lifecycle_completion'; };\n");
     Ok(())
 }
+
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "source_publication_metadata_fixture.rs"]
+pub mod metadata_fixture;
 
 #[cfg(test)]
 #[path = "source_publication_manifest_tests.rs"]

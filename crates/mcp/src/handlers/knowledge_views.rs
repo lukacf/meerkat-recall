@@ -851,10 +851,13 @@ impl GetKnowledgeViewHandler {
         }
 
         let limits = SourceViewLimits::PUBLICATION;
-        match self
-            .source_compiler
-            .compile(&ctx.principal.space_id, &source_id, limits, false)
-            .await
+        match Box::pin(self.source_compiler.compile(
+            &ctx.principal.space_id,
+            &source_id,
+            limits,
+            false,
+        ))
+        .await
         {
             Ok(compiled) => {
                 let response = compiled_source_response(ctx, compiled).await?;
@@ -1269,7 +1272,8 @@ impl MaterializeKnowledgeViewsHandler {
                 let space_id = ctx.principal.space_id.clone();
                 async move {
                     let record_id = record.base.id;
-                    let result = compiler.compile(&space_id, &record_id, limits, false).await;
+                    let result =
+                        Box::pin(compiler.compile(&space_id, &record_id, limits, false)).await;
                     (record_id, result)
                 }
             })

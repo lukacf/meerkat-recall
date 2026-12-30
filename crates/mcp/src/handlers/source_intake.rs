@@ -40,7 +40,9 @@ pub(crate) fn intake_schema() -> Value {
     json!({"type":"object","required":[],"additionalProperties":false,"properties":{
         "revision_id":{"type":"string","minLength":1,"maxLength":1024},
         "idempotency_key":{"type":"string","minLength":1,"maxLength":1024},
-        "expected_generation":{"type":"string","minLength":1,"maxLength":1024}
+        "expected_generation":{"type":"string","minLength":1,"maxLength":1024},
+        "decision":{"type":"object","additionalProperties":false,"required":["statement_class","review_by","review_basis","committed_by","committed_at","decision_revision"],"properties":{
+            "statement_class":{"type":"string","enum":["standing_fact","dated_occurrence","time_limited_state","task"]},"review_by":{"type":"string","format":"date-time"},"review_basis":{"type":"string","minLength":1,"maxLength":600},"review_by_stated":{"type":"string"},"source_declared_end":{"type":"string","format":"date-time"},"unconfirmed":{"type":"boolean"},"committed_by":{"type":"string"},"committed_at":{"type":"string","format":"date-time"},"decision_revision":{"type":"string"},"commit_reason":{"type":"string","maxLength":600}}}
     }})
 }
 
@@ -226,9 +228,16 @@ async fn accept_intake_mode(
             "restore requires intake.expected_generation".into(),
         ));
     }
-    let prepared = PreparedSourceIntake::prepare_with_assets(&ctx.storage, source, control, assets)
-        .await
-        .map_err(storage_error)?;
+    let prepared = PreparedSourceIntake::prepare_authenticated(
+        &ctx.storage,
+        source,
+        control,
+        assets,
+        ctx.verified_caller()
+            .map(|caller| caller.claims().sub.as_str()),
+    )
+    .await
+    .map_err(storage_error)?;
     if let Some(old) = &prepared.previous {
         ctx.authz
             .authorize_record_read(&ctx.principal, old, "read:source")
@@ -875,6 +884,7 @@ mod tests {
                 revision_id: Some("extract-r2".into()),
                 idempotency_key: Some("extract-r2".into()),
                 expected_generation: Some(first.publication.generation.clone()),
+                decision: None,
             };
             let second = reprocess_intake(
                 &ctx,
@@ -885,10 +895,8 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(
-                second.source.requested_ingest_mode(),
-                Some(IngestMode::Graph)
-            );
+            let mode = second.source.requested_ingest_mode();
+            assert_eq!(mode, Some(IngestMode::Graph));
             assert_ne!(
                 second.document.as_ref().unwrap().base.id,
                 original_doc.base.id
@@ -922,6 +930,7 @@ mod tests {
                     revision_id: Some("stale-r3".into()),
                     idempotency_key: Some("stale-r3".into()),
                     expected_generation: Some(second.publication.generation.clone()),
+                    decision: None,
                 },
             )
             .await;
@@ -946,6 +955,7 @@ mod tests {
                     revision_id: Some("explicit-replacement-r3".into()),
                     idempotency_key: Some("explicit-replacement-r3".into()),
                     expected_generation: Some(second.publication.generation.clone()),
+                    decision: None,
                 },
                 &[],
             )
@@ -993,6 +1003,7 @@ mod tests {
                         expected_generation: Some(generation),
                         idempotency_key: Some(format!("retract-{index}")),
                         revision_id: None,
+                        decision: None,
                     },
                     None,
                 )
@@ -1022,6 +1033,7 @@ mod tests {
                 revision_id: Some("restore-r2".into()),
                 idempotency_key: Some("restore-r2".into()),
                 expected_generation: Some(generation),
+                decision: None,
             };
             let prepared =
                 PreparedSourceIntake::prepare(&ctx.storage, source.clone(), control.clone())
@@ -1090,6 +1102,7 @@ mod tests {
                 revision_id: Some("denied-r2".into()),
                 idempotency_key: Some("denied-r2".into()),
                 expected_generation: Some(first.publication.generation.clone()),
+                decision: None,
             },
         )
         .await;
@@ -1161,6 +1174,7 @@ mod tests {
                         .unwrap()
                         .into()
                 ),
+                decision: None,
             },
             None
         )

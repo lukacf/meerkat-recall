@@ -35,7 +35,7 @@ pub(super) async fn rows<T: PlanRecord + serde::de::DeserializeOwned, R: Reposit
         cursor = next;
     }
     // Later phases also see records created by earlier phases in this plan.
-    for effect in planning.prepared_plan()?.effects {
+    for effect in planning.prepared_effects()? {
         if let Some(row) = effect.after.as_ref().and_then(T::from_record) {
             if row.base().deleted_at.is_none() {
                 selected.insert(row.base().id.clone(), row);
@@ -78,7 +78,7 @@ pub(super) async fn assertions(
     space: &str,
 ) -> PipelineResult<AssertionSweepResult> {
     let mut result = AssertionSweepResult::default();
-    let mut groups: BTreeMap<(AssertionSlot, String), Vec<Assertion>> = BTreeMap::new();
+    let mut groups: BTreeMap<_, Vec<Assertion>> = BTreeMap::new();
     for row in rows(planning, &AssertionRepository::new(storage.clone()), space).await? {
         if row.resolution_status != ResolutionStatus::Resolved {
             continue;
@@ -86,7 +86,7 @@ pub(super) async fn assertions(
         result.scanned += 1;
         if let Some(slot) = AssertionSlot::from_assertion(&row) {
             groups
-                .entry((slot, partition(&row.base)?))
+                .entry((slot, partition(&row.base)?, row.citation_key()))
                 .or_default()
                 .push(row);
         }

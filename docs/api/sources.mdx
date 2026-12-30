@@ -23,6 +23,9 @@ processing approvals.
 | PUT | `/v1/spaces/{space}/sources/{external_id}` | Accept a new immutable revision |
 | GET | `/v1/spaces/{space}/sources/{external_id}/head` | Read desired/published revision and current generation |
 | GET | `/v1/spaces/{space}/sources` | Reconcile authorized heads with an opaque cursor |
+| GET | `/v1/spaces/{space}/sources?review_due=true` | List sources due for the designated reviewer's attention |
+| GET | `/v1/spaces/{space}/sources/{external_id}/decision` | Read the decision for the currently accepted revision |
+| GET | `/v1/spaces/{space}/sources/{external_id}/revisions/{revision}/decision` | Read a revision decision, optionally for an exact intake operation |
 | GET | `/v1/operations/{operation_id}` | Poll the original operation; select `X-Space-Id` |
 | POST | `/v1/spaces/{space}/sources/{external_id}:retract` | Withdraw source support using the current generation |
 | POST | `/v1/spaces/{space}/sources/{external_id}:erase` | Physically erase source-derived data under the recovery barrier |
@@ -45,7 +48,11 @@ curl -fsS -X PUT http://localhost:3000/v1/spaces/research/sources/meeting-42 \
 
 Use actual observation times, authorized security/subject metadata and opaque
 revision identifiers. Creation expects a null generation; replacement uses the
-exact current generation. Text is nonempty UTF-8, at most 2,000,000 decoded bytes;
+exact current generation. Text must be nonempty UTF-8 up to 2,000,000 decoded bytes.
+If decoded `text` contains a NUL (U+0000), PUT returns HTTP 400 `invalid_request`
+with `retryable=false`, `details.field=text` and `details.reason=contains_nul`
+before accepting the revision or reserving the idempotency key.
+
 `media_type` is `text/plain` or `text/markdown`. Percent-encode each path component
 once. Metadata keys prefixed by `_` are reserved. Changing immutable text,
 labels or security metadata requires a new revision.
@@ -57,6 +64,15 @@ Completed historical operations do not guarantee that their revision remains
 current after replacement or withdrawal. A reused revision with different
 immutable payload conflicts. Identical idempotent replay returns the original
 operation; on `conflict_generation`, reconcile the head before replacement.
+
+During revision replacement, `failed_final` with
+`error_code: source_erasure_unresolved_shared_support` means that Recall found
+a graph record with foreign provenance whose surviving ownership cannot be
+established from its support records. An archived record can enter this check
+through its subject or another reference. A later source restore can bring back
+that record with its original references and access rules. The first attempt that
+encounters this refusal ends the operation. The previous revision stays published.
+A new publication requires evidence establishing which effects can safely retire.
 
 Retraction and erasure take `{"expected_generation":"generation-from-head"}`.
 They require an explicit operation; an ordinary retry must not undo them.
@@ -70,6 +86,47 @@ MCP provides `get_source_head`, `get_source_operation`, `retract_source` and
 `tools/list` for their exact arguments. The inventory endpoint is bounded
 reconciliation, not a snapshot or lossless change feed. Retain external-to-internal
 identity mappings at admission; erased identifiers cannot be recovered from it.
+
+## Ingest decisions and due source reviews
+
+A source PUT can supply the context Recall attaches to a verified passage during review.
+
+| Source input | Meaning in the reviewer’s evidence |
+|---|---|
+| `metadata.timestamp` with `metadata.timestamp_basis` | RFC 3339 content instant and what it dates. Accepted document bases are `authored`, `sent` and `published`. Reviews expose `document_time` and `document_time_basis`. |
+| `metadata.document_date` | Declared calendar day in `YYYY-MM-DD` form, exposed as `document_date` when no exact instant is known. |
+| Top-level `observed_at` | When the producer observed the source, exposed as `source_observed_at`. |
+| `metadata.relative_reference_time` with `metadata.relative_reference_basis` | An optional RFC 3339 instant with its original offset and a basis of `received`, `modified`, `authored`, `sent` or `published`. This identifies the reference event for wording tied to that event. |
+| `metadata.extraction_domain` | Structured source kind such as `email` or `agent_note`, exposed as `source_kind`. A typed connector such as calendar can also supply the kind. |
+
+For example, a letter dated 3 November and first scanned on 20 November can carry `"document_date": "2026-11-03"` in metadata and `"observed_at": "2026-11-20T08:00:00Z"` at the top level. If the letter is undated, omit the date. For mail, a sender-claimed Date header can supply a timestamp with basis `sent`. The mail provider’s receipt time can supply the observation. An attachment has its own date.
+
+Existing records with an unmarked timestamp have unknown document time, including records where normalization copied that timestamp to the source row. An activity day belongs to the event. A review keeps a document’s day at day precision. Ingest clocks, poll clocks and free-text routing instructions cannot establish when someone wrote a document.
+
+A consumer can attach its decision to a versioned source PUT. The service validates `committed_by` against the authenticated principal and `decision_revision` against the revision in the write. Source text and arbitrary metadata have no decision authority.
+
+```json
+{
+  "revision": "letter-r1",
+  "decision": {
+    "statement_class": "time_limited_state",
+    "review_by": "2027-03-15T09:00:00Z",
+    "review_basis": "Check for the next renewal letter.",
+    "source_declared_end": "2027-02-28T23:59:59Z",
+    "committed_by": "agent:intake",
+    "committed_at": "2027-01-03T08:00:00Z",
+    "decision_revision": "letter-r1"
+  }
+}
+```
+
+The supported document classes are `standing_fact`, `dated_occurrence`, `time_limited_state` and `task`. `review_basis` and optional `commit_reason` accept up to 600 characters. `review_by_stated` carries the original date wording. `unconfirmed` defaults to false. The consumer supplies `source_declared_end` separately when the source states an end. The decision is stored with the immutable input, outside the document's text and extraction metadata. A retry differing only in `committed_at` returns the original receipt and decision time.
+
+To renew a prior decision on a versioned PUT, send a new revision with the observed generation and a `decision` containing `decision_renewed_from`, `decision_revision`, `committed_by` and `committed_at`. A new revision without a decision has no schedule. Retained REST and MCP source ingest accept a new decision in `intake.decision` with an explicit `intake.revision_id`. MCP requires a verified caller. Existing revisions without a decision have no schedule.
+
+Read `/v1/spaces/{space}/sources/{external_id}/decision` for the accepted decision, or `/v1/spaces/{space}/sources/{external_id}/revisions/{revision}/decision` for its history. An active revision without a decision returns `decision: null`. Reads require current source and immutable revision authorization. Withdrawal suspends its decision reads and due item. Erasure removes the immutable input. When identical content returns after another revision, an authenticated returning write can supply a new decision or clear it. Use `/revisions/{revision}/decision?operation={operation_id}` to read the decision for an exact earlier acceptance. An identical request retry returns its original receipt and leaves the current decision in force.
+
+Assign the reviewing principal an active named-space service grant with the explicit `review:source` scope and grant it `read:source`. A wildcard alone does not designate a reviewer. Each pull checks the current assignment and source audience. `GET /v1/spaces/{space}/sources?review_due=true` returns one item per authorized active source with a due document or claim review. Each row includes the generation, revision and decision. The reviewer follows `next_cursor` through the authorized source inventory, including empty pages. The `limit` bounds authorized sources examined per page. Restart from the beginning on a later pass to pick up newly due or changed revisions. Before graph publication the row contains the source decision and an empty `claims` list. Once the accepted revision publishes, a row can include the reviewer's readable claims, grouped by the `document_id` on each claim, with the original passage, position, evidence fingerprint, and current review version. A settled visible claim drops out until its next review. Disagreement and `needs_confirmation` keep it open. Repeated reads preserve its state. Sources with no readable claims or more than 32 documents or 128 claims retain a source-level due item. Health counts and notifications are separate.
 
 ## Retained source-record endpoints
 

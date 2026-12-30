@@ -1,7 +1,9 @@
 //! Current source support and ABAC projections used by retained MCP reads.
 
 use elephant_policy::RecordView;
-use elephant_storage::read_eligibility::{withhold_on_integrity, CurrentRead, ReadEligibility};
+use elephant_storage::read_eligibility::{
+    withhold_on_integrity, CurrentRead, ReadEligibility, ReadView,
+};
 use elephant_types::public_error::{ErrorCode, PublicError};
 use elephant_types::records::{BaseFields, HasSecurity};
 
@@ -121,10 +123,6 @@ pub async fn filter_first<T: CurrentRead + HasSecurity>(
 ///
 /// # Errors
 /// Returns storage errors instead of turning an unavailable store into no matches.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "Keep the eligibility reader through projection and final current-state verification."
-)]
 pub async fn filter_bounded<T: CurrentRead + HasSecurity>(
     ctx: &ToolContext,
     records: Vec<T>,
@@ -132,6 +130,22 @@ pub async fn filter_bounded<T: CurrentRead + HasSecurity>(
     wanted: usize,
     deadline: Option<std::time::Instant>,
 ) -> McpResult<(Vec<T>, bool)> {
+    filter_view(ctx, records, scope, wanted, deadline, true).await
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the eligibility reader through projection and final current-state verification."
+)]
+pub(crate) async fn filter_view<T: CurrentRead + HasSecurity>(
+    ctx: &ToolContext,
+    records: Vec<T>,
+    scope: &str,
+    wanted: usize,
+    deadline: Option<std::time::Instant>,
+    view: impl Into<ReadView>,
+) -> McpResult<(Vec<T>, bool)> {
+    let view = view.into();
     // Top-level records skip the per-record trailing recheck; the check after
     // the loop covers every observation of the batch before any record is used.
     #[cfg(test)]
@@ -142,7 +156,19 @@ pub async fn filter_bounded<T: CurrentRead + HasSecurity>(
     let scoped = reader.with_closure_scope(&closure_scope(ctx, scope));
     let mut visible = Vec::with_capacity(records.len().min(wanted));
     let mut cut = false;
-    for (index, record) in records.into_iter().enumerate() {
+    let start = std::time::Instant::now();
+    let mut reviews = std::time::Duration::ZERO;
+    let count = records.len();
+    // A window can never pass the visible prefix, even if every review passes.
+    let batch_reviews =
+        scope == "read:assertion" && deadline.is_none() && wanted > 1 && !ctx.storage.is_embedded();
+    let mut pending = Vec::new();
+    let authorize_dependency = |base: &BaseFields| {
+        let scope = elephant_storage::action_disposition::dependency_scope(base.id.table());
+        authorized(ctx, base, scope)
+    };
+    let mut remaining = records.into_iter();
+    for index in 0..count {
         if visible.len() >= wanted {
             break;
         }
@@ -152,6 +178,12 @@ pub async fn filter_bounded<T: CurrentRead + HasSecurity>(
         }
         #[cfg(test)]
         PROJECTED.with(|projected| projected.set(projected.get() + 1));
+        if scope == "read:assertion" && index % 32 == 0 && deadline.is_none() && wanted > 1 {
+            Box::pin(reader.prefetch_assertion_support(remaining.as_slice())).await;
+        }
+        let Some(record) = remaining.next() else {
+            break;
+        };
         let root = record.read_base().clone();
         let root_allowed = ctx
             .authz
@@ -172,35 +204,55 @@ pub async fn filter_bounded<T: CurrentRead + HasSecurity>(
                 authorized(ctx, base, scope)
             }
         };
-        // One record's integrity verdict withholds that record only; the
-        // rest of the page is returned (see `withhold_on_integrity`).
-        match scoped.project_in_batch(record, &authorize).await {
-            Ok(Some(mut record)) => {
-                match record
-                    .project_action_state(&reader, &|base| {
-                        authorized(
-                            ctx,
-                            base,
-                            elephant_storage::action_disposition::dependency_scope(base.id.table()),
-                        )
-                    })
-                    .await
-                {
-                    Ok(()) => visible.push(record),
+        let failure = match scoped.project_in_batch(record, &authorize).await {
+            Ok(Some(record)) => {
+                pending.push(record);
+                None
+            }
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        // Finish preceding reviews before handling a later eligibility failure.
+        if batch_reviews
+            && failure.is_none()
+            && pending.len() < wanted - visible.len()
+            && (index + 1) % 32 != 0
+            && remaining.len() != 0
+        {
+            continue;
+        }
+        if !pending.is_empty() {
+            let review_start = std::time::Instant::now();
+            let reviewed = reader
+                .project_reviews(std::mem::take(&mut pending), &authorize_dependency, view)
+                .await;
+            for (record, result) in reviewed {
+                match result {
+                    Ok(true) => visible.push(record),
+                    Ok(false) => {}
                     Err(error) => {
-                        withhold_on_integrity(error, "mcp", &root)?;
+                        withhold_on_integrity(error, "mcp", record.read_base())?;
                         ctx.count_withheld();
                     }
                 }
             }
-            Ok(None) => {}
-            Err(error) => {
-                withhold_on_integrity(error, "mcp", &root)?;
-                ctx.count_withheld();
-            }
+            reviews += review_start.elapsed();
+        }
+        if let Some(error) = failure {
+            withhold_on_integrity(error, "mcp", &root)?;
+            ctx.count_withheld();
         }
     }
-    reader.verify_current().await?;
+    let projected = start.elapsed();
+    let verified = reader.verify_current().await;
+    if scope == "read:assertion" {
+        tracing::info!(target: "recall_assertion_search", surface = "mcp",
+            candidates = count, examined = count - remaining.len(), visible = visible.len(),
+            eligibility_us = projected.saturating_sub(reviews).as_micros(),
+            review_us = reviews.as_micros(), verify_us = start.elapsed().saturating_sub(projected).as_micros(),
+            fence_ok = verified.is_ok(), "assertion projection");
+    }
+    verified?;
     Ok((visible, cut))
 }
 
@@ -400,6 +452,112 @@ mod tests {
                 purpose: std::collections::HashSet::new(),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn assertion_reviews_overlap_only_inside_the_required_prefix() {
+        use elephant_storage::read_eligibility::{ReadAuthorization, RECORD_INTEGRITY_VERDICTS};
+        use elephant_storage::{StorageError, StorageResult};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        #[derive(Clone, serde::Serialize)]
+        struct Probe {
+            base: BaseFields,
+            index: usize,
+            #[serde(skip)]
+            active: Arc<AtomicUsize>,
+            #[serde(skip)]
+            peak: Arc<AtomicUsize>,
+        }
+        impl HasSecurity for Probe {
+            fn space_id(&self) -> &str {
+                &self.base.space_id
+            }
+            fn security(&self) -> &elephant_types::records::Security {
+                &self.base.security
+            }
+        }
+        #[async_trait::async_trait]
+        impl CurrentRead for Probe {
+            fn read_base(&self) -> &BaseFields {
+                &self.base
+            }
+            async fn retain_current(
+                &mut self,
+                _: &ReadEligibility,
+                _: &ReadAuthorization<'_>,
+            ) -> StorageResult<bool> {
+                assert!(self.index < 10, "projected past the last needed row");
+                Ok(true)
+            }
+            async fn project_for_read(
+                &mut self,
+                _: &ReadEligibility,
+                _: &ReadAuthorization<'_>,
+                _: ReadView,
+            ) -> StorageResult<bool> {
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(active, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                if self.index == 0 {
+                    tokio::task::yield_now().await;
+                }
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                match self.index {
+                    2 => Ok(false),
+                    3 => Err(StorageError::DataIntegrityError(
+                        RECORD_INTEGRITY_VERDICTS[0].into(),
+                    )),
+                    _ => Ok(true),
+                }
+            }
+        }
+
+        let storage = elephant_storage::StorageClient::new_memory().await.unwrap();
+        crate::retrieval_test_support::initialize_source_support(&storage)
+            .await
+            .unwrap();
+        let mut ctx = fence_context(&storage);
+        ctx.principal.scopes.insert("read:assertion".into());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let rows: Vec<_> = (0..12)
+            .map(|index| Probe {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::Assertion),
+                    "fence".into(),
+                    "fixture".into(),
+                ),
+                index,
+                active: active.clone(),
+                peak: peak.clone(),
+            })
+            .collect();
+        let visible = filter_first(&ctx, rows.clone(), "read:assertion", 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            visible.iter().map(|row| row.index).collect::<Vec<_>>(),
+            [0, 1, 4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(peak.swap(0, Ordering::SeqCst), 4);
+        let (first, cut) = filter_bounded(
+            &ctx,
+            rows,
+            "read:assertion",
+            8,
+            Some(std::time::Instant::now()),
+        )
+        .await
+        .unwrap();
+        drop(ctx);
+        assert!(cut);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].index, 0);
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
     }
 
     struct EmptyReadFixture {

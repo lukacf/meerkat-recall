@@ -37,6 +37,7 @@ fn plan(before: Option<CanonicalRecord>, after: Option<CanonicalRecord>) -> Cano
         effects: vec![CanonicalEffect { before, after }],
         extension_effects: Vec::new(),
         outbox: Vec::new(),
+        ..CanonicalPlan::default()
     }
 }
 

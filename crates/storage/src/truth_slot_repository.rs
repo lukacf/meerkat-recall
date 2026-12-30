@@ -536,7 +536,9 @@ impl Repository<TruthSlot> for TruthSlotRepository {
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {TRUTH_SLOT_PROJECTION} FROM truth_slot WHERE id = $id"),
+                &format!(
+                    "SELECT {TRUTH_SLOT_PROJECTION} FROM $id WHERE meta::tb(id) = 'truth_slot'"
+                ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(&record.base.id) },
             )
             .await?;
@@ -561,7 +563,7 @@ impl Repository<TruthSlot> for TruthSlotRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {TRUTH_SLOT_PROJECTION} FROM truth_slot WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {TRUTH_SLOT_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'truth_slot'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -638,7 +640,7 @@ impl Repository<TruthSlot> for TruthSlotRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {TRUTH_SLOT_PROJECTION} FROM truth_slot WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {TRUTH_SLOT_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'truth_slot'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),

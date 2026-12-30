@@ -17,13 +17,13 @@ use elephant_storage::canonical_commit::CanonicalRecord;
 use elephant_storage::public_mutation::{inherit_public_envelope, PublicMutation};
 use elephant_storage::{
     parse_id, AssertionRepository, AttributeRepository, EntityRepository, EventRepository,
-    FreshnessRepository, IdentityCandidateRepository, Repository, StorageClient,
-    TruthSlotRepository,
+    FreshnessRepository, Repository, StorageClient, TruthSlotRepository,
 };
 use elephant_types::ids::TableName;
 use elephant_types::records::base::{BaseFields, Provenance, Security, SubjectsState};
 use elephant_types::records::{
-    Assertion, Attribute, Entity, Event, Freshness, IdentityCandidate, Rel, TruthSlot,
+    Assertion, Attribute, Entity, Event, Freshness, IdentityCandidate, IdentityCandidateStatus,
+    Rel, TruthSlot,
 };
 use elephant_types::RecordId;
 
@@ -40,6 +40,9 @@ use super::{ToolContext, ToolHandler};
 /// Input for `get_entity_context_bundle` tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetEntityContextBundleInput {
+    /// Include authorized likely-lapsed assertions in historical discovery.
+    #[serde(default)]
+    pub include_lapsed: bool,
     /// Entity ID.
     pub id: String,
     /// Time window in days.
@@ -139,6 +142,9 @@ pub struct ListIdentityCandidatesInput {
     /// Filters.
     #[serde(default)]
     pub filters: Option<IdentityCandidateFilters>,
+    /// Resume after the last returned candidate ID.
+    #[serde(default)]
+    pub after: Option<String>,
     /// Maximum results.
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -149,7 +155,7 @@ pub struct ListIdentityCandidatesInput {
 pub struct IdentityCandidateFilters {
     /// Filter by status.
     #[serde(default)]
-    pub status: Option<String>,
+    pub status: Option<IdentityCandidateStatus>,
     /// Minimum confidence.
     #[serde(default)]
     pub min_confidence: Option<f64>,
@@ -181,6 +187,9 @@ pub struct MergeEntitiesOutput {
     pub survivor: Entity,
     /// Merged (tombstone) entity ID.
     pub merged_id: String,
+    /// Every identity redirected by the commit.
+    #[serde(default)]
+    pub merged_ids: Vec<String>,
     /// Number of relationships updated.
     pub relations_updated: usize,
 }
@@ -233,6 +242,7 @@ impl ToolHandler for GetEntityContextBundleHandler {
             "type": "object",
             "required": ["id"],
             "properties": {
+                "include_lapsed": {"type":"boolean","default":false,"description":"Include assertions reviewed as likely lapsed"},
                 "id": {
                     "type": "string",
                     "description": "Entity ID"
@@ -359,7 +369,16 @@ impl ToolHandler for GetEntityContextBundleHandler {
             .find_by_subject_entity(&space_id, &rid, input.limit.saturating_mul(2))
             .await
             .map_err(|error| McpError::ExecutionError(error.to_string()))?;
-        events = crate::current_read::filter(ctx, events, "read:event").await?;
+        events = crate::current_read::filter_view(
+            ctx,
+            events,
+            "read:event",
+            usize::MAX,
+            None,
+            input.include_lapsed,
+        )
+        .await?
+        .0;
         events.retain(|event| event.time_start.unwrap_or(event.base.created_at) >= cutoff);
         events.truncate(input.limit);
 
@@ -368,7 +387,16 @@ impl ToolHandler for GetEntityContextBundleHandler {
             .find_by_resolved_entity(&space_id, &rid, input.limit.saturating_mul(2))
             .await
             .map_err(|error| McpError::ExecutionError(error.to_string()))?;
-        assertions = crate::current_read::filter(ctx, assertions, "read:assertion").await?;
+        assertions = crate::current_read::filter_view(
+            ctx,
+            assertions,
+            "read:assertion",
+            usize::MAX,
+            None,
+            input.include_lapsed,
+        )
+        .await?
+        .0;
         assertions.retain(|assertion| {
             assertion.source_event_time.unwrap_or(assertion.observed_at) >= cutoff
         });
@@ -517,7 +545,10 @@ impl ToolHandler for ProposeIdentityCandidateHandler {
         }
 
         let mut mutation = PublicMutation::begin(ctx.storage.clone(), &space_id).await?;
-        let mut base = BaseFields::new(id, space_id.clone(), "mcp_tool".to_string());
+        let actor = ctx
+            .verified_caller()
+            .map_or("trusted:mcp", |caller| caller.claims().sub.as_str());
+        let mut base = BaseFields::new(id, space_id.clone(), actor.to_owned());
         base.security = Security {
             policy_id: "default".to_string(),
             level: 0,
@@ -577,7 +608,7 @@ impl ToolHandler for ProposeIdentityCandidateHandler {
             }),
             confidence: input.candidate.confidence,
             status: IdentityCandidateStatus::Pending,
-            proposed_by: "mcp_tool".to_string(),
+            proposed_by: actor.to_owned(),
             decided_by: None,
             decided_at: None,
         };
@@ -601,9 +632,6 @@ impl ToolHandler for ProposeIdentityCandidateHandler {
                 .map_err(|e| McpError::ExecutionError(e.to_string()));
         }
 
-        let actor = ctx
-            .verified_caller()
-            .map_or("trusted:mcp", |caller| caller.claims().sub.as_str());
         let created = mutation
             .create(candidate, actor)
             .await
@@ -626,16 +654,14 @@ impl ToolHandler for ProposeIdentityCandidateHandler {
 
 /// Handler for `list_identity_candidates` tool.
 pub struct ListIdentityCandidatesHandler {
-    identity: IdentityCandidateRepository,
+    storage: StorageClient,
 }
 
 impl ListIdentityCandidatesHandler {
     /// Creates a new handler.
     #[must_use]
     pub const fn new(storage: StorageClient) -> Self {
-        Self {
-            identity: IdentityCandidateRepository::new(storage),
-        }
+        Self { storage }
     }
 }
 
@@ -658,6 +684,7 @@ impl ToolHandler for ListIdentityCandidatesHandler {
             "type": "object",
             "required": [],
             "properties": {
+                "after": {"type": "string", "description": "Resume after this candidate ID"},
                 "filters": {
                     "type": "object",
                     "required": [],
@@ -711,22 +738,56 @@ impl ToolHandler for ListIdentityCandidatesHandler {
                 .map_err(|e| McpError::ExecutionError(e.to_string()));
         }
 
-        let candidates = self
-            .identity
-            .get_pending(&space_id, input.limit)
-            .await
-            .map_err(|e| McpError::ExecutionError(e.to_string()))?;
-
-        // Apply filters
-        let mut items = ctx
-            .authz
-            .filter_records(&ctx.principal, candidates, "read:entity");
-        if let Some(filters) = &input.filters {
-            if let Some(min_conf) = filters.min_confidence {
-                items.retain(|c| c.confidence >= min_conf);
+        let filters = input.filters.unwrap_or_default();
+        let parse = |value: &str, table| {
+            let id = parse_id(value, table)
+                .map_err(|error| McpError::InvalidParameters(error.to_string()))?;
+            if id.table() != table {
+                return Err(McpError::InvalidParameters(format!("expected {table} ID")));
             }
+            Ok(id)
+        };
+        let entity = filters
+            .entity_id
+            .as_deref()
+            .map(|id| parse(id, TableName::Entity))
+            .transpose()?;
+        let after = input
+            .after
+            .as_deref()
+            .map(|id| parse(id, TableName::IdentityCandidate))
+            .transpose()?;
+        let status = filters.status.unwrap_or_default();
+        if filters
+            .min_confidence
+            .is_some_and(|min| !(0.0..=1.0).contains(&min))
+        {
+            return Err(McpError::InvalidParameters(
+                "min_confidence must be in [0, 1]".into(),
+            ));
         }
-        let items: Vec<IdentityCandidate> = items.into_iter().take(input.limit).collect();
+        let items = elephant_pipeline::maintenance::identity_sweep::visible_candidates(
+            &self.storage,
+            &space_id,
+            after.as_ref(),
+            input.limit.min(100),
+            |row| {
+                row.status == status
+                    && entity
+                        .as_ref()
+                        .is_none_or(|id| row.entity_a.id() == id || row.entity_b.id() == id)
+                    && filters
+                        .min_confidence
+                        .is_none_or(|min| row.confidence >= min)
+                    && ctx
+                        .authz
+                        .authorize_record_read(&ctx.principal, row, "read:entity")
+                        .is_ok()
+            },
+            &|base, scope| crate::current_read::authorized(ctx, base, scope),
+        )
+        .await
+        .map_err(|error| McpError::ExecutionError(error.to_string()))?;
 
         let response = ToolResponse::success(items);
         serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
@@ -754,7 +815,7 @@ impl ToolHandler for MergeEntitiesHandler {
 
     fn description(&self) -> &'static str {
         concat!(
-            "Merge two entities into one.\n\n",
+            "Merge a pair, or atomically redirect merged_ids to an explicit survivor_id.\n\n",
             "Example:\n",
             r#"{ "entity_a": "entity:550e8400-e29b-41d4-a716-446655440000", "entity_b": "entity:550e8400-e29b-41d4-a716-446655440001", "strategy": "prefer_newer" }"#,
         )
@@ -763,8 +824,15 @@ impl ToolHandler for MergeEntitiesHandler {
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
-            "required": ["entity_a", "entity_b"],
+            "required": [],
+            "oneOf": [
+                {"required": ["entity_a", "entity_b"], "not": {"anyOf": [{"required": ["survivor_id"]}, {"required": ["merged_ids"]}]}},
+                {"required": ["survivor_id", "merged_ids"], "not": {"anyOf": [{"required": ["entity_a"]}, {"required": ["entity_b"]}, {"required": ["strategy"]}]}}
+            ],
+            "additionalProperties": false,
             "properties": {
+                "survivor_id": {"type": "string", "description": "Explicit group survivor"},
+                "merged_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": elephant_identity::EntityMergeGroup::MAX_REDIRECTS, "uniqueItems": true},
                 "entity_a": {
                     "type": "string",
                     "description": "First entity ID"
@@ -790,33 +858,50 @@ impl ToolHandler for MergeEntitiesHandler {
     async fn execute(&self, ctx: &ToolContext, params: Value) -> McpResult<Value> {
         use elephant_storage::entity_merge_repository::MergeSelection;
         let params = coerce_params(params, &self.input_schema());
-        let input: MergeEntitiesInput = serde_json::from_value(params)
-            .map_err(|error| McpError::InvalidParameters(error.to_string()))?;
+        let input: elephant_identity::EntityMergeInput<MergeEntitiesInput> =
+            serde_json::from_value(params)
+                .map_err(|error| McpError::InvalidParameters(error.to_string()))?;
         if ctx.principal.space_id.trim().is_empty() {
             return Err(McpError::InvalidParameters(
                 "selected space is required".into(),
             ));
         }
-        let a = parse_id(&input.entity_a, TableName::Entity)
-            .map_err(|error| McpError::InvalidParameters(error.to_string()))?;
-        let b = parse_id(&input.entity_b, TableName::Entity)
-            .map_err(|error| McpError::InvalidParameters(error.to_string()))?;
-        let selection = match input.strategy.as_str() {
-            "prefer_a" => MergeSelection::KeepA,
-            "prefer_b" => MergeSelection::KeepB,
-            "prefer_older" => MergeSelection::PreferOlder,
-            "prefer_newer" => MergeSelection::PreferNewer,
-            _ => return Err(McpError::InvalidParameters("unknown merge strategy".into())),
+        let (a, others, selection) = match input {
+            elephant_identity::EntityMergeInput::Group(group) => {
+                let (survivor, redirects) = group
+                    .parse()
+                    .map_err(|error| McpError::InvalidParameters(error.to_string()))?;
+                (survivor, redirects, MergeSelection::KeepA)
+            }
+            elephant_identity::EntityMergeInput::Pair(pair) => {
+                let parse = |value: &str| {
+                    parse_id(value, TableName::Entity)
+                        .map_err(|error| McpError::InvalidParameters(error.to_string()))
+                };
+                let selection = match pair.strategy.as_str() {
+                    "prefer_a" => MergeSelection::KeepA,
+                    "prefer_b" => MergeSelection::KeepB,
+                    "prefer_older" => MergeSelection::PreferOlder,
+                    "prefer_newer" => MergeSelection::PreferNewer,
+                    _ => return Err(McpError::InvalidParameters("unknown merge strategy".into())),
+                };
+                (
+                    parse(&pair.entity_a)?,
+                    vec![parse(&pair.entity_b)?],
+                    selection,
+                )
+            }
         };
         let registry = load_runtime_reference_registry_from_env()
             .map_err(|error| McpError::ExecutionError(error.to_string()))?;
-        let prepared = elephant_identity::prepare_entity_merge(
+        let prepared = elephant_identity::prepare_entity_merge_group(
             &self.storage,
             &ctx.principal.space_id,
             &a,
-            &b,
+            &others,
             selection,
-            "mcp.merge_entities",
+            ctx.verified_caller()
+                .map_or("trusted:mcp", |caller| caller.claims().sub.as_str()),
             &registry,
         )
         .await
@@ -857,6 +942,7 @@ impl ToolHandler for MergeEntitiesHandler {
             .ok_or_else(|| McpError::ExecutionError("merge has no redirected input".into()))?
             .to_string();
         let output = MergeEntitiesOutput {
+            merged_ids: outcome.merged.iter().map(ToString::to_string).collect(),
             survivor: outcome.survivor,
             merged_id,
             relations_updated: outcome.relationships_repointed,
@@ -964,6 +1050,57 @@ mod tests {
         let json = r#"{"entity_a": "a", "entity_b": "b"}"#;
         let input: MergeEntitiesInput = serde_json::from_str(json).unwrap();
         assert_eq!(input.strategy, "prefer_newer");
+    }
+
+    #[tokio::test]
+    async fn grouped_merge_returns_both_redirects_to_the_selected_survivor() {
+        let _guard = env_lock().lock().await;
+        let storage = StorageClient::new_embedded().await.unwrap();
+        register_merge_space(&storage, "default").await;
+        let entities = EntityRepository::new(storage.clone());
+        let a = entities
+            .create(create_test_entity("default", "A"))
+            .await
+            .unwrap();
+        let b = entities
+            .create(create_test_entity("default", "B"))
+            .await
+            .unwrap();
+        let c = entities
+            .create(create_test_entity("default", "C"))
+            .await
+            .unwrap();
+        let context = ToolContext::new(storage.clone(), test_principal("default"));
+        let handler = MergeEntitiesHandler::new(storage.clone());
+        drop(storage);
+        let response = handler
+            .execute(
+                &context,
+                json!({"survivor_id":b.base.id,"merged_ids":[a.base.id,c.base.id]}),
+            )
+            .await
+            .unwrap();
+        drop(handler);
+        drop(context);
+        let result: ToolResponse<MergeEntitiesOutput> = serde_json::from_value(response).unwrap();
+        assert!(result.ok, "{result:?}");
+        let result = result.data.unwrap();
+        assert_eq!(result.merged_ids.len(), 2);
+        for id in [&a.base.id, &c.base.id] {
+            assert!(result.merged_ids.contains(&id.to_string()));
+            assert_eq!(
+                entities
+                    .get("default", id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .redirect_to
+                    .unwrap()
+                    .id(),
+                &b.base.id
+            );
+        }
+        drop(entities);
     }
 
     #[tokio::test]

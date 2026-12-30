@@ -469,7 +469,12 @@ Identity resolution endpoints manage duplicate detection and entity merging.
 |---|---|---|
 | POST | `/v1/identity/candidates` | Create identity candidate |
 | GET | `/v1/identity/candidates` | List identity candidates |
-| POST | `/v1/identity/merge` | Merge two entities |
+| POST | `/v1/identity/merge` | Merge a pair or a group of entities |
+| GET | `/v1/identity/decisions/{left}/{right}` | Read the standing human answer for a pair |
+| PUT | `/v1/identity/decisions/{left}/{right}` | Record a person's same or different answer |
+| POST | `/v1/identity/decisions/{left}/{right}/withdraw` | Withdraw that person's active answer |
+
+For the permissions, version checks and behavior when a person withdraws an answer, see [standing human identity decisions](/api/entities#standing-human-identity-decisions).
 
 ### Create Identity Candidate
 
@@ -485,10 +490,10 @@ the stored candidate. It does not accept the MCP convenience proposal shape.
 | `entity_b` | string | Yes | Second existing entity ID |
 | `signals` | JSON | Yes | Signals supporting the identity match |
 | `confidence` | number | Yes | Proposed match confidence |
-| `proposed_by` | string | Yes | Proposer identity |
+| `proposed_by` | string | Yes | Stored from the authenticated caller |
 | `status` | string | No | `pending` (default), `approved`, or `rejected` |
-| `decided_by` | string | No | Decision-maker identity |
-| `decided_at` | timestamp | No | Decision time |
+| `decided_by` | string | No | Recall records the authenticated caller for a decided candidate |
+| `decided_at` | timestamp | No | Recall records the submission time for a decided candidate |
 
 Supply valid IDs, actual timestamps, and the correct provenance/security fields
 alongside these values. For a smaller input that generates base fields, use
@@ -499,6 +504,8 @@ merge entities or establish their identity.
 ### List Identity Candidates
 
 `GET /v1/identity/candidates`
+
+Results are ordered by candidate ID. Pass the last returned ID in `after` to continue. `status` selects `pending`, `approved`, or `rejected`. `entity_id` matches either member of the pair. Filtering and reader authorization precede the result limit. Both entities must be readable. For a maintenance nomination with model advice, Recall reconstructs the original review input and checks each contributing entity, relationship, statement, source and quoted passage against the reader’s current access. A changed input or a missing grant withholds that nomination.
 
 <ParamField query="pending_only" type="boolean" default="false">
   Only return pending (unresolved) candidates.
@@ -539,7 +546,9 @@ curl "http://localhost:3000/v1/identity/candidates?pending_only=true&min_confide
   Merge is a destructive operation. The merged entity is soft-deleted and all its relationships and events are repointed to the surviving entity. This cannot be undone through the API.
 </Warning>
 
-Merge two entities into one. Relationships and events from the merged entity are repointed to the survivor. Both entities must be in the same space.
+To merge a group in one transaction, send `{"survivor_id": "...", "merged_ids": ["...", "..."]}`. Supply 1 to 100 distinct redirect IDs in the selected space. Recall checks read and write authority for every affected row before it commits. The response includes all redirected IDs in `merged_ids`.
+
+The pair form accepts these fields.
 
 <ParamField body="entity_a" type="string" required>
   First entity ID.
@@ -575,6 +584,7 @@ curl -X POST http://localhost:3000/v1/identity/merge \
   "message": "Merge completed. 5 relationships and 3 events repointed.",
   "relationships_repointed": 5,
   "events_repointed": 3,
+  "merged_ids": ["entity:bbb..."],
   "merge_record_ids": ["entity_merge:ccc..."]
 }
 ```

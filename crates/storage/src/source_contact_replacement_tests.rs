@@ -109,10 +109,15 @@ async fn retained_receipts_do_not_skip_changed_support_preparation(embedded: boo
             ..CanonicalPlan::default()
         },
     };
-    let prepared = prepare_replacement_continuations(&storage, &mut request, &[])
-        .await
-        .unwrap()
-        .expect("changed survivor requires preparation even with no retired receipt");
+    let prepared = prepare_replacement_continuations(
+        &storage,
+        &mut request,
+        &[],
+        &std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap()
+    .expect("changed survivor requires preparation even with no retired receipt");
     assert!(
         prepared.canonical_roots.is_empty(),
         "unproved support cannot manufacture a contact root"
@@ -173,11 +178,14 @@ async fn retained_receipts_do_not_skip_changed_support_preparation(embedded: boo
         ))
         .await
         .unwrap();
-    assert!(
-        prepare_replacement_continuations(&storage, &mut request, &[])
-            .await
-            .is_err()
-    );
+    assert!(prepare_replacement_continuations(
+        &storage,
+        &mut request,
+        &[],
+        &std::collections::BTreeMap::new()
+    )
+    .await
+    .is_err());
     assert_eq!(
         request.plan.observed_epoch, original_epoch,
         "never recapture a newer authority"

@@ -13,7 +13,7 @@ fn base(table: TableName) -> BaseFields {
     BaseFields::new(RecordId::new_v4(table), SPACE.into(), "oracle".into())
 }
 
-fn assertion() -> Assertion {
+pub(super) fn assertion() -> Assertion {
     Assertion {
         base: base(TableName::Assertion),
         subject_text: "Ada".into(),
@@ -42,6 +42,8 @@ fn assertion() -> Assertion {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".into(),
     }
 }

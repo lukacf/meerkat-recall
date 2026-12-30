@@ -58,7 +58,7 @@ Source archive exclusions do not hide files from Git history or GitHub PRs.
 
 ## Upstream parser maintenance
 
-The pinned Meerkat 0.9.18 SDK uses `serde-saphyr` for skill frontmatter. The
+The pinned Meerkat 0.9.40 SDK uses `serde-saphyr` for skill frontmatter. The
 current lockfile no longer includes `serde_yaml` or `unsafe-libyaml`, and the
 previous `RUSTSEC-2024-0449` maintenance exception has been removed. Published
 Recall 0.9.1 archives retain their original dependency graph and audit scope.

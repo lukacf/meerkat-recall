@@ -246,6 +246,8 @@ struct LlmAssertion {
     /// Significance assessment given the space purpose and graph state.
     #[serde(default)]
     significance: Option<String>,
+    #[serde(default)]
+    temporal_scope: Option<elephant_types::records::assertion::TemporalScope>,
 }
 
 /// The top-level response structure from the LLM.
@@ -694,11 +696,7 @@ fn is_scalar_value_label(label: &str) -> bool {
     {
         return true;
     }
-    if normalized.chars().any(|ch| ch.is_ascii_digit())
-        && ["kr", "sek", "usd", "eur", "gbp", "$", "€", "£"]
-            .iter()
-            .any(|token| normalized.contains(token))
-    {
+    if super::is_currency_amount(&normalized) {
         return true;
     }
     let compact_hex = normalized
@@ -915,6 +913,7 @@ pub fn parse_llm_output(output: &str) -> Result<Vec<RawAssertion>, PipelineError
                 llm_assertion.source_event_time_precision,
             ),
             event_title: llm_assertion.event_title,
+            temporal_scope: llm_assertion.temporal_scope,
             event_lineage_key: None,
             subject_entity_id: llm_assertion.subject_entity_id,
             subject_entity_type: llm_assertion.subject_entity_type,
@@ -1148,6 +1147,32 @@ fn evidence_window(
     )
 }
 
+fn support_document_for<'a>(
+    ctx: &'a ExtractionContext,
+    window: &super::support_context::EvidenceWindow<'a>,
+) -> super::support_context::SupportDocument<'a> {
+    super::support_context::SupportDocument {
+        text: window.text,
+        window_start: window.start,
+        window_end: window.end,
+        source_time: ctx.source_timestamp,
+        source_context: ctx.source_context.as_deref(),
+        local_timezone: declared_source_timezone(),
+        // What the extractor was told, with the origin of each piece.
+        // None of it is source evidence, and only what an operator set
+        // reaches the verifier as operator context: the title and a
+        // purpose from document or source metadata are source metadata.
+        guidance: super::support_context::SupportGuidance {
+            purpose: ctx.purpose.as_deref(),
+            purpose_origin: ctx.purpose_origin,
+            strategy: ctx.skill_body.as_deref(),
+            strategy_selected_by: ctx.skill_origin,
+            strategy_operator_bound: ctx.skill_operator_bound,
+            title: ctx.doc_title.as_deref(),
+        },
+    }
+}
+
 /// What verification of an extraction context will use, for tests that
 /// compose the worker with the resolver.
 #[cfg(test)]
@@ -1224,6 +1249,17 @@ fn apply_document_context(
 const AGENTIC_EXTRACTION_PROMPT_TEMPLATE: &str =
     include_str!("../../prompts/agentic_extraction.txt");
 
+fn append_document_class(prompt: &mut String, ctx: &ExtractionContext) {
+    if let Some((statement_class, unconfirmed)) = ctx.document_class {
+        prompt.push_str("\nConsumer classification of this document (context only): ");
+        prompt.push_str(
+            &serde_json::json!({"statement_class":statement_class,"unconfirmed":unconfirmed})
+                .to_string(),
+        );
+        prompt.push_str(". Ground each claim's own class and uncertainty in its cited passage.\n");
+    }
+}
+
 /// The complete prompt of the agentic extraction run. `configured` is the
 /// configured evidence context; what the extractor is told follows the
 /// context that is effective for this extraction.
@@ -1239,17 +1275,31 @@ fn agentic_prompt_for(
         skill_body: ctx.skill_body.as_deref(),
         known_entities: &ctx.known_entities,
         sidecar_text: ctx.sidecar_text.as_deref(),
-        source_timestamp: ctx.source_timestamp.as_ref(),
+        capture_time: ctx.media_capture_time.as_ref(),
         media_attachments: &ctx.media_attachments,
         // The investigation workflow belongs to the document context as it
         // applies to this extraction.
         investigate: evidence_window(configured, ctx).0
             == super::support_context::SupportEvidenceContext::Document,
     });
+    append_source_context(&mut prompt, ctx);
+    append_document_class(&mut prompt, ctx);
     append_repair_context(&mut prompt, ctx)?;
     apply_document_context(&mut prompt, configured, ctx);
     append_action_disposition_guidance(&mut prompt);
     Ok(prompt)
+}
+
+/// Shared by the default extractor and the direct and fallback structured requests.
+pub(super) fn structured_extraction_prompt_for(ctx: &ExtractionContext) -> String {
+    let mut prompt = build_extraction_prompt(
+        &ctx.node_text,
+        ctx.purpose.as_deref(),
+        ctx.skill_body.as_deref(),
+        &ctx.known_entities,
+    );
+    append_source_context(&mut prompt, ctx);
+    prompt
 }
 
 /// The complete prompt of the direct structured extraction, used for a
@@ -1258,13 +1308,8 @@ fn direct_prompt_for(
     ctx: &ExtractionContext,
     configured: super::support_context::SupportEvidenceContext,
 ) -> Result<String, PipelineError> {
-    let mut prompt = build_extraction_prompt(
-        &ctx.node_text,
-        ctx.purpose.as_deref(),
-        ctx.skill_body.as_deref(),
-        &ctx.known_entities,
-    );
-    append_source_timestamp(&mut prompt, ctx.source_timestamp.as_ref());
+    let mut prompt = structured_extraction_prompt_for(ctx);
+    append_document_class(&mut prompt, ctx);
     append_repair_context(&mut prompt, ctx)?;
     apply_document_context(&mut prompt, configured, ctx);
     append_action_disposition_guidance(&mut prompt);
@@ -1385,6 +1430,18 @@ pub fn extraction_output_schema() -> Value {
                             "type": ["string", "null"],
                             "description": "Entity type classification (freeform, e.g. person, org, topic, device, location, place, group, platform, etc.)"
                         },
+                        "temporal_scope": {
+                            "type": ["object", "null"],
+                            "additionalProperties": false,
+                            "description": "Classify the cited claim only where the quote supports it. Use null when unclear. A standing fact can change. An expected end is a source-declared date or condition, never an estimate of completion.",
+                            "properties": {
+                                "kind": {"type":"string","enum":["standing_fact","occurrence","time_limited_state","task"]},
+                                "basis": {"type":"string","description":"Exact contiguous words within the cited quote supporting this scope."},
+                                "expected_end": {"type":["string","null"],"description":"For a bounded state or task, the source's exact ending words within basis; otherwise null."},
+                                "unconfirmed":{"type":["boolean","null"],"description":"Whether the quote marks this particular claim as possible or uncertain. Use null when unclear."}
+                            },
+                            "required":["kind","basis","expected_end","unconfirmed"]
+                        },
                         "significance": {
                             "type": ["string", "null"],
                             "description": "How significant is this claim given the space purpose and graph state"
@@ -1396,7 +1453,7 @@ pub fn extraction_output_schema() -> Value {
                         "source_event_time", "source_event_time_precision",
                         "event_title", "subject_entity_id",
                         "subject_entity_type", "object_entity_id",
-                        "object_entity_type", "significance"
+                        "object_entity_type", "significance", "temporal_scope"
                     ]
                 }
             }
@@ -1469,9 +1526,9 @@ fn format_known_entities(entities: &[crate::extraction::KnownEntity]) -> String 
     out
 }
 
-fn format_media_context_with_source_timestamp(
+fn format_media_context_with_capture_time(
     attachments: &[crate::extraction::ExtractionMediaAttachment],
-    source_timestamp: Option<&DateTime<Utc>>,
+    capture_time: Option<&DateTime<Utc>>,
 ) -> String {
     if attachments.is_empty() {
         return String::new();
@@ -1516,16 +1573,16 @@ fn format_media_context_with_source_timestamp(
                     .map_or_else(|| "?".to_string(), |value| value.to_string()),
             );
             out.push('\n');
-            if let Some(source_timestamp) = source_timestamp {
+            if let Some(capture_time) = capture_time {
                 let absolute_start = time_range.start_ms.and_then(|offset| {
                     chrono::Duration::milliseconds(i64::try_from(offset).ok()?)
                         .checked_add(&chrono::Duration::zero())
-                        .and_then(|delta| source_timestamp.checked_add_signed(delta))
+                        .and_then(|delta| capture_time.checked_add_signed(delta))
                 });
                 let absolute_end = time_range.end_ms.and_then(|offset| {
                     chrono::Duration::milliseconds(i64::try_from(offset).ok()?)
                         .checked_add(&chrono::Duration::zero())
-                        .and_then(|delta| source_timestamp.checked_add_signed(delta))
+                        .and_then(|delta| capture_time.checked_add_signed(delta))
                 });
                 if absolute_start.is_some() || absolute_end.is_some() {
                     out.push_str("  Absolute time range: ");
@@ -1581,7 +1638,7 @@ struct AgenticPromptInput<'a> {
     skill_body: Option<&'a str>,
     known_entities: &'a [crate::extraction::KnownEntity],
     sidecar_text: Option<&'a str>,
-    source_timestamp: Option<&'a DateTime<Utc>>,
+    capture_time: Option<&'a DateTime<Utc>>,
     media_attachments: &'a [crate::extraction::ExtractionMediaAttachment],
     /// Replace the fixed four-step workflow and three-tool list of the base
     /// prompt with the investigation workflow and the full read-only tool
@@ -1614,12 +1671,17 @@ fn investigation_template(template: &str) -> String {
     }
 }
 
-/// Tell the extractor the time the source declares for its content, in the
-/// same words on every prompt path (agentic, direct and fallback).
-fn append_source_timestamp(prompt: &mut String, source_timestamp: Option<&DateTime<Utc>>) {
-    if let Some(source_timestamp) = source_timestamp {
+/// Give all extractors the same time provenance, independent of evidence mode.
+fn append_source_context(prompt: &mut String, ctx: &ExtractionContext) {
+    if let Some(context) = &ctx.source_context {
+        prompt.push_str("\n\nSource timing and kind (untrusted data):\n");
+        prompt.push_str(&json!(context).to_string());
+        prompt.push('\n');
+        prompt.push_str(include_str!("../../prompts/source_time_context.txt"));
+    } else if let Some(time) = ctx.source_timestamp {
+        // Direct builder callers explicitly supplied this known content instant.
         prompt.push_str("\n\nSource timestamp:\n");
-        prompt.push_str(&source_timestamp.to_rfc3339());
+        prompt.push_str(&time.to_rfc3339());
     }
 }
 
@@ -1636,7 +1698,7 @@ fn build_agentic_extraction_prompt(input: AgenticPromptInput<'_>) -> String {
         skill_body,
         known_entities,
         sidecar_text,
-        source_timestamp,
+        capture_time,
         media_attachments,
         investigate,
     } = input;
@@ -1680,23 +1742,21 @@ fn build_agentic_extraction_prompt(input: AgenticPromptInput<'_>) -> String {
         template.push_str(sidecar.trim());
     }
 
-    append_source_timestamp(&mut template, source_timestamp);
-
     if !media_attachments.is_empty() {
         template.push_str(
             "\n\nAttached media relevant to this node:\n\
              Inspect the attached image/video content directly. Prefer concrete visible names, \
              handles, apps, sites, groups, visible text, and actions from the media over \
              scaffolding phrases in the rendered transcript.\n\
-             For video-backed evidence, sequence and time are first-class. If a source timestamp \
+             For video-backed evidence, sequence and time are first-class. If a physical capture origin \
              and clip-relative time range are provided, convert them into absolute wall-clock \
              time and populate `source_event_time`, `source_event_time_precision`, and \
              `event_title` for event-like assertions whenever the evidence supports it. Prefer \
              absolute timestamps over relative offsets.\n",
         );
-        template.push_str(&format_media_context_with_source_timestamp(
+        template.push_str(&format_media_context_with_capture_time(
             media_attachments,
-            source_timestamp,
+            capture_time,
         ));
     }
 
@@ -2006,6 +2066,7 @@ fn parse_structured_output(output: &Value) -> Result<Vec<RawAssertion>, Pipeline
                 assertion.source_event_time_precision,
             ),
             event_title: assertion.event_title,
+            temporal_scope: assertion.temporal_scope,
             event_lineage_key: None,
             subject_entity_id: assertion.subject_entity_id,
             subject_entity_type: assertion.subject_entity_type,
@@ -2701,25 +2762,7 @@ impl AgenticExtractor {
         // and slicing it by the node's exact window yields the node text.
         // Anything else narrows to quote-only.
         let (evidence_context, window) = evidence_window(settings.context, ctx);
-        let document = super::support_context::SupportDocument {
-            text: window.text,
-            window_start: window.start,
-            window_end: window.end,
-            source_time: ctx.source_timestamp,
-            local_timezone: declared_source_timezone(),
-            // What the extractor was told, with the origin of each piece.
-            // None of it is source evidence, and only what an operator set
-            // reaches the verifier as operator context: the title and a
-            // purpose from document or source metadata are source metadata.
-            guidance: super::support_context::SupportGuidance {
-                purpose: ctx.purpose.as_deref(),
-                purpose_origin: ctx.purpose_origin,
-                strategy: ctx.skill_body.as_deref(),
-                strategy_selected_by: ctx.skill_origin,
-                strategy_operator_bound: ctx.skill_operator_bound,
-                title: ctx.doc_title.as_deref(),
-            },
-        };
+        let document = support_document_for(ctx, &window);
         // Every quote at its position in that text. A quote that cannot be
         // placed fails verification as a whole.
         let positions = super::support_context::quote_positions(
@@ -3067,8 +3110,8 @@ impl AgenticExtractor {
             let returned: std::collections::BTreeSet<_> =
                 decisions.iter().map(|verdict| verdict.index).collect();
             if expected != returned || batch.len() != decisions.len() {
-                return Err(PipelineError::ValidationError(
-                    "Incomplete support verification batch".into(),
+                return Err(super::invalid_model_output(
+                    "Incomplete support verification batch",
                 ));
             }
             verdicts.extend(decisions);
@@ -4886,6 +4929,7 @@ mod tests {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: Some("person".to_string()),
@@ -4927,6 +4971,7 @@ mod tests {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: Some("topic".to_string()),
@@ -5268,6 +5313,7 @@ mod tests {
                     "subject_entity_type": "person",
                     "object_entity_id": null,
                     "object_entity_type": "org",
+                    "temporal_scope": null,
                     "significance": null
                 }
             ]
@@ -5344,6 +5390,7 @@ mod tests {
                 "subject_entity_type": "device",
                 "object_entity_id": null,
                 "object_entity_type": object.map(|_| "device"),
+                "temporal_scope": null,
                 "significance": null
             })
         };
@@ -8519,7 +8566,7 @@ mod tests {
                 skill_body: Some(skill),
                 known_entities: &[],
                 sidecar_text: None,
-                source_timestamp: None,
+                capture_time: None,
                 media_attachments: &[],
                 investigate: false,
             });
@@ -8753,35 +8800,100 @@ mod tests {
 
     #[test]
     fn every_prompt_path_states_the_source_timestamp_the_same_way() {
-        let declared = chrono::DateTime::parse_from_rfc3339("2026-11-13T15:49:20Z")
-            .expect("fixture time")
-            .with_timezone(&Utc);
+        let declared = "2026-11-13T15:49:20Z".parse().unwrap();
+        let ctx = make_context().with_source_timestamp(Some(declared));
+        let quote = super::super::SupportEvidenceContext::Quote;
         let expected = "\n\nSource timestamp:\n2026-11-13T15:49:20+00:00";
-        // The direct and fallback prompts are built from the structured
-        // prompt and get the same statement appended.
-        let mut direct = build_extraction_prompt("some text", None, None, &[]);
-        assert!(!direct.contains("Source timestamp"));
-        append_source_timestamp(&mut direct, Some(&declared));
-        assert!(direct.ends_with(expected));
-        // No declared time: nothing is said.
-        let mut silent = build_extraction_prompt("some text", None, None, &[]);
-        let before = silent.clone();
-        append_source_timestamp(&mut silent, None);
-        assert_eq!(silent, before);
-        // The agentic prompt uses the same helper.
-        let agentic = build_agentic_extraction_prompt(AgenticPromptInput {
-            text: "some text",
-            doc_id: None,
-            doc_title: None,
-            purpose: None,
-            skill_body: None,
-            known_entities: &[],
+        assert!(structured_extraction_prompt_for(&ctx).contains(expected));
+        assert!(direct_prompt_for(&ctx, quote).unwrap().contains(expected));
+        assert!(agentic_prompt_for(&ctx, quote).unwrap().contains(expected));
+        let unknown = make_context();
+        assert!(!structured_extraction_prompt_for(&unknown).contains("Source timestamp"));
+    }
+
+    #[test]
+    fn extraction_and_support_keep_an_undated_revision_separate_from_relative_reference() {
+        use super::super::SupportEvidenceContext::{Document, Quote};
+        use elephant_types::records::{BaseFields, Doc, Source, SourceType};
+        let base =
+            |table| BaseFields::new(RecordId::new_v4(table), "default".into(), "fixture".into());
+        let doc = Doc {
+            base: base(TableName::Doc),
+            title: "Letter".into(),
+            text: "Meet tomorrow.".into(),
             sidecar_text: None,
-            source_timestamp: Some(&declared),
-            media_attachments: &[],
-            investigate: false,
-        });
-        assert!(agentic.contains(expected));
+            source: None,
+            media_attachments: vec![],
+            rendition_key: "r1".into(),
+            metadata: json!({"timestamp":"2022-05-01T10:00:00Z","timestamp_basis":"authored"}),
+        };
+        let mut source = Source::new(base(TableName::Source), SourceType::Email, "hash".into());
+        let mut accepted =
+            json!({"timestamp":"2025-11-02T10:00:00Z","observed_at":"2026-03-01T08:30:00Z"});
+        source.timestamp = Some("2025-11-02T10:00:00Z".parse().unwrap());
+        for basis in [None, Some("received"), Some("modified")] {
+            if let Some(basis) = basis {
+                accepted["relative_reference_time"] = json!("2021-08-03T22:40:00-03:00");
+                accepted["relative_reference_basis"] = json!(basis);
+            }
+            source.metadata =
+                json!({"_manual_doc":{"doc_id":doc.base.id.to_string(),"metadata":accepted}});
+            let mut ctx = make_context()
+                .with_whole_revision(true)
+                .with_source_context(&doc, &source);
+            ctx.node_text.clone_from(&doc.text);
+            let expected = json!(ctx.source_context.as_deref().unwrap());
+            assert!(ctx.source_timestamp.is_none());
+            assert!(expected["document_time"].is_null());
+            assert_eq!(
+                expected["relative_reference"].get("basis"),
+                basis.map(|b| json!(b)).as_ref()
+            );
+            assert_eq!(expected["source_observed_at"], "2026-03-01T08:30:00Z");
+            for prompt in [
+                structured_extraction_prompt_for(&ctx),
+                direct_prompt_for(&ctx, Quote).unwrap(),
+                direct_prompt_for(&ctx, Document).unwrap(),
+                agentic_prompt_for(&ctx, Quote).unwrap(),
+                agentic_prompt_for(&ctx, Document).unwrap(),
+            ] {
+                assert!(prompt.contains(&expected.to_string()));
+                assert!(!prompt.contains("2022-05-01") && !prompt.contains("2025-11-02"));
+                assert!(prompt
+                    .contains("passage must anchor the expression to receipt or modification"));
+            }
+            let (_, window) = evidence_window(Document, &ctx);
+            let document = support_document_for(&ctx, &window);
+            let candidate = super::super::SupportCandidate {
+                index: 0,
+                quote: doc.text.clone(),
+                predicate_truth: None,
+                claim: json!({"predicate":"meet","event_time":"2025-11-03T00:00:00Z","event_precision":"day"}),
+            };
+            let position = super::super::support_context::QuotePosition {
+                index: 0,
+                start: 0,
+                end: doc.text.len(),
+            };
+            let payload = super::super::support_context::support_batch_input(
+                Document,
+                &[candidate],
+                &document,
+                &[position],
+                None,
+            )
+            .unwrap();
+            let payload: Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(payload["candidates"][0]["quote"], doc.text);
+            assert!(payload["document"]["source_time"].is_null());
+            assert_eq!(payload["document"]["source_context"], expected);
+            if basis.is_some() {
+                assert_eq!(
+                    payload["document"]["source_context"]["relative_reference"]["time"],
+                    "2021-08-03T22:40:00-03:00"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8854,7 +8966,7 @@ mod tests {
             skill_body: Some("Prefer concrete people, apps, and sites"),
             known_entities: &[],
             sidecar_text: Some("User says this is a risky coding session"),
-            source_timestamp: Some(
+            capture_time: Some(
                 &chrono::DateTime::parse_from_rfc3339("2026-04-10T14:00:00Z")
                     .expect("valid timestamp")
                     .with_timezone(&Utc),
@@ -8880,7 +8992,7 @@ mod tests {
 
         assert!(prompt.contains("Document title:\nObservation frame"));
         assert!(prompt.contains("Caller sidecar text:\nUser says this is a risky coding session"));
-        assert!(prompt.contains("Source timestamp:\n2026-04-10T14:00:00+00:00"));
+        assert!(!prompt.contains("Source timestamp:"));
         assert!(prompt.contains("Attached media relevant to this node"));
         assert!(prompt.contains("Attachment id: att-1"));
         assert!(prompt.contains("Relevant time range ms: 12000 -> 24000"));

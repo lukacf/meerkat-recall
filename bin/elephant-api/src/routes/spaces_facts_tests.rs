@@ -91,7 +91,8 @@ struct Facts {
     entity: RecordId,
 }
 
-async fn attribute_slot(
+pub(in crate::routes) async fn attribute_slot(
+    space: &str,
     state: &SpaceApiState,
     entity: &RecordId,
     predicate: &str,
@@ -99,6 +100,11 @@ async fn attribute_slot(
     claim_level: i32,
     slot_level: i32,
 ) {
+    let base = |table, level| {
+        let mut row = base(table, level);
+        row.space_id = space.to_owned();
+        row
+    };
     let attribute = state
         .attribute_repo
         .create(Attribute {
@@ -161,9 +167,18 @@ async fn fixture() -> Facts {
         .await
         .unwrap();
     let id = entity.base.id.clone();
-    attribute_slot(&state, &id, "has_school", "public-value", 0, 0).await;
-    attribute_slot(&state, &id, "has_diagnosis", "secret-value", 5, 5).await;
-    attribute_slot(&state, &id, "has_account", "hidden-claim-value", 5, 0).await;
+    attribute_slot(SPACE, &state, &id, "has_school", "public-value", 0, 0).await;
+    attribute_slot(SPACE, &state, &id, "has_diagnosis", "secret-value", 5, 5).await;
+    attribute_slot(
+        SPACE,
+        &state,
+        &id,
+        "has_account",
+        "hidden-claim-value",
+        5,
+        0,
+    )
+    .await;
     Facts { state, entity: id }
 }
 

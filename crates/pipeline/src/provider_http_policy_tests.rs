@@ -95,18 +95,6 @@ async fn send_once(builder: Builder) -> (bool, usize) {
     )
 }
 
-/// Whether the SDK's ORDINARY provider client resends a refused request.
-///
-/// Upstream it does: the pinned SDK turns `reqwest`'s transparent retries
-/// off only on its checked client, and the ordinary one keeps the default
-/// policy, which resends an HTTP/2 request the peer refused, so one
-/// authorized provider call could be two physical requests. Recall builds
-/// against a copy of `meerkat-llm-core` whose ordinary builder disables
-/// them too (`vendor/meerkat-llm-core-0.9.18-backport.md`), and the test
-/// below holds both clients to a single request. With the unmodified
-/// registry crate this constant would have to be `true`.
-const ORDINARY_CLIENT_RESENDS_A_REFUSED_REQUEST: bool = false;
-
 #[tokio::test]
 async fn a_refused_http2_request_is_sent_once_by_the_checked_sdk_client() {
     // The checked client never resends: one stream, and the refusal is the
@@ -119,13 +107,6 @@ async fn a_refused_http2_request_is_sent_once_by_the_checked_sdk_client() {
 #[tokio::test]
 async fn the_ordinary_sdk_client_and_a_refused_http2_request() {
     let (succeeded, streams) = send_once(Builder::Ordinary).await;
-    if ORDINARY_CLIENT_RESENDS_A_REFUSED_REQUEST {
-        // Today: the request is resent below the SDK and below Recall, and
-        // the caller sees one successful call.
-        assert_eq!(streams, 2, "the documented transparent resend");
-        assert!(succeeded);
-    } else {
-        assert_eq!(streams, 1, "the ordinary client must not resend");
-        assert!(!succeeded);
-    }
+    assert_eq!(streams, 1, "the ordinary client must not resend");
+    assert!(!succeeded);
 }

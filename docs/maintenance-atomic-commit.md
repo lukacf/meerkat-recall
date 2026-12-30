@@ -273,8 +273,13 @@ classification reports its cap rather than claiming the whole space was repaired
 
 Hygiene preserves old relationship tombstones and creates replacements atomically.
 Redirects retain original subject restrictions and add survivor restrictions.
-Deduplication partitions by exact security, subject membership, and completeness;
-its retained winner is an actual decision dependency. New predicate registry names
+Deduplication partitions by exact security, subject membership, and completeness.
+Within each partition, two resolved assertions compete for a winner only when
+their claim, source event time (including an unknown time), contributing source
+set, and evidence span match. The span includes the revision, optional node,
+byte range, and quote hash. Independent passages remain available to assertion
+search and keep their original citations. The retained winner is a decision
+dependency. New predicate registry names
 inherit an actual graph contributor rather than acquiring default public authority.
 A unique registry name already owned by another partition is not broadened.
 

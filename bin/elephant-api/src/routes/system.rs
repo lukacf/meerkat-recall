@@ -580,7 +580,12 @@ async fn get_capabilities(
     })?;
 
     let features = if let Some(storage) = state.storage.as_ref() {
-        visible_capability_features(storage, &state.authz, &principal).await?
+        Box::pin(visible_capability_features(
+            storage,
+            &state.authz,
+            &principal,
+        ))
+        .await?
     } else {
         Vec::new()
     };
@@ -621,15 +626,15 @@ async fn visible_capability_features(
         Arc::new(McpAuthzService::new_with_skip_auth(principal.bypass_abac)),
         authz.to_abac_principal(principal),
     ));
-    let capabilities = dispatcher
-        .execute("get_capabilities", Value::Object(serde_json::Map::new()))
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError::internal(e.to_string())),
-            )
-        })?;
+    let capabilities =
+        Box::pin(dispatcher.execute("get_capabilities", Value::Object(serde_json::Map::new())))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiError::internal(e.to_string())),
+                )
+            })?;
 
     let tools: Vec<String> = capabilities
         .get("data")
@@ -917,11 +922,11 @@ mod tests {
             ..AuthPrincipal::default()
         };
 
-        let features = visible_capability_features(
+        let features = Box::pin(visible_capability_features(
             &storage,
             &Arc::new(crate::authz::AuthzService::new()),
             &principal,
-        )
+        ))
         .await
         .expect("features should resolve");
 

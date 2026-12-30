@@ -606,6 +606,7 @@ impl SourcePublicationManifestRepository {
         {
             return Err(conflict("source_replan_identity_mismatch"));
         }
+        let _staging = Box::pin(self.client.source_staging_window(space)).await;
         let mut standing_watch = Box::pin(
             PreparedStandingWatchAuthority::capture_for_source_operation(
                 &self.client,

@@ -182,7 +182,7 @@ impl TryFrom<EntitySearchHitDb> for EntitySearchHit {
 /// Database-only proxy for Entity to avoid flatten/native enum issues.
 #[derive(Deserialize)]
 pub(crate) struct EntityDb {
-    id: surrealdb::sql::Thing,
+    pub(crate) id: surrealdb::sql::Thing,
     space_id: String,
     created_at: chrono::DateTime<Utc>,
     updated_at: chrono::DateTime<Utc>,
@@ -1010,12 +1010,7 @@ where
             }
             if let Some(query) = &criteria.query {
                 rows.retain(|entity| entity_matches_search_query(entity, query));
-                rows.sort_by(|left, right| {
-                    entity_search_rank(right, query)
-                        .cmp(&entity_search_rank(left, query))
-                        .then_with(|| left.display_name.cmp(&right.display_name))
-                        .then_with(|| left.base.id.to_string().cmp(&right.base.id.to_string()))
-                });
+                rows.sort_by(|left, right| embedded_search_order(left, right, query));
             } else {
                 rows.sort_by_key(|entity| entity.base.id.to_string());
             }
@@ -1495,11 +1490,9 @@ impl EntityRepository {
             ));
         }
         let vectors = crate::entity_profile_embedding_repository::EntityProfileEmbeddingRepository::new_with_backend(self.backend.clone());
-        let snapshot = EntityVectorSnapshot {
-            rows: vectors.load(space_id, &policy.model, policy.dims).await?,
-        };
-        drop(vectors);
-        Ok(rank_entity_vectors(&snapshot, embedding, limit))
+        vectors
+            .nearest(space_id, &policy.model, policy.dims, embedding, limit)
+            .await
     }
 
     /// Live entity vectors of one dimension in a space, for the snapshot.
@@ -2126,7 +2119,43 @@ fn normalize_bm25_score(score: f32) -> f32 {
     }
 }
 
-fn entity_is_attributed_to(entity: &Entity, attributed_to: &str) -> bool {
+fn embedded_search_order(left: &Entity, right: &Entity, query: &str) -> std::cmp::Ordering {
+    entity_search_rank(right, query)
+        .cmp(&entity_search_rank(left, query))
+        .then_with(|| left.display_name.cmp(&right.display_name))
+        .then_with(|| left.base.id.to_string().cmp(&right.base.id.to_string()))
+}
+
+/// Which visible physical hit owns the logical person's position in this
+/// backend's lexical stream? The cursor itself stays a physical record ID.
+pub(crate) fn first_person_hit<'a>(
+    rows: impl Iterator<Item = &'a Entity>,
+    criteria: &SearchCriteria,
+    embedded: bool,
+) -> Option<&'a Entity> {
+    rows.filter(|row| {
+        criteria.query.as_deref().is_none_or(|query| {
+            if embedded {
+                entity_matches_search_query(row, query)
+            } else {
+                let lower = query.to_ascii_lowercase();
+                row.display_name.to_lowercase().contains(&lower)
+                    || row.aliases.iter().any(|alias| alias == query)
+                    || row.identity_keys.contains(&lower)
+            }
+        })
+    })
+    .min_by(|left, right| {
+        if embedded {
+            if let Some(query) = criteria.query.as_deref() {
+                return embedded_search_order(left, right, query);
+            }
+        }
+        left.base.id.cmp(&right.base.id)
+    })
+}
+
+pub(crate) fn entity_is_attributed_to(entity: &Entity, attributed_to: &str) -> bool {
     entity
         .metadata
         .get("angel_protectees")
@@ -2164,7 +2193,7 @@ fn entity_matches_search_query(entity: &Entity, query: &str) -> bool {
     tokens.iter().all(|token| haystack.contains(token))
 }
 
-fn entity_search_rank(entity: &Entity, query: &str) -> i32 {
+pub(crate) fn entity_search_rank(entity: &Entity, query: &str) -> i32 {
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
         return 0;

@@ -25,6 +25,7 @@ fn is_query(method: &Method, path: Option<&str>) -> bool {
                     | "/v1/relationships/search"
                     | "/v1/timeline/search"
                     | "/v1/assertions/search"
+                    | "/v1/viewer/{kind}/recheck"
                     | "/v1/docs/search"
                     | "/v1/spaces/{space}/search"
                     | "/v1/spaces/{space_id}/search"
@@ -98,7 +99,9 @@ pub(crate) async fn enforce_runtime_access(
     let method = request.method().clone();
     let read_storage = storage.clone();
     let read_deadline = runtime.read_deadline().await;
-    let dispatch = async move {
+    // Keep the complete retrying read off the stack of every enclosing
+    // middleware and recovery-barrier future during deep evidence checks.
+    let dispatch = Box::pin(async move {
         if query {
             // One budget from admission through the handler and the final
             // fence. Barrier owners returned above and mutations are not timed.
@@ -156,7 +159,7 @@ pub(crate) async fn enforce_runtime_access(
         } else {
             next.run(request).await
         }
-    };
+    });
     match storage.with_activity(dispatch).await {
         Ok(response) => response,
         Err(error) => {

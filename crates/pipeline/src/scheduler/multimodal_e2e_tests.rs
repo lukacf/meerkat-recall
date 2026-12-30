@@ -167,6 +167,7 @@ fn make_media_source(kind: DocMediaKind) -> Source {
             .single()
             .expect("valid source timestamp"),
     );
+    source.metadata = serde_json::json!({"captured_at":"2026-04-10T14:00:00Z"});
     source
 }
 
@@ -223,6 +224,7 @@ impl Extractor for CapturingExtractor {
                 source_event_time: None,
                 source_event_time_precision: None,
                 event_title: Some("Observed IDE activity".to_string()),
+                temporal_scope: None,
                 event_lineage_key: None,
                 subject_entity_id: None,
                 subject_entity_type: Some("person".to_string()),
@@ -414,8 +416,9 @@ Prefer concrete people, handles, apps, websites, and groups over scaffolding.
         .expect("video time range");
     assert_eq!(time_range.start_ms, Some(0));
     assert_eq!(time_range.end_ms, Some(123_000));
+    assert_eq!(captured.source_timestamp, None);
     assert_eq!(
-        captured.source_timestamp,
+        captured.media_capture_time,
         Some(
             Utc.with_ymd_and_hms(2026, 4, 10, 14, 0, 0)
                 .single()

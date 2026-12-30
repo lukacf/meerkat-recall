@@ -52,6 +52,7 @@ async fn rewrite(
                     before: Some(before),
                     after: Some(after),
                 }],
+                ..CanonicalPlan::default()
             },
         })
         .await
@@ -579,6 +580,7 @@ async fn try_rewrite(
                     before: Some(before),
                     after: Some(after),
                 }],
+                ..CanonicalPlan::default()
             },
         })
         .await
@@ -767,6 +769,7 @@ async fn a_maintenance_rewrite_keeps_the_fresh_support_at_a_retired_key() {
                     before: Some(CanonicalRecord::Event(Box::new(event.clone()))),
                     after: Some(CanonicalRecord::Event(Box::new(corrected.clone()))),
                 }],
+                ..CanonicalPlan::default()
             },
         }))
         .await
@@ -1000,6 +1003,7 @@ async fn derived_commit(
             extension_effects: vec![],
             outbox: vec![],
             effects,
+            ..CanonicalPlan::default()
         },
     }))
     .await

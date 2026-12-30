@@ -193,6 +193,40 @@ impl SourcePublicationRepository {
         }
     }
 
+    /// The same bounded, indexed lookups as support_for_record, under one
+    /// support nonce. Only used inside a versioned household read. Separate
+    /// equalities keep the composite index seek and the per-record bound.
+    pub(crate) async fn household_support(
+        &self,
+        space: &str,
+        ids: &[RecordId],
+    ) -> StorageResult<std::collections::BTreeMap<RecordId, Vec<SourceEffectSupport>>> {
+        use std::fmt::Write as _;
+        let nonce = self.validated_support_nonce().await?;
+        let mut answers = std::collections::BTreeMap::new();
+        for chunk in ids.chunks(64) {
+            let mut sql = String::new();
+            let mut bindings = crate::bindings! {"space"=>space};
+            for (index, id) in chunk.iter().enumerate() {
+                let name = format!("record{index}");
+                write!(sql, "SELECT *, type::string(id) AS physical_id FROM source_effect_support WITH INDEX source_support_space_record WHERE space_id=$space AND record_id=${name} LIMIT 4097;")
+                    .map_err(|_| integrity("invalid support query"))?;
+                bindings.insert(name, id.to_string().into());
+            }
+            let mut result = self.client.query_bind_checked(&sql, bindings).await?;
+            for (index, id) in chunk.iter().enumerate() {
+                let rows: Vec<SupportRow> = result
+                    .take(index)
+                    .map_err(|_| integrity("source support row invalid"))?;
+                answers.insert(id.clone(), validate_rows(space, id, rows)?);
+            }
+        }
+        if self.support_nonce().await? != nonce {
+            return Err(conflict("source support changed during lookup"));
+        }
+        Ok(answers)
+    }
+
     /// Exact record candidates, bounded before payload allocation and validated
     /// against physical identity and all authority projections. This method
     /// does not replace current head/receipt/evidence checks in read eligibility.
@@ -228,13 +262,21 @@ impl SourcePublicationRepository {
             }
             rows
         };
-        if rows.len() > MAX_SUPPORTS_PER_RECORD {
-            return Err(integrity("source support record exceeds lookup bound"));
-        }
-        rows.into_iter()
-            .map(|row| row.validate(space, record))
-            .collect()
+        validate_rows(space, record, rows)
     }
+}
+
+fn validate_rows(
+    space: &str,
+    record: &RecordId,
+    rows: Vec<SupportRow>,
+) -> StorageResult<Vec<SourceEffectSupport>> {
+    if rows.len() > MAX_SUPPORTS_PER_RECORD {
+        return Err(integrity("source support record exceeds lookup bound"));
+    }
+    rows.into_iter()
+        .map(|row| row.validate(space, record))
+        .collect()
 }
 
 #[cfg(test)]
@@ -391,6 +433,21 @@ mod tests {
                 vec![wanted.clone()]
             );
             if !embedded {
+                let missing = RecordId::new_v4(TableName::DocNode);
+                let batch = repository
+                    .household_support(
+                        "business-a",
+                        &[
+                            wanted.record_id.clone(),
+                            missing.clone(),
+                            unrelated.record_id.clone(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(batch[&wanted.record_id], vec![wanted.clone()]);
+                assert_eq!(batch[&unrelated.record_id], vec![unrelated.clone()]);
+                assert!(batch[&missing].is_empty());
                 let key = support_key(
                     &wanted.space_id,
                     &wanted.source_id,
@@ -400,6 +457,10 @@ mod tests {
                 client.query_bind_checked("UPDATE $id SET record_id=$wrong;",crate::bindings!{
                     "id"=>control_thing("source_effect_support",&key),"wrong"=>unrelated.record_id.to_string()
                 }).await.unwrap();
+                assert!(repository
+                    .household_support("business-a", std::slice::from_ref(&wanted.record_id))
+                    .await
+                    .is_err());
                 // Previously cached wanted candidate must not vanish into the
                 // empty-support fallback after moving only the projection.
                 assert!(repository

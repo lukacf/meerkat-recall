@@ -50,6 +50,8 @@ fn assertion() -> TestResult<Assertion> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".into(),
     })
 }

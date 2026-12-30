@@ -416,6 +416,7 @@ impl NodeEmbeddingRepository {
                 "source embedding belongs to another space".into(),
             ));
         }
+        let _staging = Box::pin(self.client.source_staging_window(space_id)).await;
         // A sibling publication join may record pending dependencies while
         // inference or partition preparation runs. A refused atomic commit can
         // reconcile proven live progress without repeating inference. Every

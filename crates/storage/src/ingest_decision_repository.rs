@@ -276,7 +276,7 @@ impl Repository<IngestDecision> for IngestDecisionRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {INGEST_DECISION_PROJECTION} FROM ingest_decision WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {INGEST_DECISION_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'ingest_decision'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

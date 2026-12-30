@@ -286,9 +286,12 @@ enum StorageClientInner {
 pub struct StorageClient {
     local_models: Arc<elephant_embeddings::local_model_cache::VerifiedLocalModelCache>,
     provider_transports: Arc<elephant_embeddings::provider_transport::ProviderTransports>,
+    pub(crate) review_cache: Arc<crate::read_eligibility::review_cache::Cache>,
+    pub(crate) household_cache: Arc<crate::identity_review::household::Cache>,
     pub(crate) support_validation: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Reverse reference index coverage and rebuild state of this store.
     pub(crate) reference_targets: Arc<crate::reference_targets::State>,
+    pub(crate) publication_windows: Arc<crate::source_publication_window::PublicationWindows>,
     inner: StorageClientInner,
     config: StorageConfig,
     _store_writer: Option<Arc<crate::exclusive_store_lock::StoreWriterLock>>,
@@ -620,8 +623,11 @@ impl StorageClient {
                 Self {
                     local_models: Arc::default(),
                     provider_transports: Arc::default(),
+                    review_cache: Arc::default(),
+                    household_cache: Arc::default(),
                     support_validation: Arc::default(),
                     reference_targets: Arc::default(),
+                    publication_windows: Arc::default(),
                     inner: StorageClientInner::Surreal { db: Arc::new(db) },
                     config,
                     _store_writer: store_writer,
@@ -654,8 +660,11 @@ impl StorageClient {
                 Self {
                     local_models: Arc::default(),
                     provider_transports: Arc::default(),
+                    review_cache: Arc::default(),
+                    household_cache: Arc::default(),
                     support_validation: Arc::default(),
                     reference_targets: Arc::default(),
+                    publication_windows: Arc::default(),
                     inner: StorageClientInner::Embedded { store },
                     config,
                     _store_writer: store_writer,

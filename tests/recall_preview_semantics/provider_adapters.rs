@@ -64,6 +64,8 @@ fn identity_input(space: &str) -> DisambiguationContext {
         subject_entity_type: Some("person".into()),
         object_entity_type: Some("org".into()),
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".into(),
     };
     let summaries: Vec<_> = ["Finance employee F-204", "Researcher R-991"]

@@ -22,6 +22,8 @@ Analyze the input text and extract:
 
 Focus on explicit factual claims. Do not infer relationships that are not stated or strongly implied.
 
+Read each passage in the context of the source. When it relays a warning, advice or intention, retain the issuer, the relay when relevant, and the stated scope. Keep a supported claim about what someone said even when the outcome is unknown. A forwarded account can also establish an actual occurrence or an explicit schedule. Preserve the difference between “the port may close”, “the port is scheduled to close” and “the port closed”. A recipient's address alone does not establish where an event applies.
+
 ## Output Format
 
 Return a JSON object with the following structure:
@@ -94,7 +96,7 @@ Return a JSON object with the following structure:
 - Only include if the text explicitly mentions a specific date/time for the claim
 - Examples: "2023-01-15T10:30:00Z", "2023-01-15", null (if no time mentioned)
 - Set to `null` if the text does not specify when the claim occurred
-- This is distinct from when the document was created or observed
+- Resolve relative dates such as “tomorrow” against the date of the speaker’s statement when the source establishes it. A later forwarding date cannot anchor that statement. Never substitute document creation, publication, forwarding or observation time for an unknown event time.
 
 ### source_event_time_precision (optional)
 - Precision of `source_event_time` when the source is not exact
@@ -108,6 +110,7 @@ Return a JSON object with the following structure:
 ### event_title (optional)
 - Concise timeline label when the assertion is event-like
 - Keep short and concrete (for example: "Board approved Beta acquisition")
+- Read the title on its own. If the event is the issuance of a warning, write “Port authority warns of possible closures”. A title such as “Port closed” claims a different outcome.
 - Set to `null` for non-event assertions
 
 ### subject_entity_id (optional)
@@ -472,3 +475,5 @@ Analyze the following text and extract all assertions:
 ---
 
 Return only the JSON object with extracted assertions. Do not include any other text or explanation.
+
+For each assertion, supply temporal_scope when its quote supports a classification. Use standing_fact for a continuing fact, occurrence for a specific event, and time_limited_state for a bounded state, and task for a request or obligation. Copy the basis verbatim from the quote. Copy an explicit end date or end condition into expected_end only if the source states it. Use null for unstated ends or unsupported classifications. A scheduled date does not establish completion.

@@ -278,6 +278,33 @@ impl WorkQueue {
     where
         F: Fn(&WorkItem) -> bool,
     {
+        self.claim_batch_interleaved(
+            None,
+            preferred_kind,
+            max_preferred,
+            max_total,
+            fallback_selector,
+        )
+        .await
+    }
+
+    /// Reserve one permit for a ready item of a distinct kind, then fill the
+    /// preferred lane and general queue as in [`Self::claim_batch_prefer_kind`].
+    /// An empty first lane leaves the full capacity available.
+    ///
+    /// # Errors
+    /// Returns an error if a candidate scan or lease operation fails.
+    pub async fn claim_batch_interleaved<F>(
+        &self,
+        first_kind: Option<&str>,
+        preferred_kind: &str,
+        max_preferred: usize,
+        max_total: usize,
+        fallback_selector: F,
+    ) -> Result<Vec<WorkItem>, PipelineError>
+    where
+        F: Fn(&WorkItem) -> bool,
+    {
         if max_total == 0 {
             return Ok(Vec::new());
         }
@@ -289,6 +316,24 @@ impl WorkQueue {
         let mut claimed_ids: std::collections::HashSet<RecordId> = std::collections::HashSet::new();
         self.recover_expired_leases_when_due().await?;
 
+        let first_kind = first_kind.filter(|kind| *kind != preferred_kind);
+        if let Some(kind) = first_kind {
+            let ready = self
+                .repo
+                .find_runnable_by_kind_all_spaces(kind, 1)
+                .await
+                .map_err(PipelineError::StorageError)?;
+            if let Some(candidate) = ready.first().filter(|item| fallback_selector(item)) {
+                match self.try_claim(candidate, &lease_expires).await {
+                    Ok(item) => claimed.push(item),
+                    Err(PipelineError::LeaseConflict(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let reserved = claimed.len();
+        let preferred_quota = preferred_quota.min(max_total - reserved);
+
         // Phase 1: fill the scarce preferred lane from a cheap by-kind scan.
         if preferred_quota > 0 {
             let scan_limit = preferred_quota.max(self.config.batch_size);
@@ -299,7 +344,7 @@ impl WorkQueue {
                 .map_err(PipelineError::StorageError)?;
 
             for candidate in preferred {
-                if claimed.len() >= preferred_quota {
+                if claimed.len() - reserved >= preferred_quota {
                     break;
                 }
                 if !fallback_selector(&candidate) {
@@ -319,7 +364,7 @@ impl WorkQueue {
         // Phase 2: fill remaining capacity from the general queue in priority
         // order, respecting the preferred lane's remaining quota.
         if claimed.len() < max_total {
-            let mut preferred_claimed = claimed.len();
+            let mut preferred_claimed = claimed.len() - reserved;
             let candidates = self.find_runnable(&now).await?;
 
             for candidate in candidates {
@@ -327,6 +372,9 @@ impl WorkQueue {
                     break;
                 }
                 if claimed_ids.contains(&candidate.base.id) {
+                    continue;
+                }
+                if Some(candidate.kind.as_str()) == first_kind {
                     continue;
                 }
                 if candidate.kind == preferred_kind && preferred_claimed >= preferred_quota {
@@ -1485,6 +1533,58 @@ mod tests {
         );
         // The scarce lane is filled first.
         assert_eq!(claimed[0].kind, "extract_assertions");
+    }
+
+    #[tokio::test]
+    async fn ready_publication_interleaves_with_a_full_extraction_queue() {
+        for storage in [
+            StorageClient::new_embedded().await.unwrap(),
+            StorageClient::new_memory().await.unwrap(),
+        ] {
+            if storage.embedded_store().is_none() {
+                elephant_migrations::apply_schema(&storage).await.unwrap();
+            }
+            let queue = WorkQueue::with_defaults(storage);
+            for _ in 0..5 {
+                queue
+                    .enqueue(make_work_item("extract_assertions", 100))
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                queue
+                    .enqueue(make_work_item("finalize_source_revision", 1))
+                    .await
+                    .unwrap();
+            }
+            let first = Some("finalize_source_revision");
+            let batch = queue
+                .claim_batch_interleaved(first, "extract_assertions", 3, 3, |_| true)
+                .await
+                .unwrap();
+            assert_eq!(
+                batch
+                    .iter()
+                    .map(|item| item.kind.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "finalize_source_revision",
+                    "extract_assertions",
+                    "extract_assertions"
+                ]
+            );
+            let one = queue
+                .claim_batch_interleaved(first, "extract_assertions", 0, 2, |_| true)
+                .await
+                .unwrap();
+            assert_eq!(one.len(), 1);
+            assert_eq!(one[0].kind, "finalize_source_revision");
+            let rest = queue
+                .claim_batch_interleaved(first, "extract_assertions", 2, 3, |_| true)
+                .await
+                .unwrap();
+            assert_eq!(rest.len(), 2);
+        }
     }
 
     #[tokio::test]

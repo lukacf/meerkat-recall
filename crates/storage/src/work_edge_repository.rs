@@ -218,7 +218,7 @@ impl Repository<WorkEdge> for WorkEdgeRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {WORK_EDGE_PROJECTION} FROM work_edge WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {WORK_EDGE_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'work_edge'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

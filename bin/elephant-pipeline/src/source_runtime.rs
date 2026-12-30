@@ -184,6 +184,21 @@ async fn failure_disposition(
     if class == FailureClass::LostLease {
         return Ok((class, RetryAction::Abandon));
     }
+    if item.kind == elephant_pipeline::source_finalization::FINALIZE_SOURCE_REVISION_KIND
+        && elephant_pipeline::source_finalization::lost_publication_race(error)
+    {
+        // Waits refund the attempt counter. The durable lease generation
+        // still advances on every claim, including a refunded one.
+        let generation =
+            elephant_storage::work_attempt_repository::fence_from_claim(item)?.generation;
+        let delay_secs = match generation {
+            0 | 1 => 2,
+            2 => 4,
+            3 => 6,
+            _ => 8,
+        };
+        return Ok((class, RetryAction::Blocked { delay_secs }));
+    }
     let limit = match elephant_pipeline::scheduler::extraction_repair::semantic_retry_limit(
         storage,
         item,
@@ -397,7 +412,14 @@ pub(super) async fn apply_failed_disposition(
     match action {
         RetryAction::Retry { delay_secs } | RetryAction::Blocked { delay_secs } => {
             let repository = WorkItemRepository::new(storage.clone());
-            if class == FailureClass::PendingDependencies {
+            if item.kind == elephant_pipeline::source_finalization::FINALIZE_SOURCE_REVISION_KIND
+                && class == FailureClass::PendingDependencies
+                && elephant_pipeline::source_finalization::lost_publication_race(error)
+            {
+                repository
+                    .yield_publication(item, delay_secs, error.to_string())
+                    .await?;
+            } else if class == FailureClass::PendingDependencies {
                 repository
                     .requeue_pending_dependencies(
                         &item.base.space_id,
@@ -499,6 +521,12 @@ pub(super) async fn record_operation_failure(
 /// Only typed causes and exact private sentinels become public payload-free codes.
 fn source_failure_reason(error: &anyhow::Error) -> Option<&'static str> {
     for cause in error.chain() {
+        if let Some(code) = cause
+            .downcast_ref::<elephant_storage::StorageError>()
+            .and_then(elephant_storage::StorageError::publication_refusal_code)
+        {
+            return Some(code);
+        }
         match cause.downcast_ref::<PipelineError>() {
             Some(PipelineError::BudgetExceeded(_)) => return Some("awaits_budget"),
             Some(PipelineError::InvalidState(message)) => {
@@ -2170,6 +2198,30 @@ mod tests {
             .expect("get")
             .expect("item");
         (fence, work)
+    }
+
+    #[test]
+    fn shared_support_receipt_requires_the_exact_storage_conflict() {
+        use elephant_storage::StorageError;
+        const REASON: &str = "source_erasure_unresolved_shared_support";
+        for error in [
+            anyhow::Error::new(StorageError::Conflict(REASON.into())),
+            anyhow::Error::new(PipelineError::from(StorageError::Conflict(REASON.into()))),
+        ] {
+            let error = error.context("source finalization failed");
+            assert_eq!(classify_failure(&error), FailureClass::Terminal);
+            assert_eq!(source_failure_reason(&error), Some(REASON));
+        }
+        for code in [
+            "canonical_row_changed".to_string(),
+            format!("{REASON}: private detail"),
+        ] {
+            let error = anyhow::Error::new(StorageError::Conflict(code));
+            assert_eq!(classify_failure(&error), FailureClass::Transient);
+            assert_eq!(source_failure_reason(&error), None);
+        }
+        let unrelated = anyhow::Error::new(StorageError::QueryError(REASON.into()));
+        assert_eq!(source_failure_reason(&unrelated), None);
     }
 
     #[test]

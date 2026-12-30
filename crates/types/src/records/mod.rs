@@ -34,6 +34,7 @@ pub mod space;
 pub mod doc;
 pub mod media_asset;
 pub mod source;
+pub mod source_context;
 pub mod source_watch;
 
 // Identity types

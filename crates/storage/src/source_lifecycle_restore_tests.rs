@@ -862,6 +862,7 @@ async fn restore_writes_back_exact_native_receipt_rows() {
                 }],
                 outbox: vec![],
                 extension_effects: vec![],
+                ..CanonicalPlan::default()
             },
         })
         .await

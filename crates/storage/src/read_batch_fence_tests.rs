@@ -106,6 +106,30 @@ async fn batched_control_payloads_equal_per_row_reads() {
             batched[600].is_none() && batched[601].is_some(),
             "{embedded}"
         );
+        // A late insertion for an absent key in the second chunk must
+        // invalidate the response, even when the first chunk is unchanged.
+        for insert in [false, true] {
+            let result = Box::pin(with_read_fence(client.clone(), async {
+                let first = prefetch_payloads(&client, table, "s", &keys).await.unwrap();
+                assert_eq!(first, single);
+                if insert {
+                    put(
+                        &client,
+                        table,
+                        "row-0597",
+                        &serde_json::json!({"n":597}),
+                        &owner,
+                    )
+                    .await;
+                }
+            }))
+            .await;
+            if insert {
+                assert!(matches!(result, Err(crate::StorageError::Conflict(_))));
+            } else {
+                result.unwrap();
+            }
+        }
     }
 }
 

@@ -438,7 +438,7 @@ fn proposal_assertion(predicate: &str, value: &str, quote: &str) -> Value {
         "evidence":{"start":start,"end":start+quote.len(),"quote":quote},
         "confidence":0.99,"source_event_time":null,"source_event_time_precision":null,
         "event_title":null,"subject_entity_id":null,"subject_entity_type":null,
-        "object_entity_id":null,"object_entity_type":null,"significance":null
+        "object_entity_id":null,"object_entity_type":null,"significance":null,"temporal_scope":null
     })
 }
 
@@ -1436,6 +1436,7 @@ async fn erasure_and_restore(fixture: &Fixture, first: &StageAttempt, second: &S
             revision_id: Some("independent-r1".into()),
             idempotency_key: Some("independent-repair-erasure".into()),
             expected_generation: None,
+            decision: None,
         },
     ))
     .await
@@ -2457,7 +2458,7 @@ async fn withheld_beside_grounded(embedded: bool) {
         "evidence":{"start":quote_start,"end":quote_start + RETURN_QUOTE.len(),"quote":RETURN_QUOTE},
         "confidence":0.99,"source_event_time":null,"source_event_time_precision":null,
         "event_title":null,"subject_entity_id":null,"subject_entity_type":null,
-        "object_entity_id":null,"object_entity_type":null,"significance":null
+        "object_entity_id":null,"object_entity_type":null,"significance":null,"temporal_scope":null
     }]});
     transport.set_outputs(vec![
         return_proposal.clone(),

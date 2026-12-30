@@ -130,6 +130,10 @@ pub mod schema {
     /// Retraction inverse and erasure release control tables.
     pub const SOURCE_RETRACTION_INVERSE: &str =
         include_str!("../sql/051_source_retraction_inverse.surql");
+    /// Private core storage for protected human identity decisions.
+    pub const PROTECTED_IDENTITY: &str = include_str!("../sql/053_protected_identity.surql");
+    /// Bounded version stamps for household inputs.
+    pub const HOUSEHOLD_CHANGES: &str = include_str!("../sql/054_household_changes.surql");
     /// Indexed complete revision membership for historical vector coverage.
     pub const HISTORICAL_NODE_REVISION_LOOKUP: &str =
         include_str!("../sql/047_historical_node_revision_lookup.surql");
@@ -160,6 +164,17 @@ pub async fn apply_schema(client: &StorageClient) -> Result<(), String> {
         return Err("database has no verified initialization history; initialize a fresh database explicitly".into());
     }
     apply_files(client, files, &applied).await?;
+    // Like the optional runtime indexes, 054 is additive and has its own
+    // marker. Older binaries require the exact existing receipt registry.
+    // Only explicit init/migrate installs it. Serve remains read-only.
+    let ddl = format!(
+        "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
+        schema::HOUSEHOLD_CHANGES
+    );
+    client
+        .query_checked(&ddl)
+        .await
+        .map_err(|error| format!("Failed to install household changes: {error}"))?;
     client
         .initialize_journal_identity()
         .await
@@ -272,7 +287,7 @@ const fn schema_files() -> &'static [(&'static str, &'static str)] {
         // 049 and 050 are deliberately not registered, and never will be at
         // those positions: receipts must stay contiguous in this list's order,
         // so a schema added after a registered one is appended at the end under
-        // a new number (next free: 052), never inserted below the highest
+        // a new number, never inserted below the highest
         // registered entry. Deployed stores of the consumer line hold the
         // `source_retraction_inverse` receipt directly after 048 with this
         // file's checksum; the name, the bytes and the position are fixed.
@@ -288,6 +303,7 @@ const fn schema_files() -> &'static [(&'static str, &'static str)] {
             "source_retraction_inverse",
             schema::SOURCE_RETRACTION_INVERSE,
         ),
+        ("protected_identity_decisions", schema::PROTECTED_IDENTITY),
         // Append new schemas here only.
     ]
 }
@@ -430,7 +446,7 @@ mod tests {
     fn retraction_inverse_receipt_follows_048_with_the_original_checksum() {
         let files = super::schema_files();
         let names = files.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-        assert_eq!(names.len(), 49);
+        assert!(names[49..].contains(&"protected_identity_decisions"));
         assert_eq!(names[47], "historical_coverage_visibility");
         assert_eq!(names[48], "source_retraction_inverse");
         assert_eq!(

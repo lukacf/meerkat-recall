@@ -478,6 +478,37 @@ mod work_item_tests {
     use elephant_types::records::source::{ManualDocTemplate, SourceType};
     use elephant_types::records::work::{WorkItemStatus, WorkRun, WorkRunMetrics};
 
+    #[test]
+    fn extraction_output_validation_retries_once() {
+        let disposition = |cause, attempt, limit| {
+            let error = extraction_attempt_error(cause, attempt);
+            retry_action(classify_failure(&error), attempt, limit, 5, 120)
+        };
+        let invalid = || PipelineError::ExtractionFailure {
+            stage: "output_validation",
+            code: "extraction_output_invalid",
+            detail: "invalid proposal".into(),
+        };
+        assert_eq!(
+            disposition(invalid(), 1, 3),
+            RetryAction::Retry { delay_secs: 5 }
+        );
+        assert_eq!(disposition(invalid(), 2, 3), RetryAction::Fail);
+        assert_eq!(disposition(invalid(), 1, 1), RetryAction::Fail);
+        for message in [
+            "support_protocol_failure: the verifier response carries the id of another request",
+            "Extraction producer source or authorization changed",
+            "Extraction node belongs to another revision",
+            "Support verification attempted a tool call",
+            "Persisted extraction belongs to another immutable input",
+        ] {
+            assert_eq!(
+                disposition(PipelineError::ValidationError(message.into()), 1, 3),
+                RetryAction::Fail
+            );
+        }
+    }
+
     #[tokio::test]
     async fn dispatcher_future_storage_stays_bounded_on_default_stack() {
         // Inspect the actual future type without constructing or polling it.
@@ -560,6 +591,7 @@ mod work_item_tests {
                     source_event_time: None,
                     source_event_time_precision: None,
                     event_title: None,
+                    temporal_scope: None,
                     event_lineage_key: None,
                     subject_entity_id: None,
                     subject_entity_type: Some("person".to_string()),
@@ -1111,6 +1143,8 @@ mod work_item_tests {
                 subject_entity_type: Some("person".to_string()),
                 object_entity_type: Some("organization".to_string()),
                 significance: Some("medium".to_string()),
+                temporal_scope: None,
+                currentness: None,
                 lifecycle_tier: "active".to_string(),
             })
             .await
@@ -4116,6 +4150,25 @@ fn is_obsolete_tm_resolve_error(err: &PipelineError) -> bool {
     }
 }
 
+// Only a malformed answer from the model can earn another physical attempt.
+// A foreign request echo, lineage change, seal failure or stale artifact must
+// keep its own disposition. The queue still enforces its configured ceiling.
+fn extraction_attempt_error(error: PipelineError, attempt: u32) -> anyhow::Error {
+    let cause = match error {
+        PipelineError::ExtractionFailure {
+            stage,
+            code: "extraction_output_invalid",
+            detail,
+        } if attempt == 1 => PipelineError::ExtractionFailure {
+            stage,
+            code: "first_extraction_output_invalid",
+            detail,
+        },
+        other => other,
+    };
+    anyhow::Error::new(cause).context("extract_assertions failed")
+}
+
 fn is_obsolete_extraction_reference_error(err: &PipelineError) -> bool {
     match err {
         PipelineError::NotFound(message)
@@ -6104,7 +6157,7 @@ async fn execute_work_item_with_extractor(
                     }));
                 }
                 Err(err) => {
-                    return Err(anyhow::Error::new(err).context("extract_assertions failed"))
+                    return Err(extraction_attempt_error(err, item.attempts))
                 }
             };
 
@@ -6326,6 +6379,33 @@ async fn execute_work_item_with_extractor(
                         if let Some(original_run) = replay {
                             commit_run_id = original_run;
                         } else {
+                            // Compare the actual selected and proposed bundles only
+                            // after the deterministic metadata replay proof failed.
+                            // Never log artifact contents, identities or scopes.
+                            let differs = |key: &str| existing.data.get(key) != bundle.data.get(key);
+                            tracing::warn!(
+                                parent: None,
+                                kind = ?bundle_kind,
+                                selected_status = %existing.status,
+                                single_candidate = validated.len() == 1,
+                                run_changed = existing.work_run != bundle.work_run,
+                                artifact_changed = differs("source_artifact_id"),
+                                type_changed = existing.artifact_type != bundle.artifact_type
+                                    || differs("source_artifact_type") || differs("bundle_kind"),
+                                payload_changed = differs("payload"),
+                                publication_changed = differs("publication"),
+                                config_changed = differs(elephant_pipeline::source_queue::SOURCE_CONFIGURATION_KEY),
+                                plan_changed = differs(elephant_pipeline::source_queue::SOURCE_PLAN_KEY),
+                                data_changed = existing.data != bundle.data,
+                                authority_changed = existing.base.space_id != bundle.base.space_id
+                                    || existing.base.security != bundle.base.security
+                                    || existing.base.subjects != bundle.base.subjects
+                                    || existing.base.subjects_state != bundle.base.subjects_state,
+                                deleted = existing.base.deleted_at.is_some(),
+                                missing_validation = existing.validated_at.is_none(),
+                                has_errors = existing.validation_errors.as_ref().is_some_and(|e| !e.is_empty()),
+                                "Commit bundle conflicts with prior validated candidate"
+                            );
                             return Err(PipelineError::ValidationError(
                                 "Commit bundle conflicts with prior validated candidate".into(),
                             )
@@ -7248,6 +7328,7 @@ async fn run_work_queue_loop(
     // inventories, and a claim queued behind another one only spent its
     // execution deadline waiting, then failed as a timeout.
     let finalize_semaphore = Arc::new(Semaphore::new(1));
+    let mut publication_turn = true;
     let mut tasks = JoinSet::new();
     // Source recovery sweeps beside the claim path, with the outcomes that
     // needed no work remembered for this worker's later sweeps.
@@ -7309,23 +7390,22 @@ async fn run_work_queue_loop(
                         break;
                     }
                     let extract_slots = extract_semaphore.available_permits();
-                    // At most one finalizer per batch: a claim increments its
-                    // attempts, so claiming extra finalizers only to release
-                    // them would spend their transient retry budget.
-                    let finalizer_selected = std::sync::atomic::AtomicBool::new(false);
+                    // Give a ready publication one slot even under extraction
+                    // backlog. With one free permit alternate on actual claims.
+                    let can_publish = finalize_semaphore.available_permits() > 0
+                        && config.allows_kind(FINALIZE_SOURCE_REVISION_KIND);
+                    let first = (can_publish && (publication_turn || free_permits > 1 || extract_slots == 0))
+                        .then_some(FINALIZE_SOURCE_REVISION_KIND);
                     let claimed_items = match work_queue
-                        .claim_batch_prefer_kind(
+                        .claim_batch_interleaved(
+                            first,
                             EXTRACT_ASSERTIONS_KIND,
                             extract_slots,
                             free_permits,
                             |item| {
                                 config.allows_kind(&item.kind)
                                     && (item.kind != FINALIZE_SOURCE_REVISION_KIND
-                                        || (finalize_semaphore.available_permits() > 0
-                                            && !finalizer_selected.swap(
-                                                true,
-                                                std::sync::atomic::Ordering::Relaxed,
-                                            )))
+                                        || can_publish)
                             },
                         )
                         .await
@@ -7338,6 +7418,11 @@ async fn run_work_queue_loop(
                     };
                     if claimed_items.is_empty() {
                         break;
+                    }
+                    if claimed_items.iter().any(|item| item.kind == EXTRACT_ASSERTIONS_KIND) {
+                        publication_turn = true;
+                    } else if claimed_items.iter().any(|item| item.kind == FINALIZE_SOURCE_REVISION_KIND) {
+                        publication_turn = false;
                     }
                     let batch_len = claimed_items.len();
                     for item in claimed_items {
@@ -8452,6 +8537,7 @@ pub async fn run_pipeline_with_shutdown(
                 model: maintenance_config.model.clone(),
                 auto_merge_threshold: maintenance_config.auto_merge_threshold,
                 max_candidates_per_sweep: maintenance_config.max_candidates_per_sweep,
+                reviews_per_round: maintenance_config.reviews_per_round,
             };
 
             // Get list of spaces to sweep
@@ -8461,7 +8547,12 @@ pub async fn run_pipeline_with_shutdown(
             // space whose semantic phases fail on evidence authorization idles
             // them until its canonical epoch moves.
             let cancel = maintenance_control::MaintenanceCancel::new();
-            let evidence_memo = maintenance_control::EvidenceBlockMemo::new();
+            let control = maintenance_control::MaintenanceControl {
+                yield_to_publications: true,
+                cancel: cancel.clone(),
+                evidence_memo: Some(maintenance_control::EvidenceBlockMemo::new()),
+                ..Default::default()
+            };
 
             'worker: loop {
                 tokio::select! {
@@ -8486,10 +8577,6 @@ pub async fn run_pipeline_with_shutdown(
                             let (_policy, embedding_provider, _binding) = match context.embedding(ModelOperation::DocumentEmbedding).await {
                                 Ok(binding) => binding,
                                 Err(error) => { warn!(%space_id, %error, "Maintenance embedding blocked by configuration"); continue; }
-                            };
-                            let control = maintenance_control::MaintenanceControl {
-                                cancel: cancel.clone(),
-                                evidence_memo: Some(evidence_memo.clone()),
                             };
                             let sweep = async { Ok(client.with_activity(
                                 elephant_pipeline::provider_dispatch::with_dispatch_observer(observer, Box::pin(elephant_pipeline::maintenance::run_maintenance_sweep_controlled(

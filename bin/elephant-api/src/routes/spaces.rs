@@ -41,8 +41,9 @@ use elephant_types::Link;
 
 use crate::auth::Principal as AuthPrincipal;
 use crate::authz::AuthzState;
-use crate::routes::entities::ApiError;
+use crate::routes::entities::{identity_reader, identity_unavailable, ApiError};
 use crate::routes::require_space_id;
+use elephant_storage::identity_review::household::{EntityView, Household};
 
 #[path = "spaces_budget.rs"]
 mod budget;
@@ -551,6 +552,7 @@ mod source_intake_tests {
                 revision_id: Some("second".into()),
                 idempotency_key: Some("second-key".into()),
                 expected_generation: Some(first.operation.source_generation),
+                decision: None,
             },
         };
         let (_, Json(second)) = create_document(
@@ -1043,28 +1045,53 @@ async fn list_entities(
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
     Path(space): Path<String>,
     Query(query): Query<ListQuery>,
-) -> ApiResult<Vec<Entity>> {
+) -> ApiResult<Vec<EntityView>> {
     let space_id = ensure_space(&principal, &space)?;
     let limit = query.limit.unwrap_or(200);
     let include_all = query.include_all.unwrap_or(false);
-    let entities = state
-        .entity_repo
-        .list(&space_id, limit, None)
+    let allowed = identity_reader(&state.authz, &principal);
+    let mut people = Household::open(Some(&state.storage), &space_id, &allowed, None)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError::internal(e.to_string())),
-            )
-        })?;
-
-    let mut filtered = state
-        .authz
-        .filter_records(&principal, entities, "read:entity");
-    if !include_all {
-        filtered.retain(|entity| entity.entity_type.as_str() == "person");
+        .map_err(identity_unavailable)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    let mut cursor = None;
+    while result.len() < limit {
+        let size = limit.clamp(32, 500);
+        let rows = state
+            .entity_repo
+            .list(&space_id, size, cursor.as_ref())
+            .await
+            .map_err(identity_unavailable)?;
+        let last = rows.len() < size;
+        cursor = rows.last().map(|row| row.base.id.clone());
+        let visible = super::current_read::filter(
+            Some(&state.storage),
+            &state.authz,
+            &principal,
+            rows,
+            "read:entity",
+        )
+        .await?;
+        for entity in visible {
+            if !include_all && entity.entity_type.as_str() != "person" {
+                continue;
+            }
+            let view = people.resolve(entity).await.map_err(identity_unavailable)?;
+            if seen.insert(view.entity.base.id.clone()) {
+                result.push(view);
+            }
+            if result.len() == limit {
+                break;
+            }
+        }
+        if last {
+            break;
+        }
     }
-    Ok(Json(filtered))
+    people.verify().await.map_err(identity_unavailable)?;
+    drop(people);
+    Ok(Json(result))
 }
 
 #[expect(
@@ -1306,7 +1333,7 @@ async fn get_entity_facts(
                 Json(ApiError::not_found("Entity", &id)),
             )
         })?;
-    super::current_read::require(
+    let entity = super::current_read::require(
         Some(&state.storage),
         &state.authz,
         &principal,
@@ -1315,34 +1342,44 @@ async fn get_entity_facts(
     )
     .await?;
 
-    // Slot projection drops the current values whose claims are withdrawn or
-    // unreadable, and the slots the reader may not see at all.
-    let slots = state
-        .truth_slot_repo
-        .find_by_subject_entity(&space_id, &entity_id.to_string())
+    let allowed = identity_reader(&state.authz, &principal);
+    let mut people = Household::open(Some(&state.storage), &space_id, &allowed, None)
         .await
-        .map_err(internal)?;
-    let slots = super::current_read::filter(
-        Some(&state.storage),
-        &state.authz,
-        &principal,
-        slots,
-        "read:entity",
-    )
-    .await?;
-
+        .map_err(identity_unavailable)?;
+    let person = people.resolve(entity).await.map_err(identity_unavailable)?;
     let mut facts = Vec::new();
-    for slot in slots {
-        for current in &slot.current_values {
-            if current.status != elephant_types::records::rel::ClaimStatus::Approved {
-                continue;
-            }
-            if let Some(view) = build_fact_view(&state, &principal, &slot, current).await? {
-                facts.push(view);
+    let mut seen = std::collections::HashSet::new();
+    for original in people.rows(&person) {
+        // Reapply both slot and claim authorization for every physical subject.
+        let slots = state
+            .truth_slot_repo
+            .find_by_subject_entity(&space_id, &original.base.id.to_string())
+            .await
+            .map_err(internal)?;
+        let slots = super::current_read::filter(
+            Some(&state.storage),
+            &state.authz,
+            &principal,
+            slots,
+            "read:entity",
+        )
+        .await?;
+        for slot in slots {
+            for current in &slot.current_values {
+                if current.status != elephant_types::records::rel::ClaimStatus::Approved
+                    || seen.contains(&current.claim_id)
+                {
+                    continue;
+                }
+                if let Some(view) = build_fact_view(&state, &principal, &slot, current).await? {
+                    seen.insert(current.claim_id.clone());
+                    facts.push(view);
+                }
             }
         }
     }
-
+    people.verify().await.map_err(identity_unavailable)?;
+    drop(people);
     Ok(Json(EntityFactsResponse { facts }))
 }
 
@@ -1946,4 +1983,4 @@ mod guarded_predicate_tests;
 
 #[cfg(test)]
 #[path = "spaces_facts_tests.rs"]
-mod entity_facts_tests;
+pub(super) mod entity_facts_tests;

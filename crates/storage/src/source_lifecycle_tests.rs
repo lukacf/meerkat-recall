@@ -67,6 +67,33 @@ use crate::{
 use elephant_types::publication::SourcePrecondition;
 use elephant_types::records::{entity::EntityType, Entity, SourceType, SpaceConfig};
 
+#[test]
+fn retraction_diagnostics_expose_only_fixed_reasons() {
+    for reason in [
+        "conflict_generation",
+        "canonical_epoch_changed",
+        "source_erasure_unresolved_shared_support",
+        "decision_inverse_ambiguous_array",
+        "source_support_fingerprint_changed",
+    ] {
+        assert_eq!(retraction_reason(&conflict(reason)), reason);
+    }
+    for private in [
+        "canonical_epoch_changed:private detail",
+        "source_erasure_private",
+        "private canonical_epoch_changed",
+    ] {
+        assert_eq!(retraction_reason(&conflict(private)), "other_conflict");
+    }
+    assert_eq!(
+        retraction_reason(&crate::StorageError::SourceHasDependents(vec![
+            "private".into()
+        ])),
+        "source_has_dependents"
+    );
+    assert_eq!(retraction_reason(&integrity("private")), "data_integrity");
+}
+
 async fn client(embedded: bool) -> StorageClient {
     let client = if embedded {
         StorageClient::new_embedded().await
@@ -1750,6 +1777,7 @@ async fn decision_inverse_with_prior_erasure(embedded: bool, restore_reserved: b
                 }],
                 outbox: vec![],
                 extension_effects: vec![],
+                ..CanonicalPlan::default()
             },
         })
         .await
@@ -2082,6 +2110,111 @@ both_backends!(
     surreal_replacement_plan_reuse,
     replacement_plan_reuse_is_single_use_and_epoch_bound
 );
+
+tokio::task_local! {
+    pub(super) static MOVE_REFERENCE: std::cell::Cell<usize>;
+    pub(super) static DURING_CLOSURE: std::cell::RefCell<Option<AcceptSourceRevision>>;
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the fixture and its repository handles alive through all assertions"
+)]
+async fn replacement_rechecks_unrelated_and_new_reverse_edges(embedded: bool) {
+    let _mode = (!embedded).then(|| {
+        crate::reference_targets::tests::with_mode(crate::reference_targets::ClosureMode::Indexed)
+    });
+    for dependent in [false, true] {
+        let client = client(embedded).await;
+        let repository = SourcePublicationRepository::new(client.clone());
+        let accepted = repository
+            .accept(request("erase-a", "target"))
+            .await
+            .unwrap();
+        let head = repository
+            .head("erase-a", &accepted.source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let fence = PublicationFence {
+            source_id: accepted.source_id.clone(),
+            generation: head.generation.clone(),
+            revision_id: head.desired_revision.clone().unwrap(),
+            operation_id: head.operation_id.clone(),
+        };
+        let canonical = CanonicalRepository::new(client);
+        let old = canonical.epoch("erase-a").await.unwrap();
+        let mut other = request("erase-a", "arrived-during-scan");
+        if dependent {
+            other.source.metadata =
+                serde_json::json!({"_manual_doc": {"doc_id": accepted.source_id.to_string()}});
+        }
+        let result = Box::pin(DURING_CLOSURE.scope(
+            std::cell::RefCell::new(Some(other)),
+            with_replacement_reuse(async {
+                repository
+                    .prepare_source_replacement("erase-a", &fence)
+                    .await
+            }),
+        ))
+        .await;
+        let current = canonical.epoch("erase-a").await.unwrap();
+        assert_ne!(current, old);
+        if dependent {
+            assert!(matches!(
+                result,
+                Err(crate::StorageError::SourceHasDependents(_))
+            ));
+        } else {
+            assert_eq!(result.unwrap().plan.observed_epoch, current);
+        }
+    }
+}
+both_backends!(
+    embedded_replacement_rechecks_changes,
+    surreal_replacement_rechecks_changes,
+    replacement_rechecks_unrelated_and_new_reverse_edges
+);
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the fixture and its repository handles alive through all assertions"
+)]
+async fn surreal_publication_batches_match_scalar_rows() {
+    let client = client(false).await;
+    let repository = SourcePublicationRepository::new(client.clone());
+    let entities = EntityRepository::new(client.clone());
+    let mut ids = BTreeSet::new();
+    for i in 0..65 {
+        let id = RecordId::new_v4(TableName::Entity);
+        let entity = Entity::new(
+            BaseFields::new(id.clone(), "erase-a".into(), "test".into()),
+            EntityType::new("project"),
+            format!("project {i}"),
+        );
+        entities.create(entity).await.unwrap();
+        ids.insert(id);
+    }
+    ids.insert(RecordId::new_v4(TableName::Entity));
+    let rows = repository
+        .publication_rows("erase-a", ids.clone())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 65);
+    assert!(repository
+        .publication_rows("erase-b", ids)
+        .await
+        .unwrap()
+        .is_empty());
+    for (id, row) in rows {
+        let expected = CanonicalRecord::load(&client, "erase-a", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.base(), expected.base());
+    }
+}
 
 #[tokio::test]
 async fn replacement_plans_are_not_cached_outside_the_scope() {
@@ -2630,6 +2763,7 @@ async fn erase_reverses_declared_extension_decision(embedded: bool) {
                     before: Some(before.clone()),
                     after: Some(after),
                 }],
+                ..CanonicalPlan::default()
             },
         })
         .await
@@ -2751,6 +2885,160 @@ fn memoized_references_answer_like_the_reference_search() {
 }
 
 #[test]
+fn indexed_keys_follow_the_growing_frontier_without_reparsing() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = crate::erasure_journal::ErasureJournal::open(directory.path()).unwrap();
+    let claim = RecordId::new_v4(TableName::Assertion);
+    let nested = serde_json::json!({
+        "source_head:later": [
+            {"tb":"consumer_note","id":42},
+            crate::surreal::thing_from_record_id(&claim).to_string(),
+            "source_operation:later",
+        ],
+    });
+    let row = native_inventory_row(
+        "consumer_note",
+        Value::Object(
+            BTreeMap::from([
+                (
+                    "id".to_owned(),
+                    Value::Thing(Thing::from(("consumer_note", "original"))),
+                ),
+                ("payload".to_owned(), Value::from(nested.to_string())),
+            ])
+            .into(),
+        ),
+    )
+    .unwrap();
+    let mut cache = PublicationReferences::default();
+    let mut positions = std::collections::HashMap::new();
+    let mut plan = LifecyclePlan::default();
+    // First pass misses. Each later removal must be detected even when
+    // neither a bare UUID nor an identity token has been removed.
+    for key in [
+        "source_head:unrelated".to_owned(),
+        "source_head:later".to_owned(),
+        "source_operation:later".to_owned(),
+        "consumer_note:42".to_owned(),
+        claim.to_string(),
+    ] {
+        plan.removed_keys = BTreeSet::from([key.clone()]);
+        let expected = contains_key_reference(&row.value, &plan.removed_keys);
+        assert_eq!(expected, key != "source_head:unrelated", "{key}");
+        assert_eq!(
+            cache
+                .references_removed(&mut positions, 0, &row, &journal, "home", &plan)
+                .unwrap(),
+            expected,
+            "{key}",
+        );
+    }
+    assert_eq!(cache.rows.len(), 1);
+}
+
+#[test]
+fn memo_extracts_native_tokens_only_when_the_closure_checks_membership() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = crate::erasure_journal::ErasureJournal::open(directory.path()).unwrap();
+    let identity = Thing::from(("consumer_note", "memo-row"));
+    let row = native_inventory_row(
+        "consumer_note",
+        Value::Object(
+            BTreeMap::from([
+                ("id".to_owned(), Value::Thing(identity)),
+                (
+                    "payload".to_owned(),
+                    Value::from(r#"{"tb":"consumer_note","id":42}"#),
+                ),
+            ])
+            .into(),
+        ),
+    )
+    .unwrap();
+    let memo = RowReferenceMemo::prepared(
+        std::slice::from_ref(&row),
+        std::iter::once(row.reference_key()).collect(),
+    );
+    let cached = &memo.rows[0].tokens;
+    let mut plan = LifecyclePlan::default();
+    assert!(cached.get().is_none());
+    assert!(!memo
+        .references_removed(0, &row, &journal, "home", &plan)
+        .unwrap());
+    assert!(cached.get().is_none());
+
+    let referenced = Thing::from(("consumer_note", surrealdb::sql::Id::Number(42)));
+    plan.removed_identity_tokens.insert(
+        crate::reference_fence::reference_identity_token(
+            journal.identity(),
+            "home",
+            journal.reference_key_bytes(),
+            &referenced,
+        )
+        .unwrap(),
+    );
+    plan.removed_keys.insert(row.reference_key());
+    assert!(memo
+        .references_removed(0, &row, &journal, "home", &plan)
+        .unwrap());
+    assert!(cached.get().is_none());
+
+    plan.removed_keys.clear();
+    assert!(row
+        .intersects_membership(&journal, "home", &plan.removed_identity_tokens)
+        .unwrap());
+    assert!(memo
+        .references_removed(0, &row, &journal, "home", &plan)
+        .unwrap());
+    assert!(cached.get().is_some());
+
+    // The indexed finalizer can reuse the same typed payload at a different
+    // position. An update under the same row ID must get a fresh projection.
+    let mut indexed = PublicationReferences::default();
+    for index in [0, 7] {
+        assert!(indexed
+            .references_removed(
+                &mut std::collections::HashMap::new(),
+                index,
+                &row,
+                &journal,
+                "home",
+                &plan,
+            )
+            .unwrap());
+    }
+    assert_eq!(indexed.reused, 1);
+    let mut changed = row.native_value.clone().unwrap();
+    let Value::Object(ref mut fields) = changed else {
+        panic!("expected object")
+    };
+    fields.insert("payload".into(), Value::from("updated"));
+    let updated = native_inventory_row("consumer_note", changed).unwrap();
+    assert!(!indexed
+        .references_removed(
+            &mut std::collections::HashMap::new(),
+            7,
+            &updated,
+            &journal,
+            "home",
+            &plan,
+        )
+        .unwrap());
+    assert_eq!(indexed.reused, 1);
+    plan.removed_keys.insert(updated.reference_key());
+    assert!(indexed
+        .references_removed(
+            &mut std::collections::HashMap::new(),
+            7,
+            &updated,
+            &journal,
+            "home",
+            &plan,
+        )
+        .unwrap());
+}
+
+#[test]
 fn inventory_search_projection_drops_vectors_and_keeps_references() {
     let source = RecordId::new_v4(TableName::Source);
     let floats = |n: usize| {
@@ -2845,6 +3133,7 @@ async fn inverse_deleted_output_seeds_erasure_closure(embedded: bool) {
                 }],
                 extension_effects: vec![],
                 outbox: vec![],
+                ..CanonicalPlan::default()
             },
         })
         .await

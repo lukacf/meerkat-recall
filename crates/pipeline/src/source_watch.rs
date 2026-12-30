@@ -578,6 +578,7 @@ impl SourceWatchService {
                 revision_id: Some(revision.clone()),
                 idempotency_key: Some(format!("source-watch:{}:{revision}", source.base.id)),
                 expected_generation: Some(original.generation.clone()),
+                decision: None,
             },
         ))
         .await?;

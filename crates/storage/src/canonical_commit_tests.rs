@@ -153,6 +153,7 @@ async fn atomic_effects_outbox_receipt(embedded: bool) {
                 },
             ],
             outbox: vec![event.clone()],
+            ..CanonicalPlan::default()
         },
     };
     for fault in [
@@ -331,6 +332,7 @@ async fn decision_inverse_restores_independent_baseline(embedded: bool) {
                     after: Some(CanonicalRecord::Entity(Box::new(hidden))),
                 }],
                 outbox: vec![],
+                ..CanonicalPlan::default()
             },
         })
         .await
@@ -561,11 +563,11 @@ async fn extension_inverse_preserves_independent_fields(embedded: bool) {
 
 #[tokio::test]
 async fn embedded_extension_inverse_preserves_independent_nested_fields() {
-    extension_inverse_preserves_independent_fields(true).await;
+    Box::pin(extension_inverse_preserves_independent_fields(true)).await;
 }
 #[tokio::test]
 async fn surreal_extension_inverse_preserves_independent_nested_fields() {
-    extension_inverse_preserves_independent_fields(false).await;
+    Box::pin(extension_inverse_preserves_independent_fields(false)).await;
 }
 
 #[expect(
@@ -599,6 +601,7 @@ async fn canonical_row_cas_uses_stored_nested_shape(embedded: bool) {
             }],
             extension_effects: vec![],
             outbox: vec![],
+            ..CanonicalPlan::default()
         },
     };
     repository
@@ -697,6 +700,7 @@ async fn canonical_relationship_endpoint_move_is_atomic(embedded: bool) {
                 before: Some(CanonicalRecord::Rel(Box::new(original.clone()))),
                 after: Some(CanonicalRecord::Rel(Box::new(moved.clone()))),
             }],
+            ..CanonicalPlan::default()
         },
     };
     assert!(repository
@@ -994,6 +998,7 @@ fn original_queue_context_is_a_read_dependency_and_never_a_canonical_effect() {
                 effects: vec![],
                 extension_effects: vec![],
                 outbox: vec![],
+                ..CanonicalPlan::default()
             },
         };
         validate_commit(&request).expect("exact read dependency");
@@ -1226,6 +1231,7 @@ async fn pending_source_allows_only_original_job_controls(embedded: bool) {
                 event_type: "records.changed".into(),
                 payload: serde_json::json!({"records":[{"id":job.base.id,"op":"update"}]}),
             }],
+            ..CanonicalPlan::default()
         },
     };
     for mutation in ["graph", "budget", "provenance", "derived"] {

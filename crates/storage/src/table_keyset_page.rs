@@ -72,6 +72,171 @@ pub async fn page(
     .await
 }
 
+#[derive(serde::Deserialize)]
+struct LegacyKey {
+    id: Thing,
+    eligible: bool,
+}
+
+// Check both directions of the join. A matching native row can have a
+// nonmatching string key, and a matching string key can have a native row
+// that was absent from the filtered page.
+fn legacy_page_keys<T>(
+    table: &str,
+    legacy: Vec<LegacyKey>,
+    rows: &[T],
+    physical_id: impl Fn(&T) -> &Thing,
+    cursor: Option<&elephant_types::RecordId>,
+    limit: usize,
+) -> StorageResult<(Array, Array)> {
+    let mut keys = BTreeMap::new();
+    for key in legacy {
+        let id = crate::surreal::record_id_from_thing(&key.id)
+            .map_err(|e| StorageError::DataIntegrityError(e.to_string()))?;
+        if cursor.is_none_or(|after| &id > after) && keys.insert(id, key).is_some() {
+            return Err(StorageError::DataIntegrityError(format!(
+                "Duplicate logical {table} ID"
+            )));
+        }
+    }
+    for row in rows {
+        let id = crate::surreal::record_id_from_thing(physical_id(row))
+            .map_err(|e| StorageError::DataIntegrityError(e.to_string()))?;
+        if keys.contains_key(&id) {
+            return Err(StorageError::DataIntegrityError(format!(
+                "Duplicate logical {table} ID"
+            )));
+        }
+    }
+    let mut ids = Array::default();
+    let mut twins = Array::default();
+    for (id, key) in keys.into_iter().filter(|(_, key)| key.eligible).take(limit) {
+        ids.push(Value::Thing(key.id));
+        twins.push(Value::Thing(crate::surreal::thing_from_record_id(&id)));
+    }
+    Ok((ids, twins))
+}
+
+pub enum LogicalTable<'a> {
+    Assertions { predicate: Option<&'a str> },
+    Entities,
+    IdentityCandidates,
+}
+
+/// Lists active rows by their public UUID, including older string-encoded physical keys.
+pub async fn logical_id_page<T: serde::de::DeserializeOwned>(
+    client: &StorageClient,
+    selection: LogicalTable<'_>,
+    projection: &str,
+    space_id: &str,
+    limit: usize,
+    cursor: Option<&elephant_types::RecordId>,
+    physical_id: impl Fn(&T) -> &Thing,
+) -> StorageResult<Vec<T>> {
+    use std::ops::Bound::{Excluded, Included};
+
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (table, predicate) = match selection {
+        LogicalTable::Assertions { predicate } => ("assertion", predicate),
+        LogicalTable::Entities => ("entity", None),
+        LogicalTable::IdentityCandidates => ("identity_candidate", None),
+    };
+    let uuid_key = |id: uuid::Uuid| Id::Uuid(id.into());
+    let range = |beg, end| Thing::from((table, Id::Range(Box::new(IdRange { beg, end }))));
+    let native = range(
+        cursor.map_or_else(
+            || Included(uuid_key(uuid::Uuid::nil())),
+            |id| Excluded(uuid_key(id.id())),
+        ),
+        Included(uuid_key(uuid::Uuid::max())),
+    );
+    // Older stores can have UUIDs encoded as strings, including wrapper or
+    // simple forms. Their physical order differs from the public RecordId
+    // order. Scan only those keys, then fetch at most one page of old rows.
+    let strings = range(
+        Included(Id::String(String::new())),
+        Included(Id::String(char::MAX.to_string())),
+    );
+    // Retain even nonmatching legacy keys for collision checks. A predicate
+    // must not make two active physical records with one public ID unambiguous.
+    let active = "space_id = $space_id AND deleted_at IS NONE";
+    let matches = if predicate.is_some() {
+        "string::contains(predicate_raw, $predicate)"
+    } else {
+        "true"
+    };
+    let sql = format!(
+        "SELECT {projection} FROM $native WHERE {active} AND {matches} LIMIT {limit};
+         SELECT id, {matches} AS eligible FROM $strings WHERE {active}"
+    );
+    let mut response = client
+        .query_bind_checked(
+            &sql,
+            crate::bindings! {
+                "native" => native,
+                "strings" => strings,
+                "predicate" => predicate.unwrap_or_default(),
+                "space_id" => space_id
+            },
+        )
+        .await?;
+    let mut rows: Vec<T> = response
+        .take(0)
+        .map_err(|e| StorageError::QueryError(format!("Invalid {table} page: {e}")))?;
+    let legacy: Vec<LegacyKey> = response
+        .take(1)
+        .map_err(|e| StorageError::QueryError(format!("Invalid {table} keys: {e}")))?;
+    if !legacy.is_empty() {
+        let (ids, twins) = legacy_page_keys(table, legacy, &rows, &physical_id, cursor, limit)?;
+        if !ids.is_empty() {
+            let sql = format!(
+                "SELECT {projection} FROM $ids WHERE {active} AND {matches};
+                 SELECT VALUE id FROM $twins WHERE {active} LIMIT 1"
+            );
+            let mut response = client
+                .query_bind_checked(
+                    &sql,
+                    crate::bindings! {
+                        "ids" => ids,
+                        "twins" => twins,
+                        "predicate" => predicate.unwrap_or_default(),
+                        "space_id" => space_id
+                    },
+                )
+                .await?;
+            let duplicates: Vec<Thing> = response.take(1).map_err(|e| {
+                StorageError::QueryError(format!("Invalid native {table} keys: {e}"))
+            })?;
+            if !duplicates.is_empty() {
+                return Err(StorageError::DataIntegrityError(format!(
+                    "Duplicate logical {table} ID"
+                )));
+            }
+            let old_rows: Vec<T> = response.take(0).map_err(|e| {
+                StorageError::QueryError(format!("Invalid legacy {table} page: {e}"))
+            })?;
+            rows.extend(old_rows);
+        }
+    }
+    let mut keyed = rows
+        .into_iter()
+        .map(|row| {
+            let id = crate::surreal::record_id_from_thing(physical_id(&row))
+                .map_err(|error| StorageError::DataIntegrityError(error.to_string()))?;
+            Ok((id, row))
+        })
+        .collect::<StorageResult<Vec<_>>>()?;
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if keyed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(StorageError::DataIntegrityError(format!(
+            "Duplicate logical {table} ID"
+        )));
+    }
+    Ok(keyed.into_iter().take(limit).map(|(_, row)| row).collect())
+}
+
 async fn rows(
     client: &StorageClient,
     sql: &str,

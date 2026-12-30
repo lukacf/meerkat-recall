@@ -101,6 +101,7 @@ async fn published_input(storage: &StorageClient, space: &str, label: &str) -> (
             }],
             extension_effects: vec![],
             outbox: vec![],
+            ..CanonicalPlan::default()
         },
     }))
     .await

@@ -271,9 +271,15 @@ async fn accept_intake_mode(
             )),
         ));
     }
-    let prepared = PreparedSourceIntake::prepare_with_assets(storage, source, control, assets)
-        .await
-        .map_err(storage_error)?;
+    let prepared = PreparedSourceIntake::prepare_authenticated(
+        storage,
+        source,
+        control,
+        assets,
+        Some(principal.subject.as_str()),
+    )
+    .await
+    .map_err(storage_error)?;
     if let Some(old) = &prepared.previous {
         authz
             .authorize_record_read(principal, old, "read:source")

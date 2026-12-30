@@ -902,6 +902,7 @@ impl PreparedHistoricalAuthority {
             revision_id: revision_id.clone(),
             content_hash: source.hash.clone(),
             accepted_at: now,
+            review: None,
             source: source.clone(),
         };
         Ok(PreparedGroupSource {
@@ -1140,6 +1141,7 @@ impl PreparedHistoricalAuthority {
             completed_at: now,
         };
         let stored_operation = StoredOperation {
+            has_review_record: false,
             receipt: operation,
             request_fingerprint: request_fingerprint.clone(),
             input_fingerprint: source_input_fingerprint.clone(),

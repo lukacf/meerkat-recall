@@ -340,10 +340,14 @@ async fn competing_watch_acceptance_reports_one_actual_insert(embedded: bool) {
         1
     );
     assert_eq!(first.into_receipt(), second.into_receipt());
-    let again = repo
-        .accept_with_watch_producer_outcome(f.request.clone(), &f.producer, None, None)
-        .await
-        .unwrap();
+    let again = Box::pin(repo.accept_with_watch_producer_outcome(
+        f.request.clone(),
+        &f.producer,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
     assert!(matches!(again, WatchSourceAcceptance::ReceiptOnly(_)));
 }
 #[tokio::test]

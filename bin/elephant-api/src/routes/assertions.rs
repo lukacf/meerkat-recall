@@ -33,8 +33,15 @@ use crate::routes::require_space_id;
 #[path = "source_action_disposition.rs"]
 mod action_disposition;
 
+#[path = "assertion_review.rs"]
+mod review;
+
+#[path = "assertion_inventory.rs"]
+mod inventory;
+
 /// Shared state for assertion handlers.
 pub struct AssertionsState {
+    inventory_cursor_secret: Arc<[u8]>,
     /// Current source authority; absent only in repository unit fixtures.
     pub storage: Option<StorageClient>,
     /// Canonical client, absent only in isolated repository mocks.
@@ -378,7 +385,20 @@ impl AssertionsState {
     /// Creates new assertions state from a storage client.
     #[must_use]
     pub fn new(client: StorageClient, authz: AuthzState) -> Self {
+        Self::with_inventory_cursor_secret(
+            client,
+            authz,
+            super::public_sources::PublicSourcesState::new_cursor_secret(),
+        )
+    }
+
+    pub(crate) fn with_inventory_cursor_secret(
+        client: StorageClient,
+        authz: AuthzState,
+        inventory_cursor_secret: Arc<[u8]>,
+    ) -> Self {
         Self {
+            inventory_cursor_secret,
             storage: Some(client.clone()),
             assertion_repo: Arc::new(AssertionRepository::new(client.clone())),
             mutation_storage: Some(client),
@@ -403,6 +423,7 @@ impl AssertionsState {
     #[cfg(test)]
     pub fn new_with_repo(assertion_repo: Arc<dyn AssertionRepo>, authz: AuthzState) -> Self {
         Self {
+            inventory_cursor_secret: super::public_sources::PublicSourcesState::new_cursor_secret(),
             storage: None,
             assertion_repo,
             authz,
@@ -415,6 +436,9 @@ impl AssertionsState {
 /// Assertion search request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssertionSearchRequest {
+    /// Include historically supported assertions reviewed as likely lapsed.
+    #[serde(default)]
+    pub include_lapsed: bool,
     /// Free-text query across subject, predicate, object text, and object literal.
     #[serde(default)]
     pub query: Option<String>,
@@ -474,6 +498,109 @@ fn parse_optional_filter_id(
         .transpose()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct InventorySelection {
+    pub(super) include_lapsed: bool,
+    status: Option<ResolutionStatus>,
+    predicate: Option<String>,
+    source: Option<RecordId>,
+    subject: Option<RecordId>,
+    object: Option<RecordId>,
+    entity: Option<RecordId>,
+}
+
+impl InventorySelection {
+    pub(super) fn matches(&self, a: &Assertion) -> bool {
+        if let Some(ref status) = self.status {
+            if &a.resolution_status != status {
+                return false;
+            }
+        }
+        if let Some(ref predicate) = self.predicate {
+            if &a.predicate_raw != predicate {
+                return false;
+            }
+        }
+        if let Some(ref source_id) = self.source {
+            if !a
+                .base
+                .provenance
+                .sources
+                .iter()
+                .any(|source| source == source_id)
+            {
+                return false;
+            }
+        }
+        if let Some(ref subject_entity) = self.subject {
+            if a.subject_entity
+                .as_ref()
+                .is_none_or(|link| link.id() != subject_entity)
+            {
+                return false;
+            }
+        }
+        if let Some(ref object_entity) = self.object {
+            if a.object_entity
+                .as_ref()
+                .is_none_or(|link| link.id() != object_entity)
+            {
+                return false;
+            }
+        }
+        if let Some(ref entity_id) = self.entity {
+            let is_subject = a
+                .subject_entity
+                .as_ref()
+                .is_some_and(|link| link.id() == entity_id);
+            let is_object = a
+                .object_entity
+                .as_ref()
+                .is_some_and(|link| link.id() == entity_id);
+            if !is_subject && !is_object {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn inventory_selection(
+    req: &AssertionSearchRequest,
+) -> Result<InventorySelection, (StatusCode, Json<ApiError>)> {
+    let source_filter = parse_optional_filter_id(
+        req.source_id.as_deref(),
+        TableName::Source,
+        "INVALID_SOURCE_ID",
+    )?;
+    let subject_entity_filter = parse_optional_filter_id(
+        req.subject_entity.as_deref(),
+        TableName::Entity,
+        "INVALID_SUBJECT_ENTITY_ID",
+    )?;
+    let object_entity_filter = parse_optional_filter_id(
+        req.object_entity.as_deref(),
+        TableName::Entity,
+        "INVALID_OBJECT_ENTITY_ID",
+    )?;
+    let entity_filter = parse_optional_filter_id(
+        req.entity_id.as_deref(),
+        TableName::Entity,
+        "INVALID_ENTITY_ID",
+    )?;
+
+    Ok(InventorySelection {
+        include_lapsed: req.include_lapsed,
+        status: req.status,
+        predicate: req.predicate.clone(),
+        source: source_filter,
+        subject: subject_entity_filter,
+        object: object_entity_filter,
+        entity: entity_filter,
+    })
+}
+
 /// Assertion search response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssertionSearchResponse {
@@ -531,8 +658,20 @@ fn authorize_assertion_search(
 }
 
 /// POST /v1/assertions/search - Search assertions.
-#[allow(clippy::too_many_lines)]
 async fn search_assertions(
+    State(state): State<Arc<AssertionsState>>,
+    axum::Extension(principal): axum::Extension<AuthPrincipal>,
+    Json(page): Json<super::SearchPageRequest<AssertionSearchRequest>>,
+) -> ApiResult<super::SearchPage<Assertion>> {
+    if page.include_disclosure {
+        inventory::directory(state, principal, page).await
+    } else {
+        search_page(State(state), axum::Extension(principal), Json(page)).await
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn search_page(
     State(state): State<Arc<AssertionsState>>,
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
     Json(page): Json<super::SearchPageRequest<AssertionSearchRequest>>,
@@ -543,36 +682,24 @@ async fn search_assertions(
     // even whether matching rows exist.
     authorize_assertion_search(&principal)?;
 
+    if page.include_disclosure
+        && (req.query.is_some()
+            || req.include_deleted
+            || !(1..=elephant_storage::viewer_rows::MAX_ROWS).contains(&req.limit))
+    {
+        return Err(super::viewer_disclosure::invalid_selection().into());
+    }
     let query = req
         .query
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty());
-    let query_lower = query.map(str::to_ascii_lowercase);
+    let query_lower = query.map(|q| q.replace('_', " ").to_ascii_lowercase());
     let query_terms = query_lower
         .as_deref()
         .map(assertion_search_terms)
         .unwrap_or_default();
-    let source_filter = parse_optional_filter_id(
-        req.source_id.as_deref(),
-        TableName::Source,
-        "INVALID_SOURCE_ID",
-    )?;
-    let subject_entity_filter = parse_optional_filter_id(
-        req.subject_entity.as_deref(),
-        TableName::Entity,
-        "INVALID_SUBJECT_ENTITY_ID",
-    )?;
-    let object_entity_filter = parse_optional_filter_id(
-        req.object_entity.as_deref(),
-        TableName::Entity,
-        "INVALID_OBJECT_ENTITY_ID",
-    )?;
-    let entity_filter = parse_optional_filter_id(
-        req.entity_id.as_deref(),
-        TableName::Entity,
-        "INVALID_ENTITY_ID",
-    )?;
+    let selection = inventory_selection(&req)?;
 
     // Entity-filtered searches go through the same authorized scanner as every
     // other search. The former linked-entity fast path counted rows before
@@ -610,29 +737,40 @@ async fn search_assertions(
         };
     }
 
-    // Sparse filters may need the entire table for a single authorized result. The
-    // embedded repository scans and sorts it for each candidate batch. Keep the
-    // ordinary large storage batches, then stop authorization at the actual lookahead.
-    let filtered = source_filter.is_some()
-        || entity_filter.is_some()
-        || subject_entity_filter.is_some()
-        || object_entity_filter.is_some()
-        || req.predicate.is_some()
-        || req.status.is_some();
-    let batch_size = if query.is_some() {
+    // A dense directory page needs only the requested rows and one visible
+    // lookahead. Grow subsequent reads if selective filters or permissions
+    // require scanning farther, including when most candidates are hidden.
+    let directory = query.is_none() && !page.include_total;
+    let mut batch_size = if directory {
+        req.limit.saturating_add(1).clamp(1, 101)
+    } else if query.is_some() {
         2_000
-    } else if page.include_total || filtered {
-        req.limit.saturating_add(1).max(2_000)
     } else {
-        req.limit.saturating_add(1).clamp(1, 100)
+        req.limit.saturating_add(1).max(2_000)
     };
     let mut visible = Vec::new();
     let mut scored = Vec::new();
     let mut total = 0usize;
     // The principal is projected once for this request, not per record.
     let prepared = state.authz.prepare(&principal);
+    let started = std::time::Instant::now();
+    let mut discovery = std::time::Duration::ZERO;
+    let rank_first = query_lower.as_deref().filter(|_| !page.include_total);
+    if let (Some(_), Some(storage)) = (rank_first, &state.storage) {
+        // A row from the first scan batch may change before we project it.
+        elephant_storage::read_eligibility::ReadEligibility::new(storage.clone())
+            .observe_snapshot_epoch(&space_id)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ApiError::internal("Current source support unavailable")),
+                )
+            })?;
+    }
 
     loop {
+        let scanning = std::time::Instant::now();
         let assertions = state
             .assertion_repo
             .list(&space_id, batch_size, cursor.as_ref())
@@ -651,84 +789,54 @@ async fn search_assertions(
         let batch_len = assertions.len();
         cursor = assertions.last().map(|assertion| assertion.base.id.clone());
 
-        let filtered_batch: Vec<Assertion> = assertions
-            .into_iter()
-            .filter(|a| {
-                if let Some(ref status) = req.status {
-                    if &a.resolution_status != status {
-                        return false;
-                    }
-                }
-                if let Some(ref predicate) = req.predicate {
-                    if &a.predicate_raw != predicate {
-                        return false;
-                    }
-                }
-                if let Some(ref source_id) = source_filter {
-                    if !a
-                        .base
-                        .provenance
-                        .sources
-                        .iter()
-                        .any(|source| source == source_id)
-                    {
-                        return false;
-                    }
-                }
-                if let Some(ref subject_entity) = subject_entity_filter {
-                    if a.subject_entity
-                        .as_ref()
-                        .is_none_or(|link| link.id() != subject_entity)
-                    {
-                        return false;
-                    }
-                }
-                if let Some(ref object_entity) = object_entity_filter {
-                    if a.object_entity
-                        .as_ref()
-                        .is_none_or(|link| link.id() != object_entity)
-                    {
-                        return false;
-                    }
-                }
-                if let Some(ref entity_id) = entity_filter {
-                    let is_subject = a
-                        .subject_entity
-                        .as_ref()
-                        .is_some_and(|link| link.id() == entity_id);
-                    let is_object = a
-                        .object_entity
-                        .as_ref()
-                        .is_some_and(|link| link.id() == entity_id);
-                    if !is_subject && !is_object {
-                        return false;
-                    }
-                }
-                true
+        let selected = assertions.into_iter().filter(|a| selection.matches(a));
+        // Projection can withhold a hit but cannot change its score or tie
+        // breakers. A later storage page may contain the highest ranked hit.
+        let score = |row: &Assertion, text: &str| {
+            assertion_search_score(&assertion_search_text(row), text, &query_terms)
+        };
+        if let Some(text) = rank_first {
+            scored.extend(selected.filter_map(|row| {
+                let points = score(&row, text);
+                (points > 0).then_some((points, row))
+            }));
+            discovery += scanning.elapsed();
+            if batch_len < batch_size {
+                break;
+            }
+            continue;
+        }
+
+        let filtered_batch = selected
+            .filter(|row| {
+                query_lower
+                    .as_deref()
+                    .is_none_or(|text| score(row, text) > 0)
             })
             .collect();
 
+        discovery += scanning.elapsed();
         let lookahead = if query.is_none() && !page.include_total {
             req.limit.saturating_add(1).saturating_sub(visible.len())
         } else {
             usize::MAX
         };
-        let filtered_batch = super::current_read::filter_prepared_up_to(
+        let filtered_batch = super::current_read::filter_prepared_view(
             state.storage.as_ref(),
             &state.authz,
             &prepared,
             filtered_batch,
             "read:assertion",
             lookahead,
+            req.include_lapsed,
         )
         .await?;
 
         if let Some(query_lower) = query_lower.as_deref() {
             for assertion in filtered_batch {
-                let text = assertion_search_text(&assertion);
-                let score = assertion_search_score(&text, query_lower, &query_terms);
-                if score > 0 {
-                    scored.push((score, assertion));
+                let points = score(&assertion, query_lower);
+                if points > 0 {
+                    scored.push((points, assertion));
                 }
             }
         } else {
@@ -743,6 +851,9 @@ async fn search_assertions(
         if batch_len < batch_size || (!page.include_total && visible.len() > req.limit) {
             break;
         }
+        if directory {
+            batch_size = (batch_size * 2).min(2_000);
+        }
     }
 
     if query.is_some() {
@@ -752,13 +863,26 @@ async fn search_assertions(
                 .then_with(|| right.base.created_at.cmp(&left.base.created_at))
                 .then_with(|| left.base.id.to_string().cmp(&right.base.id.to_string()))
         });
-        total = scored.len();
-        visible = scored
-            .into_iter()
-            .skip(ranked_cursor)
-            .take(req.limit.saturating_add(1))
-            .map(|(_, assertion)| assertion)
-            .collect();
+        let ranked = scored.into_iter().map(|(_, assertion)| assertion);
+        let page_size = req.limit.saturating_add(1);
+        if page.include_total {
+            total = ranked.len();
+            visible = ranked.skip(ranked_cursor).take(page_size).collect();
+        } else {
+            // The cursor counts visible rows. Only an authorized, current
+            // extra result can establish has_more, even after hidden hits.
+            let checked = super::current_read::filter_prepared_view(
+                state.storage.as_ref(),
+                &state.authz,
+                &prepared,
+                ranked.collect(),
+                "read:assertion",
+                ranked_cursor.saturating_add(page_size),
+                req.include_lapsed,
+            )
+            .await?;
+            visible = checked.into_iter().skip(ranked_cursor).collect();
+        }
     }
 
     let has_more = visible.len() > req.limit;
@@ -774,7 +898,21 @@ async fn search_assertions(
         None
     };
 
+    let disclosure = if page.include_disclosure {
+        Some(super::viewer_disclosure::issue(
+            &super::viewer_disclosure::space_key(state.storage.as_ref(), &space_id)?,
+            &principal,
+            super::viewer_disclosure::Selection::Assertions(selection),
+            &visible,
+        )?)
+    } else {
+        None
+    };
+    tracing::info!(target: "recall_assertion_search", surface = "rest",
+        discovery_us = discovery.as_micros(), elapsed_us = started.elapsed().as_micros(),
+        "assertion search");
     Ok(Json(super::SearchPage {
+        disclosure,
         results: visible,
         cursor: next_cursor,
         has_more,
@@ -812,8 +950,7 @@ fn assertion_search_score(text: &str, query: &str, terms: &[String]) -> usize {
     if query.is_empty() {
         return 0;
     }
-    let normalized_query = query.replace('_', " ");
-    let phrase_score = if text.contains(&normalized_query) {
+    let phrase_score = if text.contains(query) {
         terms.len().saturating_add(1).max(1) * 10
     } else {
         0
@@ -1012,6 +1149,18 @@ async fn authorize_assertion_inputs(
             )
         })?;
     use sha2::Digest;
+    if assertion
+        .temporal_scope
+        .as_ref()
+        .is_some_and(|scope| !scope.grounded_in(quote))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::validation(
+                "Temporal scope must be supported by the quoted span",
+            )),
+        ));
+    }
     let hash = format!("sha256:{:x}", sha2::Sha256::digest(quote.as_bytes()));
     if span.quote_hash != hash {
         return Err((
@@ -1424,7 +1573,13 @@ pub fn assertion_routes() -> Router<Arc<AssertionsState>> {
             "/v1/assertions/{id}/disposition",
             post(action_disposition::close).get(action_disposition::get),
         )
+        .route(
+            "/v1/assertions/{id}/currentness",
+            get(review::details).post(review::submit),
+        )
+        .route("/v1/assertions/{id}/review-input", get(review::input))
         .route("/v1/assertions/search", post(search_assertions))
+        .route("/v1/assertions/export", get(inventory::export))
         .route("/v1/assertions", post(create_assertion))
         .route(
             "/v1/assertions/{id}",

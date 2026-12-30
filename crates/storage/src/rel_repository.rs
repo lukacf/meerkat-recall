@@ -1275,7 +1275,7 @@ impl RelRepository {
             let mut response = self
                 .client
                 .query_bind(
-                    &format!("SELECT {REL_PROJECTION} FROM rel WHERE id = $id"),
+                    &format!("SELECT {REL_PROJECTION} FROM $id WHERE meta::tb(id) = 'rel'"),
                     crate::bindings! { "id" => id_result.id.clone() },
                 )
                 .await?;

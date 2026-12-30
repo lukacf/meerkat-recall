@@ -12,6 +12,9 @@ pub(super) const SPACE: &str = "concurrent-finalizer-space";
 pub(super) const ACTOR: &str = "concurrent-finalizer-oracle";
 const COUNT: usize = 14;
 
+#[path = "decision_inverse_tests.rs"]
+mod decision_inverse_tests;
+
 pub(super) async fn accept_sources(
     storage: &StorageClient,
     count: usize,
@@ -275,30 +278,29 @@ async fn dispatch_prepared(
 }
 
 /// Close actual metadata producers while retaining their original finalizers.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "Keep fixture storage and repository owners alive through the complete fault sequence and final assertions"
-)]
 pub(super) async fn stage_finalizers(
     storage: &StorageClient,
     count: usize,
     with_document: bool,
 ) -> (Vec<PublicationFence>, Vec<WorkItem>) {
     let publications = Box::pin(accept_sources(storage, count, with_document)).await;
+    let finalizers = Box::pin(run_stages_before_finalization(storage, count)).await;
+    (publications, finalizers)
+}
+
+async fn run_stages_before_finalization(storage: &StorageClient, count: usize) -> Vec<WorkItem> {
+    let kind = elephant_pipeline::source_finalization::FINALIZE_SOURCE_REVISION_KIND;
+    Box::pin(run_until(storage, count, kind)).await
+}
+
+async fn run_until(storage: &StorageClient, count: usize, kind: &str) -> Vec<WorkItem> {
     let items = WorkItemRepository::new(storage.clone());
-    // Close every original metadata bundle first. Only final publication is
-    // concurrent, so the control cannot spend retries on missing predecessors.
     for _ in 0..count * 8 {
         let ready = items
             .find_by_status(SPACE, WorkItemStatus::Runnable)
             .await
             .unwrap();
-        let stages: Vec<_> = ready
-            .into_iter()
-            .filter(|item| {
-                item.kind != elephant_pipeline::source_finalization::FINALIZE_SOURCE_REVISION_KIND
-            })
-            .collect();
+        let stages: Vec<_> = ready.into_iter().filter(|item| item.kind != kind).collect();
         if stages.is_empty() {
             break;
         }
@@ -306,16 +308,438 @@ pub(super) async fn stage_finalizers(
             Box::pin(dispatch(storage, &item)).await.unwrap();
         }
     }
-    let finalizers = items
+    let waiting = items
         .find_by_status(SPACE, WorkItemStatus::Runnable)
         .await
         .unwrap();
-    assert_eq!(finalizers.len(), count);
-    assert!(finalizers
-        .iter()
-        .all(|item| item.kind
-            == elephant_pipeline::source_finalization::FINALIZE_SOURCE_REVISION_KIND));
-    (publications, finalizers)
+    drop(items);
+    assert_eq!(waiting.len(), count);
+    assert!(waiting.iter().all(|item| item.kind == kind));
+    waiting
+}
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the fixture and its repository handles alive through all assertions"
+)]
+async fn ready_publications_progress_during_successive_bundle_arrivals() -> anyhow::Result<()> {
+    const WAVES: usize = 4;
+    let storage = StorageClient::new_embedded().await?;
+    let sources = Box::pin(accept_sources(&storage, WAVES * 2, false)).await;
+    let mut commits = Box::pin(run_until(&storage, WAVES * 2, COMMIT_ARTIFACTS_KIND)).await;
+    // Accept inputs up front so each new arrival models the end of extraction,
+    // independent of providers, wall-clock sleeps or a concurrent head change.
+    for commit in commits.drain(..WAVES) {
+        Box::pin(dispatch(&storage, &commit)).await?;
+    }
+    let items = WorkItemRepository::new(storage.clone());
+    let ready = items
+        .find_by_status(SPACE, WorkItemStatus::Runnable)
+        .await?;
+    let finalizers: Vec<_> = ready
+        .into_iter()
+        .filter(|item| {
+            item.kind == elephant_pipeline::source_finalization::FINALIZE_SOURCE_REVISION_KIND
+        })
+        .collect();
+    assert_eq!(finalizers.len(), WAVES);
+    for (finalizer, arriving) in finalizers.iter().zip(&commits) {
+        let (published, staged) = tokio::join!(
+            Box::pin(dispatch(&storage, finalizer)),
+            Box::pin(dispatch(&storage, arriving)),
+        );
+        published?;
+        staged?;
+    }
+    let remaining = items
+        .find_by_status(SPACE, WorkItemStatus::Runnable)
+        .await?;
+    assert_eq!(remaining.len(), WAVES);
+    for item in remaining {
+        Box::pin(dispatch(&storage, &item)).await?;
+    }
+    let publications = SourcePublicationRepository::new(storage);
+    for source in sources {
+        let head = publications.head(SPACE, &source.source_id).await?.unwrap();
+        assert_eq!(head.published_revision.as_deref(), Some("r1"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unresolved_shared_support_refuses_replacement_on_the_first_attempt() -> anyhow::Result<()>
+{
+    for embedded in [true, false] {
+        let storage = if embedded {
+            StorageClient::new_embedded().await?
+        } else {
+            let storage = StorageClient::new_memory().await?;
+            Box::pin(initialize_fixture_schema(&storage)).await;
+            storage
+        };
+        Box::pin(check_shared_support_refusal(&storage)).await?;
+    }
+    Ok(())
+}
+
+async fn stage_replacement(
+    storage: &StorageClient,
+) -> anyhow::Result<(
+    Vec<PublicationFence>,
+    elephant_storage::source_intake::AcceptedSourceIntake,
+)> {
+    let (published, finalizers) = Box::pin(stage_finalizers(storage, 2, false)).await;
+    for item in finalizers {
+        Box::pin(dispatch(storage, &item)).await?;
+    }
+    let next = Box::pin(accept_replacement(storage, &published[0], false)).await?;
+    Ok((published, next))
+}
+
+async fn accept_replacement(
+    storage: &StorageClient,
+    first: &PublicationFence,
+    restrict: bool,
+) -> anyhow::Result<elephant_storage::source_intake::AcceptedSourceIntake> {
+    use elephant_storage::source_intake::{IntakeControl, PreparedSourceIntake};
+    let mut source = SourceRepository::new(storage.clone())
+        .get(SPACE, &first.source_id)
+        .await?
+        .unwrap();
+    if restrict {
+        source.base.security.labels = vec!["family".into()];
+    }
+    let intake = Box::pin(PreparedSourceIntake::prepare(
+        storage,
+        source,
+        IntakeControl {
+            revision_id: Some("r2".into()),
+            expected_generation: Some(first.generation.clone()),
+            idempotency_key: Some(format!("replace-{}", first.source_id)),
+            ..IntakeControl::default()
+        },
+    ))
+    .await?;
+    let next = Box::pin(intake.accept(storage)).await?;
+    Box::pin(elephant_pipeline::source_queue::enqueue_accepted_source(
+        storage,
+        &next.source,
+        &next.publication,
+        ACTOR,
+    ))
+    .await?;
+
+    Ok(next)
+}
+
+async fn check_shared_support_refusal(storage: &StorageClient) -> anyhow::Result<()> {
+    use elephant_storage::EntityRepository;
+    use elephant_types::records::{Entity, EntityType};
+    let (published, next) = Box::pin(stage_replacement(storage)).await?;
+    let first = &published[0];
+    let sources = SourcePublicationRepository::new(storage.clone());
+    let previous = sources
+        .operation(SPACE, &first.operation_id)
+        .await?
+        .unwrap();
+    assert_eq!(previous.published_revision.as_deref(), Some("r1"));
+
+    // Historical graph data can name both sources without a per-source support receipt.
+    let mut base = BaseFields::new(
+        RecordId::new_v4(TableName::Entity),
+        SPACE.into(),
+        ACTOR.into(),
+    );
+    base.provenance.sources = published.iter().map(|p| p.source_id.clone()).collect();
+    let entities = EntityRepository::new(storage.clone());
+    let entity = entities
+        .create(Entity::new(
+            base,
+            EntityType::new("project"),
+            "Shared project".into(),
+        ))
+        .await?;
+
+    let [item]: [WorkItem; 1] = Box::pin(run_stages_before_finalization(storage, 1))
+        .await
+        .try_into()
+        .unwrap();
+    Box::pin(expect_terminal_refusal(storage, &item)).await?;
+    let failed = sources
+        .operation(SPACE, &next.operation.operation_id)
+        .await?
+        .unwrap();
+    let response = elephant_types::publication_wire::operation(&failed);
+    assert_eq!(response.state, "failed_final");
+    assert_eq!(
+        response.error_code.as_deref(),
+        Some("source_erasure_unresolved_shared_support")
+    );
+    let head = sources.head(SPACE, &first.source_id).await?.unwrap();
+    assert_eq!(head.generation, next.publication.generation);
+    assert_eq!(head.published_revision.as_deref(), Some("r1"));
+    // A stopped-copy probe can reproduce the first refusal from the failed
+    // publication itself, without another claim or any new operation.
+    assert_eq!(head.source_id, next.publication.source_id);
+    assert_eq!(head.operation_id, next.publication.operation_id);
+    assert_eq!(
+        head.desired_revision.as_ref(),
+        Some(&next.publication.revision_id)
+    );
+    let canonical = elephant_storage::canonical_commit::CanonicalRepository::new(storage.clone());
+    let epoch = canonical.observe_epoch(SPACE).await?;
+    let probe = Box::pin(canonical.prepare_source_replacement(SPACE, &next.publication)).await;
+    assert!(matches!(
+        probe, Err(elephant_storage::StorageError::Conflict(reason))
+            if reason == "source_erasure_unresolved_shared_support"
+    ));
+    assert_eq!(canonical.observe_epoch(SPACE).await?, epoch);
+    drop(canonical);
+    assert_eq!(sources.head(SPACE, &first.source_id).await?, Some(head));
+    assert_eq!(
+        sources
+            .operation(SPACE, &next.publication.operation_id)
+            .await?,
+        Some(failed)
+    );
+    assert_eq!(
+        sources.operation(SPACE, &first.operation_id).await?,
+        Some(previous)
+    );
+    drop(sources);
+    let preserved = entities.get(SPACE, &entity.base.id).await?.unwrap();
+    drop(entities);
+    assert_eq!(
+        preserved.base.provenance.sources,
+        entity.base.provenance.sources
+    );
+    assert_eq!(preserved.display_name, entity.display_name);
+    Ok(())
+}
+
+async fn expect_terminal_refusal(storage: &StorageClient, item: &WorkItem) -> anyhow::Result<()> {
+    let work = WorkItemRepository::new(storage.clone());
+    let claimed = work
+        .claim_with_lease(
+            SPACE,
+            &item.base.id,
+            ACTOR,
+            Utc::now() + chrono::Duration::minutes(5),
+        )
+        .await?
+        .unwrap();
+    let outcome = Box::pin(dispatch_claimed(storage, &claimed, None)).await?;
+    assert!(
+        matches!(
+            outcome,
+            FinalizerOutcome::ExecutionFailed {
+                class: FailureClass::Terminal,
+                action: RetryAction::Fail,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+
+    let item = work.get(SPACE, &item.base.id).await?.context("finalizer")?;
+    drop(work);
+    assert_eq!((item.status, item.attempts), (WorkItemStatus::Failed, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_refuses_an_archived_foreign_reference_that_can_restore() -> anyhow::Result<()>
+{
+    for embedded in [true, false] {
+        let storage = if embedded {
+            StorageClient::new_embedded().await?
+        } else {
+            let storage = StorageClient::new_memory().await?;
+            Box::pin(initialize_fixture_schema(&storage)).await;
+            storage
+        };
+        Box::pin(check_archived_foreign_attribute(&storage)).await?;
+    }
+    Ok(())
+}
+
+async fn lifecycle_request(
+    sources: &SourcePublicationRepository,
+    id: &RecordId,
+    key: &str,
+) -> anyhow::Result<elephant_storage::source_publication::SourceMutation> {
+    Ok(elephant_storage::source_publication::SourceMutation {
+        space_id: SPACE.into(),
+        source_id: id.clone(),
+        expected: SourcePrecondition::Generation(
+            sources.head(SPACE, id).await?.unwrap().generation,
+        ),
+        idempotency_key: key.into(),
+        request_fingerprint: format!("fixture-{key}"),
+        actor: ACTOR.into(),
+        authorized_document: None,
+        authorized: sources.authorization_snapshot(SPACE, id).await?.unwrap(),
+    })
+}
+
+async fn check_archived_foreign_attribute(storage: &StorageClient) -> anyhow::Result<()> {
+    use elephant_storage::{AttributeRepository, EntityRepository};
+    use elephant_types::records::{Attribute, Entity, EntityType, Literal};
+    let (published, next) = Box::pin(stage_replacement(storage)).await?;
+    let entities = EntityRepository::new(storage.clone());
+    let mut owned = Entity::new(
+        BaseFields::new(
+            RecordId::new_v4(TableName::Entity),
+            SPACE.into(),
+            ACTOR.into(),
+        ),
+        EntityType::new("project"),
+        "Previous project".into(),
+    );
+    owned
+        .base
+        .provenance
+        .sources
+        .push(published[0].source_id.clone());
+    let owned = entities.create(owned).await?;
+    let mut base = BaseFields::new(
+        RecordId::new_v4(TableName::Attribute),
+        SPACE.into(),
+        ACTOR.into(),
+    );
+    base.provenance.sources.push(published[1].source_id.clone());
+    base.security.labels = vec!["private archive".into()];
+    base.security.level = 3;
+    let attributes = AttributeRepository::new(storage.clone());
+    let attribute = attributes
+        .create(Attribute {
+            base,
+            subject: elephant_types::Link::new(owned.base.id.clone()),
+            attr_type: "old_name".into(),
+            value: Literal::String("Retained archive value".into()),
+            confidence: 1.0,
+            status: elephant_types::records::rel::ClaimStatus::default(),
+            validity_window: None,
+            evidence: Vec::new(),
+            temporal_audit: None,
+        })
+        .await?;
+    let sources = SourcePublicationRepository::new(storage.clone());
+    let withdraw =
+        lifecycle_request(&sources, &published[1].source_id, "archive-foreign-source").await?;
+    sources.retract(withdraw).await?;
+    let original = attributes
+        .get_with_deleted(SPACE, &attribute.base.id)
+        .await?
+        .unwrap();
+    assert!(original.base.deleted_at.is_some());
+    assert!(sources
+        .support_for_record(SPACE, &attribute.base.id)
+        .await?
+        .is_empty());
+    let [item]: [WorkItem; 1] = Box::pin(run_stages_before_finalization(storage, 1))
+        .await
+        .try_into()
+        .unwrap();
+    Box::pin(expect_terminal_refusal(storage, &item)).await?;
+    let failed = sources
+        .operation(SPACE, &next.operation.operation_id)
+        .await?
+        .unwrap();
+    let wire = elephant_types::publication_wire::operation(&failed);
+    assert_eq!(wire.state, "failed_final");
+    assert_eq!(
+        wire.error_code.as_deref(),
+        Some("source_erasure_unresolved_shared_support")
+    );
+    let head = sources.head(SPACE, &published[0].source_id).await?.unwrap();
+    assert_eq!(head.published_revision.as_deref(), Some("r1"));
+    assert!(entities.get(SPACE, &owned.base.id).await?.is_some());
+    assert_eq!(
+        attributes
+            .get_with_deleted(SPACE, &attribute.base.id)
+            .await?,
+        Some(original.clone())
+    );
+    assert!(attributes.get(SPACE, &attribute.base.id).await?.is_none());
+
+    // A logical replacement does not authorize removal of foreign history.
+    // The physical erasure path independently refuses before reserving a purge.
+    let erase = lifecycle_request(
+        &sources,
+        &published[0].source_id,
+        "erase-with-foreign-inverse",
+    )
+    .await?;
+    let refusal = sources.erase_live(erase).await.unwrap_err();
+    assert_eq!(
+        refusal.publication_refusal_code(),
+        Some("source_erasure_unresolved_shared_support")
+    );
+    assert_eq!(
+        sources.head(SPACE, &published[0].source_id).await?,
+        Some(head)
+    );
+    assert!(storage.recovery_status().ready);
+    assert_eq!(
+        sources
+            .operation(SPACE, &next.operation.operation_id)
+            .await?,
+        Some(failed)
+    );
+
+    // The other source owns a restorable before-image. Restoring it puts the
+    // exact attribute and its original access rules back, including the subject.
+    let restore =
+        lifecycle_request(&sources, &published[1].source_id, "restore-foreign-source").await?;
+    assert!(sources.restore_retracted(&restore).await?.is_some());
+    let revived = attributes.get(SPACE, &attribute.base.id).await?.unwrap();
+    assert_eq!(revived.base.security, original.base.security);
+    assert_eq!(revived.base.provenance, original.base.provenance);
+    assert_eq!(revived.value, attribute.value);
+    assert_eq!(revived.subject.id(), &owned.base.id);
+    assert!(entities.get(SPACE, revived.subject.id()).await?.is_some());
+    assert!(sources
+        .support_for_record(SPACE, &attribute.base.id)
+        .await?
+        .is_empty());
+    let reader = elephant_storage::read_eligibility::ReadEligibility::new(storage.clone());
+    assert!(reader
+        .project(revived.clone(), &|base| base.security.level < 3)
+        .await?
+        .is_none());
+    assert!(
+        reader.project(revived, &|_| true).await?.is_none(),
+        "a headed record with no authoritative support remains unreadable"
+    );
+    let restored_source = SourceRepository::new(storage.clone())
+        .get(SPACE, &published[1].source_id)
+        .await?
+        .unwrap();
+    assert!(reader.project(restored_source, &|_| true).await?.is_some());
+    drop(reader);
+    // Each erasure still requires its own authorized request. Once the actual
+    // owner erases the foreign record the original subject can also be erased.
+    let erase_foreign =
+        lifecycle_request(&sources, &published[1].source_id, "erase-foreign-owner").await?;
+    sources.erase_live(erase_foreign).await?;
+    assert!(attributes
+        .get_with_deleted(SPACE, &attribute.base.id)
+        .await?
+        .is_none());
+    assert!(entities.get(SPACE, &owned.base.id).await?.is_some());
+    drop(attributes);
+    let erase_owner =
+        lifecycle_request(&sources, &published[0].source_id, "erase-original-owner").await?;
+    sources.erase_live(erase_owner).await?;
+    drop(sources);
+    assert!(entities
+        .get_with_deleted(SPACE, &owned.base.id)
+        .await?
+        .is_none());
+    drop(entities);
+    Ok(())
 }
 
 #[expect(
@@ -450,6 +874,20 @@ async fn concurrent_publications(embedded: bool) {
                         item.base.id,
                         item.attempts
                     );
+                    if elephant_pipeline::source_finalization::lost_publication_race(&error) {
+                        assert_eq!(queued.priority, item.priority.saturating_sub(1));
+                        let generation =
+                            elephant_storage::work_attempt_repository::fence_from_claim(item)
+                                .expect("original generation")
+                                .generation;
+                        let delay_secs = match generation {
+                            0 | 1 => 2,
+                            2 => 4,
+                            3 => 6,
+                            _ => 8,
+                        };
+                        assert_eq!(action, RetryAction::Blocked { delay_secs });
+                    }
                     assert!(queued.run_after.is_some());
                     assert!(queued.leased_by.is_none() && queued.lease_expires_at.is_none());
                 }

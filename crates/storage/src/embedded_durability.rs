@@ -4,7 +4,7 @@
 //! files are recovery state, not user backups: Running leases remain intact.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,13 +48,13 @@ struct WalHeader {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LiveCheckpoint {
+struct LiveCheckpoint<Data = String> {
     format: String,
     store_id: String,
     journal_id: String,
     sequence: u64,
     sha256: String,
-    data: String,
+    data: Data,
 }
 
 #[derive(Debug)]
@@ -138,13 +138,26 @@ impl EmbeddedDurability {
             ));
         }
         let (db, checkpoint_sequence, private_checkpoint) = if checkpoint_path.exists() {
+            #[derive(Deserialize)]
+            struct Format {
+                format: Option<String>,
+            }
             ensure_regular(&checkpoint_path)?;
             let bytes = fs::read(&checkpoint_path).map_err(io_error)?;
-            let format: serde_json::Value = serde_json::from_slice(&bytes).map_err(io_error)?;
-            if format.get("format").and_then(serde_json::Value::as_str) == Some(CHECKPOINT_FORMAT) {
+            // Initialized stores must have a private envelope. Only initial
+            // adoption may need to distinguish the earlier snapshot format.
+            if identity.initialized
+                || serde_json::from_slice::<Format>(&bytes)
+                    .map_err(io_error)?
+                    .format
+                    .as_deref()
+                    == Some(CHECKPOINT_FORMAT)
+            {
                 let checkpoint: LiveCheckpoint =
                     serde_json::from_slice(&bytes).map_err(io_error)?;
-                if checkpoint.store_id != identity.store_id
+                drop(bytes);
+                if checkpoint.format != CHECKPOINT_FORMAT
+                    || checkpoint.store_id != identity.store_id
                     || checkpoint.journal_id != identity.journal_id
                     || checkpoint.sha256
                         != checkpoint_checksum(
@@ -162,9 +175,6 @@ impl EmbeddedDurability {
                     true,
                 )
             } else {
-                if identity.initialized {
-                    return Err(io_error("live checkpoint replaced outside guarded restore"));
-                }
                 // Retain the existing preview's checked live-snapshot adoption.
                 // This is not a generic legacy database migration.
                 crate::snapshot::validate_live_journal(&bytes, journal)?;
@@ -345,13 +355,16 @@ impl EmbeddedDurability {
                 journal_id: self.journal_id.clone(),
                 sequence,
                 sha256: checkpoint_checksum(&self.store_id, &self.journal_id, sequence, bytes),
-                data: std::str::from_utf8(bytes).map_err(io_error)?.to_owned(),
+                data: std::str::from_utf8(bytes).map_err(io_error)?,
             };
-            publish_owned(
-                &self.checkpoint_path,
-                &serde_json::to_vec(&checkpoint).map_err(io_error)?,
-                &self.directory.join("checkpoint.next"),
-            )?;
+            let temporary = self.directory.join("checkpoint.next");
+            remove_owned_temporary(&temporary)?;
+            crate::durability_io::atomic_write_with(&self.checkpoint_path, &temporary, |file| {
+                let mut writer = BufWriter::new(file);
+                serde_json::to_writer(&mut writer, &checkpoint)?;
+                writer.flush()
+            })?;
+            sync_directory(&self.directory)?;
             #[cfg(test)]
             if self
                 .fail_after_checkpoint_publish

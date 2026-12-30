@@ -3,6 +3,11 @@
 This document is the canonical source of truth for what Meerkat Recall runs today.
 If this file conflicts with older design notes or historical docs, this file wins.
 
+The [source PUT route](api/sources.mdx) checks the decoded text size first,
+then rejects NUL (U+0000) in `text` with HTTP 400 `invalid_request` and
+`retryable=false`. This happens before fingerprinting, reserving an idempotency
+key or staging a revision, so the caller can correct and resubmit the text.
+
 Atomic source acceptance retains its shared space/configuration fence under
 concurrent PUTs. Its private native executor admits at most sixteen identical
 transaction attempts, with capped jitter and a two-second new-retry admission
@@ -444,6 +449,58 @@ These work kinds are dispatched by `bin/elephant-pipeline/src/main.rs` today:
 - `tm_recompute`
 - `freshness_sweep`
 - `reconcile_living_wiki`
+
+## Reader disclosure receipts
+
+The entity directory and assertion export can issue a receipt covering up to
+100 rows actually projected to a reader. The viewer recheck routes batch-read
+those exact IDs and apply the same authorization, source-support, action-state
+and selection rules. The receipt binds their projected content hashes, the
+reader's grant, the selection and a fixed expiration. The server seals these
+values with a space- and protocol-specific key derived from the store's
+existing private journal key. Reads create no durable viewer state. When the
+canonical epoch moves during a recheck, the server verifies the covered
+projections again before returning changes. The response exposes
+only differences in those disclosed rows and a replacement receipt. Embedded
+rechecks fetch those IDs from the row index. Native rechecks fetch UUID keys
+directly and also search the legacy string-key partition for equivalent UUID
+spellings. Legacy installations can therefore do extra key-scan work.
+
+A complete changed-since stream still requires ordered, retained coverage of
+all affected rows across publication, support, merge, erasure, grants and
+direct writes, plus a gap-free bootstrap. The existing per-space canonical
+epoch supports conflict detection. The outbox records selected application
+events. Neither provides that history. Directory traversal remains live,
+and clients must still enumerate to discover previously unseen rows.
+
+## Existing-store identity review
+
+The scheduled identity sweep compares pages of 64 entity IDs. It walks the
+diagonal of the ordered pages first, then compares pages at increasing
+distances so that independently published endpoints on different pages meet.
+A private, space-local checkpoint stores ordinal offsets after the phase
+succeeds. It contains no endpoint IDs or source text. Each pass probes up to
+64 candidate keys and reads at most 32 existing candidate IDs. The configured
+decision budget can reduce the work further.
+
+Equal identity keys and exact names can produce pending nominations. For
+token buckets larger than 40 in a window, the sweep links neighboring
+whole-name, alias or whole-key matches in the candidate list. Other shared
+signals can nominate further pairs. A nomination retains both source-local
+entities. The stored review state is `needs_adjudication`. Model advice
+and confidence alone cannot authorize an entity merge. Rechecks use the
+current endpoints, contributing evidence, reader restrictions and operation
+binding. A decided pair stays closed.
+
+The sweep counts cross-domain deferrals without exposing either endpoint.
+Within a policy domain it derives the nomination's reader restrictions from
+both entities and any contributing context. Model advice requires compatible
+restrictions and the space's approved `identity_disambiguation` operation.
+A quoted passage comes from the readable revision's verified byte span.
+Recall records `model_advice` as `same`, `different`, or `insufficient` for a
+completed assessment. A nomination without a usable assessment records `none`.
+Sweep results report examined IDs, probed pairs, high-fanout buckets,
+nominations, model availability and mixed-restriction deferrals separately.
 
 ## Active Truth Maintenance
 

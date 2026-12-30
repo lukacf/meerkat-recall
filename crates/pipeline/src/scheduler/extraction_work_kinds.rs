@@ -176,6 +176,9 @@ pub struct SerializedRawAssertion {
     /// Optional stable lineage key for event identity/refinement.
     #[serde(default)]
     pub event_lineage_key: Option<String>,
+    /// Optional source-declared temporal scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_scope: Option<elephant_types::records::assertion::TemporalScope>,
     /// Existing entity ID for the subject if found via search.
     #[serde(default)]
     pub subject_entity_id: Option<String>,
@@ -229,6 +232,7 @@ impl SerializedRawAssertion {
             source_event_time: raw.source_event_time,
             source_event_time_precision: raw.source_event_time_precision,
             event_title: raw.event_title.clone(),
+            temporal_scope: raw.temporal_scope.clone(),
             event_lineage_key: raw.event_lineage_key.clone(),
             subject_entity_id: raw.subject_entity_id.clone(),
             subject_entity_type: raw.subject_entity_type.clone(),
@@ -285,6 +289,7 @@ impl SerializedRawAssertion {
             source_event_time: self.source_event_time,
             source_event_time_precision: self.source_event_time_precision,
             event_title: self.event_title.clone(),
+            temporal_scope: self.temporal_scope.clone(),
             event_lineage_key: self.event_lineage_key.clone(),
             subject_entity_id: self.subject_entity_id.clone(),
             subject_entity_type: self.subject_entity_type.clone(),
@@ -1838,6 +1843,21 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
         ),
     );
 
+    // A staged run has a fenced, immutable source envelope. Legacy work
+    // uses the source already validated against this document, revision and node.
+    let accepted = match &source_stage {
+        Some(stage) => Some(
+            boxed_extraction_work(|| {
+                stage.revision_for_extraction(storage, space_id, &lineage.source.base.id)
+            })
+            .await?,
+        ),
+        None => None,
+    };
+    let evidence_source = accepted
+        .as_ref()
+        .map_or(&lineage.source, |revision| &revision.source);
+
     // Create extraction context
     let mut ctx = ExtractionContext::new(
         node_id.clone(),
@@ -1863,18 +1883,16 @@ async fn execute_extract_assertions_inner<E: Extractor + ?Sized>(
     .with_doc_id(doc.as_ref().map(|item| item.base.id.to_string()))
     .with_doc_title(doc.as_ref().map(|item| item.title.clone()))
     .with_sidecar_text(doc.as_ref().and_then(|item| item.sidecar_text.clone()))
-    // The source row's timestamp is filled in by ingest normalization,
-    // which need not have run when the revision is extracted; the source
-    // then still declares its time in its metadata. The time is taken from
-    // the lineage's source: that association was validated against this
-    // revision, while the document's source link is read again later and
-    // could name another source if the mapping changed in between.
-    .with_source_timestamp(declared_source_time(&lineage.source))
+    .with_source_context(&lineage.doc, evidence_source)
     .with_whole_revision(revision_context.whole_revision)
     .with_document_text(revision_context.document_text)
     .with_document_window(revision_context.document_window)
     .with_verification(Some(verification.clone()))
     .with_media_attachments(media_attachments);
+
+    ctx.document_class = accepted
+        .and_then(|revision| revision.review)
+        .map(|review| (review.statement_class, review.unconfirmed));
 
     if let (Some(context), Some(max_attempts)) = (&source_stage, configured_max_attempts) {
         let admission = boxed_extraction_work(|| {
@@ -2440,22 +2458,6 @@ async fn withhold_node(
     })
 }
 
-/// The time a source declares for its content: its timestamp, or, before
-/// ingest normalization has filled that in, the same metadata keys that
-/// normalization reads, in the same order, as RFC 3339.
-fn declared_source_time(
-    source: &elephant_types::records::source::Source,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    source.timestamp.or_else(|| {
-        ["timestamp", "time", "published_at", "created_at"]
-            .iter()
-            .find_map(|key| source.metadata.get(*key))
-            .and_then(serde_json::Value::as_str)
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.with_timezone(&chrono::Utc))
-    })
-}
-
 fn apply_revision_offsets(
     assertions: &mut [RawAssertion],
     node_span_start: u32,
@@ -2770,7 +2772,14 @@ mod routing_tests {
     }
 
     #[test]
-    fn declared_source_time_reads_the_row_then_the_metadata_like_ingest_normalization() {
+    fn extraction_source_time_requires_a_basis_before_and_after_normalization() {
+        let declared_source_time = |source: &Source| {
+            elephant_types::records::source_context::ReviewSourceContext::at_publication(
+                &make_doc("space-1", serde_json::json!({})),
+                source,
+            )
+            .document_time
+        };
         let at = |text: &str| {
             chrono::DateTime::parse_from_rfc3339(text)
                 .unwrap()
@@ -2780,26 +2789,26 @@ mod routing_tests {
         let source = make_source(
             "space-1",
             SourceType::Web,
-            serde_json::json!({"timestamp": "2026-11-13T16:49:20+01:00"}),
+            serde_json::json!({"timestamp": "2026-11-13T16:49:20+01:00", "timestamp_basis": "sent"}),
         );
         assert_eq!(source.timestamp, None);
         assert_eq!(
             declared_source_time(&source),
             Some(at("2026-11-13T15:49:20Z"))
         );
-        // The row's own timestamp wins once it is set.
+        // Normalization cannot overwrite an explicitly paired metadata clock.
         let mut normalized = source.clone();
         normalized.timestamp = Some(at("2026-01-01T00:00:00Z"));
         assert_eq!(
             declared_source_time(&normalized),
-            Some(at("2026-01-01T00:00:00Z"))
+            Some(at("2026-11-13T15:49:20Z"))
         );
         // Keys in normalization order; a later key is used when the earlier
         // ones are absent.
         let published = make_source(
             "space-1",
             SourceType::Web,
-            serde_json::json!({"published_at": "2026-05-02T08:00:00Z"}),
+            serde_json::json!({"published_at": "2026-05-02T08:00:00Z", "timestamp_basis": "published"}),
         );
         assert_eq!(
             declared_source_time(&published),
@@ -2811,6 +2820,7 @@ mod routing_tests {
             "space-1",
             SourceType::Web,
             serde_json::json!({
+                "timestamp_basis": "authored",
                 "created_at": "2020-01-01T00:00:00Z",
                 "published_at": "2021-01-01T00:00:00Z",
                 "time": "2022-01-01T00:00:00Z",
@@ -2833,6 +2843,7 @@ mod routing_tests {
                 "space-1",
                 SourceType::Web,
                 serde_json::json!({
+                    "timestamp_basis": "published",
                     "timestamp": first,
                     "published_at": "2026-05-02T08:00:00Z"
                 }),
@@ -2843,7 +2854,8 @@ mod routing_tests {
         // source was observed: none, never a guess.
         for metadata in [
             serde_json::json!({}),
-            serde_json::json!({"timestamp": "13 November"}),
+            serde_json::json!({"timestamp": "13 November", "timestamp_basis":"authored"}),
+            serde_json::json!({"timestamp":"2020-01-01T00:00:00Z"}),
             serde_json::json!({"observed_at": "2026-11-13T16:49:20+01:00"}),
         ] {
             assert_eq!(
@@ -3051,6 +3063,8 @@ mod routing_tests {
             subject_entity_type: Some("person".to_string()),
             object_entity_type: Some("org".to_string()),
             significance: Some("high".to_string()),
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         }
     }
@@ -3089,6 +3103,7 @@ mod routing_tests {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: Some("person".to_string()),
@@ -4008,6 +4023,7 @@ mod routing_tests {
     /// Run the extraction worker over the node `span` of a revision with
     /// `text`, in an attempt whose frozen settings are the document
     /// evidence context, and return the context the extractor was given.
+    #[cfg(feature = "meerkat-extraction")]
     async fn worker_context_in_document_attempt(
         text: String,
         span: (u32, u32),
@@ -4215,6 +4231,7 @@ mod routing_tests {
             .all(|artifact| artifact.artifact_type != KNOWLEDGE_CANDIDATES_ARTIFACT_TYPE));
     }
 
+    #[cfg(feature = "meerkat-extraction")]
     #[tokio::test]
     async fn worker_excerpt_of_an_oversized_revision_is_quote_only_and_stays_correlated() {
         use crate::extraction::effective_verification;
@@ -4243,6 +4260,7 @@ mod routing_tests {
         assert!(effective.correlated);
     }
 
+    #[cfg(feature = "meerkat-extraction")]
     #[tokio::test]
     async fn worker_small_whole_revision_is_a_document() {
         use crate::extraction::effective_verification;
@@ -4260,6 +4278,7 @@ mod routing_tests {
         assert!(effective.correlated);
     }
 
+    #[cfg(feature = "meerkat-extraction")]
     #[tokio::test]
     async fn worker_small_excerpt_is_a_document_with_its_exact_window() {
         use crate::extraction::effective_verification;
@@ -4298,7 +4317,7 @@ mod routing_tests {
             SourceType::Manual,
             crate::extraction::AssertionValidator::hash_quote("original media fixture"),
         );
-        declared.metadata = serde_json::json!({"timestamp": "2026-11-13T16:49:20+01:00"});
+        declared.metadata = serde_json::json!({"timestamp": "2026-11-13T16:49:20+01:00", "timestamp_basis": "sent"});
         assert_eq!(declared.timestamp, None);
         let source = elephant_storage::SourceRepository::new(storage.clone())
             .create(declared)
@@ -4446,6 +4465,7 @@ mod routing_tests {
                 source_event_time: None,
                 source_event_time_precision: None,
                 event_title: None,
+                temporal_scope: None,
                 event_lineage_key: None,
                 subject_entity_id: None,
                 subject_entity_type: None,

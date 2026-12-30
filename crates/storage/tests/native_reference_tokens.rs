@@ -845,6 +845,48 @@ async fn native_reference_parser_filter_preserves_encoded_forms_and_errors() {
 }
 
 #[test]
+fn decoded_json_references_preserve_container_order_and_complete_objects() {
+    let encoded = Value::from(
+        r#"[[], {"tb":"ignored","tb":"recall_probe","id":"42",
+        "recall_probe:42":[{},[],[null,false]]}, "[\"recall_probe:42\"]"]"#,
+    );
+    assert_eq!(tokens(&encoded), [NUMBER_TOKEN, STRING_TOKEN]);
+
+    // The full object is inspected before the fields. Later siblings are
+    // released after a refusal without changing the first classification error.
+    let invalid = Value::from(r#"[{"tb":"","id":42},{"next":[{"tb":"recall_probe","id":42}]}]"#);
+    let result = recall_reference_tokens(JOURNAL, SPACE, &key(), &[], &invalid);
+    assert!(
+        matches!(result, Err(surrealdb::error::Db::InvalidArguments { message, .. })
+        if message == "empty record table is unsupported")
+    );
+}
+
+#[test]
+fn decoded_json_charges_the_same_depth_as_its_native_representation() {
+    let mut encoded = Value::from(r#"[{"nested":{"tb":"recall_probe","id":"42"}}]"#);
+    let native_row = Value::from(vec![object([(
+        "nested",
+        object([
+            ("tb", Value::from("recall_probe")),
+            ("id", Value::from("42")),
+        ]),
+    )])]);
+    // Visiting a native strand and then decoding its text consumes two levels
+    // before visiting the decoded root. Represent those levels with native arrays.
+    let mut native = Value::from(vec![Value::from(vec![native_row])]);
+    for _ in 0..=128 {
+        let extract = |value: &Value| {
+            recall_reference_tokens(JOURNAL, SPACE, &key(), &[], value)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(extract(&encoded), extract(&native));
+        encoded = Value::from(vec![encoded]);
+        native = Value::from(vec![native]);
+    }
+}
+
+#[test]
 #[expect(
     clippy::unwrap_used,
     reason = "Synthetic reference fixtures must tokenize successfully."

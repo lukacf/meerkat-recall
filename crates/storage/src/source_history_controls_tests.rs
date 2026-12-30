@@ -106,6 +106,7 @@ impl Fixture {
             subjects_state: SubjectsState::Complete,
         };
         let operation = StoredOperation {
+            has_review_record: false,
             receipt: OperationReceipt {
                 space_id: SPACE.into(),
                 operation_id: head.operation_id.clone(),
@@ -942,6 +943,7 @@ fn historical_import_migrations_require_exact_receipt_identity_checksum_and_shap
         "historical_node_revision_lookup",
         "historical_coverage_visibility",
         "source_retraction_inverse",
+        "protected_identity_decisions",
     ] {
         check_semantic_migration_receipt(name);
     }

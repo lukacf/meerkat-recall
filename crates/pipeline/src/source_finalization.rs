@@ -38,6 +38,20 @@ use crate::scheduler::staged_commit::{
 /// Durable runner work kind, recovered from manifests in every named space.
 pub const FINALIZE_SOURCE_REVISION_KIND: &str = "finalize_source_revision";
 
+const REPREPARE: &str = "Source publication epoch changed; reprepare from current canonical state";
+
+/// Only provider-free lost publication races receive queue backoff. A
+/// missing prerequisite or paid failure keeps its own disposition.
+#[must_use]
+pub fn lost_publication_race(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::scheduler::execution_contract::WorkFailure>()
+        .is_some_and(|failure| {
+            failure.class == crate::scheduler::execution_contract::FailureClass::PendingDependencies
+                && failure.message == REPREPARE
+        })
+}
+
 /// Execute a finalizer under the worker's existing retry contract. An epoch
 /// race in preparation or the final commit, before any disambiguation, is local
 /// preparation contention, not a failed provider attempt. Reclaiming rebuilds
@@ -115,8 +129,7 @@ fn execution_error(error: PipelineError, disambiguation_consulted: bool) -> anyh
     {
         return crate::scheduler::execution_contract::WorkFailure {
             class: crate::scheduler::execution_contract::FailureClass::PendingDependencies,
-            message: "Source publication epoch changed; reprepare from current canonical state"
-                .into(),
+            message: REPREPARE.into(),
         }
         .into();
     }
@@ -340,105 +353,113 @@ async fn finalize_source_revision_once(
     final_options
         .sealed_event_projection
         .extend(sealed_event_projection);
-    let phase = std::time::Instant::now();
-    let mut plan = Box::pin(canonical.prepare_source_replacement(space, publication)).await?;
-    tracing::info!(
-        space,
-        groups = groups.len(),
-        elapsed_ms = phase.elapsed().as_millis(),
-        "source finalizer prepared replacement"
-    );
-    // Contact effects were authorized and captured with this exact acceptance.
-    // Add them before promotion reads the shared overlay, preserving the original
-    // before-images and predicate guards. Never regenerate caller authority from
-    // public metadata, restart retirement, or overwrite promoted after-images.
-    Box::pin(canonical.append_accepted_source_effects(&mut plan, space, publication)).await?;
-    let phase = std::time::Instant::now();
-    if !groups.is_empty() {
-        plan = Box::pin(prepare_assertion_groups_with_plan(
-            storage,
+    // Drain active staging writes before observing the epoch. Later bundles
+    // and vector writes can wait briefly for this publication to commit.
+    let mode = manifest.mode;
+    let publish = async {
+        let phase = std::time::Instant::now();
+        let mut plan = Box::pin(canonical.prepare_source_replacement(space, publication)).await?;
+        tracing::info!(
             space,
-            &groups,
-            actor,
-            &final_options,
-            plan,
-        ))
-        .await?
-        .plan;
-    }
-    tracing::info!(
-        space,
-        effects = plan.effects.len(),
-        elapsed_ms = phase.elapsed().as_millis(),
-        "source finalizer prepared assertion groups"
-    );
-    // Metadata/retrieval and explicitly planned zero-node graph outcomes retain
-    // the same authorized plan. The manifest still checks their required effects.
-    for artifact in artifacts {
-        append_artifact_completion(&mut plan, artifact)?;
-    }
-    // The intake lifecycle is a projection of the completed source transaction,
-    // never a node worker's interpretation of queue quiescence.
-    let source = elephant_storage::SourceRepository::new(storage.clone())
-        .get(space, &publication.source_id)
-        .await?
-        .ok_or_else(|| PipelineError::NotFound("source publication input disappeared".into()))?;
-    let mut completed_source = source.clone();
-    for item in metadata {
-        apply_source_metadata(&mut completed_source, &item)?;
-    }
-    completed_source.current_ingest_mode = Some(manifest.mode);
-    completed_source.latest_ingest_decision = requirements
-        .published_ingest_decision()
-        .map_err(finalization_error)?;
-    completed_source.lifecycle_status = match manifest.mode {
-        elephant_types::records::ingest::IngestMode::Skip => {
-            elephant_types::records::source::SourceLifecycleStatus::Skipped
-        }
-        elephant_types::records::ingest::IngestMode::Metadata => {
-            elephant_types::records::source::SourceLifecycleStatus::MetadataReady
-        }
-        elephant_types::records::ingest::IngestMode::Retrieval => {
-            elephant_types::records::source::SourceLifecycleStatus::RetrievalReady
-        }
-        elephant_types::records::ingest::IngestMode::Graph => {
-            elephant_types::records::source::SourceLifecycleStatus::GraphReady
-        }
-    };
-    completed_source.base.updated_at = Utc::now();
-    plan.push(
-        Some(CanonicalRecord::Source(Box::new(source))),
-        Some(CanonicalRecord::Source(Box::new(completed_source))),
-    )?;
-    let phase = std::time::Instant::now();
-    let committed = Box::pin(canonical.commit(CanonicalCommit {
-        space_id: space.to_owned(),
-        commit_id,
-        input_fingerprint,
-        replay_output: None,
-        publication: Some(context),
-        plan,
-        finalization: Some(requirements),
-        maintenance: None,
-    }))
-    .await;
-    tracing::info!(
-        space,
-        ok = committed.is_ok(),
-        elapsed_ms = phase.elapsed().as_millis(),
-        "source finalizer commit finished"
-    );
-    if withheld > 0 && committed.is_ok() {
-        tracing::warn!(
-            space,
-            source_id = %publication.source_id,
-            revision_id = %publication.revision_id,
-            operation_id = %publication.operation_id,
-            withheld,
-            "source published with nodes whose assertions were withheld after grounding failed (GET /v1/sources/{{id}}/withheld lists them)"
+            groups = groups.len(),
+            elapsed_ms = phase.elapsed().as_millis(),
+            "source finalizer prepared replacement"
         );
-    }
-    committed.map_err(finalization_error)
+        // Contact effects were authorized and captured with this exact acceptance.
+        // Add them before promotion reads the shared overlay, preserving the original
+        // before-images and predicate guards. Never regenerate caller authority from
+        // public metadata, restart retirement, or overwrite promoted after-images.
+        Box::pin(canonical.append_accepted_source_effects(&mut plan, space, publication)).await?;
+        let phase = std::time::Instant::now();
+        if !groups.is_empty() {
+            plan = Box::pin(prepare_assertion_groups_with_plan(
+                storage,
+                space,
+                &groups,
+                actor,
+                &final_options,
+                plan,
+            ))
+            .await?
+            .plan;
+        }
+        tracing::info!(
+            space,
+            effects = plan.effects.len(),
+            elapsed_ms = phase.elapsed().as_millis(),
+            "source finalizer prepared assertion groups"
+        );
+        // Metadata/retrieval and explicitly planned zero-node graph outcomes retain
+        // the same authorized plan. The manifest still checks their required effects.
+        for artifact in artifacts {
+            append_artifact_completion(&mut plan, artifact)?;
+        }
+        // The intake lifecycle is a projection of the completed source transaction,
+        // never a node worker's interpretation of queue quiescence.
+        let source = elephant_storage::SourceRepository::new(storage.clone())
+            .get(space, &publication.source_id)
+            .await?
+            .ok_or_else(|| {
+                PipelineError::NotFound("source publication input disappeared".into())
+            })?;
+        let mut completed_source = source.clone();
+        for item in metadata {
+            apply_source_metadata(&mut completed_source, &item)?;
+        }
+        completed_source.current_ingest_mode = Some(mode);
+        completed_source.latest_ingest_decision = requirements
+            .published_ingest_decision()
+            .map_err(finalization_error)?;
+        completed_source.lifecycle_status = match mode {
+            elephant_types::records::ingest::IngestMode::Skip => {
+                elephant_types::records::source::SourceLifecycleStatus::Skipped
+            }
+            elephant_types::records::ingest::IngestMode::Metadata => {
+                elephant_types::records::source::SourceLifecycleStatus::MetadataReady
+            }
+            elephant_types::records::ingest::IngestMode::Retrieval => {
+                elephant_types::records::source::SourceLifecycleStatus::RetrievalReady
+            }
+            elephant_types::records::ingest::IngestMode::Graph => {
+                elephant_types::records::source::SourceLifecycleStatus::GraphReady
+            }
+        };
+        completed_source.base.updated_at = Utc::now();
+        plan.push(
+            Some(CanonicalRecord::Source(Box::new(source))),
+            Some(CanonicalRecord::Source(Box::new(completed_source))),
+        )?;
+        let phase = std::time::Instant::now();
+        let committed = Box::pin(canonical.commit(CanonicalCommit {
+            space_id: space.to_owned(),
+            commit_id,
+            input_fingerprint,
+            replay_output: None,
+            publication: Some(context),
+            plan,
+            finalization: Some(requirements),
+            maintenance: None,
+        }))
+        .await;
+        tracing::info!(
+            space,
+            ok = committed.is_ok(),
+            elapsed_ms = phase.elapsed().as_millis(),
+            "source finalizer commit finished"
+        );
+        if withheld > 0 && committed.is_ok() {
+            tracing::warn!(
+                space,
+                source_id = %publication.source_id,
+                revision_id = %publication.revision_id,
+                operation_id = %publication.operation_id,
+                withheld,
+                "source published with nodes whose assertions were withheld after grounding failed (GET /v1/sources/{{id}}/withheld lists them)"
+            );
+        }
+        committed.map_err(finalization_error)
+    };
+    Box::pin(storage.with_source_publication_window(space, Box::pin(publish))).await
 }
 
 async fn required_artifact(

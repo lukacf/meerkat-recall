@@ -241,6 +241,13 @@ async fn a_changed_payload_under_the_same_key_is_decoded_again() {
             .historical_support_is_current(&f.supports[1])
             .await
             .unwrap());
+        let repository = SourcePublicationManifestRepository::new(f.client.clone());
+        let original = repository
+            .get_memo("s", &f.manifests[1].publication, &reader.pure_memo)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.digest().unwrap(), f.manifests[1].digest().unwrap());
         let before = reader.pure_memo.retained().0;
         // Same publication key, different bytes: the record's fingerprint moved.
         let mut changed = f.manifests[1].clone();
@@ -257,6 +264,13 @@ async fn a_changed_payload_under_the_same_key_is_decoded_again() {
             .await
             .unwrap());
         assert_eq!(reader.pure_memo.retained().0, before + 1);
+        let rewritten = repository
+            .get_memo("s", &changed.publication, &reader.pure_memo)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rewritten.digest().unwrap(), changed.digest().unwrap());
+        assert_ne!(rewritten.digest().unwrap(), original.digest().unwrap());
         put_manifest(&f, &f.manifests[1]).await;
         assert!(reader
             .historical_support_is_current(&f.supports[1])

@@ -431,6 +431,7 @@ impl PreparedHistoricalAuthority {
             revision_id: revision,
             content_hash: mapping.clone(),
             accepted_at: now,
+            review: None,
             source: source.clone(),
         };
         SnapshotGraphPublication {
@@ -638,6 +639,7 @@ impl PreparedHistoricalAuthority {
             updated_at: *now,
         };
         let stored = StoredOperation {
+            has_review_record: false,
             receipt: receipts.operation.clone(),
             request_fingerprint: receipts.receipt.accepted_request_fingerprint.clone(),
             input_fingerprint: receipts.source_input.clone(),

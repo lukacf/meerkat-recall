@@ -458,6 +458,8 @@ async fn create_evidence_assertion(
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
 

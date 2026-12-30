@@ -2,6 +2,8 @@ pub mod api;
 #[cfg(test)]
 mod doc_revision_surface;
 pub mod grounded_source_fixture;
+#[cfg(test)]
+mod occurrence;
 pub mod pipeline_driver;
 pub mod scenarios;
 

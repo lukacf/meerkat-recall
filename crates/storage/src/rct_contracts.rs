@@ -128,6 +128,8 @@ async fn rct_contracts_provenance_omits_none_fields_after_db_round_trip() {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
 
@@ -186,6 +188,8 @@ fn make_assertion_with_object_literal(object_literal: Option<serde_json::Value>)
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     }
 }

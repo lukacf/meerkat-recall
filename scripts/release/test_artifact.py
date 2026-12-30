@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import plistlib
 import tarfile
 import tempfile
 import unittest
@@ -179,6 +180,9 @@ class ArtifactTests(unittest.TestCase):
             (source / name).write_text("license fixture")
         for directory in ("skills", "deploy/native", "scripts/release"):
             (source / directory).mkdir(parents=True)
+        plist = "org.meerkat.recall.plist"
+        template = Path(__file__).resolve().parents[2] / "deploy/native" / plist
+        (source / "deploy/native" / plist).write_bytes(template.read_bytes())
         for name in ("artifact.py", "provision-fastembed", "THIRD_PARTY_SOURCE_NOTICES.txt", "ARTIFACT_README.md"):
             (source / "scripts/release" / name).write_text("packaged helper fixture")
         for name in artifact.OPERATIONAL_DOCUMENTS:
@@ -196,8 +200,7 @@ class ArtifactTests(unittest.TestCase):
             (directory / "patched.rs").write_text("exact patched source fixture")
         # Enumerate release-critical repairs independently of the packager list.
         repair_records = []
-        for name in ("reblessive-0.4.3", "rmcp-1.8.0", "rusqlite-0.37.0",
-                     "meerkat-llm-core-0.9.18"):
+        for name in ("reblessive-0.4.3", "rmcp-1.8.0", "rusqlite-0.37.0"):
             directory = source / "vendor" / name
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "LICENSE").write_text("repair license: " + name)
@@ -234,11 +237,16 @@ class ArtifactTests(unittest.TestCase):
                            ("homecore-operations.md", "examples.json", "operator-template.json"))]
         installed = self.root / "operator-install"
         artifact.verify(archive, artifact.digest(archive), installed)
+        with (installed / "service" / plist).open("rb") as handle:
+            job = plistlib.load(handle)
+        self.assertEqual(job["Label"], "org.meerkat.recall")
+        self.assertEqual(job["ProgramArguments"][1], "serve")
+        self.assertEqual(job["ProcessType"], "Interactive")
         for record in repair_records:
             self.assertEqual((installed / "third-party" / record).read_bytes(),
                              (source / "vendor" / record).read_bytes())
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-            bundled = f"licenses/meerkat-0.9.18/{name}"
+            bundled = f"licenses/meerkat-0.9.40/{name}"
             self.assertIn(bundled, manifest["files"])
             self.assertEqual((installed / bundled).read_bytes(),
                              (source / "scripts/release/meerkat-notices" / name).read_bytes())

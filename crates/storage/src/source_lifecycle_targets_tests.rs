@@ -320,14 +320,24 @@ async fn indexed_closure_equals_scan_and_ignores_rows_already_deleted() {
         ))
         .await
         .unwrap();
-    let scan = repository
-        .prepare_lifecycle_plan_rows("erase-a", &accepted.source_id, false, false, false)
-        .await
-        .unwrap();
-    let indexed = repository
-        .prepare_lifecycle_plan_rows("erase-a", &accepted.source_id, false, false, true)
-        .await
-        .unwrap();
+    let scan = Box::pin(repository.prepare_lifecycle_plan_rows(
+        "erase-a",
+        &accepted.source_id,
+        false,
+        false,
+        None,
+    ))
+    .await
+    .unwrap();
+    let indexed = Box::pin(repository.prepare_lifecycle_plan_rows(
+        "erase-a",
+        &accepted.source_id,
+        false,
+        false,
+        Some(&mut IndexedInventory::default()),
+    ))
+    .await
+    .unwrap();
     assert_eq!(plan_shape(&scan), plan_shape(&indexed));
     assert!(indexed.removed.contains(&kept.id()));
     assert!(!indexed.removed.contains(&gone.id()));
@@ -635,14 +645,24 @@ async fn shared_managed_asset_owner_is_never_selected() {
         .await
         .unwrap();
     crate::reference_targets::tests::current(&client).await;
-    let scan = repository
-        .prepare_lifecycle_plan_rows("erase-a", &retracted.source_id, false, false, false)
-        .await
-        .unwrap();
-    let indexed = repository
-        .prepare_lifecycle_plan_rows("erase-a", &retracted.source_id, false, false, true)
-        .await
-        .unwrap();
+    let scan = Box::pin(repository.prepare_lifecycle_plan_rows(
+        "erase-a",
+        &retracted.source_id,
+        false,
+        false,
+        None,
+    ))
+    .await
+    .unwrap();
+    let indexed = Box::pin(repository.prepare_lifecycle_plan_rows(
+        "erase-a",
+        &retracted.source_id,
+        false,
+        false,
+        Some(&mut IndexedInventory::default()),
+    ))
+    .await
+    .unwrap();
     assert_eq!(plan_shape(&scan), plan_shape(&indexed));
     assert!(!indexed.removed.contains(&other.source_id.id()));
     assert!(!indexed.media_assets.contains(&asset));
@@ -708,14 +728,24 @@ async fn shared_managed_asset_entity_owner_is_never_selected() {
         .await
         .unwrap();
     crate::reference_targets::tests::current(&client).await;
-    let scan = repository
-        .prepare_lifecycle_plan_rows("erase-a", &retracted.source_id, false, false, false)
-        .await
-        .unwrap();
-    let indexed = repository
-        .prepare_lifecycle_plan_rows("erase-a", &retracted.source_id, false, false, true)
-        .await
-        .unwrap();
+    let scan = Box::pin(repository.prepare_lifecycle_plan_rows(
+        "erase-a",
+        &retracted.source_id,
+        false,
+        false,
+        None,
+    ))
+    .await
+    .unwrap();
+    let indexed = Box::pin(repository.prepare_lifecycle_plan_rows(
+        "erase-a",
+        &retracted.source_id,
+        false,
+        false,
+        Some(&mut IndexedInventory::default()),
+    ))
+    .await
+    .unwrap();
     assert_eq!(plan_shape(&scan), plan_shape(&indexed));
     assert!(indexed.removed.contains(&derived.base.id.id()));
     assert!(!indexed.removed.contains(&owner.base.id.id()));
@@ -896,24 +926,27 @@ pub(super) async fn target_bound_falls_back_to_scan(client: StorageClient) {
         let _mode = with_mode(ClosureMode::Indexed);
         bounded_source(&client, "bounded").await
     };
-    let scan = repository
-        .prepare_lifecycle_plan_rows("erase-a", &source, false, false, false)
-        .await
-        .unwrap();
+    let scan =
+        Box::pin(repository.prepare_lifecycle_plan_rows("erase-a", &source, false, false, None))
+            .await
+            .unwrap();
     let _ = super::shadow_tally::take_fallbacks();
     let _ = super::shadow_tally::take();
     {
         let _mode = with_mode(ClosureMode::Indexed);
         MAX_INDEXED_TARGETS_OVERRIDE.with(|max| max.set(Some(1_000)));
         let under = repository
-            .indexed_plan_attempt("erase-a", &source)
+            .indexed_plan_attempt("erase-a", &source, &mut IndexedInventory::default())
             .await
             .unwrap()
             .expect("indexed plan under the bound");
         assert_eq!(plan_shape(&under), plan_shape(&scan));
         assert_eq!(super::shadow_tally::take_fallbacks(), 0);
         MAX_INDEXED_TARGETS_OVERRIDE.with(|max| max.set(Some(2)));
-        match repository.indexed_plan_attempt("erase-a", &source).await {
+        match repository
+            .indexed_plan_attempt("erase-a", &source, &mut IndexedInventory::default())
+            .await
+        {
             Err(refused) => {
                 assert!(indexed_too_large(&refused).is_some_and(|targets| targets > 2));
             }
@@ -942,4 +975,95 @@ pub(super) async fn target_bound_falls_back_to_scan(client: StorageClient) {
 #[tokio::test]
 async fn target_bound_falls_back_to_scan_mem() {
     Box::pin(target_bound_falls_back_to_scan(client(false).await)).await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the fixture and its repository handles alive through all assertions"
+)]
+async fn indexed_reference_churn_yields_after_three_plans_instead_of_scanning() {
+    let _mode = with_mode(ClosureMode::Indexed);
+    let client = client(false).await;
+    let repo = SourcePublicationRepository::new(client.clone());
+    let source = repo
+        .accept(request("erase-a", "churn"))
+        .await
+        .unwrap()
+        .source_id;
+    crate::reference_targets::tests::current(&client).await;
+    let epoch = CanonicalRepository::new(client)
+        .epoch("erase-a")
+        .await
+        .unwrap();
+    MOVE_REFERENCE.scope(std::cell::Cell::new(0), async {
+        let result = repo.indexed_or_scan("erase-a", &source, &epoch).await;
+        assert!(matches!(result, Err(crate::StorageError::Conflict(code)) if code == "canonical_inputs_changed"));
+        assert_eq!(MOVE_REFERENCE.with(std::cell::Cell::get), 3);
+    }).await;
+    // A fresh attempt can publish against the quiet snapshot.
+    repo.indexed_or_scan("erase-a", &source, &epoch)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the fixture and its repository handles alive through all assertions"
+)]
+async fn indexed_retry_reuses_original_supports_only_at_the_captured_epoch() {
+    let _mode = with_mode(ClosureMode::Indexed);
+    let client = client(false).await;
+    let repo = SourcePublicationRepository::new(client.clone());
+    let first = repo
+        .accept(request("erase-a", "snapshot-first"))
+        .await
+        .unwrap();
+    let second = repo
+        .accept(request("erase-a", "snapshot-second"))
+        .await
+        .unwrap();
+    seed_two_source_audit_support(&client, &first.source_id, &second.source_id).await;
+    crate::reference_targets::tests::current(&client).await;
+    let mut inventory = IndexedInventory::default();
+    let source = &second.source_id;
+    let initial = repo
+        .indexed_plan_attempt("erase-a", source, &mut inventory)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.original_supports.len(), 2);
+    let retry = repo
+        .indexed_plan_attempt("erase-a", source, &mut inventory)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inventory.reused, 1);
+    assert_eq!(plan_shape(&initial), plan_shape(&retry));
+    assert_eq!(retry.original_supports, initial.original_supports);
+
+    // An index bound would normally give way to the full scan. Once stale,
+    // the attempt must surface the epoch conflict without taking that path.
+    repo.accept(request("erase-a", "snapshot-mover"))
+        .await
+        .unwrap();
+    crate::reference_targets::tests::current(&client).await;
+    let next = repo
+        .indexed_plan_attempt("erase-a", source, &mut inventory)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(initial.observed_epoch, next.observed_epoch);
+    assert_eq!(inventory.reused, 1);
+    MAX_INDEXED_TARGETS_OVERRIDE.with(|max| max.set(Some(1)));
+    super::shadow_tally::take_fallbacks();
+    let stale = repo
+        .indexed_or_scan("erase-a", source, &initial.observed_epoch)
+        .await;
+    MAX_INDEXED_TARGETS_OVERRIDE.with(|max| max.set(None));
+    assert!(
+        matches!(stale,Err(crate::StorageError::Conflict(code)) if code == "canonical_epoch_changed")
+    );
+    assert_eq!(super::shadow_tally::take_fallbacks(), 0);
 }

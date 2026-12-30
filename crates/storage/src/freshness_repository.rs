@@ -9,7 +9,7 @@ use surrealdb::sql::Value;
 
 use elephant_types::records::base::{BaseFields, Provenance, Security, SubjectsState};
 use elephant_types::records::entity::Entity;
-use elephant_types::records::freshness::{DecayModel, Freshness, FreshnessFactors};
+use elephant_types::records::freshness::{DecayModel, Freshness, FreshnessFactors, ReviewBasis};
 use elephant_types::{Link, RecordId};
 
 use crate::client::StorageClient;
@@ -37,6 +37,7 @@ pub(crate) const FRESHNESS_PROJECTION: &str = r"
     subjects,
     subjects_state,
     target,
+    assertion_review,
     target_type,
     decay_model,
     score,
@@ -63,6 +64,7 @@ pub(crate) struct FreshnessDb {
     subjects: Option<Vec<Link<Entity>>>,
     subjects_state: Option<SubjectsState>,
     target: Option<String>,
+    assertion_review: Option<elephant_types::records::freshness::AssertionReview>,
     target_type: Option<String>,
     decay_model: Option<DecayModel>,
     score: Option<f32>,
@@ -100,6 +102,7 @@ impl TryFrom<FreshnessDb> for Freshness {
             target: db
                 .target
                 .ok_or_else(|| StorageError::QueryError("Missing target".to_string()))?,
+            assertion_review: db.assertion_review,
             target_type: db
                 .target_type
                 .ok_or_else(|| StorageError::QueryError("Missing target_type".to_string()))?,
@@ -134,6 +137,12 @@ impl FreshnessRepository {
     /// Converts a Freshness to a SurrealDB value for insertion.
     pub(crate) fn freshness_to_value(item: &Freshness) -> StorageResult<surrealdb::sql::Value> {
         let mut obj = crate::surreal::base_fields_to_object(&item.base)?;
+        if let Some(review) = &item.assertion_review {
+            obj.insert(
+                "assertion_review".into(),
+                crate::surreal::json_to_surreal(serde_json::json!(review))?,
+            );
+        }
         obj.insert("target".to_string(), item.target.clone().into());
         obj.insert("target_type".to_string(), item.target_type.clone().into());
         obj.insert(
@@ -200,7 +209,7 @@ impl Repository<Freshness> for FreshnessRepository {
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {FRESHNESS_PROJECTION} FROM freshness WHERE id = $id"),
+                &format!("SELECT {FRESHNESS_PROJECTION} FROM $id WHERE meta::tb(id) = 'freshness'"),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(&record.base.id) },
             )
             .await?;
@@ -225,7 +234,7 @@ impl Repository<Freshness> for FreshnessRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {FRESHNESS_PROJECTION} FROM freshness WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {FRESHNESS_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'freshness'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -360,6 +369,7 @@ impl FreshnessRepository {
             items.retain(|item| {
                 item.base.space_id == space_id
                     && item.base.deleted_at.is_none()
+                    && item.assertion_review.is_none()
                     && item.next_review_at.is_none_or(|next| next <= now)
             });
             items.sort_by_key(|item| {
@@ -379,6 +389,7 @@ impl FreshnessRepository {
             "SELECT {FRESHNESS_PROJECTION} FROM freshness \
              WHERE space_id = $space_id \
              AND deleted_at IS NONE \
+             AND assertion_review IS NONE \
              AND (next_review_at IS NONE OR next_review_at <= $now) \
              ORDER BY next_review_at ASC \
              LIMIT {limit}"
@@ -395,6 +406,46 @@ impl FreshnessRepository {
             )
             .await?;
 
+        let items: Vec<FreshnessDb> = response
+            .take(0)
+            .map_err(|e| StorageError::QueryError(format!("Failed to parse freshnesses: {e}")))?;
+
+        items.into_iter().map(Freshness::try_from).collect()
+    }
+
+    /// Live cancellation candidates from the first pass. The caller verifies agreement.
+    ///
+    /// Asked for on the read path, so the database selects them in one pass:
+    /// paging through [`Repository::list`] scans the table again for each page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails or a row cannot be decoded.
+    pub(crate) async fn list_cancellations(&self, space_id: &str) -> StorageResult<Vec<Freshness>> {
+        if let Some(store) = self.client.embedded_store() {
+            let mut items = store.scan::<Freshness>().await?;
+            items.retain(|item| {
+                item.base.space_id == space_id
+                    && item.base.deleted_at.is_none()
+                    && item
+                        .assertion_review
+                        .as_ref()
+                        .and_then(|review| review.passes.as_ref())
+                        .is_some_and(|passes| passes[0].basis == ReviewBasis::Cancellation)
+            });
+            return Ok(items);
+        }
+
+        let query = format!(
+            "SELECT {FRESHNESS_PROJECTION} FROM freshness \
+             WHERE space_id = $space_id \
+             AND deleted_at IS NONE \
+             AND assertion_review.passes[0].basis = 'cancellation'"
+        );
+        let mut response = self
+            .client
+            .query_bind(&query, crate::bindings! { "space_id" => space_id })
+            .await?;
         let items: Vec<FreshnessDb> = response
             .take(0)
             .map_err(|e| StorageError::QueryError(format!("Failed to parse freshnesses: {e}")))?;
@@ -550,6 +601,7 @@ mod tests {
             computed_at: Utc::now(),
             next_review_at: None,
             demote: false,
+            assertion_review: None,
             demotion_threshold: None,
         }
     }
@@ -647,5 +699,82 @@ mod tests {
 
         let retrieved = repo.get("test_space", &id).await.unwrap();
         assert!(retrieved.is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_lookup_checks_table_and_space_even_for_deleted_reads() {
+        let repo = setup_test_repo().await;
+        let item = repo.create(create_test_freshness()).await.unwrap();
+        let id = item.base.id;
+        let foreign = RecordId::new(TableName::Entity, id.id());
+        // FROM $id can address another table even when the UUID and space match.
+        repo.client
+            .query_bind_checked(
+                "CREATE $id SET space_id = 'test_space'",
+                crate::bindings! { "id" => crate::surreal::thing_from_record_id(&foreign) },
+            )
+            .await
+            .unwrap();
+
+        for (space, key) in [("test_space", &foreign), ("other_space", &id)] {
+            assert!(repo.get(space, key).await.unwrap().is_none());
+            assert!(repo
+                .get_including_deleted(space, key)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        repo.delete("test_space", &id).await.unwrap();
+        let deleted = repo
+            .get_including_deleted("test_space", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(repo);
+        assert!(deleted.base.deleted_at.is_some());
+    }
+
+    fn reviewed(space: &str, basis: &str) -> Freshness {
+        let pass = serde_json::json!({
+            "state": "likely_lapsed", "basis": basis, "statement_class": "dated_occurrence", "unconfirmed": false,
+            "review_by": null, "rationale": "", "uncertainty": "", "evidence": [],
+        });
+        let mut item = create_test_freshness();
+        item.base.space_id = space.to_string();
+        item.target = format!("assertion:{}", uuid::Uuid::new_v4());
+        item.assertion_review = Some(
+            serde_json::from_value(serde_json::json!({
+                "receipt_id": "receipt", "inputs": {}, "passes": [pass, pass],
+                "assessment": {"version": "v1", "state": "likely_lapsed", "reviewer": "test",
+                    "as_of": "2026-12-20T00:00:00Z", "evidence": []},
+            }))
+            .unwrap(),
+        );
+        item
+    }
+
+    /// The read path asks for these on every request that meets a dated change.
+    #[tokio::test]
+    async fn only_live_cancellations_of_the_space_are_selected() {
+        let repo = setup_test_repo().await;
+        let wanted = reviewed("test_space", "cancellation");
+        let withdrawn = reviewed("test_space", "cancellation");
+        let withdrawn_id = withdrawn.base.id.clone();
+        for item in [
+            wanted.clone(),
+            withdrawn,
+            reviewed("test_space", "correction"),
+            reviewed("other_space", "cancellation"),
+            create_test_freshness(),
+        ] {
+            repo.create(item).await.unwrap();
+        }
+        repo.delete("test_space", &withdrawn_id).await.unwrap();
+
+        let found = repo.list_cancellations("test_space").await.unwrap();
+        drop(repo);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].target, wanted.target);
+        assert_eq!(found[0].assertion_review, wanted.assertion_review);
     }
 }

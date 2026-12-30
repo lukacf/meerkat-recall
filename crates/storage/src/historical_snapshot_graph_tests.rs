@@ -157,6 +157,7 @@ async fn exercise_snapshot(embedded: bool, owner_action: bool, citation: Citatio
                 include_str!("../../migrations/sql/033_space_processing.surql"),
                 include_str!("../../migrations/sql/034_storage_durability.surql"),
                 include_str!("../../migrations/sql/035_source_publication_manifest.surql"),
+                include_str!("../../migrations/sql/036_space_grants.surql"),
                 include_str!("../../migrations/sql/037_source_publication_manifest_history.surql"),
                 include_str!("../../migrations/sql/038_source_index_visibility.surql"),
                 include_str!("../../migrations/sql/039_private_reference_fence.surql"),
@@ -173,6 +174,7 @@ async fn exercise_snapshot(embedded: bool, owner_action: bool, citation: Citatio
         let assertion_id=RecordId::new_v4(TableName::Assertion);
         if citation!=Citation::Readable {
             // A snapshot row reaching the assertion only through its closure.
+            entity.summary = Some("Original factual summary".into());
             entity.handles.push(elephant_types::records::entity::Handle {platform:"original".into(),username:"reference".into(),confidence:None,verified:false,first_seen:None,last_seen:None,evidence:vec![assertion_id.clone()]});
         }
         // The empty span cites an existing document; an absent revision is
@@ -282,6 +284,36 @@ async fn exercise_snapshot(embedded: bool, owner_action: bool, citation: Citatio
     assert_eq!(assertion.base.provenance.sources.len(), 0);
     assert!(assertion.base.provenance.work_run_id.is_some());
     if citation != Citation::Readable {
+        // A private identity profile can omit the handle that reaches the
+        // stricter document. Full projections below must still refuse it.
+        let anchor_reader = ReadEligibility::new(storage.clone());
+        assert!(
+            Box::pin(anchor_reader.identity_anchor_in_batch(&entity, &adult))
+                .await
+                .unwrap()
+        );
+        anchor_reader.verify_current().await.unwrap();
+        for denied in [&entity.base.id, &receipt.source_id] {
+            let reader = ReadEligibility::new(storage.clone());
+            assert!(!Box::pin(
+                reader.identity_anchor_in_batch(&entity, &|base| &base.id != denied)
+            )
+            .await
+            .unwrap());
+        }
+        let mut edited = entity.clone();
+        edited.summary = Some("Unsupported edit".into());
+        assert!(!Box::pin(
+            ReadEligibility::new(storage.clone()).identity_anchor_in_batch(&edited, &everyone)
+        )
+        .await
+        .unwrap());
+        Box::pin(assert_private_anchor_profile(
+            &storage,
+            &entity,
+            &independent,
+        ))
+        .await;
         Box::pin(assert_cited_document_bounds_readers(
             &storage, &assertion, &event, &truth, &attribute, &rel, &entity,
         ))
@@ -513,6 +545,91 @@ async fn a_stricter_cited_document_bounds_every_snapshot_route_both_backends() {
             Box::pin(exercise_snapshot(embedded, false, citation)).await;
         }
     }
+}
+
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the fixture and its repository handles alive through all assertions"
+)]
+async fn assert_private_anchor_profile(storage: &StorageClient, anchor: &Entity, other: &Entity) {
+    use crate::identity_review::{material, review_material, ReviewInput, REVIEWER};
+    use crate::protected_identity::EntityPair;
+    use crate::space_grant_repository::SpaceGrantRepository;
+    use elephant_types::space_grant::SpaceGrant;
+    let space = &anchor.base.space_id;
+    let pair = EntityPair::new(anchor.base.id.clone(), other.base.id.clone()).unwrap();
+    let grants = SpaceGrantRepository::new(storage.clone());
+    let grant = grants
+        .replace(
+            SpaceGrant {
+                space_id: space.clone(),
+                subject: REVIEWER.into(),
+                active: true,
+                generation: String::new(),
+                scopes: [
+                    "review:identity".into(),
+                    format!("anchor:identity:{}", anchor.base.id),
+                ]
+                .into(),
+                updated_at: Utc::now(),
+                updated_by: "fixture".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        Box::pin(material(storage, space, &pair, &[], &grant, &adult))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let ReviewInput::Available(body) = Box::pin(review_material(
+        storage,
+        space,
+        &pair,
+        &[],
+        &grant,
+        &adult,
+        false,
+    ))
+    .await
+    .unwrap() else {
+        panic!("delegated anchor unavailable")
+    };
+    let index = usize::from(pair.right == anchor.base.id);
+    assert!(body.limited_anchor);
+    assert_eq!(body.missing[index], None);
+    assert_eq!(
+        body.context["records"][index],
+        serde_json::json!({
+            "id":anchor.base.id, "name":anchor.display_name, "type":anchor.entity_type, "summary":anchor.summary
+        })
+    );
+    let mut revoked = grant.clone();
+    revoked.active = false;
+    grants
+        .replace(revoked, Some(&grant.generation))
+        .await
+        .unwrap();
+    assert!(matches!(
+        Box::pin(review_material(
+            storage,
+            space,
+            &pair,
+            &[],
+            &grant,
+            &adult,
+            false
+        ))
+        .await
+        .unwrap(),
+        ReviewInput::Skipped {
+            reason: "endpoint_hidden",
+            stage: "snapshot_closure",
+            ..
+        }
+    ));
 }
 
 /// A caller denied the stricter cited document reads nothing derived from

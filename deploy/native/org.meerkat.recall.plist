@@ -3,6 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>org.meerkat.recall</string>
+  <key>ProcessType</key><string>Interactive</string>
   <key>ProgramArguments</key>
   <array><string>__INSTALL_DIR__/meerkat-recall</string><string>serve</string><string>--shutdown-timeout-seconds</string><string>60</string></array>
   <key>WorkingDirectory</key><string>__STATE_DIR__</string>

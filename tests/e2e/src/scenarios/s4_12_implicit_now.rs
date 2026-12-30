@@ -170,6 +170,8 @@ async fn scenario_s4_12_implicit_now() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     let created_implicit = assertion_repo.create(assertion_implicit).await?;
@@ -266,6 +268,8 @@ async fn scenario_s4_12_implicit_now() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     let created_explicit = assertion_repo.create(assertion_explicit).await?;

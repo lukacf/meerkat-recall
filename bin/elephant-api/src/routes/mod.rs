@@ -25,6 +25,7 @@ pub mod spaces;
 pub mod system;
 pub mod timeline;
 pub mod truth_slots;
+pub(super) mod viewer_disclosure;
 pub mod work_items;
 
 // Directory callers can stop after an authorized lookahead. Existing search
@@ -35,6 +36,8 @@ struct SearchPageRequest<T> {
     filters: T,
     #[serde(default = "include_search_total")]
     include_total: bool,
+    #[serde(default)]
+    include_disclosure: bool,
 }
 
 const fn include_search_total() -> bool {
@@ -48,6 +51,8 @@ struct SearchPage<T> {
     has_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disclosure: Option<String>,
 }
 
 pub use assertions::assertion_routes;

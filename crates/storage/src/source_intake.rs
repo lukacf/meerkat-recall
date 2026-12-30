@@ -5,7 +5,7 @@
 
 use elephant_types::publication::{
     OperationReceipt, OperationState, PublicationFence, SourceAuthorizationSnapshot, SourceHead,
-    SourcePrecondition, SourceVisibility, MAX_SOURCE_TEXT_BYTES,
+    SourcePrecondition, SourceReview, SourceVisibility, MAX_SOURCE_TEXT_BYTES,
 };
 use elephant_types::records::{Doc, DocMediaLocation, MediaAsset, Source};
 use elephant_types::{Link, RecordId, TableName};
@@ -37,6 +37,9 @@ pub fn public_source_projection(mut source: Source) -> Source {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntakeControl {
+    /// Authenticated editorial decision accompanying this source write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<SourceReview>,
     /// Caller-selected immutable input revision; omitted creates derive one.
     #[serde(default)]
     pub revision_id: Option<String>,
@@ -72,6 +75,24 @@ impl IntakeControl {
             return Err(StorageError::DataIntegrityError(
                 "replacement requires revision_id, idempotency_key and expected_generation".into(),
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_review(&self, actor: Option<&str>) -> StorageResult<()> {
+        if let Some(review) = &self.decision {
+            let invalid = || {
+                elephant_types::TypeError::ValidationError(
+                    "Source decision requires a verified caller and an explicit revision".into(),
+                )
+            };
+            review.validate(
+                actor.ok_or_else(invalid)?,
+                self.revision_id.as_deref().ok_or_else(invalid)?,
+            )?;
+            if review.decision_renewed_from.is_some() {
+                return Err(invalid().into());
+            }
         }
         Ok(())
     }
@@ -277,6 +298,7 @@ pub struct PreparedSourceIntake {
     authorized_documents: Vec<Doc>,
     manifest_observation: Option<DocumentManifestObservation>,
     request: AcceptSourceRevision,
+    decision: crate::source_publication::RevisionDecision,
 }
 
 #[derive(Debug, Clone)]
@@ -447,10 +469,27 @@ impl PreparedSourceIntake {
     /// method only reads; assets are written under the accepted head fence.
     pub async fn prepare_with_assets(
         storage: &StorageClient,
-        mut source: Source,
+        source: Source,
         control: IntakeControl,
         assets: &[MediaAsset],
     ) -> StorageResult<Self> {
+        let mut prepared = Box::pin(Self::prepare_authenticated(
+            storage, source, control, assets, None,
+        ))
+        .await?;
+        prepared.decision = crate::source_publication::RevisionDecision::Retain;
+        Ok(prepared)
+    }
+
+    /// Prepare a transport-authenticated decision while retaining the original document and contact guards.
+    pub async fn prepare_authenticated(
+        storage: &StorageClient,
+        mut source: Source,
+        control: IntakeControl,
+        assets: &[MediaAsset],
+        actor: Option<&str>,
+    ) -> StorageResult<Self> {
+        control.validate_review(actor)?;
         control.validate_acceptance()?;
         if source.base.space_id.trim().is_empty() || source.base.deleted_at.is_some() {
             return Err(StorageError::DataIntegrityError(
@@ -484,7 +523,10 @@ impl PreparedSourceIntake {
         }
         // Generated record IDs, render keys and audit times are not caller intent.
         // Security, subjects, source timestamp and extraction guidance ARE intent.
-        let fingerprint = fingerprint(&source)?;
+        let fingerprint = crate::source_publication::decision_fingerprint(
+            fingerprint(&source)?,
+            control.decision.as_ref(),
+        )?;
         let revision_id = control
             .revision_id
             .unwrap_or_else(|| format!("input-{fingerprint}"));
@@ -545,6 +587,7 @@ impl PreparedSourceIntake {
             authorized_documents: Vec::new(),
             manifest_observation: observations.manifest,
             request,
+            decision: crate::source_publication::RevisionDecision::Submitted(control.decision),
         })
     }
 
@@ -855,7 +898,18 @@ impl PreparedSourceIntake {
             }
         } else {
             (
-                Box::pin(repo.accept_with_document_guards(self.request, &guards, contact)).await?,
+                Box::pin(repo.accept_inner_outcome(
+                    self.request,
+                    None,
+                    None,
+                    contact,
+                    None,
+                    Some(&guards),
+                    None,
+                    self.decision,
+                ))
+                .await?
+                .into_receipt(),
                 false,
             )
         };
@@ -1165,6 +1219,12 @@ impl PreparedSourceRetraction {
         authorized_document: Option<&Doc>,
     ) -> StorageResult<Self> {
         control.validate()?;
+        if control.decision.is_some() {
+            return Err(elephant_types::TypeError::ValidationError(
+                "Retraction has no decision input".into(),
+            )
+            .into());
+        }
         let generation = control.expected_generation.ok_or_else(|| {
             StorageError::DataIntegrityError("retract requires intake.expected_generation".into())
         })?;
@@ -1266,6 +1326,12 @@ impl PreparedSourceRestore {
         control: &IntakeControl,
         actor: &str,
     ) -> StorageResult<Option<Self>> {
+        if control.decision.is_some() {
+            return Err(elephant_types::TypeError::ValidationError(
+                "Restore retains the original decision".into(),
+            )
+            .into());
+        }
         let repository = SourcePublicationRepository::new(storage.clone());
         let Some(recorded) = repository
             .recorded_restore(&source.base.space_id, &source.base.id)
@@ -2159,6 +2225,7 @@ mod tests {
                 revision_id: Some("next-real-staging-head".into()),
                 idempotency_key: Some("next-real-staging-head".into()),
                 expected_generation: Some(accepted.publication.generation.clone()),
+                decision: None,
             },
         ))
         .await
@@ -2259,6 +2326,7 @@ mod tests {
             revision_id: Some("original-sealed".into()),
             idempotency_key: Some("original-sealed".into()),
             expected_generation: None,
+            decision: None,
         };
         let prepared = PreparedSourceIntake::prepare(&storage, input.clone(), control.clone())
             .await
@@ -2355,6 +2423,7 @@ mod tests {
                 revision_id: Some("fresh-after-loss".into()),
                 idempotency_key: Some("fresh-after-loss".into()),
                 expected_generation: Some(first.publication.generation.clone()),
+                decision: None,
             },
         )
         .await
@@ -2429,6 +2498,7 @@ mod tests {
                 revision_id: Some("legacy-doc-r2".into()),
                 idempotency_key: Some("legacy-doc-r2".into()),
                 expected_generation: Some(accepted.publication.generation.clone()),
+                decision: None,
             },
         )
         .await
@@ -2533,6 +2603,7 @@ mod tests {
             revision_id: Some("r2".into()),
             idempotency_key: Some("replace-2".into()),
             expected_generation: Some(first.publication.generation.clone()),
+            decision: None,
         };
         let next = PreparedSourceIntake::prepare(
             &storage,
@@ -2666,6 +2737,7 @@ mod tests {
                 revision_id: Some("r2".into()),
                 idempotency_key: Some("r2".into()),
                 expected_generation: Some(accepted.publication.generation),
+                decision: None,
             },
         )
         .await
@@ -2715,6 +2787,7 @@ mod tests {
                 revision_id: Some("guarded-doc-r2".into()),
                 idempotency_key: Some("guarded-doc-r2".into()),
                 expected_generation: Some(accepted.publication.generation.clone()),
+                decision: None,
             },
         )
         .await
@@ -2742,6 +2815,7 @@ mod tests {
                     revision_id: None,
                     idempotency_key: Some("stale-document-retract".into()),
                     expected_generation: Some(accepted.publication.generation.clone()),
+                    decision: None,
                 },
                 "test",
                 Some(&observed),
@@ -2800,6 +2874,7 @@ mod tests {
                 revision_id: Some("auto-doc-r2".into()),
                 idempotency_key: Some("auto-doc-r2".into()),
                 expected_generation: Some(first.publication.generation.clone()),
+                decision: None,
             },
         )
         .await
@@ -2879,6 +2954,7 @@ mod tests {
             revision_id: Some("after-unstaged".into()),
             idempotency_key: Some("after-unstaged".into()),
             expected_generation: Some(original.generation.clone()),
+            decision: None,
         };
         let next = PreparedSourceIntake::prepare(
             &storage,
@@ -3144,6 +3220,7 @@ mod tests {
                 revision_id: Some("stale-media".into()),
                 idempotency_key: Some("stale-media".into()),
                 expected_generation: Some("wrong-generation".into()),
+                decision: None,
             },
             &[asset],
         )

@@ -468,10 +468,14 @@ async fn seed(storage: &StorageClient) -> Result<SeededDemo> {
             .await
             .context("failed to compile demo entity projection")?;
     }
-    SourceViewCompiler::new(storage.clone())
-        .compile(SPACE_ID, &source_id, SourceViewLimits::default(), false)
-        .await
-        .context("failed to compile demo source projection")?;
+    Box::pin(SourceViewCompiler::new(storage.clone()).compile(
+        SPACE_ID,
+        &source_id,
+        SourceViewLimits::default(),
+        false,
+    ))
+    .await
+    .context("failed to compile demo source projection")?;
     let topic = GraphViewCompiler::new(storage.clone())
         .compile(SPACE_ID, &definition_id, false)
         .await
@@ -540,6 +544,8 @@ fn demo_assertion(
         subject_entity_type: None,
         object_entity_type: None,
         significance: Some("high".to_string()),
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     })
 }

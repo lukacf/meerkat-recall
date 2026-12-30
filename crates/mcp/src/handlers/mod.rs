@@ -374,12 +374,12 @@ impl ToolDispatcher {
             };
             let attempts = elephant_storage::read_eligibility::READ_FENCE_ATTEMPTS;
             let fenced = if let Some(deadline) = self.context.read_deadline {
-                elephant_storage::read_eligibility::with_bounded_read_fence_retry(
+                Box::pin(elephant_storage::read_eligibility::with_bounded_read_fence_retry(
                     self.context.storage.clone(),
                     deadline,
                     attempts,
                     attempt,
-                )
+                ))
                 .await
                 .map_err(|elephant_storage::read_eligibility::ReadDeadlineExceeded| {
                     tracing::warn!(
@@ -397,11 +397,11 @@ impl ToolDispatcher {
                     ))
                 })?
             } else {
-                elephant_storage::read_eligibility::with_read_fence_retry(
+                Box::pin(elephant_storage::read_eligibility::with_read_fence_retry(
                     self.context.storage.clone(),
                     attempts,
                     attempt,
-                )
+                ))
                 .await
             };
             fenced.map_err(|error| {

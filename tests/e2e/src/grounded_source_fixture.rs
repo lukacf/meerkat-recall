@@ -83,6 +83,16 @@ impl GroundedSourceFixture {
         title: &str,
         text: &str,
     ) -> anyhow::Result<AcceptedSourceIntake> {
+        Box::pin(self.accept_decided_text(storage, title, text, None)).await
+    }
+
+    async fn accept_decided_text(
+        &self,
+        storage: &StorageClient,
+        title: &str,
+        text: &str,
+        decision: Option<elephant_types::publication::SourceReview>,
+    ) -> anyhow::Result<AcceptedSourceIntake> {
         let mut source = Source::new(
             BaseFields::new(
                 RecordId::new_v4(TableName::Source),
@@ -103,14 +113,17 @@ impl GroundedSourceFixture {
             metadata: serde_json::json!({}),
         })?;
         source.set_requested_ingest_mode(IngestMode::Graph);
-        let prepared = Box::pin(PreparedSourceIntake::prepare(
+        let prepared = Box::pin(PreparedSourceIntake::prepare_authenticated(
             storage,
             source,
             IntakeControl {
+                decision,
                 revision_id: Some("fixture-revision-1".into()),
                 idempotency_key: Some(format!("fixture:{}", uuid::Uuid::new_v4())),
                 expected_generation: None,
             },
+            &[],
+            Some("grounded-e2e-fixture"),
         ))
         .await?;
         let accepted = Box::pin(prepared.accept(storage)).await?;
@@ -300,6 +313,7 @@ pub async fn fixture_published_revision(
 /// semantic tuple. It cannot approve another relation merely for sharing words.
 pub struct EmploymentExtractor {
     manifest: PluginManifest,
+    expected_hint: Option<(elephant_types::publication::StatementClass, bool)>,
 }
 impl EmploymentExtractor {
     #[expect(
@@ -309,6 +323,7 @@ impl EmploymentExtractor {
     pub fn new() -> Self {
         Self {
             manifest: DefaultExtractor::new().manifest().clone(),
+            expected_hint: None,
         }
     }
 }
@@ -338,7 +353,9 @@ impl AssertionSupportVerifier for EmploymentSupport {
                     && candidate.claim["event_precision"].is_null()
                     && candidate.claim["event_lineage"].is_null()
                     && candidate.claim["event_time"].is_null()
-                    && candidate.claim["event_title"].is_null(),
+                    && candidate.claim["event_title"].is_null()
+                    && (candidate.claim["temporal_scope"].is_null()
+                        || candidate.claim["temporal_scope"] == serde_json::json!({"kind":"standing_fact", "basis":"Alice works at Acme Corp.","expected_end":null,"unconfirmed":false})),
             })
             .collect())
     }
@@ -352,6 +369,11 @@ impl Extractor for EmploymentExtractor {
         &self,
         ctx: ExtractionContext,
     ) -> Result<ExtractionResult, elephant_pipeline::PipelineError> {
+        if self.expected_hint.is_some() && self.expected_hint != ctx.document_class {
+            return Err(elephant_pipeline::PipelineError::ValidationError(
+                "extractor did not receive the admitted typed document hint".into(),
+            ));
+        }
         let quote = "Alice works at Acme Corp.";
         let Some(start) = ctx.node_text.find(quote) else {
             return Ok(ExtractionResult::empty("employment-known-answer-v1".into()));
@@ -378,6 +400,14 @@ impl Extractor for EmploymentExtractor {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: self.expected_hint.map(|_| {
+                elephant_types::records::assertion::TemporalScope {
+                    kind: elephant_types::records::assertion::TemporalKind::StandingFact,
+                    basis: quote.into(),
+                    expected_end: None,
+                    unconfirmed: Some(false),
+                }
+            }),
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: Some("person".into()),
@@ -484,7 +514,7 @@ pub async fn reextract_employment_via_mcp(
 }
 
 #[cfg(test)]
-mod render_proof_tests {
+pub(crate) mod render_proof_tests {
     use super::*;
     use elephant_storage::read_eligibility::ReadEligibility;
     use elephant_storage::source_publication::SourcePublicationRepository;
@@ -1495,6 +1525,7 @@ mod render_proof_tests {
             &storage,
             next_source,
             IntakeControl {
+                decision: None,
                 revision_id: Some("render-proof-replacement".into()),
                 idempotency_key: Some("render-proof-replacement-original".into()),
                 expected_generation: Some(accepted.publication.generation.clone()),
@@ -1690,5 +1721,611 @@ mod render_proof_tests {
             true,
         ))
         .await
+    }
+    pub(crate) async fn claim_review_request(
+        router: &axum::Router,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> anyhow::Result<(axum::http::StatusCode, serde_json::Value)> {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&body)?))?;
+        let res = router.clone().oneshot(req).await?;
+        let status = res.status();
+        let data = axum::body::to_bytes(res.into_body(), 1_000_000).await?;
+        Ok((status, serde_json::from_slice(&data)?))
+    }
+
+    pub(crate) fn review_router(
+        storage: &StorageClient,
+        principal: elephant_api::auth::Principal,
+    ) -> axum::Router {
+        use elephant_api::routes::{
+            assertions::{assertion_routes, AssertionsState},
+            public_sources::{public_source_routes, PublicSourcesState},
+            timeline::{timeline_routes, TimelineState},
+        };
+        use elephant_api::{authz::AuthzService, runtime::RuntimeManager};
+        let authz = Arc::new(AuthzService::new());
+        assertion_routes()
+            .with_state(Arc::new(AssertionsState::new(
+                storage.clone(),
+                authz.clone(),
+            )))
+            .merge(
+                timeline_routes()
+                    .with_state(Arc::new(TimelineState::new(storage.clone(), authz.clone()))),
+            )
+            .merge(
+                public_source_routes().with_state(Arc::new(PublicSourcesState::new(
+                    storage.clone(),
+                    authz,
+                    Arc::new(RuntimeManager::new_preconfigured(storage.clone())),
+                ))),
+            )
+            .layer(axum::Extension(principal))
+    }
+
+    async fn assert_review_settlement(
+        storage: &StorageClient,
+        space: &str,
+        target: &elephant_types::records::Assertion,
+    ) -> anyhow::Result<()> {
+        use axum::http::StatusCode;
+        use elephant_storage::space_grant_repository::SpaceGrantRepository;
+        use serde_json::{json, Value};
+        let router = review_router(
+            storage,
+            elephant_api::auth::Principal {
+                subject: "case-reviewer".into(),
+                space_id: Some(space.into()),
+                bypass_abac: true,
+                ..Default::default()
+            },
+        );
+        let path = format!("/v1/assertions/{}/currentness", target.base.id);
+        let inputs = format!("/v1/assertions/{}/review-input", target.base.id);
+        let queue = format!("/v1/spaces/{space}/sources?review_due=true");
+        let (status, _) = claim_review_request(&router, "GET", &inputs, Value::Null).await?;
+        anyhow::ensure!(status == StatusCode::FORBIDDEN);
+        let grants = SpaceGrantRepository::new(storage.clone());
+        let grant = grants
+            .replace(
+                elephant_types::space_grant::SpaceGrant {
+                    space_id: space.into(),
+                    subject: "case-reviewer".into(),
+                    generation: String::new(),
+                    active: true,
+                    scopes: ["review:source".into(), "read:source".into()]
+                        .into_iter()
+                        .collect(),
+                    updated_by: "operator".into(),
+                    updated_at: chrono::Utc::now(),
+                },
+                None,
+            )
+            .await?;
+        let (status, open) = claim_review_request(&router, "GET", &queue, Value::Null).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK
+                && open["sources"][0]["claims"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|row| row["assertion_id"] == json!(target.base.id))),
+            "open queue: {open}"
+        );
+        let (status, evidence) = claim_review_request(&router, "GET", &inputs, Value::Null).await?;
+        anyhow::ensure!(status == StatusCode::OK, "review input: {evidence}");
+        anyhow::ensure!(
+            evidence["required_inputs"][target.base.id.to_string()] == evidence["fingerprint"]
+        );
+        let mut outcome = json!({"expected_version":null,"inputs":evidence["required_inputs"],
+        "outcome":{"state":"likely_current","basis":"direct_evidence","statement_class":"standing_fact","unconfirmed":false,
+        "review_by":"2099-01-01T00:00:00Z","rationale":"Still employed according to the letter.","uncertainty":"",
+        "evidence":[target.base.id]}});
+        let (status, settled) =
+            claim_review_request(&router, "POST", &path, outcome.clone()).await?;
+        anyhow::ensure!(status == StatusCode::OK, "settlement: {settled}");
+        let (status, replay) =
+            claim_review_request(&router, "POST", &path, outcome.clone()).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK && replay == settled,
+            "duplicate: {replay}"
+        );
+        let (status, answered) = claim_review_request(&router, "GET", &queue, Value::Null).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK && answered["sources"].as_array().is_some_and(Vec::is_empty),
+            "answered queue: {answered}"
+        );
+        let (status, _) = claim_review_request(&router, "GET", &path, Value::Null).await?;
+        anyhow::ensure!(status == StatusCode::FORBIDDEN);
+        let mut owner = grant.clone();
+        owner.scopes.insert("read:review_reasons".into());
+        grants.replace(owner, Some(&grant.generation)).await?;
+        let (status, details) = claim_review_request(&router, "GET", &path, Value::Null).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK
+                && details["submitted"]["rationale"] == outcome["outcome"]["rationale"]
+        );
+        outcome["expected_version"] = settled["review_version"].clone();
+        outcome["outcome"]["state"] = json!("needs_confirmation");
+        outcome["outcome"]["basis"] = json!("insufficient_evidence");
+        let (status, next) = claim_review_request(&router, "POST", &path, outcome).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK && next != settled,
+            "revision: {next}"
+        );
+        let (status, reopened) = claim_review_request(&router, "GET", &queue, Value::Null).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK
+                && reopened["sources"][0]["claims"][0]["state"] == "needs_confirmation",
+            "reopened queue: {reopened}"
+        );
+        Ok(())
+    }
+
+    fn context_source_request(
+        revision: &str,
+        observed_at: &str,
+        metadata: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "revision": revision,
+            "text": format!("Alice works at Acme Corp.\nSource revision {revision}."),
+            "media_type": "text/plain",
+            "observed_at": observed_at,
+            "metadata": metadata,
+            "subjects_state": "complete",
+            "decision": {
+                "statement_class": "dated_occurrence",
+                "review_by": "2001-01-01T00:00:00Z",
+                "review_basis": "Review this employment source.",
+                "decision_revision": revision,
+                "unconfirmed": true,
+                "committed_at": "2026-01-01T00:00:00Z",
+                "committed_by": "case-reviewer"
+            }
+        })
+    }
+
+    async fn published_context(
+        router: &axum::Router,
+        queue: &str,
+        declared: Option<&str>,
+        observed: &str,
+        kind: &str,
+    ) -> anyhow::Result<(String, serde_json::Value)> {
+        use axum::http::StatusCode;
+        use serde_json::{json, Value};
+        let (status, page) = claim_review_request(router, "GET", queue, Value::Null).await?;
+        anyhow::ensure!(status == StatusCode::OK, "due inventory: {page}");
+        let claims = page["sources"][0]["claims"]
+            .as_array()
+            .context("missing due claims")?;
+        let [claim] = claims.as_slice() else {
+            anyhow::bail!("expected exactly one published due claim: {page}");
+        };
+        let id = claim["assertion_id"].as_str().context("missing claim id")?;
+        let path = format!("/v1/assertions/{id}/review-input");
+        let (status, input) = claim_review_request(router, "GET", &path, Value::Null).await?;
+        anyhow::ensure!(status == StatusCode::OK, "review input: {input}");
+        for row in [claim, &input] {
+            for (key, expected) in [
+                ("document_time", json!(declared)),
+                ("document_time_basis", json!(declared.map(|_| "authored"))),
+                ("document_date", Value::Null),
+                ("source_observed_at", json!(observed)),
+                ("source_kind", json!(kind)),
+                ("relative_reference", Value::Null),
+            ] {
+                anyhow::ensure!(
+                    row.get(key) == Some(&expected),
+                    "{key} expected {expected}, found {:?} for {id}",
+                    row.get(key)
+                );
+            }
+        }
+        Ok((path, input))
+    }
+
+    async fn check_published_document_context(storage: StorageClient) -> anyhow::Result<()> {
+        use axum::http::StatusCode;
+        use elephant_storage::space_grant_repository::SpaceGrantRepository;
+        use elephant_types::publication::StatementClass;
+        use serde_json::{json, Value};
+
+        elephant_migrations::apply_schema(&storage)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let fixture = GroundedSourceFixture::new(&storage, "review-document-context").await?;
+        let space = &fixture.space;
+        let scopes = [
+            "read:source",
+            "write:source",
+            "review:source",
+            "read:assertion",
+            "read:doc:raw",
+            "read:entity",
+        ];
+        SpaceGrantRepository::new(storage.clone())
+            .replace(
+                elephant_types::space_grant::SpaceGrant {
+                    space_id: space.clone(),
+                    subject: "case-reviewer".into(),
+                    generation: String::new(),
+                    active: true,
+                    scopes: scopes.iter().map(|s| (*s).into()).collect(),
+                    updated_by: "operator".into(),
+                    updated_at: chrono::Utc::now(),
+                },
+                None,
+            )
+            .await?;
+        let router = review_router(
+            &storage,
+            elephant_api::auth::Principal {
+                subject: "case-reviewer".into(),
+                space_id: Some(space.clone()),
+                scopes: scopes.iter().map(|s| (*s).into()).collect(),
+                ..Default::default()
+            },
+        );
+        let source = format!("/v1/spaces/{space}/sources/source-context");
+        let queue = format!("/v1/spaces/{space}/sources?review_due=true");
+        let mut extractor = EmploymentExtractor::new();
+        extractor.expected_hint = Some((StatementClass::DatedOccurrence, true));
+        let note_time = "2001-01-01T00:00:00Z";
+        let note_observed = "2003-01-01T00:00:00Z";
+        let connector_observed = "2026-01-01T00:00:00Z";
+        let note = context_source_request(
+            "A",
+            note_observed,
+            json!({
+                "timestamp":note_time,
+                "timestamp_basis":"authored",
+                "extraction_domain":"agent_note"
+            }),
+        );
+        let (status, first) = claim_review_request(&router, "PUT", &source, note).await?;
+        anyhow::ensure!(status == StatusCode::ACCEPTED, "source A: {first}");
+        Box::pin(fixture.drive(&storage, &extractor)).await?;
+        let (path, original) = published_context(
+            &router,
+            &queue,
+            Some(note_time),
+            note_observed,
+            "agent_note",
+        )
+        .await?;
+        assert_eq!(original["publication"]["revision_id"], "A");
+
+        let mut connector = context_source_request(
+            "B",
+            connector_observed,
+            json!({"timestamp":note_observed,"extraction_domain":"email"}),
+        );
+        connector["expected_generation"] = first["generation"].clone();
+        let (status, second) = claim_review_request(&router, "PUT", &source, connector).await?;
+        anyhow::ensure!(status == StatusCode::ACCEPTED, "source B: {second}");
+        let (status, pending) = claim_review_request(&router, "GET", &path, Value::Null).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK && pending == original,
+            "pending B changed the review input for published A: {pending}"
+        );
+        let (status, waiting) = claim_review_request(&router, "GET", &queue, Value::Null).await?;
+        anyhow::ensure!(
+            status == StatusCode::OK
+                && waiting["sources"][0]["claims"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty),
+            "an unrendered revision must be source-only in the due inventory: {waiting}"
+        );
+
+        Box::pin(fixture.drive(&storage, &extractor)).await?;
+        let (_, replacement) =
+            published_context(&router, &queue, None, connector_observed, "email").await?;
+        assert_eq!(replacement["publication"]["revision_id"], "B");
+        assert_ne!(replacement["fingerprint"], original["fingerprint"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_inputs_and_due_claims_use_only_the_published_document_context(
+    ) -> anyhow::Result<()> {
+        Box::pin(check_published_document_context(
+            StorageClient::new_embedded().await?,
+        ))
+        .await?;
+        Box::pin(check_published_document_context(
+            StorageClient::new_memory().await?,
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn claim_review_binds_the_exact_published_decision_across_pending_intake(
+    ) -> anyhow::Result<()> {
+        use elephant_storage::assertion_review::review_evidence;
+        use elephant_storage::AssertionRepository;
+        for storage in [
+            StorageClient::new_embedded().await?,
+            StorageClient::new_memory().await?,
+        ] {
+            elephant_migrations::apply_schema(&storage)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let fixture = GroundedSourceFixture::new(&storage, "review-published-input").await?;
+            let first = serde_json::from_value(
+                serde_json::json!({"statement_class":"dated_occurrence","review_by":"2001-01-01T00:00:00Z",
+                "review_basis":"private-review-reason","commit_reason":"private-keep-reason","unconfirmed":true,
+                "decision_revision":"fixture-revision-1","committed_at":"2026-01-01T00:00:00Z","committed_by":"grounded-e2e-fixture"}),
+            )?;
+            let intake = fixture
+                .accept_decided_text(
+                    &storage,
+                    "Employment letter",
+                    "Alice works at Acme Corp.",
+                    Some(first),
+                )
+                .await?;
+            let mut extractor = EmploymentExtractor::new();
+            extractor.expected_hint = Some((
+                elephant_types::publication::StatementClass::DatedOccurrence,
+                true,
+            ));
+            Box::pin(fixture.drive(&storage, &extractor)).await?;
+            let revision = fixture_published_revision(&storage, &intake).await?;
+            let claims = AssertionRepository::new(storage.clone())
+                .find_by_revision(&fixture.space, &revision, 10)
+                .await?;
+            let target = claims.first().context("missing real promoted assertion")?;
+            anyhow::ensure!(
+                target.temporal_scope.as_ref().is_some_and(|scope| {
+                    scope.kind == elephant_types::records::assertion::TemporalKind::StandingFact
+                        && scope.unconfirmed == Some(false)
+                }),
+                "claim did not retain its independently grounded class and uncertainty"
+            );
+            Box::pin(assert_review_settlement(&storage, &fixture.space, target)).await?;
+
+            let mut original_digest = None;
+            let mut replacement = None;
+            for pending in [false, true] {
+                if pending {
+                    let mut source = intake.source.clone();
+                    source.hash = AssertionValidator::hash_quote("Replacement note.");
+                    let mut template = source.manual_doc_template()?.context("missing template")?;
+                    template.doc_id = RecordId::new_v4(TableName::Doc).to_string();
+                    template.text = "Replacement note.".into();
+                    source.set_manual_doc_template(&template)?;
+                    let prepared = PreparedSourceIntake::prepare(
+                        &storage,
+                        source,
+                        IntakeControl {
+                            revision_id: Some("pending-input".into()),
+                            idempotency_key: Some("pending-input".into()),
+                            expected_generation: Some(intake.publication.generation.clone()),
+                            decision: None,
+                        },
+                    )
+                    .await?;
+                    replacement = Some(prepared.accept(&storage).await?);
+                }
+                let proof = review_evidence(&storage, target, &|_| true)
+                    .await?
+                    .context("missing readable grounded evidence")?;
+                if let Some(first) = &original_digest {
+                    anyhow::ensure!(
+                        &proof.digest == first,
+                        "pending intake changed the published evidence identity"
+                    );
+                } else {
+                    original_digest = Some(proof.digest.clone());
+                }
+                let typed = proof.document.context("published decision lost")?;
+                anyhow::ensure!(
+                    typed.decision_revision == "fixture-revision-1"
+                        && typed.committed_by == "grounded-e2e-fixture"
+                        && typed.unconfirmed
+                );
+                anyhow::ensure!(!serde_json::to_string(&typed)?.contains("private-"));
+                anyhow::ensure!(review_evidence(&storage, target, &|base| base.id
+                    != intake.source.base.id)
+                .await?
+                .is_none());
+            }
+            // Publish the unclassified replacement. Its review state is independent of the earlier decision.
+            let replacement = replacement.context("replacement acceptance missing")?;
+            elephant_pipeline::source_queue::enqueue_accepted_source(
+                &storage,
+                &replacement.source,
+                &replacement.publication,
+                "grounded-e2e-fixture",
+            )
+            .await?;
+            Box::pin(fixture.drive(&storage, &EmploymentExtractor::new())).await?;
+            anyhow::ensure!(review_evidence(&storage, target, &|_| true)
+                .await?
+                .is_none());
+            // Return the identical first source content with a new authenticated judgement.
+            let repo = elephant_storage::source_publication::SourcePublicationRepository::new(
+                storage.clone(),
+            );
+            let mut decision = repo
+                .revision_at_publication(&fixture.space, &intake.publication)
+                .await?
+                .and_then(|r| r.review)
+                .context("first decision absent")?;
+            decision.review_by = "2003-01-01T00:00:00Z".parse()?;
+            decision.statement_class = elephant_types::publication::StatementClass::Task;
+            decision.review_basis = "The returned text received a new review date.".into();
+            let prepare = PreparedSourceIntake::prepare_authenticated(
+                &storage,
+                intake.source.clone(),
+                IntakeControl {
+                    revision_id: Some(intake.publication.revision_id.clone()),
+                    idempotency_key: Some("returned-A".into()),
+                    expected_generation: Some(replacement.publication.generation.clone()),
+                    decision: Some(decision.clone()),
+                },
+                &[],
+                Some("grounded-e2e-fixture"),
+            )
+            .await?;
+            let returned = prepare.accept(&storage).await?;
+            elephant_pipeline::source_queue::enqueue_accepted_source(
+                &storage,
+                &returned.source,
+                &returned.publication,
+                "grounded-e2e-fixture",
+            )
+            .await?;
+            extractor.expected_hint = Some((decision.statement_class, true));
+            Box::pin(fixture.drive(&storage, &extractor)).await?;
+            let restored_revision = fixture_published_revision(&storage, &returned).await?;
+            let returned_claims = AssertionRepository::new(storage.clone())
+                .find_by_revision(&fixture.space, &restored_revision, 10)
+                .await?;
+            let current = returned_claims.first().context("missing returned claim")?;
+            let current_proof = review_evidence(&storage, current, &|_| true)
+                .await?
+                .and_then(|p| p.document)
+                .context("returned decision missing")?;
+            anyhow::ensure!(
+                current_proof.review_by == decision.review_by
+                    && current_proof.statement_class == decision.statement_class
+            );
+            let earlier = repo
+                .revision_at_publication(&fixture.space, &intake.publication)
+                .await?
+                .and_then(|r| r.review)
+                .context("earlier decision lost")?;
+            anyhow::ensure!(
+                earlier.statement_class != decision.statement_class
+                    && earlier.review_by != decision.review_by
+            );
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn independent_source_publications_nominate_equal_key_endpoints_for_review(
+    ) -> anyhow::Result<()> {
+        use elephant_pipeline::maintenance::{
+            identity_sweep::run_identity_sweep, IdentityModelBinding, MaintenanceConfig,
+        };
+        use elephant_storage::{EntityRepository, IdentityCandidateRepository};
+        use elephant_types::provider_binding::ModelOperation;
+        use elephant_types::records::IdentityCandidateStatus;
+
+        for storage in [
+            StorageClient::new_embedded().await?,
+            StorageClient::new_memory().await?,
+        ] {
+            elephant_migrations::apply_schema(&storage)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let fixture = GroundedSourceFixture::new(&storage, "published-identity").await?;
+            let extractor = EmploymentExtractor::new();
+            let mut ids = Vec::new();
+            let mut originals = Vec::new();
+            for label in ["first", "second"] {
+                let text = format!("Account {label}. Alice works at Acme Corp.");
+                let intake =
+                    Box::pin(fixture.publish_text(&storage, label, &text, &extractor)).await?;
+                let revision = fixture_published_revision(&storage, &intake).await?;
+                let entity = fixture_entity_for_revision(
+                    &storage,
+                    &fixture.space,
+                    &revision,
+                    "Alice",
+                    FixtureMentionRole::Subject,
+                )
+                .await?;
+                ids.push(entity.clone());
+                originals.push(
+                    EntityRepository::new(storage.clone())
+                        .get(&fixture.space, &entity)
+                        .await?
+                        .context("missing published Alice")?,
+                );
+            }
+            anyhow::ensure!(
+                ids[0] != ids[1] && originals[0].identity_keys == originals[1].identity_keys
+            );
+            provider_spy::edit(
+                &SpaceConfigRepository::new(storage.clone()),
+                &fixture.space,
+                |processing| {
+                    processing
+                        .bindings
+                        .remove(&ModelOperation::IdentityDisambiguation);
+                    Ok(())
+                },
+            )
+            .await?;
+            let result = Box::pin(run_identity_sweep(
+                &storage,
+                &fixture.space,
+                &MaintenanceConfig::default(),
+            ))
+            .await?;
+            anyhow::ensure!(
+                result.proposed > 0
+                    && result.auto_merged == 0
+                    && result.model_binding == Some(IdentityModelBinding::MissingBinding),
+                "{result:?}"
+            );
+            let candidate = IdentityCandidateRepository::new(storage.clone())
+                .find_by_entity_pair(&fixture.space, &ids[0], &ids[1])
+                .await?
+                .context("published endpoints not nominated")?;
+            anyhow::ensure!(
+                candidate.status == IdentityCandidateStatus::Pending
+                    && candidate.signals["review_state"] == "needs_adjudication"
+            );
+            let listed = Box::pin(
+                elephant_pipeline::maintenance::identity_sweep::visible_candidates(
+                    &storage,
+                    &fixture.space,
+                    None,
+                    2,
+                    |row| row.base.id == candidate.base.id,
+                    &|_, _| true,
+                ),
+            )
+            .await?;
+            anyhow::ensure!(
+                listed.len() == 1,
+                "an authorized reader lost the nomination between two published records"
+            );
+            let restricted = Box::pin(
+                elephant_pipeline::maintenance::identity_sweep::visible_candidates(
+                    &storage,
+                    &fixture.space,
+                    None,
+                    2,
+                    |row| row.base.id == candidate.base.id,
+                    &|_, scope| scope != "read:source",
+                ),
+            )
+            .await?;
+            anyhow::ensure!(
+                restricted.is_empty(),
+                "a source-restricted reader saw a nomination"
+            );
+            for original in originals {
+                anyhow::ensure!(
+                    EntityRepository::new(storage.clone())
+                        .get(&fixture.space, &original.base.id)
+                        .await?
+                        .as_ref()
+                        == Some(&original)
+                );
+            }
+        }
+        Ok(())
     }
 }

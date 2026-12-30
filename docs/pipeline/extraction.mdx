@@ -82,6 +82,24 @@ The extractor receives an `ExtractionContext` containing everything it needs:
 | `budget` | Token and wall-time limits for this extraction |
 | `doc_id` | Document ID for tool-based text access (agentic extractor only) |
 
+A staged extraction reads the source envelope accepted for that revision and its matching
+document template. A content instant requires `metadata.timestamp_basis` of `authored`,
+`sent` or `published`. A producer can supply `metadata.document_date` as YYYY-MM-DD
+when only the calendar day is known. Extraction and document-context grounding receive
+`metadata.observed_at` separately as source observation. The extraction agent and verifier
+leave an undated expression unresolved when the passage provides no calendar anchor.
+
+To identify another event that a relative expression refers to, supply both
+`metadata.relative_reference_time` (RFC 3339 including the offset) and
+`metadata.relative_reference_basis` (`authored`, `sent`, `published`, `received` or
+`modified`). For example, “within two days of receipt” can use a `received` reference.
+“Tomorrow” in an undated letter does not establish that it was written on the day of receipt.
+Source metadata supplies context. The passage must establish the event or obligation.
+
+A `device_frame` or `device_video` source may separately declare `source.metadata.captured_at`
+as an RFC 3339 instant. Capture provides an origin for elapsed offsets within the recording.
+An ordinary file timestamp can be a modification time and cannot supply that origin.
+
 ## Extractors
 
 ### Agentic Extractor (Meerkat-based)
@@ -99,7 +117,10 @@ The primary extractor, enabled via the `meerkat-extraction` feature flag. It use
 - **Budget enforcement:** the extractor uses the lower token and duration limits from its configuration and extraction context (defaults: 500,000 tokens and 600 seconds). The worker's lifecycle timeout is a separate bound; see [work queue configuration](/operations/deployment#pipeline-work-queue).
 - **Progress:** the extraction call returns a completed result to the worker. Inspect document pipeline status and work-run logs for stage progress; this is not a public stream of partially committed assertions.
 
-The agentic extractor can resolve ambiguities by querying the knowledge graph during extraction, reducing duplicate entity creation.
+The agentic extractor can consult the knowledge graph to interpret a mention. At
+publication, Recall reuses an entity only within the same source, grounded
+revision and authorization context. Two documents can therefore publish separate
+occurrences of the same person.
 
 ### Non-Active Fallbacks
 
@@ -536,7 +557,7 @@ That commit phase is what creates assertions, relationships, attributes, and eve
 
 <Steps>
   <Step title="Resolve Subject Entity">
-    Look up by `subject_entity_id` (if the LLM found a match) or by identity key (lowercased display name). Identity-key reuse is type-guarded: all matches are fetched and the incoming type (normalized first) must be compatible with the candidate's -- `topic` is the unknown bucket and acts as a wildcard, upgrading to the specific incoming type on reuse. Ambiguous or type-incompatible matches route to an LLM disambiguator using the current space's approved `promotion_disambiguation` binding; without one, incompatible types create a new entity rather than risking a false merge. Create if nothing matches.
+    Within the current support partition, look up by `subject_entity_id` (if the LLM found a match) or by identity key (lowercased display name). Identity-key reuse is type-guarded: all matches are fetched and the incoming type (normalized first) must be compatible with the candidate's -- `topic` is the unknown bucket and acts as a wildcard, upgrading to the specific incoming type on reuse. Ambiguous or type-incompatible matches route to an LLM disambiguator using the current space's approved `promotion_disambiguation` binding; without one, incompatible types create a new entity rather than risking a false merge. Create if nothing matches.
   </Step>
   <Step title="Resolve Object Entity">
     Same process for entity-to-entity assertions. Skipped for literal-valued assertions.

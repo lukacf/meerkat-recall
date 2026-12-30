@@ -219,6 +219,7 @@ async fn scenario_s4_9_freshness_sweep() -> anyhow::Result<()> {
         computed_at: now,
         next_review_at: Some(now + Duration::days(7)),
         demote: false,
+        assertion_review: None,
         demotion_threshold: None,
     };
     let created_freshness_fresh = freshness_repo.create(freshness_fresh).await?;
@@ -257,6 +258,7 @@ async fn scenario_s4_9_freshness_sweep() -> anyhow::Result<()> {
         computed_at: now - Duration::days(7), // Last computed a week ago
         next_review_at: Some(now),            // Due for review
         demote: false,
+        assertion_review: None,
         demotion_threshold: None,
     };
     let created_freshness_stale = freshness_repo.create(freshness_stale).await?;
@@ -406,6 +408,7 @@ async fn scenario_s4_9_freshness_sweep() -> anyhow::Result<()> {
         computed_at: now,
         next_review_at: Some(now + Duration::days(30)), // Review less frequently
         demote: true,                                   // Flagged for demotion
+        assertion_review: None,
         demotion_threshold: Some(demotion_threshold),
     };
     let created_freshness_ancient = freshness_repo.create(freshness_ancient).await?;

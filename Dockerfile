@@ -108,7 +108,7 @@ RUN ldd /usr/local/bin/meerkat-recall > /usr/share/meerkat-recall/runtime-depend
 COPY --from=builder /app/skills /usr/share/meerkat-recall/skills
 COPY LICENSE LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md /usr/share/licenses/meerkat-recall/
 COPY scripts/release/onnxruntime-notices/ /usr/share/licenses/meerkat-recall/onnxruntime-1.24.2/
-COPY scripts/release/meerkat-notices/ /usr/share/licenses/meerkat-recall/meerkat-0.9.18/
+COPY scripts/release/meerkat-notices/ /usr/share/licenses/meerkat-recall/meerkat-0.9.40/
 COPY scripts/release/provision-fastembed /usr/share/meerkat-recall/provision-fastembed
 COPY scripts/release/ARTIFACT_README.md /usr/share/meerkat-recall/README.md
 COPY scripts/release/README.md scripts/release/DARWIN_BUILDER.md /usr/share/meerkat-recall/scripts/release/
@@ -132,8 +132,6 @@ COPY vendor/surrealdb-2.6.5/LICENSE /usr/share/licenses/meerkat-recall/surrealdb
 COPY vendor/pdf-inspector /usr/share/meerkat-recall/third-party/pdf-inspector
 COPY vendor/surrealkv-0.9.3 /usr/share/meerkat-recall/third-party/surrealkv-0.9.3
 COPY vendor/surrealkv-0.9.3-backport.md vendor/surrealkv-0.9.3-backport.patch vendor/surrealkv-0.9.3-upstream-sha256.json /usr/share/meerkat-recall/third-party/
-COPY vendor/meerkat-llm-core-0.9.18 /usr/share/meerkat-recall/third-party/meerkat-llm-core-0.9.18
-COPY vendor/meerkat-llm-core-0.9.18-backport.md vendor/meerkat-llm-core-0.9.18-backport.patch vendor/meerkat-llm-core-0.9.18-upstream-sha256.json /usr/share/meerkat-recall/third-party/
 WORKDIR /var/lib/meerkat-recall
 USER 10001:10001
 ENV RUST_LOG=info ELEPHANT_HOST=0.0.0.0 ELEPHANT_PORT=3000 \

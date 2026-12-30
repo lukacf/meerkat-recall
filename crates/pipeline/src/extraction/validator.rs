@@ -199,6 +199,9 @@ impl AssertionValidator {
                 serialized.hash(&mut h);
             }
         }
+        if let Some(scope) = &assertion.temporal_scope {
+            scope.hash(&mut h);
+        }
         format!("assertion_{:x}", h.finish())
     }
 
@@ -279,6 +282,7 @@ mod tests {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,

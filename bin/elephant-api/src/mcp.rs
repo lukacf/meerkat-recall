@@ -932,9 +932,8 @@ fn log_tool_error(
 }
 
 #[expect(
-    clippy::large_futures,
     clippy::too_many_lines,
-    reason = "Preserve the ordered profile authorization and dispatch flow with its original future layout."
+    reason = "Preserve the ordered profile authorization and dispatch flow."
 )]
 async fn call_tool_for_profile_unlogged(
     state: &McpState,
@@ -1102,6 +1101,8 @@ fn legacy_response_error(result: &Value) -> Option<elephant_types::public_error:
         ErrorCode::ConflictGeneration => {
             "Record generation or immutable input changed; read current state"
         }
+        ErrorCode::IdentityDecisionStale => "Read the current identity pair before deciding",
+        ErrorCode::IdentityDecisionNotOwned => "Withdraw the exact version of your active answer",
         ErrorCode::SourceHasDependents => {
             "Other sources depend on this source; it cannot be removed while they exist"
         }
@@ -1640,6 +1641,133 @@ mod tests {
     use elephant_types::records::entity::{Entity, EntityType};
     use elephant_types::records::source::{Source, SourceType};
     use elephant_types::Link;
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture and its repository handles alive through all assertions"
+    )]
+    async fn docs_only_search_times_lexical_and_visibility_passes_without_embedding() {
+        let storage = StorageClient::new_memory().await.unwrap();
+        Box::pin(elephant_migrations::apply_schema(&storage))
+            .await
+            .unwrap();
+        let query = "householdcanary unmatchedcanary";
+        let fixture = toy_query_fixture::QueryFixture::install(
+            &storage,
+            "default",
+            vec![(query, vec![1.0, 0.0, 0.0])],
+        )
+        .await;
+        let principal =
+            crate::authz::AuthzService::new().to_abac_principal(&crate::auth::Principal {
+                space_id: Some("default".into()),
+                scopes: vec!["read:doc:metadata".into(), "read:assertion".into()],
+                ..Default::default()
+            });
+        let dispatcher = create_agent_dispatcher_with_context(ToolContext::new(storage, principal));
+        let captured = crate::read_deadline_tests::Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let request = serde_json::json!({"query":query, "limit":5, "include":["docs"]});
+        let actions = serde_json::json!({"predicate":"requires_action", "limit":100});
+        let (docs, assertions) = tokio::join!(
+            fixture.run(dispatcher.execute("search_all", request)),
+            dispatcher.execute("list_assertions", actions),
+        );
+        docs.unwrap();
+        assertions.unwrap();
+        assert_eq!(fixture.physical_requests(), 0);
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let line = logs
+            .lines()
+            .find(|line| line.contains("search_all docs"))
+            .unwrap();
+        assert!(!line.contains("canary"));
+        assert!(line.contains("passes=3"));
+        assert!(line.contains("returned=0"));
+        assert!(line.contains("lexical_us="));
+        assert!(line.contains("projection_us="));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the fixture and its repository handles alive through all assertions"
+    )]
+    async fn assertion_search_timing_accounts_for_semantic_misses() {
+        let storage = StorageClient::new_memory().await.unwrap();
+        Box::pin(elephant_migrations::apply_schema(&storage))
+            .await
+            .unwrap();
+        let query = "unmatchedcanary";
+        let fixture = toy_query_fixture::QueryFixture::install(
+            &storage,
+            "default",
+            vec![(query, vec![1.0, 0.0, 0.0])],
+        )
+        .await;
+        let principal =
+            crate::authz::AuthzService::new().to_abac_principal(&crate::auth::Principal {
+                space_id: Some("default".into()),
+                scopes: vec!["read:assertion".into()],
+                ..Default::default()
+            });
+        let dispatcher = create_agent_dispatcher_with_context(ToolContext::new(storage, principal));
+        let captured = crate::read_deadline_tests::Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for semantic in [false, true] {
+            captured.0.lock().unwrap().clear();
+            let mut request =
+                serde_json::json!({"query":query,"limit":5,"partial_validation":true});
+            if !semantic {
+                request["use_vector"] = Value::Bool(false);
+            }
+            Box::pin(fixture.run(dispatcher.execute("search_assertions", request)))
+                .await
+                .unwrap();
+            assert_eq!(fixture.physical_requests(), usize::from(semantic));
+            let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            let summary = logs
+                .lines()
+                .find(|line| line.contains("semantic_attempted="))
+                .unwrap();
+            assert!(!summary.contains(query));
+            assert!(summary.contains(&format!("semantic_attempted={semantic}")));
+            assert!(summary.contains("returned=0"));
+            let micros = |field: &str| {
+                summary
+                    .split_whitespace()
+                    .find_map(|s| s.strip_prefix(field))
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            assert_eq!(micros("embed_us=") > 0, semantic);
+            let measured: u64 = [
+                "index_us=",
+                "scan_read_us=",
+                "projection_us=",
+                "provider_us=",
+                "embed_us=",
+                "vector_us=",
+                "linked_read_us=",
+                "other_us=",
+            ]
+            .into_iter()
+            .map(micros)
+            .sum();
+            // Each duration is rounded down independently to microseconds.
+            assert!(micros("elapsed_us=").abs_diff(measured) < 8);
+        }
+    }
 
     /// Scope only synthetic credential resolution around the actual RMCP
     /// handler. RMCP's session tasks do not inherit an enclosing task-local.
@@ -3262,13 +3390,12 @@ mod public_error_classification_tests {
                 purpose: HashSet::new(),
             },
         );
-        let error = create_dispatcher_with_context(context)
-            .execute(
-                "get_entity",
-                serde_json::json!({ "id": entity.base.id.to_string() }),
-            )
-            .await
-            .unwrap_err();
+        let error = Box::pin(create_dispatcher_with_context(context).execute(
+            "get_entity",
+            serde_json::json!({ "id": entity.base.id.to_string() }),
+        ))
+        .await
+        .unwrap_err();
         let error = classify_mcp_error(error);
         assert_eq!(
             error.error_code,

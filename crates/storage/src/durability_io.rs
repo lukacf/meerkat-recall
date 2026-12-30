@@ -37,7 +37,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> StorageResult<()> {
 }
 
 pub fn atomic_write_at(path: &Path, bytes: &[u8], temporary: &Path) -> StorageResult<()> {
-    atomic_write_classified(path, bytes, temporary, WriteKind::Storage).map_err(io_error)
+    atomic_write_with(path, temporary, |file| file.write_all(bytes))
+}
+
+/// Stream large payloads through the same private temporary and publication boundary.
+pub fn atomic_write_with(
+    path: &Path,
+    temporary: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> StorageResult<()> {
+    atomic_write_classified(path, temporary, WriteKind::Storage, write).map_err(io_error)
 }
 
 /// Whether a failed configuration save crossed the file replacement boundary.
@@ -77,7 +86,20 @@ pub fn write_private_configuration(path: &Path, bytes: &[u8]) -> Result<(), Conf
         ))
     })?;
     let temporary = parent.join(format!(".recall-write-{}", uuid::Uuid::new_v4()));
-    atomic_write_classified(&path, bytes, &temporary, WriteKind::Configuration)
+    atomic_write_classified(&path, &temporary, WriteKind::Configuration, |file| {
+        #[cfg(any(test, feature = "test-utils"))]
+        if configuration_write_test_support::take_fault(
+            &path,
+            configuration_write_test_support::Fault::WriteEnospc,
+        )? {
+            // A partial private temporary file exercises the production cleanup
+            // path. This is a deterministic fault, not evidence of an OS-full disk.
+            let partial = (bytes.len() / 2).max(1).min(bytes.len());
+            file.write_all(&bytes[..partial])?;
+            return Err(io::Error::from_raw_os_error(28));
+        }
+        file.write_all(bytes)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -88,9 +110,9 @@ enum WriteKind {
 
 fn atomic_write_classified(
     path: &Path,
-    bytes: &[u8],
     temporary: &Path,
     kind: WriteKind,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), ConfigWriteError> {
     use ConfigWriteError::{BeforePublication, CommitUncertain};
 
@@ -115,22 +137,7 @@ fn atomic_write_classified(
         }
         let mut file = options.open(temporary).map_err(BeforePublication)?;
         temporary_created = true;
-        #[cfg(any(test, feature = "test-utils"))]
-        if matches!(kind, WriteKind::Configuration)
-            && configuration_write_test_support::take_fault(
-                path,
-                configuration_write_test_support::Fault::WriteEnospc,
-            )
-            .map_err(BeforePublication)?
-        {
-            // A partial private temporary file exercises the production cleanup
-            // path. This is a deterministic fault, not evidence of an OS-full disk.
-            let partial = (bytes.len() / 2).max(1).min(bytes.len());
-            file.write_all(&bytes[..partial])
-                .map_err(BeforePublication)?;
-            return Err(BeforePublication(io::Error::from_raw_os_error(28)));
-        }
-        file.write_all(bytes).map_err(BeforePublication)?;
+        write(&mut file).map_err(BeforePublication)?;
         file.flush().map_err(BeforePublication)?;
         file.sync_all().map_err(BeforePublication)?;
         if matches!(kind, WriteKind::Configuration) {

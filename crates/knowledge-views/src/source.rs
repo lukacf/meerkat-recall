@@ -1022,10 +1022,10 @@ mod tests {
             .expect("record check");
 
         let compiler = SourceViewCompiler::new(storage);
-        let result = compiler
-            .compile("space", &source_id, SourceViewLimits::default(), false)
-            .await
-            .expect("compile source view");
+        let result =
+            Box::pin(compiler.compile("space", &source_id, SourceViewLimits::default(), false))
+                .await
+                .expect("compile source view");
 
         assert_eq!(result.view.kind, KnowledgeViewKind::Source);
         assert_eq!(result.view.title, "Engine notes");

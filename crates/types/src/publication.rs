@@ -12,6 +12,90 @@ use crate::{Link, RecordId};
 /// Maximum decoded source text size, measured in UTF-8 bytes.
 pub const MAX_SOURCE_TEXT_BYTES: usize = 2_000_000;
 
+/// Consumer judgement of the primary statement in a source revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementClass {
+    /// A fact expected to remain applicable.
+    StandingFact,
+    /// An occurrence at a particular time.
+    DatedOccurrence,
+    /// A state whose applicability is bounded.
+    TimeLimitedState,
+    /// A requested or outstanding action.
+    Task,
+}
+
+/// Consumer's authenticated decision for one immutable source input. Free text is evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceReview {
+    /// Primary class of the document.
+    pub statement_class: StatementClass,
+    /// Deadline to ask whether the source remains relevant.
+    pub review_by: DateTime<Utc>,
+    /// Consumer's reason for that deadline.
+    pub review_basis: String,
+    /// Original deadline spelling, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_by_stated: Option<String>,
+    /// End stated by the source itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_declared_end: Option<DateTime<Utc>>,
+    /// Consumer observed uncertainty in the content.
+    #[serde(default)]
+    pub unconfirmed: bool,
+    /// Principal that authenticated this decision.
+    pub committed_by: String,
+    /// Original decision time, excluded from retry identity.
+    pub committed_at: DateTime<Utc>,
+    /// Immutable input revision the consumer inspected.
+    pub decision_revision: String,
+    /// Consumer's reason for keeping this input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_reason: Option<String>,
+    /// Earlier decision explicitly renewed by the authenticated actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_renewed_from: Option<String>,
+}
+
+impl SourceReview {
+    /// Check the authenticated decision before admission. Preserve text verbatim.
+    ///
+    /// # Errors
+    /// Returns an input error for an actor or revision mismatch or invalid text.
+    pub fn validate(&self, actor: &str, revision: &str) -> crate::error::TypeResult<()> {
+        if self.committed_by != actor
+            || actor.is_empty()
+            || self.decision_revision != revision
+            || revision.is_empty()
+            || self.review_basis.trim().is_empty()
+            || self.review_basis.chars().count() > 600
+            || self
+                .commit_reason
+                .as_ref()
+                .is_some_and(|text| text.chars().count() > 600)
+        {
+            return Err(crate::TypeError::ValidationError(
+                "Invalid source decision or authenticated principal".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// All decision fields that identify an immutable write or identical retry.
+    ///
+    /// # Errors
+    /// Returns an error if the decision cannot be serialized.
+    pub fn intent(&self) -> crate::error::TypeResult<serde_json::Value> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("committed_at");
+        }
+        Ok(value)
+    }
+}
+
 /// Minimal policy metadata retained to authorize status after payload erasure.
 /// This contains no source text, metadata, external identifier, or title.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +203,9 @@ pub struct SourceRevision {
     pub content_hash: String,
     /// Time the revision was accepted.
     pub accepted_at: DateTime<Utc>,
+    /// Consumer review instruction accepted for this immutable revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<SourceReview>,
     /// Complete source envelope and staged input accepted for this revision.
     pub source: Source,
 }

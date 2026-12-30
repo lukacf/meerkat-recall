@@ -627,6 +627,7 @@ fn fixture_assertion(
         source_event_time: None,
         source_event_time_precision: None,
         event_title: None,
+        temporal_scope: None,
         event_lineage_key: None,
         subject_entity_id: None,
         subject_entity_type: Some("person".to_string()),

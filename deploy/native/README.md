@@ -7,6 +7,24 @@ escaped absolute paths for `__INSTALL_DIR__`, `__STATE_DIR__` and
 `__RECOVERY_DIR__` before loading launchd. Never put the recovery directory inside
 the replaced data directory or restore it from an older data snapshot.
 
+On macOS, keep `ProcessType` set to `Interactive` for the request-serving daemon.
+A utility QoS ceiling can delay reads when foreground apps are busy. For an
+existing installation, update the installed plist and reload the job during
+the next planned restart so launchd picks up the change.
+
+Check the actual service process. Find `pid` in the first command's output and
+replace `PID` in the second command with that number.
+
+```sh
+sudo launchctl print system/org.meerkat.recall
+sudo taskinfo PID
+```
+
+If `req qos clamp` shows `THREAD_QOS_UTILITY`, verify the loaded job's
+`ProcessType` and check the new PID after reloading. `serve` also checks once
+at startup without elevated privileges. If it cannot read the policy, use the
+manual check above. Compare shell and service timings under the same policy.
+
 Create private state, data, recovery, secrets, model-assets, model-cache and log
 directories owned by the service account. Bootstrap a signing key with `service-token bootstrap`, then
 issue explicit administrative and consumer grants/tokens as described in the

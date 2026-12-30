@@ -47,6 +47,7 @@ async fn an_accepted_a_b_a_cycle_fails_the_final_check() {
                 revision_id: Some("revision-b".into()),
                 idempotency_key: Some("to-b".into()),
                 expected_generation: Some(first.publication.generation.clone()),
+                decision: None,
             },
         ))
         .await
@@ -60,6 +61,7 @@ async fn an_accepted_a_b_a_cycle_fails_the_final_check() {
                 revision_id: Some(first.publication.revision_id.clone()),
                 idempotency_key: Some("back-to-a".into()),
                 expected_generation: Some(second.publication.generation.clone()),
+                decision: None,
             },
         ))
         .await

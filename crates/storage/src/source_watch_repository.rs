@@ -756,7 +756,7 @@ impl Repository<SourceWatch> for SourceWatchRepository {
             return store.get::<SourceWatch>(space_id, id, false).await;
         }
         let mut response = self.client.query_bind(
-            &format!("SELECT {WATCH_PROJECTION} FROM source_watch WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"),
+            &format!("SELECT {WATCH_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'source_watch'"),
             crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
         ).await?;
         let rows: Vec<SourceWatchDb> = response

@@ -399,16 +399,14 @@ async fn browse_evidence_view(
         .root_record
         .parse::<RecordId>()
         .map_err(|_| not_found_html("The source evidence root is invalid."))?;
-    let compiled = state
-        .source_compiler
-        .compile(
-            &document.view.base.space_id,
-            &source_id,
-            SourceViewLimits::PUBLICATION,
-            false,
-        )
-        .await
-        .map_err(|error| html_internal_error(&error))?;
+    let compiled = Box::pin(state.source_compiler.compile(
+        &document.view.base.space_id,
+        &source_id,
+        SourceViewLimits::PUBLICATION,
+        false,
+    ))
+    .await
+    .map_err(|error| html_internal_error(&error))?;
     authorize_view(&state, &principal, &compiled.view).map_err(api_error_to_html)?;
     state
         .authz
@@ -1240,10 +1238,14 @@ mod tests {
             .create(source)
             .await
             .expect("source");
-        let compiled = SourceViewCompiler::new(storage.clone())
-            .compile("space", &source_id, SourceViewLimits::default(), false)
-            .await
-            .expect("compile");
+        let compiled = Box::pin(SourceViewCompiler::new(storage.clone()).compile(
+            "space",
+            &source_id,
+            SourceViewLimits::default(),
+            false,
+        ))
+        .await
+        .expect("compile");
         let state = KnowledgeViewsState::new(storage, Arc::new(crate::authz::AuthzService::new()));
         let mut principal = AuthPrincipal {
             space_id: Some("space".to_string()),

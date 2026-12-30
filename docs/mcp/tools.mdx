@@ -862,6 +862,7 @@ List assertions with optional filtering by status, source, or predicate.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
+| `include_lapsed` | boolean, default false | Include assertions reviewed as likely lapsed |
 | `status` | string; optional | Filter: `pending`, `resolved`, `partial`, `abstained`, `failed`, `superseded` |
 | `source_id` | string; optional | Filter by source ID |
 | `predicate` | string; optional | Filter by predicate (raw string) |
@@ -896,6 +897,7 @@ Search assertions by text query across subject, predicate, and object fields.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
+| `include_lapsed` | boolean, default false | Include assertions reviewed as likely lapsed |
 | `query` | string; required | Free-text search query |
 | `status` | string; optional | Filter by resolution status |
 | `limit` | integer; optional; default 50 | Max results (max 100) |
@@ -1142,6 +1144,7 @@ historical window filters time-sensitive sections; limits apply per section.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
+| `include_lapsed` | boolean, default false | Include assertions reviewed as likely lapsed |
 | `id` | string; required | Entity ID |
 | `window` | integer; optional; default 30 | Historical window in days (0-36500) |
 | `limit` | integer; optional; default 10 | Maximum items per section (1-100) |
@@ -1182,13 +1185,14 @@ Propose two entities as potential duplicates for identity resolution.
 ### list_identity_candidates
 **Profiles:** M, F
 
-List pending entity merge candidates.
+List readable identity candidates in ID order. The default status is `pending`.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
 | `filters.status` | string; optional | Filter: `pending`, `approved`, `rejected` |
 | `filters.min_confidence` | number; optional | Minimum confidence (0.0 to 1.0) |
-| `filters.entity_id` | string; optional | Filter by entity involvement |
+| `filters.entity_id` | string; optional | Filter by either member of a pair |
+| `after` | string; optional | Resume after the last returned candidate ID |
 | `limit` | integer; optional; default 50 | Max results (max 100) |
 
 ```json
@@ -1200,7 +1204,9 @@ List pending entity merge candidates.
 ### merge_entities
 **Profiles:** M, F
 
-Merge two entities into one. The survivor entity absorbs the merged entity's relationships.
+To merge a group in one transaction, pass `survivor_id` and an array of 1 to 100 distinct `merged_ids`. Recall checks read and write authority for each affected row. The response includes the survivor, every redirected ID in `merged_ids`, and the first redirect in the legacy `merged_id` field.
+
+The pair form accepts these fields.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |

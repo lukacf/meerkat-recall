@@ -16,6 +16,210 @@ fn membership() -> BTreeSet<String> {
 }
 
 #[test]
+fn large_publication_keeps_references_after_the_first_million_nodes() {
+    let identity = Thing::from(("source_publication_manifest", "private-row"));
+    let mut fields = BTreeMap::<String, Value>::new();
+    fields.insert("id".into(), Value::Thing(identity.clone()));
+    // A stored encoded payload shares its node budget with the native row.
+    let tail = serde_json::to_string(&erased_identity().to_string()).unwrap();
+    let payload = format!("[{}{tail}]", "0,".repeat(1_000_000));
+    fields.insert("payload".into(), Value::from(payload));
+    let row = Value::Object(fields.into());
+    let expected = membership();
+    let native = reference_tokens(JOURNAL, "named-a", &KEY, &row).unwrap();
+    assert!(expected.is_subset(&native));
+    let borrowed = reference_row_tokens(JOURNAL, "named-a", &KEY, &identity, &row).unwrap();
+    assert_eq!(native, borrowed);
+}
+
+#[test]
+fn oversized_reference_error_identifies_only_the_table_and_visit_boundary() {
+    let identity = Thing::from(("source_publication_manifest", "private-row"));
+    // Decode one small array at a time so this test also bounds peak memory.
+    let block = Value::from(format!("[{}0]", "0,".repeat(99_999)));
+    let mut fields = BTreeMap::<String, Value>::new();
+    fields.insert("id".into(), Value::Thing(identity));
+    fields.insert("payload".into(), Value::Array(vec![block; 160].into()));
+    let error = reference_tokens(JOURNAL, "named-a", &KEY, &Value::Object(fields.into()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("table=source_publication_manifest"));
+    assert!(error.contains("visited_nodes=16000001 limit=16000000"));
+    assert!(!error.contains("private-row"));
+    assert!(!error.contains("named-a"));
+    assert!(!error.contains(JOURNAL));
+}
+
+#[test]
+fn embedded_normalization_diagnostic_allowlists_tables_and_vendor_reasons() {
+    let invalid = |name: &str, message: &str| surrealdb::error::Db::InvalidArguments {
+        name: name.into(),
+        message: message.into(),
+    };
+    for (message, reason) in [
+        ("reference nesting limit exceeded", "nesting_limit"),
+        ("reference node limit exceeded", "node_limit"),
+        (
+            "encoded reference byte limit exceeded",
+            "encoded_byte_limit",
+        ),
+        (
+            "encoded reference nesting limit exceeded",
+            "encoded_nesting_limit",
+        ),
+        (
+            "unevaluated reference value is unsupported",
+            "unsupported_value",
+        ),
+        (
+            "unevaluated record identity component is unsupported",
+            "unsupported_identity",
+        ),
+        ("invalid journal identity or space", "invalid_configuration"),
+        ("reference node limit exceeded: private input", "other"),
+    ] {
+        assert_eq!(
+            normalization_reason(&invalid("recall::reference_tokens", message)),
+            reason
+        );
+    }
+    assert_eq!(
+        normalization_reason(&invalid(
+            "private function",
+            "reference node limit exceeded"
+        )),
+        "other"
+    );
+    assert_eq!(
+        normalization_reason(&surrealdb::error::Db::Thrown("private data".into())),
+        "other"
+    );
+    for table in [
+        "predicate_registry",
+        "system_event",
+        "source_commit_receipt",
+        "source_effect_support",
+        "source_decision_receipt",
+    ] {
+        assert_eq!(normalization_table_family(table), table);
+    }
+    assert_eq!(
+        normalization_table_family("source_head"),
+        "retained_control"
+    );
+    assert_eq!(
+        normalization_table_family("source_effect_support_private"),
+        "other_extension"
+    );
+}
+
+type DiagnosticFields = BTreeMap<&'static str, String>;
+
+#[derive(Clone, Default)]
+struct NormalizationEvents(Arc<std::sync::Mutex<Vec<DiagnosticFields>>>);
+
+impl tracing::Subscriber for NormalizationEvents {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target() == "elephant_storage::reference_fence"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        assert!(event.is_root());
+        let mut fields = BTreeMap::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                fields.insert(field.name(), format!("{value:?}"));
+            },
+        );
+        self.0.lock().unwrap().push(fields);
+    }
+}
+
+#[test]
+fn embedded_normalization_diagnostic_records_only_the_refused_physical_row() {
+    use elephant_types::records::{BaseFields, SystemEvent};
+    use elephant_types::{RecordId, TableName};
+
+    let db = elephant_db::ElephantDb::new();
+    install_kernel_reference_guard(&db, JOURNAL.into(), KEY).expect("runtime");
+    db.tx::<_, StorageError, _>(|tx| {
+        project_reference_membership_tx(
+            tx,
+            "named-a",
+            JOURNAL,
+            &reference_key_fingerprint(JOURNAL, &KEY)?,
+            &membership(),
+        )
+    })
+    .unwrap();
+    let row = |seq, payload| SystemEvent {
+        base: BaseFields::new(
+            RecordId::new_v4(TableName::SystemEvent),
+            "named-a".into(),
+            "fixture".into(),
+        ),
+        seq,
+        event_type: "private.event.name".into(),
+        payload,
+    };
+    // The string reaches the vendor's bounded encoded-JSON parser. The row
+    // itself is shallow and passes the physical ID and postimage conversions.
+    let encoded = format!("{}\"private value\"{}", "[".repeat(150), "]".repeat(150));
+    let refused = row(2, serde_json::json!({"private_field": encoded}));
+    let id = refused.base.id.clone();
+    let observed = NormalizationEvents::default();
+    tracing::subscriber::with_default(observed.clone(), || {
+        db.create(row(1, serde_json::json!({"data": "ordinary"})))
+            .unwrap();
+        assert!(matches!(
+            db.create(row(
+                3,
+                serde_json::json!({"data": erased_identity().to_string()})
+            )),
+            Err(elephant_db::ElephantDbError::Conflict(_))
+        ));
+        assert!(observed.0.lock().unwrap().is_empty());
+        assert!(
+            matches!(db.create(refused), Err(elephant_db::ElephantDbError::DataIntegrity(message)) if message == "private reference normalization failed")
+        );
+        let private_extension = db.tx(|tx| {
+            tx.upsert_extension_row(
+                "source_effect_support_private",
+                serde_json::json!({"id": "private-key", "space_id": "named-a", "payload": encoded}),
+            )
+        });
+        assert!(
+            matches!(private_extension, Err(elephant_db::ElephantDbError::DataIntegrity(message)) if message == "private reference normalization failed")
+        );
+    });
+    assert!(db
+        .get::<SystemEvent>("named-a", &id, true)
+        .unwrap()
+        .is_none());
+    let expected = |family: &str| {
+        DiagnosticFields::from([
+            ("backend", "\"embedded\"".into()),
+            ("phase", "\"reference_normalization\"".into()),
+            ("table_family", format!("{family:?}")),
+            ("reason", "\"encoded_nesting_limit\"".into()),
+            ("message", "Embedded reference normalization failed".into()),
+        ])
+    };
+    let events = std::mem::take(&mut *observed.0.lock().unwrap());
+    assert_eq!(
+        events,
+        [expected("system_event"), expected("other_extension")]
+    );
+}
+
+#[test]
 fn private_tokens_preserve_type_scope_and_complete_reference_boundaries() {
     let token = membership();
     assert_eq!(token.len(), 1);

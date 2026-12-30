@@ -6380,6 +6380,7 @@ mod tests {
                 revision_id: None,
                 idempotency_key: None,
                 expected_generation: Some("generation".into()),
+                decision: None,
             },
         )]);
         assert!(validate_directory_controls(&controls).is_err());
@@ -7547,6 +7548,8 @@ mod tests {
             subject_entity_type: Some("person".to_string()),
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         }
     }

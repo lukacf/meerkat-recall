@@ -414,6 +414,11 @@ pub async fn jwt_auth(
 
     let mappings = request.extensions().get::<Arc<IssuerMappings>>();
     let verified = config.verify_token(token, mappings.map(AsRef::as_ref))?;
+    let verified = match crate::decision_trust::HumanDecisionTrust::for_request(&request, &verified)
+    {
+        Some(mapping) => config.verify_token(token, Some(&mapping))?,
+        None => verified,
+    };
     let mut principal = Principal::from(verified.claims().clone());
     if principal.spaces.is_none() && principal.space_id.is_none() && selected_space.is_some() {
         let management_path = request

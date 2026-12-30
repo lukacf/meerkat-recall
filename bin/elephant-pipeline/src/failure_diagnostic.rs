@@ -77,7 +77,11 @@ impl FailureDiagnostic {
                 ),
                 _ => Self::new("validation", "validation", "validation_error"),
             },
-            PipelineError::StorageError(_) => Self::new("storage", "storage", "storage_error"),
+            PipelineError::StorageError(error) => Self::new(
+                "storage",
+                "storage",
+                error.publication_refusal_code().unwrap_or("storage_error"),
+            ),
             PipelineError::OutboxError(_) => Self::new("outbox", "outbox", "outbox_error"),
             PipelineError::EmbeddingError(elephant_embeddings::EmbeddingError::InputTooLarge {
                 ..

@@ -154,6 +154,8 @@ pub(crate) fn legacy_storage_failure_ref(
         ErrorCode::Unavailable => "STORAGE_ERROR",
         ErrorCode::CapabilityDisabled => "CAPABILITY_DISABLED",
         ErrorCode::ConflictGeneration => "CONFLICT",
+        ErrorCode::IdentityDecisionStale => "IDENTITY_DECISION_STALE",
+        ErrorCode::IdentityDecisionNotOwned => "IDENTITY_DECISION_NOT_OWNED",
         ErrorCode::SourceHasDependents => "SOURCE_HAS_DEPENDENTS",
         ErrorCode::RetractionNotReversible => "RETRACTION_NOT_REVERSIBLE",
         ErrorCode::RestoreWindowExpired => "RESTORE_WINDOW_EXPIRED",

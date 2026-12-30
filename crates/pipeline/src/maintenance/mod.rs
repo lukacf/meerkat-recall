@@ -5,11 +5,14 @@
 //! so the LLM can decide in a single call without expensive tool round-trips.
 //!
 //! Three sweep types:
-//! - **Identity sweep**: Find and merge duplicate entities
+//! - **Identity sweep**: Find pairs for identity review
 //! - **Entity type sweep**: Reclassify entities with default/unknown types
 //! - **Predicate sweep**: Normalize semantic duplicate predicates
 
 mod atomic_graph;
+pub mod currentness;
+#[cfg(feature = "meerkat-extraction")]
+mod reviewer;
 
 pub mod classification_backfill;
 pub mod control;
@@ -43,6 +46,9 @@ pub struct MaintenanceSweepResult {
     pub relationships: RelationshipSweepResult,
     /// Assertion resolved-slot dedupe results.
     pub assertions: AssertionSweepResult,
+    /// Immutable review versions committed by this maintenance phase.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub currentness_reviews: std::collections::BTreeMap<RecordId, String>,
     /// Identity sweep results.
     pub identity: IdentitySweepResult,
     /// Entity type sweep results.
@@ -125,15 +131,18 @@ pub struct AssertionSweepResult {
 /// Result of an identity detection sweep.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IdentitySweepResult {
+    /// Receipt attestations for independently reviewed pairs, including abstentions.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pair_reviews: std::collections::BTreeMap<String, String>,
     /// Number of candidate pairs evaluated.
     pub candidates_evaluated: usize,
     /// Number of entities merged.
     pub auto_merged: usize,
-    /// Number of likely matches left pending for review because confidence was below the auto-merge threshold.
+    /// Nominations newly written or updated for adjudication.
     pub proposed: usize,
     /// Number of pairs determined to be distinct entities.
     pub rejected: usize,
-    /// Number of pairs skipped (already have a candidate record).
+    /// Pairs skipped because endpoints were inactive or a decision already exists.
     pub skipped: usize,
     /// Token-sharing pairs whose entities sit in different spaces or security
     /// policy domains. They can never merge, so they are counted, not sent to
@@ -144,6 +153,43 @@ pub struct IdentitySweepResult {
     /// pair's effects were dropped and the sweep continued.
     #[serde(default)]
     pub skipped_incompatible: usize,
+    /// Status of the named space’s approved identity operation when consulted.
+    #[serde(default)]
+    pub model_binding: Option<IdentityModelBinding>,
+    /// Number of ordered entity IDs examined in this window.
+    #[serde(default)]
+    pub entities_scanned: usize,
+    /// Number of fresh pair keys checked against existing decisions in this window.
+    #[serde(default)]
+    pub pair_probes: usize,
+    /// High-fanout token buckets handled with sparse exact-name/key neighbors.
+    #[serde(default)]
+    pub common_token_buckets: usize,
+    /// Nominations made while model advice was unavailable.
+    #[serde(default)]
+    pub model_unavailable: usize,
+    /// Nominations retained after model advice failed.
+    #[serde(default)]
+    pub model_errors: usize,
+    /// Same-domain pairs left to review across different reader restrictions.
+    #[serde(default)]
+    pub partition_deferred: usize,
+}
+
+/// Availability of the space's identity-disambiguation operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityModelBinding {
+    /// A current provider profile authorizes model advice.
+    Available,
+    /// The space or its processor configuration is missing.
+    MissingConfiguration,
+    /// No active profile was declared for this operation.
+    MissingBinding,
+    /// The operator revoked the binding or connection.
+    Revoked,
+    /// Stored policy is invalid or incompatible.
+    Invalid,
 }
 
 /// Result of an entity type consolidation sweep.
@@ -184,7 +230,7 @@ impl std::fmt::Display for MaintenanceSweepResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "entity_hygiene({} scanned, {} retired, {} rels deleted, {} rels repointed, {} assertions superseded, {} assertions repointed) | rels({} scanned, {} slots, {} merged) | assertions({} scanned, {} slots, {} superseded) | identity({} eval, {} merged, {} proposed, {} rejected, {} cross-domain, {} skipped incompatible) | types({} scanned, {} reclassified) | predicates({} scanned, {} aliased, {} proposed, {} registered, {} unverifiable, {} contributors checked, {} max per name) | embeddings({} scanned, {} embedded, {} failed) | recovery({} examined, {} requeued, {} too recent, {} out of attempts)",
+            "entity_hygiene({} scanned, {} retired, {} rels deleted, {} rels repointed, {} assertions superseded, {} assertions repointed) | rels({} scanned, {} slots, {} merged) | assertions({} scanned, {} slots, {} superseded) | identity({} scanned, {} eval, {} merged, {} proposed, {} rejected, {} cross-domain, {} skipped incompatible, {} mixed restrictions, {} model unavailable, {} model errors, binding {:?}) | types({} scanned, {} reclassified) | predicates({} scanned, {} aliased, {} proposed, {} registered, {} unverifiable, {} contributors checked, {} max per name) | embeddings({} scanned, {} embedded, {} failed) | recovery({} examined, {} requeued, {} too recent, {} out of attempts)",
             self.entity_hygiene.scanned,
             self.entity_hygiene.retired,
             self.entity_hygiene.relationships_deleted,
@@ -197,12 +243,17 @@ impl std::fmt::Display for MaintenanceSweepResult {
             self.assertions.scanned,
             self.assertions.duplicate_slots,
             self.assertions.superseded,
+            self.identity.entities_scanned,
             self.identity.candidates_evaluated,
             self.identity.auto_merged,
             self.identity.proposed,
             self.identity.rejected,
             self.identity.cross_domain_pairs,
             self.identity.skipped_incompatible,
+            self.identity.partition_deferred,
+            self.identity.model_unavailable,
+            self.identity.model_errors,
+            self.identity.model_binding,
             self.entity_type.scanned,
             self.entity_type.reclassified,
             self.predicate.scanned,
@@ -234,6 +285,10 @@ impl std::fmt::Display for MaintenanceSweepResult {
     }
 }
 
+// Stop admitting new review targets between complete pairs of passes.
+// The in-flight target can finish and commit with its original epoch fence.
+const REVIEW_ROUND_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Configuration for maintenance sweeps.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaintenanceConfig {
@@ -241,10 +296,27 @@ pub struct MaintenanceConfig {
     pub mcp_url: String,
     /// LLM model to use for decisions.
     pub model: String,
-    /// Confidence threshold for auto-merging entities.
+    /// Legacy confidence threshold retained for existing configuration. Existing-store model advice requires adjudication.
     pub auto_merge_threshold: f64,
     /// Maximum candidate pairs to evaluate per sweep.
     pub max_candidates_per_sweep: usize,
+    /// Maximum currentness targets per sweep. Each target takes two independent passes.
+    /// Also caps delegated anchor pairs per sweep, with a floor of one for
+    /// identity when currentness is off. The candidate limit still applies.
+    #[serde(
+        default = "default_reviews_per_round",
+        skip_serializing_if = "is_default_reviews_per_round"
+    )]
+    pub reviews_per_round: usize,
+}
+
+// Keep the serialized sweep input stable for receipts written before this setting.
+const fn default_reviews_per_round() -> usize {
+    1
+}
+
+const fn is_default_reviews_per_round(value: &usize) -> bool {
+    *value == default_reviews_per_round()
 }
 
 impl Default for MaintenanceConfig {
@@ -254,6 +326,7 @@ impl Default for MaintenanceConfig {
             model: "claude-sonnet-5-5".to_string(),
             auto_merge_threshold: 0.9,
             max_candidates_per_sweep: 50,
+            reviews_per_round: default_reviews_per_round(),
         }
     }
 }
@@ -352,6 +425,9 @@ pub async fn run_maintenance_sweep_controlled(
         original_maintenance_run(storage, space_id, fence, id).await?;
     }
     cancel.checkpoint("maintenance.entity_embeddings")?;
+    if publication_waiting(storage, space_id, control).await? {
+        return Ok(MaintenanceSweepResult::default());
+    }
     // Entity search vectors derive from entity text alone and are owned outside
     // the semantic transaction. They run first, so a semantic phase that fails
     // on every sweep (or a late one) cannot keep them from being written.
@@ -376,6 +452,12 @@ pub async fn run_maintenance_sweep_controlled(
         );
     }
     cancel.checkpoint("maintenance.semantic")?;
+    if publication_waiting(storage, space_id, control).await? {
+        return Ok(MaintenanceSweepResult {
+            entity_embeddings,
+            ..Default::default()
+        });
+    }
 
     // Native extension references belong to identity's owner registry. Install
     // its epoch guards before capturing the first decision snapshot.
@@ -443,6 +525,9 @@ pub async fn run_maintenance_sweep_controlled(
         let mut failed: Option<PipelineError> = None;
         for phase in SweepPhase::all(backfill) {
             cancel.checkpoint(phase.checkpoint())?;
+            if publication_waiting(storage, space_id, control).await? {
+                break;
+            }
             #[cfg(test)]
             let forced = FAIL_PHASE.with(std::cell::Cell::get) == Some(phase.name());
             #[cfg(not(test))]
@@ -516,6 +601,9 @@ pub async fn run_maintenance_sweep_controlled(
     result.entity_embeddings = entity_embeddings;
     if let Some(cutoff) = failed_work_recovery::recovery_cutoff_from_env() {
         cancel.checkpoint("maintenance.failed_work_recovery")?;
+        if publication_waiting(storage, space_id, control).await? {
+            return Ok(result);
+        }
         tracing::warn!("Starting failed-work recovery for space {space_id} (cutoff {cutoff})");
         match failed_work_recovery::run_failed_work_recovery(storage, space_id, cutoff).await {
             Ok(recovery) => result.failed_work_recovery = recovery,
@@ -553,6 +641,7 @@ enum SweepPhase {
     EntityHygiene,
     Relationships,
     Assertions,
+    Currentness,
     Identity,
     EntityType,
     Predicate,
@@ -570,6 +659,7 @@ impl SweepPhase {
             Self::EntityHygiene,
             Self::Relationships,
             Self::Assertions,
+            Self::Currentness,
             Self::Identity,
             Self::EntityType,
             Self::Predicate,
@@ -583,6 +673,7 @@ impl SweepPhase {
             Self::EntityHygiene => "entity_hygiene",
             Self::Relationships => "relationships",
             Self::Assertions => "assertions",
+            Self::Currentness => "currentness",
             Self::Identity => "identity",
             Self::EntityType => "entity_type",
             Self::Predicate => "predicate",
@@ -595,6 +686,7 @@ impl SweepPhase {
             Self::EntityHygiene => "maintenance.entity_hygiene",
             Self::Relationships => "maintenance.relationships",
             Self::Assertions => "maintenance.assertions",
+            Self::Currentness => "maintenance.currentness",
             Self::Identity => "maintenance.identity",
             Self::EntityType => "maintenance.entity_type",
             Self::Predicate => "maintenance.predicate",
@@ -609,6 +701,7 @@ impl SweepPhase {
             Self::EntityHygiene => into.entity_hygiene = part.entity_hygiene,
             Self::Relationships => into.relationships = part.relationships,
             Self::Assertions => into.assertions = part.assertions,
+            Self::Currentness => into.currentness_reviews = part.currentness_reviews,
             Self::Identity => into.identity = part.identity,
             Self::EntityType => into.entity_type = part.entity_type,
             Self::Predicate => into.predicate = part.predicate,
@@ -660,6 +753,9 @@ async fn run_sweep_phase(
     let kind = format!("run_maintenance_sweep.{}", phase.name());
     let mut tries = 0;
     loop {
+        if tries > 0 && publication_waiting(storage, space_id, control).await? {
+            return Ok(MaintenanceSweepResult::default());
+        }
         tries += 1;
         let planning =
             PlanningTruthMaintenanceStorage::new(storage.clone(), space_id, attempt.cloned())
@@ -677,6 +773,8 @@ async fn run_sweep_phase(
             return Ok(replayed);
         }
         let mut part = MaintenanceSweepResult::default();
+        let mut identity_progress = None;
+        let mut review_counts = None;
         match phase {
             SweepPhase::ClassificationBackfill => {
                 part.classification_backfill =
@@ -695,10 +793,22 @@ async fn run_sweep_phase(
             SweepPhase::Assertions => {
                 part.assertions = atomic_graph::assertions(&planning, storage, space_id).await?;
             }
+            SweepPhase::Currentness => {
+                let Some(round) = Box::pin(currentness::prepare(
+                    &planning, storage, space_id, config, control,
+                ))
+                .await?
+                else {
+                    return Ok(part);
+                };
+                part.currentness_reviews = round.versions;
+                review_counts = Some(round.counts);
+            }
             SweepPhase::Identity => {
-                part.identity =
-                    identity_sweep::prepare_identity_sweep(&planning, storage, space_id, config)
-                        .await?;
+                (part.identity, identity_progress) = identity_sweep::prepare_identity_phase(
+                    &planning, storage, space_id, config, &kind,
+                )
+                .await?;
             }
             SweepPhase::EntityType => {
                 let consolidation = entity_type_consolidation::prepare_entity_type_sweep(
@@ -725,8 +835,12 @@ async fn run_sweep_phase(
                 .await?;
             }
         }
-        let plan = planning.prepared_plan()?;
-        if plan.effects.is_empty() && plan.extension_effects.is_empty() && plan.outbox.is_empty() {
+        if !planning.has_pending_writes()? {
+            if let Some(counts) = review_counts {
+                counts.log(space_id);
+            }
+            identity_sweep::advance_discovery(storage, space_id, identity_progress.as_ref())
+                .await?;
             return Ok(part);
         }
         cancel.checkpoint("maintenance.audit")?;
@@ -737,7 +851,14 @@ async fn run_sweep_phase(
             (hook.0)(phase.name()).await;
         }
         match planning.commit(&kind, space_id, input, &part).await {
-            Ok(()) => return Ok(part),
+            Ok(()) => {
+                if let Some(counts) = review_counts {
+                    counts.log(space_id);
+                }
+                identity_sweep::advance_discovery(storage, space_id, identity_progress.as_ref())
+                    .await?;
+                return Ok(part);
+            }
             Err(error) if tries < SWEEP_PHASE_TRIES && lost_to_concurrent_commit(&error) => {
                 tracing::debug!(
                     phase = phase.name(),
@@ -748,6 +869,29 @@ async fn run_sweep_phase(
             Err(error) => return Err(error),
         }
     }
+}
+
+async fn publication_waiting(
+    storage: &elephant_storage::StorageClient,
+    space_id: &str,
+    control: &control::MaintenanceControl,
+) -> Result<bool, crate::PipelineError> {
+    if !control.yield_to_publications {
+        return Ok(false);
+    }
+    let waiting = elephant_storage::WorkItemRepository::new(storage.clone())
+        .has_ready_or_running(
+            space_id,
+            crate::source_finalization::FINALIZE_SOURCE_REVISION_KIND,
+        )
+        .await?;
+    if waiting {
+        tracing::info!(
+            space_id,
+            "periodic maintenance yielding to source publication"
+        );
+    }
+    Ok(waiting)
 }
 
 /// The actual run is a decision input, not just another run for this work ID.
@@ -1011,6 +1155,9 @@ async fn run_relationship_dedupe_sweep(
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct AssertionSlot {
+    // Distinct occurrences and bounded statements may share identical entity/predicate/value.
+    temporal_kind: Option<elephant_types::records::assertion::TemporalKind>,
+    temporal_citation: Option<(RecordId, u32, u32)>,
     subject: String,
     object: String,
     predicate: String,
@@ -1033,7 +1180,16 @@ impl AssertionSlot {
         if predicate.is_empty() {
             return None;
         }
+        let temporal_kind = assertion.temporal_scope.as_ref().map(|scope| scope.kind);
+        let temporal_citation = temporal_kind
+            .filter(|kind| *kind != elephant_types::records::assertion::TemporalKind::StandingFact)
+            .map(|_| {
+                let span = &assertion.evidence;
+                (span.revision.id().clone(), span.start, span.end)
+            });
         Some(Self {
+            temporal_kind,
+            temporal_citation,
             subject,
             object,
             predicate,
@@ -1150,11 +1306,7 @@ fn looks_like_scalar_value(value: &str) -> bool {
     {
         return true;
     }
-    let currency_tokens = ["kr", "sek", "usd", "eur", "gbp", "$", "€", "£"];
-    if currency_tokens
-        .iter()
-        .any(|token| lower.split_whitespace().any(|part| part == *token) || lower.contains(token))
-    {
+    if crate::extraction::is_currency_amount(&lower) {
         return true;
     }
     let compact = lower
@@ -1484,6 +1636,8 @@ async fn sync_predicate_registry_from_graph(
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    mod citation_dedupe;
+
     use std::collections::HashMap;
 
     use elephant_storage::{
@@ -1709,6 +1863,8 @@ mod tests {
             subject_entity_type: Some("person".to_string()),
             object_entity_type: Some("person".to_string()),
             significance: Some("high".to_string()),
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         }
     }
@@ -2341,11 +2497,14 @@ mod tests {
         let subject_id = RecordId::new_v4(TableName::Entity);
         let object_id = RecordId::new_v4(TableName::Entity);
 
-        let weaker = test_assertion(space_id, &subject_id, &object_id, "reports_to", 0.72, 0.7);
+        let mut weaker = test_assertion(space_id, &subject_id, &object_id, "reports_to", 0.72, 0.7);
         let stronger = test_assertion(space_id, &subject_id, &object_id, "reports_to", 0.95, 0.9);
-        let unrelated = test_assertion(space_id, &subject_id, &object_id, "has_role", 0.8, 0.8);
-        let predicate_variant =
+        let mut unrelated = test_assertion(space_id, &subject_id, &object_id, "has_role", 0.8, 0.8);
+        let mut predicate_variant =
             test_assertion(space_id, &subject_id, &object_id, "reports to", 0.78, 0.75);
+        weaker.evidence.clone_from(&stronger.evidence);
+        predicate_variant.evidence.clone_from(&stronger.evidence);
+        unrelated.evidence.clone_from(&stronger.evidence);
 
         assertion_repo
             .create(weaker.clone())
@@ -2439,6 +2598,7 @@ mod tests {
         literal_object.object_text = None;
         literal_object.object_literal = Some(serde_json::json!("66.40.184.65"));
         literal_object.object_entity_type = None;
+        literal_object.evidence.clone_from(&entity_object.evidence);
         // Scalar representations may dedupe only inside the same authorization
         // partition; the object shape must not accidentally change that scope.
         literal_object.base.subjects = entity_object.base.subjects.clone();
@@ -2452,6 +2612,7 @@ mod tests {
             0.8,
         );
         real_entity.object_text = Some("Office network".to_string());
+        real_entity.evidence.clone_from(&entity_object.evidence);
 
         assertion_repo
             .create(entity_object.clone())

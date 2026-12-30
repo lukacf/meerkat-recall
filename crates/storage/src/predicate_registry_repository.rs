@@ -311,7 +311,7 @@ impl Repository<PredicateRegistry> for PredicateRegistryRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {PREDICATE_REGISTRY_PROJECTION} FROM predicate_registry WHERE id = $id"
+                    "SELECT {PREDICATE_REGISTRY_PROJECTION} FROM $id WHERE meta::tb(id) = 'predicate_registry'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(&record.base.id) },
             )
@@ -339,7 +339,7 @@ impl Repository<PredicateRegistry> for PredicateRegistryRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {PREDICATE_REGISTRY_PROJECTION} FROM predicate_registry WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {PREDICATE_REGISTRY_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'predicate_registry'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

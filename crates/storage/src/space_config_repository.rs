@@ -978,7 +978,7 @@ impl Repository<SpaceConfig> for SpaceConfigRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {SPACE_CONFIG_PROJECTION} FROM space_config WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {SPACE_CONFIG_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'space_config'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

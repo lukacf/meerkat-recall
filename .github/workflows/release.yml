@@ -74,7 +74,6 @@ jobs:
 
   build-binaries:
     name: Build ${{ matrix.target }} candidate
-    needs: [release-validate]
     permissions:
       contents: read
       id-token: write
@@ -87,8 +86,10 @@ jobs:
           # glibc 2.35 remains compatible with Debian 12 (glibc 2.36).
           - runs-on: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            cache-layout: wrapper-v2
           - runs-on: macos-15
             target: aarch64-apple-darwin
+            cache-layout: wrapper-v3
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -130,11 +131,16 @@ jobs:
           import sys
           print(f"target={os.path.relpath(sys.argv[1], os.environ['GITHUB_WORKSPACE'])}")
           PY
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # Keep the archive named by the cached ort-sys linker output with its Cargo target.
+            echo "ort=$HOME/Library/Caches/ort.pyke.io/dfbin/$EXPECTED_TARGET" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Cache Cargo workspace
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: release-deploy-fastembed-${{ matrix.target }}-wrapper-v2
+          prefix-key: release-deploy-fastembed-${{ matrix.target }}-${{ matrix.cache-layout }}
+          cache-directories: ${{ steps.cargo-paths.outputs.ort }}
           workspaces: ". -> ${{ steps.cargo-paths.outputs.target }}"
 
       - name: Add Linux build swap
@@ -181,3 +187,45 @@ jobs:
           if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
             du -sh "$CARGO_HOME" "$CARGO_TARGET_DIR" || true
           fi
+
+  install-candidates:
+    name: Install and reopen ${{ matrix.target }} candidate
+    # The native builds and validation can run concurrently on the same SHA.
+    needs: [release-validate, build-binaries]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: meerkat-recall-${{ matrix.target }}
+          path: ${{ runner.temp }}/downloads
+      - name: Install on a fresh runner and migrate a disposable RocksDB store twice
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          archive="$RUNNER_TEMP/downloads/meerkat-recall-$version-$TARGET"
+          install_dir="$RUNNER_TEMP/installed"
+          python3 scripts/release/artifact.py install --archive "$archive.tar.gz" \
+            --sha256 "$(awk '{print $1}' "$archive.sha256")" \
+            --destination "$install_dir" > "$RUNNER_TEMP/verified.json"
+          cd "$RUNNER_TEMP"
+          "$install_dir/meerkat-recall" --help > /dev/null
+          actual="$("$install_dir/meerkat-recall" --version)"
+          echo "$actual"
+          [[ "$actual" == *" $version" ]]
+          [[ "$("$install_dir/elephant" --version)" == "$actual" ]]
+          python3 "$GITHUB_WORKSPACE/scripts/release/check_installed.py" "$install_dir/meerkat-recall"

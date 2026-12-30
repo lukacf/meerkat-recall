@@ -317,7 +317,7 @@ impl Repository<ReprocessJob> for ReprocessJobRepository {
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {REPROCESS_JOB_PROJECTION} FROM reprocess_job WHERE id = $id"),
+                &format!("SELECT {REPROCESS_JOB_PROJECTION} FROM $id WHERE meta::tb(id) = 'reprocess_job'"),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(&record.base.id) },
             )
             .await?;
@@ -342,7 +342,7 @@ impl Repository<ReprocessJob> for ReprocessJobRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {REPROCESS_JOB_PROJECTION} FROM reprocess_job WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {REPROCESS_JOB_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'reprocess_job'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

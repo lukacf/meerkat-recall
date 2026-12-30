@@ -598,6 +598,46 @@ fn is_evidence_refusal(result: &Result<MaintenanceSweepResult, crate::PipelineEr
 }
 
 #[tokio::test]
+async fn periodic_maintenance_yields_before_provider_work_for_ready_publications() {
+    use elephant_types::records::work::{WorkItem, WorkItemStatus};
+    for embedded in [false, true] {
+        let fixture = Fixture::new(embedded, 2).await;
+        crate::scheduler::WorkQueue::with_defaults(fixture.storage.clone())
+            .enqueue(WorkItem {
+                base: BaseFields::new(
+                    RecordId::new_v4(TableName::WorkItem),
+                    SPACE.into(),
+                    "test".into(),
+                ),
+                kind: crate::source_finalization::FINALIZE_SOURCE_REVISION_KIND.into(),
+                payload: serde_json::json!({}),
+                status: WorkItemStatus::Runnable,
+                priority: 50,
+                idempotency_key: "ready-finalizer".into(),
+                attempts: 0,
+                lease_expires_at: None,
+                leased_by: None,
+                run_after: None,
+                last_error: None,
+            })
+            .await
+            .unwrap();
+        let control = MaintenanceControl {
+            yield_to_publications: true,
+            ..Default::default()
+        };
+        let before = fixture.epoch().await;
+        let result = fixture
+            .controlled(fixture.provider.as_ref(), &control)
+            .await
+            .unwrap();
+        assert!(!result.semantic_idled);
+        assert!(fixture.vectors().await.is_empty());
+        assert_eq!(fixture.epoch().await, before);
+    }
+}
+
+#[tokio::test]
 async fn an_evidence_refusal_idles_the_semantic_phases_until_the_epoch_moves() {
     for embedded in [false, true] {
         let fixture = Fixture::new(embedded, 2).await;
@@ -832,8 +872,8 @@ async fn imported_fixture(embedded: bool, count: usize) -> (Fixture, Assertion) 
     (fixture, assertions.remove(0))
 }
 
-/// An imported space: `duplicates` zero-span assertions in one slot (their
-/// evidence document envelope is not contained in theirs), optionally an
+/// An imported space: `duplicates` assertions in one slot citing the same
+/// zero span in a document whose envelope they do not contain, optionally an
 /// imported claim citing the first one without containing its subjects.
 async fn imported_graph(
     embedded: bool,
@@ -923,47 +963,46 @@ async fn imported_graph_with(
                 entity.summary = Some(format!("fixture summary {n}"));
                 entities.push(repo.create(entity).await?);
             }
+            let text = "Synthetic 0 attends the fixture club";
+            let doc = DocRepository::new(exclusive.clone())
+                .create(Doc {
+                    base: BaseFields::new(
+                        RecordId::new_v4(TableName::Doc),
+                        SPACE.into(),
+                        "import".into(),
+                    ),
+                    title: "imported".into(),
+                    text: text.into(),
+                    sidecar_text: None,
+                    source: None,
+                    media_attachments: vec![],
+                    rendition_key: uuid::Uuid::new_v4().to_string(),
+                    metadata: serde_json::json!({}),
+                })
+                .await?;
+            let revision = DocRevisionRepository::new(exclusive.clone())
+                .create(DocRevision {
+                    base: BaseFields::new(
+                        RecordId::new_v4(TableName::DocRevision),
+                        SPACE.into(),
+                        "import".into(),
+                    ),
+                    doc: Link::new(doc.base.id.clone()),
+                    text: text.into(),
+                    text_hash: crate::extraction::AssertionValidator::hash_quote(text),
+                    renderer: RendererMetadata {
+                        name: "import".into(),
+                        version: "1".into(),
+                        config_hash: None,
+                    },
+                    manifest: None,
+                    supersedes: None,
+                    status: RevisionStatus::Active,
+                    rendered_at: chrono::Utc::now(),
+                })
+                .await?;
             let mut assertions = Vec::with_capacity(duplicates);
             for n in 0..duplicates {
-                // Each imported fact cites its own document revision.
-                let text = "Synthetic 0 attends the fixture club";
-                let doc = DocRepository::new(exclusive.clone())
-                    .create(Doc {
-                        base: BaseFields::new(
-                            RecordId::new_v4(TableName::Doc),
-                            SPACE.into(),
-                            "import".into(),
-                        ),
-                        title: "imported".into(),
-                        text: text.into(),
-                        sidecar_text: None,
-                        source: None,
-                        media_attachments: vec![],
-                        rendition_key: uuid::Uuid::new_v4().to_string(),
-                        metadata: serde_json::json!({}),
-                    })
-                    .await?;
-                let revision = DocRevisionRepository::new(exclusive.clone())
-                    .create(DocRevision {
-                        base: BaseFields::new(
-                            RecordId::new_v4(TableName::DocRevision),
-                            SPACE.into(),
-                            "import".into(),
-                        ),
-                        doc: Link::new(doc.base.id.clone()),
-                        text: text.into(),
-                        text_hash: crate::extraction::AssertionValidator::hash_quote(text),
-                        renderer: RendererMetadata {
-                            name: "import".into(),
-                            version: "1".into(),
-                            config_hash: None,
-                        },
-                        manifest: None,
-                        supersedes: None,
-                        status: RevisionStatus::Active,
-                        rendered_at: chrono::Utc::now(),
-                    })
-                    .await?;
                 let mut base = BaseFields::new(
                     RecordId::new_v4(TableName::Assertion),
                     SPACE.into(),
@@ -1285,19 +1324,28 @@ async fn an_unreadable_imported_fact_is_an_input_the_sweep_does_not_fail_on() {
 #[tokio::test]
 async fn an_unreadable_imported_duplicate_is_neither_superseded_nor_the_survivor() {
     for embedded in [false, true] {
-        let (fixture, assertions, _) = imported_graph_with(embedded, 3, 3, false, &[0]).await;
-        assert_unreadable(&fixture, &assertions[0]).await;
+        // Both groups share a revision. The two out-of-bounds copies must
+        // reach the duplicate check just as the two readable copies do.
+        let (fixture, assertions, _) = imported_graph_with(embedded, 3, 4, false, &[0, 1]).await;
+        let (unreadable, readable) = assertions.split_at(2);
+        assert_eq!(unreadable[0].evidence, unreadable[1].evidence);
+        assert_eq!(readable[0].evidence, readable[1].evidence);
+        for assertion in unreadable {
+            assert_unreadable(&fixture, assertion).await;
+        }
         let result = fixture.maintenance().await;
         assert!(result.is_ok(), "{embedded}: {:?}", result.err());
         assert_eq!(result.unwrap().assertions.superseded, 1, "{embedded}");
         let repository = AssertionRepository::new(fixture.storage.clone());
-        assert_eq!(
-            repository.get(SPACE, &assertions[0].base.id).await.unwrap(),
-            Some(assertions[0].clone()),
-            "{embedded}: the unreadable duplicate is untouched"
-        );
+        for assertion in unreadable {
+            assert_eq!(
+                repository.get(SPACE, &assertion.base.id).await.unwrap(),
+                Some(assertion.clone()),
+                "{embedded}: both unreadable duplicates are untouched"
+            );
+        }
         let mut statuses = Vec::new();
-        for assertion in &assertions[1..] {
+        for assertion in readable {
             statuses.push(
                 repository
                     .get(SPACE, &assertion.base.id)

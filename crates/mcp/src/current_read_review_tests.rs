@@ -274,8 +274,8 @@ async fn d05_case(embedded: bool) -> Option<String> {
     dispatcher.register(PageProbe {
         page: vec![native.clone(), imported.clone()],
     });
-    match dispatcher
-        .execute("list_review_page", serde_json::json!({}))
+    match Box::pin(dispatcher
+        .execute("list_review_page", serde_json::json!({})))
         .await
     {
         Ok(result)
@@ -308,20 +308,12 @@ async fn d05_case(embedded: bool) -> Option<String> {
     let dispatcher = std::sync::Arc::new(dispatcher);
     let a = tokio::spawn({
         let dispatcher = dispatcher.clone();
-        async move {
-            dispatcher
-                .execute("list_review_a", serde_json::json!({}))
-                .await
-        }
+        async move { Box::pin(dispatcher.execute("list_review_a", serde_json::json!({}))).await }
     });
     a_counted.wait().await;
     let b = tokio::spawn({
         let dispatcher = dispatcher.clone();
-        async move {
-            dispatcher
-                .execute("list_review_b", serde_json::json!({}))
-                .await
-        }
+        async move { Box::pin(dispatcher.execute("list_review_b", serde_json::json!({}))).await }
     });
     let (a, b) = (a.await.unwrap(), b.await.unwrap());
     match (&a, &b) {

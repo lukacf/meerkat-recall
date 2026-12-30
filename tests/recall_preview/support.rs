@@ -364,6 +364,7 @@ pub async fn grounded_assertion(input: &Lineage) -> anyhow::Result<RawAssertion>
         source_event_time: None,
         source_event_time_precision: None,
         event_title: Some("Oriole laboratory opened".into()),
+        temporal_scope: None,
         event_lineage_key: Some("qualification/oriole/opening".into()),
         subject_entity_id: None,
         subject_entity_type: Some("person".into()),

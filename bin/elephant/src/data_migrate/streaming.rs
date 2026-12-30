@@ -1029,7 +1029,7 @@ pub(super) async fn copy_with_proof(
     let transfer_started = std::time::Instant::now();
     let mut phase_seconds = BTreeMap::new();
     let mut phase_started = std::time::Instant::now();
-    elephant_migrations::apply_schema(dst)
+    elephant_migrations::apply_transfer_schema(dst)
         .await
         .map_err(|e| anyhow::anyhow!("apply schema: {e}"))?;
     let mut checks = Connection::open(scratch)?;

@@ -88,6 +88,11 @@ pub(crate) struct Decisions {
 }
 
 impl Decisions {
+    pub(crate) fn finish(self) -> Option<Vec<(BaseFields, bool)>> {
+        let seen = self.seen.into_inner().ok()?;
+        (seen.len() <= ENTRY_DECISION_LIMIT).then_some(seen)
+    }
+
     /// Record one decision; past the entry limit the verdict is not retained.
     pub fn record(&self, base: &BaseFields, allowed: bool) {
         if let Ok(mut seen) = self.seen.lock() {
@@ -146,12 +151,9 @@ impl ClosureMemo {
         if self.disabled {
             return;
         }
-        let Ok(decisions) = decisions.seen.into_inner() else {
+        let Some(decisions) = decisions.finish() else {
             return;
         };
-        if decisions.len() > ENTRY_DECISION_LIMIT {
-            return;
-        }
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };

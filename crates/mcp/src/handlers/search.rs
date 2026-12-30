@@ -19,9 +19,10 @@ use elephant_types::records::{Doc, Entity, Rel, Source};
 
 use crate::coercion::coerce_params;
 use crate::error::{McpError, McpResult};
-use crate::handlers::entities::SearchEntitiesHandler;
+use crate::handlers::entities::{identity_error, identity_reader, SearchEntitiesHandler};
 use crate::redaction::redact_doc;
 use crate::tools::ToolResponse;
+use elephant_storage::identity_review::household::{EntityView, Household};
 
 use super::{ToolContext, ToolHandler};
 
@@ -223,11 +224,11 @@ pub struct UnifiedSearchError {
 }
 
 /// Output for `search_all` tool.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct UnifiedSearchOutput {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedSearchOutput<T = Entity> {
     /// Entity results.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub entities: Option<SearchBucket<Entity>>,
+    pub entities: Option<SearchBucket<T>>,
     /// Doc results.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docs: Option<SearchBucket<RedactionEnvelope<Doc>>>,
@@ -240,6 +241,18 @@ pub struct UnifiedSearchOutput {
     /// Per-target errors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<UnifiedSearchError>,
+}
+
+impl<T> Default for UnifiedSearchOutput<T> {
+    fn default() -> Self {
+        Self {
+            entities: None,
+            docs: None,
+            sources: None,
+            relationships: None,
+            errors: Vec::new(),
+        }
+    }
 }
 
 // ============================================================================
@@ -381,11 +394,20 @@ impl ToolHandler for UnifiedSearchHandler {
             .map_or_else(|| "default".to_string(), |c| c.policy_id.clone());
         let record = crate::authz::AuthzService::preflight_record(&space_id, &policy_id);
 
-        let mut output = UnifiedSearchOutput::default();
+        let mut output = UnifiedSearchOutput::<EntityView>::default();
 
         if targets.contains(&SearchTarget::Entities) {
             match ctx.authz.evaluate(&ctx.principal, &record, "read:entity") {
                 Ok(()) => {
+                    let allowed = identity_reader(ctx);
+                    let mut people = Household::open(
+                        (!input.include_deleted).then_some(self.entity_repo.storage_client()),
+                        &ctx.principal.space_id,
+                        &allowed,
+                        base_criteria.attributed_to.as_deref(),
+                    )
+                    .await
+                    .map_err(identity_error)?;
                     let mut items: Vec<Entity> = Vec::new();
                     let mut seen_ids: HashSet<String> = HashSet::new();
 
@@ -403,7 +425,24 @@ impl ToolHandler for UnifiedSearchHandler {
                         let filtered =
                             crate::current_read::filter(ctx, page.results, "read:entity").await?;
 
-                        for entity in filtered {
+                        // Keep all original hits until the final blend is known.
+                        // On ID-ordered stores, also include anchors matching the
+                        // whole query even when page one has only short names.
+                        let mut anchors = people
+                            .matching_anchors(&criteria)
+                            .await
+                            .map_err(identity_error)?;
+                        anchors.retain(|anchor| {
+                            people.leads_search(anchor, input.query.trim())
+                                || filtered
+                                    .iter()
+                                    .any(|row| row.display_name == anchor.display_name)
+                        });
+                        if !anchors.is_empty() {
+                            anchors =
+                                crate::current_read::filter(ctx, anchors, "read:entity").await?;
+                        }
+                        for entity in filtered.into_iter().chain(anchors) {
                             if seen_ids.insert(entity.base.id.to_string()) {
                                 items.push(entity);
                             }
@@ -449,7 +488,7 @@ impl ToolHandler for UnifiedSearchHandler {
 
                     // RANK, then truncate. Stable sort on a descending score keeps
                     // ties in discovery order, so results stay deterministic.
-                    let mut ranked: Vec<(i32, Entity)> = items
+                    let mut ranked: Vec<_> = items
                         .into_iter()
                         .map(|entity| {
                             let lexical = entity_relevance(&entity, &input.query, &terms);
@@ -465,13 +504,49 @@ impl ToolHandler for UnifiedSearchHandler {
                             let semantic = semantic_scores
                                 .get(&entity.base.id.to_string())
                                 .map_or(0, |score| semantic_band(*score));
-                            (lexical + semantic, entity)
+                            let lead = people.leads_search(&entity, input.query.trim());
+                            ((lead, lexical + semantic), entity)
                         })
                         .collect();
                     ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-                    let mut items: Vec<Entity> =
-                        ranked.into_iter().map(|(_, entity)| entity).collect();
+                    let mut items: Vec<EntityView> = Vec::new();
+                    let mut visible = HashSet::new();
+                    let mut scores = Vec::new();
+                    for (score, row) in ranked {
+                        if items.len() >= input.limit && scores.last() != Some(&score) {
+                            break;
+                        }
+                        let view = people.resolve_search(row).await.map_err(identity_error)?;
+                        if !visible.insert(view.entity.base.id.clone()) {
+                            continue;
+                        }
+                        let preferred = people.preferred(&view);
+                        let mut position = items.len();
+                        scores.push(score);
+                        items.push(view);
+                        if preferred {
+                            // Rotate only the matching positions. Other names keep
+                            // their discovery order even at the same score.
+                            for i in (0..position).rev() {
+                                if scores[i] != score {
+                                    break;
+                                }
+                                if items[i].entity.display_name
+                                    != items[position].entity.display_name
+                                {
+                                    continue;
+                                }
+                                if people.preferred(&items[i]) {
+                                    break;
+                                }
+                                items.swap(i, position);
+                                position = i;
+                            }
+                        }
+                    }
                     items.truncate(input.limit);
+                    people.verify().await.map_err(identity_error)?;
+                    drop(people);
 
                     output.entities = Some(SearchBucket {
                         items,
@@ -495,17 +570,31 @@ impl ToolHandler for UnifiedSearchHandler {
                 Ok(()) => {
                     let mut items: Vec<RedactionEnvelope<Doc>> = Vec::new();
                     let mut seen_ids: HashSet<String> = HashSet::new();
+                    let start = std::time::Instant::now();
+                    let mut lexical = std::time::Duration::ZERO;
+                    let mut projection = std::time::Duration::ZERO;
+                    let mut passes = 0;
+                    let mut candidates = 0;
 
                     for term in &terms {
-                        let criteria = base_criteria.clone().with_query(term.clone());
+                        let criteria = base_criteria
+                            .clone()
+                            .with_query(term.clone())
+                            .without_total();
+                        let read_start = std::time::Instant::now();
                         let page = self
                             .doc_repo
                             .search(&criteria)
                             .await
                             .map_err(|e| McpError::ExecutionError(e.to_string()))?;
+                        lexical += read_start.elapsed();
+                        passes += 1;
+                        candidates += page.results.len();
+                        let filter_start = std::time::Instant::now();
                         let filtered =
                             crate::current_read::filter(ctx, page.results, "read:doc:metadata")
                                 .await?;
+                        projection += filter_start.elapsed();
 
                         for doc in filtered {
                             if items.len() >= input.limit {
@@ -520,6 +609,12 @@ impl ToolHandler for UnifiedSearchHandler {
                         }
                     }
 
+                    tracing::info!(
+                        target: "recall_doc_search",
+                        surface = "mcp", passes, candidates, returned = items.len(),
+                        lexical_us = lexical.as_micros(), projection_us = projection.as_micros(),
+                        elapsed_us = start.elapsed().as_micros(), "search_all docs"
+                    );
                     output.docs = Some(SearchBucket {
                         items,
                         next_cursor: None,

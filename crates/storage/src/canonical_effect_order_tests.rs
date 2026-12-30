@@ -76,6 +76,7 @@ async fn original_edge_guard_precedes_endpoint_deletion(embedded: bool) {
                 },
             ],
             outbox: vec![event.clone()],
+            ..CanonicalPlan::default()
         },
     };
 

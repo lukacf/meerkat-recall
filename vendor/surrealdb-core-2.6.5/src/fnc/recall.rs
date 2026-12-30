@@ -17,7 +17,10 @@ pub use targets::{
 pub const RECALL_REFERENCE_TOKEN_VERSION: u32 = 1;
 const DOMAIN: &[u8] = b"meerkat-recall/reference/v1\0";
 const MAX_DEPTH: usize = 128;
-const MAX_NODES: usize = 1_000_000;
+// A publication can contain several million small fields in one encoded
+// payload. Exact membership must reach the last one or refuse the whole row.
+const MAX_NODES: usize = 16_000_000;
+const NODE_LIMIT: &str = "reference node limit exceeded";
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 fn invalid(message: &'static str) -> Error {
@@ -206,6 +209,22 @@ struct Extractor<'a> {
 	decoded_bytes: usize,
 }
 
+// One owning iterator per open JSON container. Exhausting it releases an
+// empty container, so nested Value destructors do not run as a chain.
+enum JsonChildren {
+	Array(std::vec::IntoIter<serde_json::Value>),
+	Object(serde_json::map::IntoIter),
+}
+
+impl JsonChildren {
+	fn next_entry(&mut self) -> Option<(Option<String>, serde_json::Value)> {
+		match self {
+			Self::Array(children) => children.next().map(|value| (None, value)),
+			Self::Object(children) => children.next().map(|(key, value)| (Some(key), value)),
+		}
+	}
+}
+
 impl Extractor<'_> {
 	// Visit the exact virtual [Thing(identity), row] without cloning the row.
 	// Both children share the original array's depth and resource budgets.
@@ -221,7 +240,7 @@ impl Extractor<'_> {
 		self.remaining_nodes = self
 			.remaining_nodes
 			.checked_sub(1)
-			.ok_or_else(|| invalid("reference node limit exceeded"))?;
+			.ok_or_else(|| invalid(NODE_LIMIT))?;
 		Ok(())
 	}
 
@@ -308,7 +327,7 @@ impl Extractor<'_> {
 				.filter(|bytes| *bytes <= MAX_DECODED_BYTES)
 				.ok_or_else(|| invalid("encoded reference byte limit exceeded"))?;
 			match serde_json::from_str::<serde_json::Value>(value) {
-				Ok(decoded) => self.json(&decoded, depth + 1)?,
+				Ok(decoded) => self.json(decoded, depth + 1)?,
 				Err(error) if error.to_string().starts_with("recursion limit exceeded") => {
 					return Err(invalid("encoded reference nesting limit exceeded"));
 				}
@@ -351,15 +370,48 @@ impl Extractor<'_> {
 		Ok(())
 	}
 
-	fn json(&mut self, value: &serde_json::Value, depth: usize) -> Result<(), Error> {
+	fn json(&mut self, decoded: serde_json::Value, depth: usize) -> Result<(), Error> {
+		let mut parents = Vec::new();
+		let mut next = Some((None, decoded));
+		let mut result = Ok(());
+		loop {
+			if let Some((key, value)) = next {
+				// Stop classifying on the first error. Still move out the remaining
+				// children one at a time so error cleanup also has bounded stack use.
+				if result.is_ok() {
+					result = self.json_entry(key.as_deref(), &value, depth + parents.len());
+				}
+				match value {
+					serde_json::Value::Array(values) => {
+						parents.push(JsonChildren::Array(values.into_iter()));
+					}
+					serde_json::Value::Object(values) => {
+						parents.push(JsonChildren::Object(values.into_iter()));
+					}
+					_ => {}
+				}
+			} else {
+				parents.pop();
+			}
+			let Some(parent) = parents.last_mut() else {
+				return result;
+			};
+			next = parent.next_entry();
+		}
+	}
+
+	fn json_entry(
+		&mut self,
+		key: Option<&str>,
+		value: &serde_json::Value,
+		depth: usize,
+	) -> Result<(), Error> {
+		if let Some(key) = key {
+			self.string(key, depth)?;
+		}
 		self.consume(depth)?;
 		match value {
 			serde_json::Value::String(value) => self.string(value, depth + 1)?,
-			serde_json::Value::Array(values) => {
-				for value in values {
-					self.json(value, depth + 1)?;
-				}
-			}
 			serde_json::Value::Object(values) => {
 				if let Some(table) = values
 					.get("tb")
@@ -369,10 +421,6 @@ impl Extractor<'_> {
 					if let Some(id) = values.get("id").and_then(json_reference_id) {
 						self.reference(&Thing::from((table, id)), depth + 1)?;
 					}
-				}
-				for (key, value) in values {
-					self.string(key, depth + 1)?;
-					self.json(value, depth + 1)?;
 				}
 			}
 			_ => {}
@@ -494,6 +542,26 @@ pub fn recall_reference_identity_token(
 	extractor(journal_identity, space, key, typed_uuid_tables)?.identity_token(identity)
 }
 
+// Report the first refused visit, not a guess at the unvisited suffix. Take
+// the table only from a physical Thing, never a payload string or record key.
+fn row_error(error: Error, identity: Option<&Thing>) -> Error {
+	if !matches!(&error, Error::InvalidArguments { message, .. } if message == NODE_LIMIT) {
+		return error;
+	}
+	let table = identity
+		.map(|id| id.tb.as_str())
+		.filter(|name| {
+			!name.is_empty()
+				&& name.len() <= 96
+				&& name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+		})
+		.unwrap_or("unknown");
+	Error::InvalidArguments {
+		name: "recall::reference_tokens".into(),
+		message: format!("{NODE_LIMIT} table={table} visited_nodes={} limit={MAX_NODES}", MAX_NODES + 1),
+	}
+}
+
 /// Produce exact, store-bound opaque tokens from a fully evaluated native value.
 /// The key and all record identities are excluded from error messages.
 pub fn recall_reference_tokens(
@@ -504,7 +572,17 @@ pub fn recall_reference_tokens(
 	value: &Value,
 ) -> Result<Vec<String>, Error> {
 	let mut extractor = extractor(journal_identity, space, key, typed_uuid_tables)?;
-	extractor.native(value, 0)?;
+	extractor.native(value, 0).map_err(|error| {
+		let id = match value {
+			Value::Object(row) => row.get("id"),
+			Value::Array(pair) if pair.len() == 2 => pair.first(),
+			_ => None,
+		};
+		row_error(error, match id {
+			Some(Value::Thing(identity)) => Some(identity),
+			_ => None,
+		})
+	})?;
 	Ok(extractor.tokens.into_iter().collect())
 }
 
@@ -519,7 +597,7 @@ pub fn recall_reference_row_tokens(
 	row: &Value,
 ) -> Result<Vec<String>, Error> {
 	let mut extractor = extractor(journal_identity, space, key, typed_uuid_tables)?;
-	extractor.row(identity, row)?;
+	extractor.row(identity, row).map_err(|error| row_error(error, Some(identity)))?;
 	Ok(extractor.tokens.into_iter().collect())
 }
 

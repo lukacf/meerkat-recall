@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use tracing::warn;
 
 use elephant_embeddings::EmbeddingProviderCache;
+use elephant_storage::identity_review::household::{self, EntityView, Household};
 use elephant_storage::public_mutation::PublicMutation;
 use elephant_storage::{
     is_source_inventory_entity, parse_id, EntityRepository, EntityVectorCache, Repository,
@@ -43,11 +44,9 @@ const MIN_SEMANTIC_SCORE: f32 = 0.30;
 
 /// An approval change after binding resolution must remain an authorization
 /// error, even when no vector would otherwise contribute to lexical ranking.
-fn entity_vector_availability(
-    result: elephant_storage::StorageResult<Vec<(elephant_types::RecordId, Vec<f32>)>>,
-) -> McpResult<bool> {
+fn entity_vector_availability(result: elephant_storage::StorageResult<bool>) -> McpResult<bool> {
     match result {
-        Ok(rows) => Ok(!rows.is_empty()),
+        Ok(available) => Ok(available),
         Err(error) if error.to_string().contains("provider_authorization") => Err(
             McpError::Public(elephant_types::public_error::PublicError::new(
                 elephant_types::public_error::ErrorCode::ProviderUnapproved,
@@ -126,9 +125,9 @@ const fn default_limit() -> usize {
 
 /// Output for `search_entities` tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchEntitiesOutput {
+pub struct SearchEntitiesOutput<T = Entity> {
     /// Search results.
-    pub items: Vec<Entity>,
+    pub items: Vec<T>,
     /// Next page cursor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
@@ -202,6 +201,39 @@ pub struct BatchError {
 // Tool Handlers
 // ============================================================================
 
+pub(super) fn identity_reader(
+    ctx: &ToolContext,
+) -> impl Fn(&elephant_types::records::BaseFields) -> bool + Send + Sync + '_ {
+    move |base| {
+        household::authorized(base, |row, scope| {
+            crate::current_read::authorized(ctx, row, scope)
+        })
+    }
+}
+
+async fn household_ties(
+    people: &mut Household<'_>,
+    ctx: &ToolContext,
+    criteria: &SearchCriteria,
+) -> McpResult<std::collections::BTreeMap<elephant_types::RecordId, Entity>> {
+    let candidates = people
+        .tie_candidates(criteria)
+        .await
+        .map_err(identity_error)?;
+    if candidates.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let visible = crate::current_read::filter(ctx, candidates, "read:entity").await?;
+    people
+        .tie_order(visible, criteria)
+        .await
+        .map_err(identity_error)
+}
+
+pub(super) fn identity_error(_: elephant_storage::StorageError) -> McpError {
+    McpError::ExecutionError("Current identity unavailable".into())
+}
+
 /// Handler for `search_entities` tool.
 pub struct SearchEntitiesHandler {
     repo: EntityRepository,
@@ -262,7 +294,7 @@ impl SearchEntitiesHandler {
         let entity_vectors = elephant_storage::entity_profile_embedding_repository::EntityProfileEmbeddingRepository::new(self.repo.storage_client().clone());
         if !entity_vector_availability(
             entity_vectors
-                .load(space_id, &policy.model, policy.dims)
+                .has_live(space_id, &policy.model, policy.dims)
                 .await,
         )? {
             return Ok(None);
@@ -499,12 +531,25 @@ impl ToolHandler for SearchEntitiesHandler {
                 .map_err(|e| McpError::ExecutionError(e.to_string()));
         }
 
-        let mut collected: Vec<Entity> = Vec::new();
-        let mut page_cursor = criteria.cursor.clone();
+        let allowed = identity_reader(ctx);
+        let storage = (!criteria.include_deleted).then_some(self.repo.storage_client());
+        let mut people = Household::open(
+            storage,
+            &space_id,
+            &allowed,
+            criteria.attributed_to.as_deref(),
+        )
+        .await
+        .map_err(identity_error)?;
+        let mut ties = household_ties(&mut people, ctx, &criteria).await?;
+        let mut collected: Vec<EntityView> = Vec::new();
+        let mut lexical_cursor = None;
+        let mut page_cursor = people.scan_cursor(criteria.cursor.clone());
         let mut has_more = true;
         // A visible row of the last page read is left uncollected: the result
         // continues even when the repository has nothing after that page.
         let mut visible_left = false;
+        let mut deferred = false;
         let mut safety_limit = 0usize;
         // Pages start at the requested limit and double (up to a cap) while
         // the visible rows of a page do not fill the request, so a sparsely
@@ -513,7 +558,10 @@ impl ToolHandler for SearchEntitiesHandler {
         // so the repository does not count.
         let mut page_size = input.limit;
 
-        while collected.len() < input.limit && has_more {
+        while has_more
+            && input.limit > 0
+            && (collected.len() < input.limit || (people.active() && !visible_left))
+        {
             safety_limit += 1;
             if safety_limit > 1000 {
                 return Err(McpError::ExecutionError(
@@ -534,26 +582,49 @@ impl ToolHandler for SearchEntitiesHandler {
             has_more = page.has_more;
             page_cursor.clone_from(&page.cursor);
 
-            let filtered = if page.results.is_empty() {
+            let mut rows = page.results;
+            people
+                .omit_promoted_copies(&mut rows)
+                .await
+                .map_err(identity_error)?;
+            if people.partial_prefix() {
+                deferred = true;
+                rows.clear();
+            }
+            let filtered = if rows.is_empty() {
                 // Every row read was a source inventory entity; more may follow.
                 Vec::new()
             } else {
-                crate::current_read::filter(ctx, page.results, "read:entity").await?
+                crate::current_read::filter(ctx, rows, "read:entity").await?
             };
-            if filtered.len() < input.limit - collected.len() {
+            for entity in people.ordered_page(filtered) {
+                let slot = entity.base.id.clone();
+                let entity = ties.remove(&slot).unwrap_or(entity);
+                let id = entity.base.id.clone();
+                let view = people
+                    .resolve_search(entity)
+                    .await
+                    .map_err(identity_error)?;
+                if !view.linked_records.is_empty()
+                    && people.first_hit(&view, &criteria) != Some(&id)
+                {
+                    continue;
+                }
+                if collected.len() == input.limit {
+                    visible_left = true;
+                    break;
+                }
+                lexical_cursor = Some(slot);
+                collected.push(view);
+            }
+            if deferred {
+                break;
+            }
+            if collected.len() < input.limit || people.active() {
                 page_size = page_size
                     .saturating_mul(2)
                     .min(SPARSE_PAGE_CAP.max(input.limit));
             }
-
-            let mut filtered = filtered.into_iter();
-            for entity in filtered.by_ref() {
-                collected.push(entity);
-                if collected.len() >= input.limit {
-                    break;
-                }
-            }
-            visible_left = filtered.next().is_some();
 
             if has_more && page_cursor.is_none() {
                 break;
@@ -562,17 +633,15 @@ impl ToolHandler for SearchEntitiesHandler {
 
         // The cursor stays a lexical id-ordered cursor: it is computed from
         // the lexical result stream before any semantic re-ranking below.
-        let next_cursor = if (has_more || visible_left) && collected.len() >= input.limit {
-            collected.last().map(|e| {
-                e.base
-                    .id
-                    .to_string()
-                    .strip_prefix("entity:")
-                    .map_or_else(|| e.base.id.to_string(), std::string::ToString::to_string)
-            })
-        } else {
-            None
-        };
+        let next_cursor =
+            if deferred || ((has_more || visible_left) && collected.len() >= input.limit) {
+                lexical_cursor.map(|id| {
+                    let full = id.to_string();
+                    full.strip_prefix("entity:").unwrap_or(&full).to_owned()
+                })
+            } else {
+                None
+            };
         let has_more_output = next_cursor.is_some();
 
         // Semantic ranking blend (first page of a text query only). When
@@ -599,43 +668,58 @@ impl ToolHandler for SearchEntitiesHandler {
         };
 
         let items = if let Some(semantic) = semantic {
-            let query_lower = criteria.query.as_deref().unwrap_or_default().to_lowercase();
+            let query = criteria.query.as_deref().unwrap_or_default();
+            let query_lower = query.to_lowercase();
             let semantic_scores: std::collections::HashMap<String, f32> = semantic
                 .iter()
                 .map(|(entity, score)| (entity.base.id.to_string(), *score))
                 .collect();
-            let mut seen: std::collections::HashSet<String> = collected
+            let mut seen: std::collections::HashSet<_> = collected
                 .iter()
-                .map(|entity| entity.base.id.to_string())
+                .map(|view| view.entity.base.id.clone())
                 .collect();
             let mut items = collected;
-            // Semantic-only hits (e.g. summary matches with no substring
-            // overlap) join the candidate set.
             for (entity, _) in semantic {
-                if seen.insert(entity.base.id.to_string()) {
-                    items.push(entity);
+                let view = people
+                    .resolve_search(entity)
+                    .await
+                    .map_err(identity_error)?;
+                // A linked lexical hit beyond this page belongs to its own
+                // cursor, even if a sibling already appears in vector hits.
+                if people.leads_search(&view.entity, query)
+                    || (!view.linked_records.is_empty()
+                        && people.first_hit(&view, &criteria).is_some())
+                {
+                    continue;
+                }
+                if seen.insert(view.entity.base.id.clone()) {
+                    items.push(view);
                 }
             }
-            items.sort_by(|left, right| {
-                let left_score = semantic_scores
-                    .get(&left.base.id.to_string())
-                    .copied()
-                    .unwrap_or(0.0);
-                let right_score = semantic_scores
-                    .get(&right.base.id.to_string())
-                    .copied()
-                    .unwrap_or(0.0);
-                let (left_exact, left_rank) = entity_blend_rank(left, &query_lower, left_score);
-                let (right_exact, right_rank) = entity_blend_rank(right, &query_lower, right_score);
-                right_exact
-                    .cmp(&left_exact)
-                    .then_with(|| {
-                        right_rank
-                            .partial_cmp(&left_rank)
-                            .unwrap_or(std::cmp::Ordering::Equal)
+            let rank = |view: &EntityView| {
+                people
+                    .rows(view)
+                    .map(|row| {
+                        let score = semantic_scores
+                            .get(&row.base.id.to_string())
+                            .copied()
+                            .unwrap_or(0.0);
+                        entity_blend_rank(row, &query_lower, score)
                     })
-                    .then_with(|| left.display_name.cmp(&right.display_name))
-                    .then_with(|| left.base.id.to_string().cmp(&right.base.id.to_string()))
+                    .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+                    .unwrap_or_default()
+            };
+            items.sort_by(|left, right| {
+                let (le, ls) = rank(left);
+                let (re, rs) = rank(right);
+                people
+                    .leads_search(&right.entity, query)
+                    .cmp(&people.leads_search(&left.entity, query))
+                    .then_with(|| re.cmp(&le))
+                    .then_with(|| rs.total_cmp(&ls))
+                    .then_with(|| left.entity.display_name.cmp(&right.entity.display_name))
+                    .then_with(|| people.preferred(right).cmp(&people.preferred(left)))
+                    .then_with(|| left.entity.base.id.cmp(&right.entity.base.id))
             });
             items.truncate(input.limit);
             items
@@ -643,6 +727,8 @@ impl ToolHandler for SearchEntitiesHandler {
             collected
         };
 
+        people.verify().await.map_err(identity_error)?;
+        drop(people);
         let output = SearchEntitiesOutput {
             items,
             next_cursor,
@@ -696,13 +782,18 @@ impl ToolHandler for GetEntityHandler {
                 "id": {
                     "type": "string",
                     "description": "Entity ID"
-                }
+                },
+                "original": {"type":"boolean","description":"Return the physical record without resolving household links."}
             }
         })
     }
 
     async fn execute(&self, ctx: &ToolContext, params: Value) -> McpResult<Value> {
         let params = coerce_params(params, &self.input_schema());
+        let original = params
+            .get("original")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let input: GetEntityInput = serde_json::from_value(params)
             .map_err(|e| McpError::InvalidParameters(e.to_string()))?;
 
@@ -727,7 +818,19 @@ impl ToolHandler for GetEntityHandler {
                         .map_err(|e| McpError::ExecutionError(e.to_string()));
                 }
                 let entity = crate::current_read::require(ctx, entity, "read:entity").await?;
-                let response = ToolResponse::success(entity);
+                let allowed = identity_reader(ctx);
+                let mut people = Household::open(
+                    (!original).then_some(self.repo.storage_client()),
+                    &space_id,
+                    &allowed,
+                    None,
+                )
+                .await
+                .map_err(identity_error)?;
+                let view = people.resolve(entity).await.map_err(identity_error)?;
+                people.verify().await.map_err(identity_error)?;
+                drop(people);
+                let response = ToolResponse::success(view);
                 serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
             }
             Ok(None) => {
@@ -2693,7 +2796,7 @@ mod tests {
                 matches!(error, McpError::Public(error) if error.error_code == ErrorCode::ProviderUnapproved)
             );
         }
-        assert!(!entity_vector_availability(Ok(vec![])).expect("empty index"));
+        assert!(!entity_vector_availability(Ok(false)).expect("empty index"));
         assert!(!entity_vector_availability(Err(StorageError::QueryError(
             "storage unavailable".into()
         )))

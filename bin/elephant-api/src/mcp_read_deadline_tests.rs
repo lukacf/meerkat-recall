@@ -113,8 +113,7 @@ async fn dispatcher_reads_past_the_deadline_are_typed_unavailable_tool_errors() 
     let _guard = tracing::subscriber::set_default(subscriber);
     for name in ["search_slow", "get_slow_fence"] {
         let started = Instant::now();
-        let error = dispatcher
-            .execute(name, serde_json::json!({}))
+        let error = Box::pin(dispatcher.execute(name, serde_json::json!({})))
             .await
             .expect_err(name);
         assert!(started.elapsed() < Duration::from_secs(5), "{name}");
@@ -144,14 +143,12 @@ async fn dispatcher_reads_past_the_deadline_are_typed_unavailable_tool_errors() 
             "{name}: {logs}"
         );
     }
-    let result = dispatcher
-        .execute("list_in_time", serde_json::json!({}))
+    let result = Box::pin(dispatcher.execute("list_in_time", serde_json::json!({})))
         .await
         .unwrap();
     assert_eq!(result["items"], serde_json::json!(["content"]));
     let started = Instant::now();
-    let result = dispatcher
-        .execute("create_slow", serde_json::json!({}))
+    let result = Box::pin(dispatcher.execute("create_slow", serde_json::json!({})))
         .await
         .unwrap();
     assert!(started.elapsed() >= Duration::from_millis(1500));

@@ -13,7 +13,7 @@ fn base(table: TableName) -> BaseFields {
     BaseFields::new(RecordId::new_v4(table), SPACE.into(), "oracle".into())
 }
 
-fn assertion() -> Assertion {
+pub(super) fn assertion() -> Assertion {
     Assertion {
         base: base(TableName::Assertion),
         subject_text: "Ada".into(),
@@ -42,6 +42,8 @@ fn assertion() -> Assertion {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".into(),
     }
 }
@@ -1567,7 +1569,6 @@ async fn an_in_time_fence_conflict_is_not_a_deadline_expiry() {
 #[tokio::test]
 #[expect(
     clippy::significant_drop_tightening,
-    clippy::large_futures,
     reason = "Keep the storage fixture alive through every outcome checked."
 )]
 async fn a_fence_refused_read_is_reread_fresh_within_one_deadline() {

@@ -1,9 +1,11 @@
-//! Request-scoped reuse of commit receipt and publication manifest payloads.
+//! Request-scoped reuse of receipt and publication control payloads.
 //!
 //! One read request proves the same historical support for many records, and
 //! every proof reads the same few commit receipts and sealed manifests again:
 //! on an imported household store these two reads were about 60% of all store
-//! queries of one upcoming-events request. Inside a fenced read request
+//! queries of one upcoming-events request. Assertion reviews also revisit
+//! the same document bindings, completion and accepted source decisions.
+//! Inside a fenced read request
 //! ([`crate::read_eligibility::with_read_fence`]) the first read of each such
 //! row is kept and served again for the rest of the request:
 //!
@@ -29,7 +31,15 @@ use std::sync::Mutex;
 use crate::StorageResult;
 
 /// The control tables whose payloads a request retains.
-pub const TABLES: [&str; 2] = ["source_commit_receipt", "source_publication_manifest"];
+pub const TABLES: [&str; 7] = [
+    "source_commit_receipt",
+    crate::source_publication_manifest::MANIFEST_TABLE,
+    crate::source_publication_manifest::REVISION_TABLE,
+    crate::source_publication_manifest::DOCUMENT_TABLE,
+    crate::source_publication_manifest::COMPLETION_TABLE,
+    crate::source_publication::REVISION_TABLE,
+    crate::source_publication::OPERATION_TABLE,
+];
 /// Larger payloads are read per use and not retained.
 const ENTRY_PAYLOAD_LIMIT: usize = 8 * 1024 * 1024;
 /// Retained payload bytes per request; past this, new rows are not retained.
@@ -66,6 +76,7 @@ pub struct ControlCache {
     inner: Mutex<Inner>,
     fetched: AtomicU64,
     reused: AtomicU64,
+    pub(crate) missing_receipt: std::sync::atomic::AtomicBool,
 }
 
 impl ControlCache {
@@ -207,7 +218,20 @@ impl ControlCache {
             .collect()))
     }
 
-    /// Every retained row with its first-read payload, for the final fence.
+    /// After assembly and observation replay, transfer the first reads to the
+    /// final fence. No further request lookups run during fresh verification.
+    pub fn take_retained(&self) -> StorageResult<Vec<(Key, Option<String>)>> {
+        let rows = {
+            let mut inner = self.inner.lock().map_err(|_| {
+                crate::StorageError::Conflict("Read control fence unavailable".into())
+            })?;
+            inner.payload_bytes = 0;
+            std::mem::take(&mut inner.rows)
+        };
+        Ok(rows.into_iter().collect())
+    }
+
+    #[cfg(test)]
     pub fn retained(&self) -> Vec<(Key, Option<String>)> {
         self.inner
             .lock()

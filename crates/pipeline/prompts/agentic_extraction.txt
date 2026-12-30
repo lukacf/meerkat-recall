@@ -66,9 +66,12 @@ Skip incidental interactions, transient UI states, delivery/status notifications
 and relationships whose subject or object would be a non-durable phrase.
 
 ### Event-like assertions (timeline quality)
+- Read a notice in context. Keep who issued it, who relayed it when relevant, and whom or where it covers. A warning, intention or advice can be worth recording even when the underlying event is uncertain. Preserve that qualification in the assertion.
+- A forwarded message can establish that an event happened or was scheduled. “The port authority has scheduled a closure for Friday” establishes a schedule. “The port authority warns of possible closures” establishes the warning. If recording issuance as an event, make clear who issued what.
 - When a claim describes something that happened, include `source_event_time` when the text provides it.
 - Set `source_event_time_precision` to the best granularity (`exact|minute|hour|day|month|year|unknown`).
-- Provide a concise `event_title` for event-like claims.
+- Leave an unknown event time unset. Resolve relative dates such as “tomorrow” against the date of the speaker’s statement when the source establishes it. A later forwarding date cannot anchor that statement. The message date alone gives no time for the underlying event.
+- Write the `event_title` as it should read on its own, preserving attribution, uncertainty and scope whenever they change its meaning. “Port authority warns of possible closures” and “Port closed” describe different events.
 
 ### Attributes (properties of entities)
 - Physical descriptions, species, type
@@ -130,3 +133,5 @@ The document is too large to include inline. Use these tools to read it:
 2. Call `get_doc_chunk` with `{"id": "<chunk_id>"}` for each chunk to read its text
 3. Each chunk has `span.start` and `span.end` — use these for evidence spans
 {{/if}}
+
+For each assertion, supply temporal_scope when its quote supports a classification. Use standing_fact for a continuing fact, occurrence for a specific event, and time_limited_state for a bounded state, and task for a request or obligation. Copy the basis verbatim from the quote. Copy an explicit end date or end condition into expected_end only if the source states it. Use null for unstated ends or unsupported classifications. A scheduled date does not establish completion.

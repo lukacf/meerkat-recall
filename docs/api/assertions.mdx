@@ -8,11 +8,16 @@ icon: "check-double"
 
 | Method | Path | Description |
 |---|---|---|
+| POST | `/v1/viewer/assertions/recheck` | Recheck previously delivered assertions against their current reader-visible projection |
+| GET | `/v1/assertions/export` | Page through the reader’s visible assertions in ID order |
 | POST | `/v1/assertions/search` | Search assertions with filters |
 | POST | `/v1/assertions` | Create manual assertion |
 | GET | `/v1/assertions/{id}` | Get assertion by ID |
+| GET | `/v1/assertions/{id}/review-input` | Read a cited claim and its current review fingerprint |
+| POST | `/v1/assertions/{id}/currentness` | Submit a source reviewer's grounded assessment |
+| GET | `/v1/assertions/{id}/currentness` | Read private pass details under an explicit owner grant |
 | PATCH | `/v1/assertions/{id}/resolution` | Update resolution status |
-| POST | `/v1/assertions/{id}/disposition` | Record explicit owner closure of one action |
+| POST | `/v1/assertions/{id}/disposition` | Record or withdraw the owner's closure of one action |
 | GET | `/v1/assertions/{id}/disposition` | Read a currently authorized action disposition |
 | GET | `/v1/assertions/{id}/disposition/proposals/{artifact_id}` | Review one staged proposal for an exact action |
 | DELETE | `/v1/assertions/{id}` | Soft-delete an assertion |
@@ -24,6 +29,60 @@ that the claim is true. See [assertion concepts](/concepts/assertions) for the
 lifecycle and the distinction from truth maintenance.
 
 ---
+
+## Export visible assertions
+
+`GET /v1/assertions/export?limit=100` returns the first page of live assertions
+for the selected space. Each page requires `read:assertion` and applies the
+same current evidence, source and assertion checks as search. Results use
+ascending assertion ID order. Set `limit` to 1 to 100 (default 50). Optional
+search filters include `source_id`, `predicate`, `status`, `entity_id`,
+`subject_entity` and `object_entity`.
+
+Read `results` and follow `cursor` while `has_more` is true. Repeat the same
+selection on each request. The page size may change. The continuation is
+specific to the reader, grants, selection and server, and expires one hour
+after issuance. Restart at the first page after an invalid or expired cursor.
+
+The final page has `has_more: false` and `cursor: null`. A walk of a quiescent
+store returns every matching readable assertion exactly once. Concurrent
+inserts below the cursor can be missed, and earlier results can lose access
+or be withdrawn after delivery. Use this live export for enumeration. A
+point-in-time replica with deletion or access-loss notifications requires
+a separate synchronization protocol.
+
+## Recheck a disclosed page
+
+Add `include_disclosure=true` to an unranked live export request (1 to 100
+rows). Each page, including the last, contains a `disclosure` string
+covering exactly its returned assertions, original filters and reader grant.
+A client can store that receipt with its local page. To update those IDs,
+send it as JSON in the body of `POST /v1/viewer/assertions/recheck`:
+
+```json
+{"receipt":"<disclosure from the export>"}
+```
+
+The response contains `records` in ID order and a replacement `receipt`.
+An `upsert` carries `id`, a content-derived `version` and the complete
+current projected `row`. A `gone` carries only `kind` and `id`. It tells
+the viewer to remove that previously disclosed row. If a previously removed
+row is restored and qualifies again during the receipt's lifetime, the same
+receipt chain can yield an upsert with its original ID. Apply the whole batch
+and save the returned receipt together, only if the stored receipt still
+matches the one sent. This prevents a slower overlapping reply from replacing
+a newer result. A retried receipt compares against the same baseline. An empty batch means the covered rows still have the same
+visible state. Rows first appearing elsewhere require another directory walk.
+
+Receipts expire seven days after the original page and survive a restart with
+the same independently retained store journal. A new journal requires a new
+bootstrap. `410 CURSOR_EXPIRED` or
+`409 RESYNC_REQUIRED` requires reloading the directory for the current reader.
+Discard the earlier reader's copy after a grant change. A revoked grant can
+receive an authentication or access error before the receipt is checked. A temporary verification
+failure returns an error so the caller can retry with its existing receipt.
+The server retains no viewer-specific history or deleted-row reason.
+Receipts belong in request bodies and must be treated as opaque.
 
 ## Search Assertions
 
@@ -79,6 +138,10 @@ with the returned `cursor` unchanged and the same filters while `has_more` is
 
 <ParamField body="include_deleted" type="boolean" default="false">
   Include soft-deleted assertions.
+</ParamField>
+
+<ParamField body="include_lapsed" type="boolean" default="false">
+  Include historically supported assertions that Recall's maintenance reviewer judges likely lapsed. Direct reads by ID include the assessment and citation when the caller can read its evidence.
 </ParamField>
 
 <ParamField body="limit" type="integer" default="50">
@@ -319,3 +382,30 @@ curl -X PATCH http://localhost:3000/v1/assertions/assertion:550e8400-.../resolut
 }
 ```
 </CodeGroup>
+
+## Claim review
+
+The source reviewer needs the named-space service grant `review:source` and read permission for every item it uses. Fetch each claim from `GET /v1/assertions/{id}/review-input`. The target, each related claim, and the due-queue claim rows include the exact passage and its source context. `document_time` is the source instant explicitly identified as authored, sent or published, `document_time_basis` identifies that provenance, and `document_date` preserves day precision. `relative_reference` carries a reference time and its basis for interpreting expressions such as “tomorrow” in the passage. `source_observed_at` records when the consumer observed the source, `observed_at` records when Recall observed the assertion, and `source_event_time` dates the event described by the claim. `source_kind` identifies the source. Missing source context is returned as `null`. The review input groups readable related claims into `newer_claims` for demonstrably later source documents and `unordered_claims` for unknown order, including overlapping possible instants for a calendar date without a time zone. The two arrays share the existing bound. Copy the returned `required_inputs` into the write and add every additional input used for the judgement. A changed or omitted nomination requires rereading the dossier. Recall checks their live fingerprints and the previously displayed review version under the same canonical commit fence as the grant.
+
+```json
+{
+  "expected_version": null,
+  "inputs": {"assertion:...": "<fingerprint from review-input>"},
+  "outcome": {
+    "state": "still_current",
+    "statement_class": "standing_fact",
+    "unconfirmed": false,
+    "basis": "direct_evidence",
+    "rationale": "The letter confirms the current teacher.",
+    "uncertainty": "",
+    "evidence": ["assertion:..."],
+    "review_by": "2027-06-30T23:59:59Z"
+  }
+}
+```
+
+Submit this body to `POST /v1/assertions/{id}/currentness`. Use the returned `review_version` on the next change. An identical retry returns the original version. Accepted states are `still_current` (returned as `likely_current`), `likely_lapsed` and `needs_confirmation`. A lapse requires `declared_end` or later cited evidence with basis `correction`, `cancellation` or `later_context`. The basis `insufficient_evidence` requires `needs_confirmation`. Only the current published decision on the target's cited document authorizes a submitted review.
+
+Ordinary assertion reads reveal a certified conclusion only when the reader can verify every input. An unsettled pair has no state field. Owner access to both private passes or the submitted review requires an explicit active `read:review_reasons` grant and permission to read the full evidence. Use `GET /v1/assertions/{id}/currentness` for these details. The consumer controls which principal has this grant. Owner action dispositions remain independently recorded.
+
+To withdraw an owner action disposition, submit the new owner statement and its evidence to `POST /v1/assertions/{id}/disposition` with `withdraw: true` and `previous_disposition` set to the closure’s `request_fingerprint`. The withdrawing principal must be the same authenticated actor that closed it. Withdrawal removes the active word from the ordinary disposition read and makes the claim eligible for fresh assessment. The same read with `?include_withdrawn=true` returns the latest verified owner word and fingerprint. To close it again, send a new owner statement with the withdrawal fingerprint and `withdraw: false`. Each change preserves the earlier receipt. Retrying an earlier change returns its receipt without moving the latest word.

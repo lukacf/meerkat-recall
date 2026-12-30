@@ -1282,3 +1282,111 @@ async fn never_keeps_the_moved_epoch_refusal_both_backends() {
         assert_eq!(paused.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
+
+#[tokio::test]
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "Retain the same fixture and source-owned repository across all verified replays."
+)]
+async fn person_withdraws_only_their_own_word_and_old_retries_preserve_history() {
+    for embedded in [true, false] {
+        let (storage, action, _event, input) = fixture(embedded).await;
+        let repo = ActionDispositionRepository::new(storage.clone());
+        let original = repo
+            .close(
+                SPACE,
+                repo.begin(SPACE).await.unwrap(),
+                "owner",
+                input.clone(),
+                &|_| true,
+            )
+            .await
+            .unwrap();
+        let mut withdrawal = input.clone();
+        withdrawal.reason = "I don't know if the form was returned.".into();
+        withdrawal.owner_statement = document(&storage, &baseline(), &withdrawal.reason).await;
+        assert!(repo
+            .change(
+                SPACE,
+                repo.begin(SPACE).await.unwrap(),
+                "someone-else",
+                withdrawal.clone(),
+                true,
+                &original.request_fingerprint,
+                &|_| true
+            )
+            .await
+            .is_err());
+        let undone = repo
+            .change(
+                SPACE,
+                repo.begin(SPACE).await.unwrap(),
+                "owner",
+                withdrawal.clone(),
+                true,
+                &original.request_fingerprint,
+                &|_| true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(undone.state, "withdrawn_by_owner");
+        assert!(repo
+            .current(SPACE, &action.base.id, &|_| true)
+            .await
+            .unwrap()
+            .is_none());
+        let retry = repo
+            .close(
+                SPACE,
+                repo.begin(SPACE).await.unwrap(),
+                "owner",
+                input.clone(),
+                &|_| true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry, original);
+        assert_eq!(
+            repo.latest_word(SPACE, &action.base.id, &|_| true)
+                .await
+                .unwrap(),
+            Some(undone.clone())
+        );
+        let closed = repo
+            .change(
+                SPACE,
+                repo.begin(SPACE).await.unwrap(),
+                "owner",
+                input,
+                false,
+                &undone.request_fingerprint,
+                &|_| true,
+            )
+            .await
+            .unwrap();
+        let late = repo
+            .change(
+                SPACE,
+                repo.begin(SPACE).await.unwrap(),
+                "owner",
+                withdrawal,
+                true,
+                &original.request_fingerprint,
+                &|_| true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(late, undone);
+        assert_eq!(
+            repo.current(SPACE, &action.base.id, &|_| true)
+                .await
+                .unwrap(),
+            Some(closed)
+        );
+        assert!(repo
+            .current(SPACE, &action.base.id, &|row| row.id != original.audit_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+}

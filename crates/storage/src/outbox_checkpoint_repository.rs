@@ -161,7 +161,8 @@ pub(crate) fn key(space_id: &str, consumer: &str) -> String {
 }
 
 fn reserved_consumer(consumer: &str) -> bool {
-    consumer == crate::event_sequence::RESERVED_CONSUMER
+    crate::identity_discovery::CONSUMERS.contains(&consumer)
+        || consumer == crate::event_sequence::RESERVED_CONSUMER
         || consumer == crate::historical_archive_lifecycle::RESERVED_ARCHIVE_CONSUMER
 }
 

@@ -1,1 +1,4 @@
 Decide occurrence as described above, reading "its exact quote establishes" as "the document establishes at the quote".
+
+When a claim includes temporal_scope, verify its kind, quoted basis, and any stated end against the cited evidence. Reject a proposed ending inferred solely from age or a scheduled event.
+For a task, the passage must support an instruction or obligation. An unconfirmed flag describes this specific claim. A document-level possibility does not make an incidental stated relation uncertain.

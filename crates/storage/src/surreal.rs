@@ -21,7 +21,9 @@ pub fn thing_from_record_id(id: &RecordId) -> Thing {
         TableName::Rel => Id::from(id.id().simple().to_string()),
         _ => Id::Uuid(id.id().into()), // Use explicit variant to avoid From ambiguity
     };
-    Thing::from((tb, id_part))
+    let thing = Thing::from((tb, id_part));
+    crate::identity_review::household::changes::physical(&thing);
+    thing
 }
 
 /// Converts a `SurrealDB` `Thing` back into an Elephant `RecordId`.

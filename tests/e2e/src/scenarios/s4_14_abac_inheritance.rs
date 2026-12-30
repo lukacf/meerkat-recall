@@ -238,6 +238,8 @@ async fn scenario_s4_14_abac_inheritance() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     let created_assertion = assertion_repo.create(assertion_salary).await?;

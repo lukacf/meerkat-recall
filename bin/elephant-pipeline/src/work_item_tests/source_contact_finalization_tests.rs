@@ -243,6 +243,7 @@ impl Extractor for ContactGraphExtractor {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: Some("person".into()),
@@ -300,6 +301,7 @@ fn intake_control() -> IntakeControl {
         revision_id: Some("contact-and-graph-v1".into()),
         idempotency_key: Some("contact-and-graph-original-acceptance".into()),
         expected_generation: None,
+        decision: None,
     }
 }
 
@@ -1019,6 +1021,7 @@ async fn accept_contact_revision(
             revision_id: Some(revision.into()),
             idempotency_key: Some(format!("contact-lifecycle:{revision}")),
             expected_generation: generation,
+            decision: None,
         },
     ))
     .await
@@ -1878,6 +1881,7 @@ async fn published_plain_contact_metadata_reprocesses_without_contact_authority(
             revision_id: Some("published-plain-contact-metadata".into()),
             idempotency_key: Some("published-plain-contact-metadata".into()),
             expected_generation: None,
+            decision: None,
         },
     ))
     .await
@@ -2325,6 +2329,7 @@ async fn surviving_contact_read_only_retry(
             revision_id: Some("shared-contact-b".into()),
             idempotency_key: Some("contact-lifecycle:shared-contact-b".into()),
             expected_generation: None,
+            decision: None,
         },
     ))
     .await

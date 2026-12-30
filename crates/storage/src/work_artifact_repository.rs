@@ -316,7 +316,7 @@ impl Repository<WorkArtifact> for WorkArtifactRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {WORK_ARTIFACT_PROJECTION} FROM work_artifact WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {WORK_ARTIFACT_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'work_artifact'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -592,7 +592,7 @@ impl WorkArtifactRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {WORK_ARTIFACT_PROJECTION} FROM work_artifact WHERE id = $id AND space_id = $space_id"
+                    "SELECT {WORK_ARTIFACT_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'work_artifact'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

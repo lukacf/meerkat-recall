@@ -185,7 +185,7 @@ impl Repository<WorkDeadletter> for WorkDeadletterRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {WORK_DEADLETTER_PROJECTION} FROM work_deadletter WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {WORK_DEADLETTER_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'work_deadletter'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

@@ -294,6 +294,7 @@ async fn accept_graph(storage: &StorageClient, index: usize) -> PublicationFence
             revision_id: Some(format!("revision-{index}")),
             idempotency_key: Some(format!("original-acceptance-{index}")),
             expected_generation: None,
+            decision: None,
         },
     ))
     .await

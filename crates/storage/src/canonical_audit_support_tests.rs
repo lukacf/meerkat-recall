@@ -76,6 +76,7 @@ fn audit_support_does_not_multiply_unrelated_batch_sources() {
             extension_effects: Vec::new(),
             effects,
             outbox: Vec::new(),
+            ..CanonicalPlan::default()
         },
     };
     assert_eq!(

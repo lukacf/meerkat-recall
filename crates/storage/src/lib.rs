@@ -38,6 +38,7 @@ mod historical_delta_storage;
 mod historical_delta_vectors;
 pub mod historical_entity_vector;
 pub mod historical_native_effects;
+pub mod historical_retirement;
 pub mod historical_source_pair;
 pub mod historical_source_pair_delta;
 pub mod historical_vector_adoption;
@@ -63,8 +64,10 @@ pub mod test_utils;
 pub mod transaction;
 /// Bounded typed imports under exclusive fresh-target transfer custody.
 pub mod transfer_batch;
+pub mod viewer_rows;
 
 // Core entity repositories
+pub mod assertion_review;
 pub mod audit_log_repository;
 pub mod chunk_embedding_repository;
 pub mod doc_repository;
@@ -76,6 +79,8 @@ pub mod event_repository;
 pub mod event_subjects;
 pub mod fake_embedding_repair;
 pub mod identity_candidate_repository;
+pub mod identity_discovery;
+pub mod identity_review;
 pub mod lifecycle_guard;
 pub mod media_asset_repository;
 #[cfg(test)]
@@ -84,6 +89,7 @@ mod private_control_read;
 /// Disabled-by-default, capability-bound local qualification evidence exchange.
 ///
 pub mod private_primary_evidence;
+pub mod protected_identity;
 pub mod public_mutation;
 pub mod read_closure_memo;
 pub(crate) mod read_control_cache;
@@ -120,9 +126,11 @@ pub mod source_lifecycle;
 pub mod source_producer;
 pub mod source_publication;
 pub mod source_publication_manifest;
+mod source_publication_window;
 pub mod source_repository;
 pub mod source_retraction_inverse;
 mod source_retraction_proof;
+mod source_revision_decisions;
 pub mod source_watch_producer;
 pub mod source_watch_registration;
 pub mod source_watch_repository;

@@ -15,6 +15,7 @@ use std::str::FromStr;
 
 use elephant_storage::canonical_commit::CanonicalRecord;
 use elephant_storage::public_mutation::{inherit_public_envelope, PublicMutation};
+use elephant_storage::read_eligibility::ReadView;
 use elephant_storage::{
     parse_id, AssertionRepository, EntityRepository, EventRepository, Repository, SearchCriteria,
     SourceRepository, StorageClient, UpcomingAfter, DEFAULT_UPCOMING_LIMIT, UPCOMING_SCAN_LIMIT,
@@ -205,8 +206,17 @@ fn search_status_filter(input: &SearchEventsInput) -> Result<Option<Vec<EventSta
     }
 }
 
-async fn authorized_events(ctx: &ToolContext, events: Vec<Event>) -> McpResult<Vec<Event>> {
-    crate::current_read::filter(ctx, events, "read:event").await
+async fn authorized_events(
+    ctx: &ToolContext,
+    events: Vec<Event>,
+    limit: usize,
+    view: ReadView,
+) -> McpResult<Vec<Event>> {
+    Ok(
+        crate::current_read::filter_view(ctx, events, "read:event", limit, None, view)
+            .await?
+            .0,
+    )
 }
 
 fn tool_error_value(message: impl Into<String>) -> McpResult<Value> {
@@ -635,9 +645,10 @@ impl ToolHandler for SearchEventsHandler {
             None
         };
 
+        let wanted = input.limit.saturating_add(1);
         let mut criteria = SearchCriteria::new()
             .with_space_id(space_id)
-            .with_limit(input.limit + 1);
+            .with_limit(wanted.clamp(50, 200));
         let statuses = search_status_filter(&input)?;
 
         if let Some(query) = input.query {
@@ -656,13 +667,24 @@ impl ToolHandler for SearchEventsHandler {
             criteria = criteria.with_mode(mode);
         }
 
-        let search = self
-            .repo
-            .search_filtered(&criteria, statuses.as_deref())
-            .await
-            .map_err(|e| McpError::ExecutionError(e.to_string()))?;
-
-        let mut authorized = authorized_events(ctx, search.results).await?;
+        // Look ahead by one visible event, across as many storage pages as
+        // needed when a reviewed listing or denied dependency fills a page.
+        let mut authorized = Vec::new();
+        while input.limit > 0 && authorized.len() < wanted {
+            let search = self
+                .repo
+                .search_filtered(&criteria, statuses.as_deref())
+                .await
+                .map_err(|e| McpError::ExecutionError(e.to_string()))?;
+            let remaining = wanted - authorized.len();
+            authorized.extend(
+                authorized_events(ctx, search.results, remaining, ReadView::Current).await?,
+            );
+            if !search.has_more || search.cursor.is_none() || search.cursor == criteria.cursor {
+                break;
+            }
+            criteria.cursor = search.cursor;
+        }
         let total = authorized.len();
         let has_more = total > input.limit;
         if has_more {
@@ -852,7 +874,7 @@ impl ToolHandler for ListRecentEventsHandler {
             events.retain(|event| event.status != EventStatus::Candidate);
         }
         let output = ListEventsOutput {
-            items: authorized_events(ctx, events).await?,
+            items: authorized_events(ctx, events, input.limit, ReadView::Current).await?,
         };
         let response = ToolResponse::success(output);
         serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
@@ -965,8 +987,7 @@ impl ToolHandler for ListUpcomingEventsHandler {
         // answer is the first `limit` visible ones, so projection stops at `limit + 1`
         // visible rows (enough to know whether more exist) instead of projecting the
         // whole window.
-        let mut items =
-            crate::current_read::filter_first(ctx, events, "read:event", limit + 1).await?;
+        let mut items = authorized_events(ctx, events, limit + 1, ReadView::Upcoming).await?;
         let truncated = scan_exhausted || items.len() > limit;
         items.truncate(limit);
         // The cursor names the last row returned, never a hidden one; when no
@@ -1375,6 +1396,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         let assertion = repo.create(assertion).await.expect("create assertion");
@@ -1451,6 +1474,8 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
         let assertion = repo.create(assertion).await.expect("create assertion");

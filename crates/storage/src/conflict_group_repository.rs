@@ -482,7 +482,7 @@ impl Repository<ConflictGroup> for ConflictGroupRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {CONFLICT_GROUP_PROJECTION} FROM conflict_group WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {CONFLICT_GROUP_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'conflict_group'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

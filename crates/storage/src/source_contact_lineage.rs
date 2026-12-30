@@ -943,6 +943,7 @@ pub async fn prepare_support_continuations(
     surviving_records: &[CanonicalRecord],
     original_supports: &[SourceEffectSupport],
     invalidated_receipt_keys: &[String],
+    restamps: &crate::source_decision::VocabularyRestamps,
 ) -> StorageResult<PreparedSupportContinuations> {
     use crate::canonical_commit::CanonicalRepository;
     let repository = CanonicalRepository::new(client.clone());
@@ -997,7 +998,12 @@ pub async fn prepare_support_continuations(
             let current = CanonicalRecord::load(client, space, &original.record_id)
                 .await?
                 .ok_or_else(|| conflict("contact_continuation_original_missing"))?;
-            if current.fingerprint()? != original.record_fingerprint {
+            let observed = current.fingerprint()?;
+            if observed != original.record_fingerprint
+                && !restamps
+                    .get(&original.record_id)
+                    .is_some_and(|stamp| stamp.covers(original, &observed))
+            {
                 return Err(conflict("contact_continuation_original_changed"));
             }
             // Unknown or noncontact support remains useful to ordinary lifecycle
@@ -1138,6 +1144,7 @@ pub async fn prepare_replacement_continuations(
     client: &StorageClient,
     request: &mut CanonicalCommit,
     retired_controls: &[(String, String)],
+    restamps: &crate::source_decision::VocabularyRestamps,
 ) -> StorageResult<Option<PreparedSupportContinuations>> {
     let Some(publication) = request
         .publication
@@ -1187,7 +1194,12 @@ pub async fn prepare_replacement_continuations(
         if row.base().deleted_at.is_some() {
             continue;
         }
-        if row.fingerprint()? != support.record_fingerprint {
+        let observed = row.fingerprint()?;
+        if observed != support.record_fingerprint
+            && !restamps
+                .get(&support.record_id)
+                .is_some_and(|stamp| stamp.covers(support, &observed))
+        {
             return Err(conflict("contact_continuation_original_changed"));
         }
         effect_ids.insert(support.record_id.clone());
@@ -1213,6 +1225,7 @@ pub async fn prepare_replacement_continuations(
         &survivors,
         &supports,
         &invalidated,
+        restamps,
     )
     .await
     .map(Some)

@@ -551,6 +551,8 @@ async fn prepare_group(
             subject_entity_type: raw.subject_entity_type.clone(),
             object_entity_type: raw.object_entity_type.clone(),
             significance: raw.significance.clone(),
+            temporal_scope: raw.temporal_scope.clone().map(Box::new),
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         };
 
@@ -1535,9 +1537,7 @@ pub(crate) fn escalate_security(
 
 /// Builds the idempotency key for an assertion.
 fn build_assertion_key(doc_node_id: &RecordId, predicate: &str, raw: &RawAssertion) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(
-        serde_json::json!({
+    let mut claim = serde_json::json!({
             "node": doc_node_id.to_string(), "predicate": predicate,
             "revision": raw.evidence_span.revision.id().to_string(),
             "start": raw.evidence_span.start, "end": raw.evidence_span.end,
@@ -1547,11 +1547,14 @@ fn build_assertion_key(doc_node_id: &RecordId, predicate: &str, raw: &RawAsserti
             "subject_entity": raw.subject_entity_id, "object_entity": raw.object_entity_id,
             "event_time": raw.source_event_time, "event_precision": raw.source_event_time_precision,
             "event_title": raw.event_title, "significance": raw.significance,
-        })
-        .to_string()
-        .as_bytes(),
-    );
-    format!("grounded:{}", hex::encode(hasher.finalize()))
+    });
+    if let Some(scope) = &raw.temporal_scope {
+        claim["temporal_scope"] = serde_json::json!(scope);
+    }
+    format!(
+        "grounded:{}",
+        hex::encode(Sha256::digest(claim.to_string()))
+    )
 }
 
 fn time_precision_rank(precision: TimePrecision) -> u8 {

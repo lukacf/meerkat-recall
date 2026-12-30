@@ -270,6 +270,10 @@ fn claim_mismatch(record: &ClaimVerdictRecord, assertion: &SerializedRawAssertio
             staged(serde_json::to_value(assertion.confidence)),
         ),
         (
+            "temporal_scope",
+            staged(serde_json::to_value(&assertion.temporal_scope)),
+        ),
+        (
             "significance",
             staged(serde_json::to_value(&assertion.significance)),
         ),
@@ -1186,6 +1190,7 @@ mod tests {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,
@@ -1301,6 +1306,7 @@ mod tests {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,

@@ -556,7 +556,7 @@ impl KnowledgeViewRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {VIEW_PROJECTION} FROM knowledge_view WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {VIEW_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'knowledge_view'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),
@@ -593,7 +593,7 @@ impl KnowledgeViewRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {REVISION_PROJECTION} FROM knowledge_view_revision WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {REVISION_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'knowledge_view_revision'"
                 ),
                 crate::bindings! {
                     "id" => crate::surreal::thing_from_record_id(id),

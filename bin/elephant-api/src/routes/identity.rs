@@ -20,18 +20,20 @@ use elephant_storage::canonical_commit::CanonicalRecord;
 use elephant_storage::public_mutation::{inherit_public_envelope, PublicMutation};
 use elephant_storage::{
     parse_id, EntityIdentityKeyRepository, EntityMergeRepository, EntityRepository,
-    IdentityCandidateRepository, RelRepository, Repository, SearchCriteria, SearchRepository,
-    StorageClient, SystemEventRepository,
+    IdentityCandidateRepository, RelRepository, Repository, StorageClient, SystemEventRepository,
 };
 use elephant_types::ids::TableName;
 use elephant_types::records::base::{Security, SubjectsState};
-use elephant_types::records::{Entity, IdentityCandidate, MergeStrategy};
+use elephant_types::records::{Entity, IdentityCandidate, IdentityCandidateStatus, MergeStrategy};
 
 use crate::routes::entities::ApiError;
 
 use crate::auth::Principal as AuthPrincipal;
 use crate::authz::AuthzState;
 use crate::routes::require_space_id;
+
+#[path = "protected_identity.rs"]
+mod protected;
 
 #[allow(dead_code)]
 fn remove_nulls(value: &mut serde_json::Value) {
@@ -54,6 +56,7 @@ fn remove_nulls(value: &mut serde_json::Value) {
 /// Identity-specific application state.
 #[derive(Clone)]
 pub struct IdentityState {
+    decision_secret: Arc<[u8]>,
     /// Shared storage client (used for transactions).
     pub storage: StorageClient,
     /// Identity candidate repository.
@@ -77,7 +80,20 @@ impl IdentityState {
     /// Creates new identity state from a storage client.
     #[must_use]
     pub fn new(client: StorageClient, authz: AuthzState) -> Self {
+        Self::with_decision_secret(
+            client,
+            authz,
+            super::public_sources::PublicSourcesState::new_cursor_secret(),
+        )
+    }
+
+    pub(crate) fn with_decision_secret(
+        client: StorageClient,
+        authz: AuthzState,
+        decision_secret: Arc<[u8]>,
+    ) -> Self {
         Self {
+            decision_secret,
             storage: client.clone(),
             candidate_repo: IdentityCandidateRepository::new(client.clone()),
             entity_repo: EntityRepository::new(client.clone()),
@@ -107,6 +123,15 @@ pub struct ListCandidatesQuery {
     /// Only return pending candidates.
     #[serde(default)]
     pub pending_only: bool,
+    /// Candidate decision status.
+    #[serde(default)]
+    pub status: Option<IdentityCandidateStatus>,
+    /// Filter by either member of a candidate pair.
+    #[serde(default)]
+    pub entity_id: Option<String>,
+    /// Resume after the last returned candidate ID.
+    #[serde(default)]
+    pub after: Option<String>,
     /// Minimum confidence threshold.
     #[serde(default)]
     pub min_confidence: Option<f64>,
@@ -135,6 +160,9 @@ pub struct MergeRequest {
 pub struct MergeResponse {
     /// The surviving entity.
     pub entity: Entity,
+    /// Every entity redirected by this commit.
+    #[serde(default)]
+    pub merged_ids: Vec<String>,
     /// Message about the merge.
     pub message: String,
     /// Number of relationships repointed.
@@ -156,6 +184,15 @@ async fn create_candidate(
     // Override space_id with principal's space to prevent cross-space writes
     let mut candidate = req.candidate;
     candidate.base.space_id = require_space_id(&principal)?;
+    // A public caller speaks only for its authenticated principal.
+    candidate.proposed_by.clone_from(&principal.subject);
+    if candidate.status == IdentityCandidateStatus::Pending {
+        candidate.decided_by = None;
+        candidate.decided_at = None;
+    } else {
+        candidate.decided_by = Some(principal.subject.clone());
+        candidate.decided_at = Some(chrono::Utc::now());
+    }
 
     let mut mutation = PublicMutation::begin(state.storage.clone(), &candidate.base.space_id)
         .await
@@ -239,6 +276,21 @@ async fn create_candidate(
     }
 }
 
+fn candidate_query_id(
+    value: Option<&str>,
+    table: TableName,
+) -> Result<Option<elephant_types::RecordId>, String> {
+    value
+        .map(|value| {
+            let id = parse_id(value, table).map_err(|error| error.to_string())?;
+            if id.table() != table {
+                return Err(format!("expected {table} ID"));
+            }
+            Ok(id)
+        })
+        .transpose()
+}
+
 /// GET /v1/identity/candidates - List identity candidates.
 async fn list_candidates(
     State(state): State<Arc<IdentityState>>,
@@ -286,38 +338,57 @@ async fn list_candidates(
             )
         })?;
 
-    let candidates = if query.pending_only {
-        state
-            .candidate_repo
-            .get_pending(&space_id, query.limit)
-            .await
-    } else if let Some(threshold) = query.min_confidence {
-        state
-            .candidate_repo
-            .get_high_confidence(&space_id, threshold, query.limit)
-            .await
-    } else {
-        let criteria = SearchCriteria::new()
-            .with_space_id(space_id.clone())
-            .with_limit(query.limit);
-        state
-            .candidate_repo
-            .search(&criteria)
-            .await
-            .map(|r| r.results)
+    let invalid = |message: String| (StatusCode::BAD_REQUEST, Json(ApiError::validation(message)));
+    let entity =
+        candidate_query_id(query.entity_id.as_deref(), TableName::Entity).map_err(invalid)?;
+    let after = candidate_query_id(query.after.as_deref(), TableName::IdentityCandidate)
+        .map_err(invalid)?;
+    if query
+        .min_confidence
+        .is_some_and(|min| !(0.0..=1.0).contains(&min))
+    {
+        return Err(invalid("min_confidence must be in [0, 1]".into()));
     }
-    .map_err(|e| {
+    if query.pending_only
+        && query
+            .status
+            .is_some_and(|status| status != IdentityCandidateStatus::Pending)
+    {
+        return Err(invalid(
+            "pending_only conflicts with the requested status".into(),
+        ));
+    }
+    let status = query.status.or_else(|| {
+        (query.pending_only || query.min_confidence.is_some())
+            .then_some(IdentityCandidateStatus::Pending)
+    });
+    let reader = state.authz.prepare(&principal);
+    let candidates = elephant_pipeline::maintenance::identity_sweep::visible_candidates(
+        &state.storage,
+        &space_id,
+        after.as_ref(),
+        query.limit,
+        |row| {
+            status.is_none_or(|s| row.status == s)
+                && entity
+                    .as_ref()
+                    .is_none_or(|id| row.entity_a.id() == id || row.entity_b.id() == id)
+                && query.min_confidence.is_none_or(|min| row.confidence >= min)
+                && state
+                    .authz
+                    .authorize_prepared_read(&reader, row, "read:entity")
+                    .is_ok()
+        },
+        &|base, scope| super::current_read::authorized_prepared(&state.authz, &reader, base, scope),
+    )
+    .await
+    .map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError::internal(e.to_string())),
+            Json(ApiError::internal(error.to_string())),
         )
     })?;
-
-    Ok(Json(state.authz.filter_records(
-        &principal,
-        candidates,
-        "read:entity",
-    )))
+    Ok(Json(candidates))
 }
 
 /// POST /v1/identity/merge - Merge two entities.
@@ -330,31 +401,47 @@ async fn list_candidates(
 async fn merge_entities(
     State(state): State<Arc<IdentityState>>,
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
-    Json(req): Json<MergeRequest>,
+    Json(req): Json<elephant_identity::EntityMergeInput<MergeRequest>>,
 ) -> ApiResult<MergeResponse> {
     use elephant_storage::entity_merge_repository::MergeSelection;
     let space_id = require_space_id(&principal)?;
     let parse = |value: &str| {
         parse_id(value, TableName::Entity).map_err(super::source_intake::storage_error)
     };
-    let a = parse(&req.entity_a)?;
-    let b = parse(&req.entity_b)?;
     let registry = load_runtime_reference_registry_from_env().map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiError::internal(error.to_string())),
         )
     })?;
-    let selection = match req.strategy {
-        MergeStrategy::KeepA => MergeSelection::KeepA,
-        MergeStrategy::KeepB => MergeSelection::KeepB,
-        MergeStrategy::Combine => MergeSelection::Combine,
+    let (a, others, selection) = match req {
+        elephant_identity::EntityMergeInput::Group(group) => {
+            let (survivor, redirects) = group.parse().map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiError::validation(error.to_string())),
+                )
+            })?;
+            (survivor, redirects, MergeSelection::KeepA)
+        }
+        elephant_identity::EntityMergeInput::Pair(pair) => {
+            let selection = match pair.strategy {
+                MergeStrategy::KeepA => MergeSelection::KeepA,
+                MergeStrategy::KeepB => MergeSelection::KeepB,
+                MergeStrategy::Combine => MergeSelection::Combine,
+            };
+            (
+                parse(&pair.entity_a)?,
+                vec![parse(&pair.entity_b)?],
+                selection,
+            )
+        }
     };
-    let prepared = elephant_identity::prepare_entity_merge(
+    let prepared = elephant_identity::prepare_entity_merge_group(
         &state.storage,
         &space_id,
         &a,
-        &b,
+        &others,
         selection,
         &principal.subject,
         &registry,
@@ -397,6 +484,7 @@ async fn merge_entities(
         .await
         .map_err(super::source_intake::storage_error)?;
     Ok(Json(MergeResponse {
+        merged_ids: outcome.merged.iter().map(ToString::to_string).collect(),
         entity: outcome.survivor,
         message: format!(
             "Merge completed. {} relationships and {} events repointed.",
@@ -418,6 +506,15 @@ pub fn identity_routes() -> Router<Arc<IdentityState>> {
         .route("/v1/identity/candidates", post(create_candidate))
         .route("/v1/identity/candidates", get(list_candidates))
         .route("/v1/identity/merge", post(merge_entities))
+        .route("/v1/identity/reviews", get(protected::reviews))
+        .route(
+            "/v1/identity/decisions/{left}/{right}",
+            get(protected::get).put(protected::answer),
+        )
+        .route(
+            "/v1/identity/decisions/{left}/{right}/withdraw",
+            post(protected::withdraw),
+        )
 }
 
 #[cfg(test)]
@@ -465,6 +562,125 @@ mod tests {
         let query: ListCandidatesQuery = serde_json::from_str(json).expect("deserialize");
         assert_eq!(query.limit, 50);
         assert!(!query.pending_only);
+    }
+    #[tokio::test]
+    async fn candidate_filter_fills_pages_after_denials_and_preserves_id_order() {
+        let target = RecordId::new_v4(TableName::Entity);
+        let other = RecordId::new_v4(TableName::Entity);
+        let principal = AuthPrincipal {
+            subject: "viewer".into(),
+            space_id: Some("home".into()),
+            scopes: vec!["read:entity".into()],
+            ..Default::default()
+        };
+        for embedded in [true, false] {
+            let storage = if embedded {
+                StorageClient::new_embedded().await.unwrap()
+            } else {
+                let storage = StorageClient::new_memory().await.unwrap();
+                Box::pin(elephant_migrations::apply_schema(&storage))
+                    .await
+                    .unwrap();
+                storage
+            };
+            register_merge_space(&storage, "home").await;
+            let entities = EntityRepository::new(storage.clone());
+            for id in [&target, &other] {
+                entities
+                    .create(Entity::new(
+                        BaseFields::new(id.clone(), "home".into(), "fixture".into()),
+                        elephant_types::records::entity::EntityType::new("person"),
+                        "Visible".into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            drop(entities);
+            let state = Arc::new(IdentityState::new(
+                storage,
+                Arc::new(crate::authz::AuthzService::new()),
+            ));
+            for ix in 1..=132 {
+                let id = RecordId::new(TableName::IdentityCandidate, uuid::Uuid::from_u128(ix));
+                let mut base = BaseFields::new(id, "home".into(), "fixture".into());
+                base.security.level = i32::from(ix <= 128);
+                let candidate = IdentityCandidate {
+                    base,
+                    entity_a: Link::new(other.clone()),
+                    entity_b: Link::new(target.clone()),
+                    status: if ix == 130 {
+                        IdentityCandidateStatus::Rejected
+                    } else {
+                        IdentityCandidateStatus::Pending
+                    },
+                    proposed_by: "fixture".into(),
+                    signals: serde_json::json!({}),
+                    confidence: 0.8,
+                    decided_by: None,
+                    decided_at: None,
+                };
+                state.candidate_repo.create(candidate).await.unwrap();
+            }
+            let mut query: ListCandidatesQuery = serde_json::from_value(serde_json::json!({
+                "entity_id":target, "status":"pending","limit":2
+            }))
+            .unwrap();
+            let Json(first) = list_candidates(
+                State(state.clone()),
+                axum::Extension(principal.clone()),
+                Query(query.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                first
+                    .iter()
+                    .map(|row| row.base.id.id().as_u128())
+                    .collect::<Vec<_>>(),
+                [129, 131]
+            );
+            query.after = Some(first.last().unwrap().base.id.to_string());
+            let Json(second) = list_candidates(
+                State(state),
+                axum::Extension(principal.clone()),
+                Query(query),
+            )
+            .await
+            .unwrap();
+            assert_eq!(second.len(), 1);
+            assert_eq!(second[0].base.id.id().as_u128(), 132);
+        }
+    }
+
+    #[test]
+    fn merge_wire_selects_one_shape_and_validates_normalized_ids() {
+        use elephant_identity::EntityMergeInput;
+        use serde_json::json;
+        let a = RecordId::new_v4(TableName::Entity);
+        let b = RecordId::new_v4(TableName::Entity);
+        let parse = serde_json::from_value::<EntityMergeInput<MergeRequest>>;
+        assert!(matches!(
+            parse(json!({"entity_a":a,"entity_b":b,"strategy":"keep_a","client_note":"legacy"})),
+            Ok(EntityMergeInput::Pair(_))
+        ));
+        for field in [
+            json!({"merged_ids":null}),
+            json!({"survivor_id":a}),
+            json!({"merged_ids":[b]}),
+        ] {
+            let mut input = json!({"entity_a":a,"entity_b":b,"strategy":"keep_a"});
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(field.as_object().unwrap().clone());
+            assert!(parse(input).is_err());
+        }
+        let EntityMergeInput::Group(group) =
+            parse(json!({"survivor_id":a, "merged_ids":[b,b.id()]})).unwrap()
+        else {
+            panic!("expected group")
+        };
+        assert!(group.parse().is_err());
     }
     #[tokio::test]
     #[expect(
@@ -525,14 +741,28 @@ mod tests {
             storage.clone(),
             Arc::new(crate::authz::AuthzService::new()),
         ));
+        let c = entities.create(make("C")).await.unwrap();
+        let grouped = serde_json::from_value(serde_json::json!({
+            "survivor_id":a.base.id, "merged_ids":[c.base.id,b.base.id]
+        }))
+        .unwrap();
+        let refused = Box::pin(merge_entities(
+            State(state.clone()),
+            axum::Extension(principal.clone()),
+            Json(grouped),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+        assert_eq!(entities.get("home", &c.base.id).await.unwrap().unwrap(), c);
         let error = Box::pin(merge_entities(
             State(state),
             axum::Extension(principal),
-            Json(MergeRequest {
+            Json(elephant_identity::EntityMergeInput::Pair(MergeRequest {
                 entity_a: a.base.id.to_string(),
                 entity_b: b.base.id.to_string(),
                 strategy: MergeStrategy::KeepA,
-            }),
+            })),
         ))
         .await
         .unwrap_err();

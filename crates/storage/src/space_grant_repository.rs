@@ -34,21 +34,16 @@ impl SpaceGrantRepository {
         let key = grant_key(space, subject);
         if let Some(store) = self.client.embedded_store() {
             return store
-                .mutate(|tx| {
-                    let row = tx
-                        .scan_extension_rows(TABLE)?
-                        .into_iter()
-                        .find(|(id, _)| id == &format!("{TABLE}:{key}"));
-                    row.map(|(_, row)| {
-                        let payload = row
-                            .get("payload")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| integrity("missing grant payload"))?;
-                        decode(payload, space, subject)
-                    })
-                    .transpose()
+                .extension_row_by_key(TABLE, &format!("{TABLE}:{key}"))
+                .await?
+                .map(|row| {
+                    let payload = row
+                        .get("payload")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| integrity("missing grant payload"))?;
+                    decode(payload, space, subject)
                 })
-                .await;
+                .transpose();
         }
         let mut response = self.client.query_bind_checked(
             "SELECT payload FROM $id WHERE space_id = $space AND subject = $subject",

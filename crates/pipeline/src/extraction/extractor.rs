@@ -17,7 +17,9 @@ use elephant_types::records::doc_node::DocNode;
 use elephant_types::records::doc_revision::DocRevision;
 use elephant_types::records::doc_revision::{RenderManifestAttachment, RenderManifestTimeRange};
 use elephant_types::records::event::TimePrecision;
+use elephant_types::records::source_context::ReviewSourceContext;
 use elephant_types::records::work::{Determinism, PluginManifest, RetryPolicy};
+use elephant_types::records::{Doc, Source, SourceType};
 #[cfg(any(feature = "meerkat-extraction", test))]
 use elephant_types::Link;
 use elephant_types::RecordId;
@@ -27,9 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::error::PipelineError;
 
 #[cfg(all(feature = "meerkat-extraction", not(test)))]
-use crate::extraction::{
-    build_extraction_prompt, normalize_evidence_span, parse_llm_output_with_repair,
-};
+use crate::extraction::{normalize_evidence_span, parse_llm_output_with_repair};
 #[cfg(all(feature = "meerkat-extraction", not(test)))]
 use crate::llm::run_model_prompt;
 #[cfg(feature = "meerkat-extraction")]
@@ -178,8 +178,14 @@ pub struct ExtractionContext {
     pub doc_title: Option<String>,
     /// Optional caller-provided sidecar text preserved separately from rendered text.
     pub sidecar_text: Option<String>,
-    /// Optional source timestamp for the evidence item backing this extraction.
+    /// Known content instant. In a source-backed run this requires a declared document-time basis.
     pub source_timestamp: Option<DateTime<Utc>>,
+    /// Timing and source-kind metadata from the evidence source, with independent provenance.
+    pub source_context: Option<Box<ReviewSourceContext>>,
+    /// Capture origin, used only with elapsed media offsets.
+    pub media_capture_time: Option<DateTime<Utc>>,
+    /// Authenticated input classification and uncertainty. Only these typed fields may enter extraction.
+    pub document_class: Option<(elephant_types::publication::StatementClass, bool)>,
     /// Complete text of the revision when `node_text` is only a part of it.
     /// Context for the extractor and the verifier; evidence spans always
     /// refer to `node_text`.
@@ -240,6 +246,9 @@ impl ExtractionContext {
             doc_title: None,
             sidecar_text: None,
             source_timestamp: None,
+            source_context: None,
+            media_capture_time: None,
+            document_class: None,
             node_is_whole_revision: false,
             document_text: None,
             document_window: None,
@@ -328,9 +337,29 @@ impl ExtractionContext {
         self
     }
 
-    /// Sets source timestamp context for multimodal extraction.
+    /// Supplies a known content instant directly, including the origin for an attached recording.
     pub fn with_source_timestamp(mut self, source_timestamp: Option<DateTime<Utc>>) -> Self {
+        self.source_context = None;
         self.source_timestamp = source_timestamp;
+        self.media_capture_time = source_timestamp;
+        self
+    }
+
+    /// Reads document clocks from the validated source and its matching document template.
+    #[must_use]
+    pub fn with_source_context(mut self, doc: &Doc, source: &Source) -> Self {
+        let context = ReviewSourceContext::at_publication(doc, source);
+        self.source_timestamp = context.document_time;
+        self.source_context = Some(Box::new(context));
+        // A device file's ordinary timestamp may be filesystem mtime. Only a
+        // physical capture origin dates elapsed offsets within the recording.
+        self.media_capture_time = match source.type_ {
+            SourceType::DeviceFrame | SourceType::DeviceVideo => source.metadata["captured_at"]
+                .as_str()
+                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                .map(|time| time.to_utc()),
+            _ => None,
+        };
         self
     }
 
@@ -408,6 +437,8 @@ pub struct RawAssertion {
     pub event_title: Option<String>,
     /// Optional stable lineage key for event identity/refinement.
     pub event_lineage_key: Option<String>,
+    /// Optional source-declared temporal scope.
+    pub temporal_scope: Option<elephant_types::records::assertion::TemporalScope>,
     /// Existing entity ID if the LLM found a match via search, null for new entities.
     pub subject_entity_id: Option<String>,
     /// Entity type classification for the subject (e.g. "person", "org", "topic").
@@ -732,12 +763,7 @@ impl DefaultExtractor {
         let (model, client, _provenance) = context
             .model_client(elephant_types::provider_binding::ModelOperation::Extraction)
             .await?;
-        let prompt = build_extraction_prompt(
-            &ctx.node_text,
-            ctx.purpose.as_deref(),
-            ctx.skill_body.as_deref(),
-            &ctx.known_entities,
-        );
+        let prompt = super::agentic_extractor::structured_extraction_prompt_for(ctx);
         // Output token limit — cap at 64K to match the agentic path.
         // ctx.budget.max_tokens is the total budget (input+output), not the output limit.
         let max_tokens = ctx.budget.max_tokens.clamp(1, 64_000);
@@ -995,6 +1021,7 @@ fn extract_has_title(ctx: &ExtractionContext) -> Vec<RawAssertion> {
         source_event_time: None,
         source_event_time_precision: None,
         event_title: None,
+        temporal_scope: None,
         event_lineage_key: None,
         subject_entity_id: None,
         subject_entity_type: None,
@@ -1056,6 +1083,7 @@ fn extract_joined_as(ctx: &ExtractionContext) -> Vec<RawAssertion> {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,
@@ -1075,6 +1103,7 @@ fn extract_joined_as(ctx: &ExtractionContext) -> Vec<RawAssertion> {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,
@@ -1127,6 +1156,7 @@ fn extract_mentors(ctx: &ExtractionContext) -> Vec<RawAssertion> {
         source_event_time: None,
         source_event_time_precision: None,
         event_title: None,
+        temporal_scope: None,
         event_lineage_key: None,
         subject_entity_id: None,
         subject_entity_type: None,
@@ -1192,6 +1222,7 @@ fn make_simple_assertion(
         source_event_time,
         source_event_time_precision,
         event_title,
+        temporal_scope: None,
         event_lineage_key: None,
         subject_entity_id: None,
         subject_entity_type: None,
@@ -1283,6 +1314,7 @@ fn extract_works_at(ctx: &ExtractionContext) -> Option<RawAssertion> {
         source_event_time: None,
         source_event_time_precision: None,
         event_title: None,
+        temporal_scope: None,
         event_lineage_key: None,
         subject_entity_id: None,
         subject_entity_type: None,
@@ -1573,6 +1605,7 @@ Action Items:
             source_event_time: Some(event_time),
             source_event_time_precision: Some(TimePrecision::Day),
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,
@@ -1610,6 +1643,7 @@ Action Items:
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,

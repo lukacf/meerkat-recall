@@ -10,7 +10,7 @@ use super::{
     SourcePublicationManifest, SourcePublicationManifestRepository, SourcePublicationRepository,
     SourcePublicationRequirements, StorageResult, Value,
 };
-use crate::canonical_commit::{source_support_fingerprint, CanonicalCommitReceipt};
+use crate::canonical_commit::source_support_fingerprint;
 use elephant_types::publication::SourceRevision;
 use std::fmt::Write as _;
 
@@ -155,14 +155,33 @@ impl SourcePublicationManifestRepository {
         revision: &DocRevision,
         accepted: &SourceRevision,
     ) -> StorageResult<bool> {
+        self.completed_document_revision_with_memo(
+            mapping,
+            document,
+            revision,
+            accepted,
+            &crate::read_pure_memo::PureMemo::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn completed_document_revision_with_memo(
+        &self,
+        mapping: &SourceDocumentMapping,
+        document: &Doc,
+        revision: &DocRevision,
+        accepted: &SourceRevision,
+        memo: &crate::read_pure_memo::PureMemo,
+    ) -> StorageResult<bool> {
         let space = &mapping.space_id;
         if !render_identity_matches(mapping, document, revision) {
             return Ok(false);
         }
-        let Some(manifest) = self.get(space, &mapping.publication).await? else {
+        let Some(entry) = self.get_memo(space, &mapping.publication, memo).await? else {
             return Ok(false);
         };
-        manifest.validate()?;
+        entry.validate()?;
+        let manifest = entry.manifest();
         if manifest.space_id != *space
             || manifest.publication != mapping.publication
             || !manifest.documents.contains(mapping)
@@ -174,7 +193,7 @@ impl SourcePublicationManifestRepository {
         {
             return Ok(false);
         }
-        check_source_identity(&manifest, accepted)?;
+        check_source_identity(manifest, accepted)?;
         let Some(completion) = self.completion(space, &mapping.publication).await? else {
             return Ok(false);
         };
@@ -185,7 +204,7 @@ impl SourcePublicationManifestRepository {
                     manifest_key(space, &mapping.publication)
                 )
             },
-            |proof| proof.commit_id(&manifest),
+            |proof| proof.commit_id(manifest),
         );
         let expected_documents: BTreeSet<_> =
             manifest.documents.iter().map(|item| &item.doc_id).collect();
@@ -197,7 +216,7 @@ impl SourcePublicationManifestRepository {
         if completion.space_id != *space
             || completion.publication != mapping.publication
             || completion.commit_id != expected_commit
-            || completion.manifest_digest != manifest.digest()?
+            || completion.manifest_digest != entry.digest()?
             || completion
                 .document_fingerprints
                 .keys()
@@ -222,24 +241,18 @@ impl SourcePublicationManifestRepository {
         // The normal receipt accessor intentionally requires current generation
         // authority for mutation replay. A read of the old published revision
         // during a newer pending acceptance uses its exact original receipt.
-        let Some(receipt) = SourcePublicationRepository::new(self.client.clone())
-            .read_control::<CanonicalCommitReceipt>(
-                "source_commit_receipt",
-                &stable_key(&[space, &expected_commit]),
-                space,
-            )
+        let row = stable_key(&[space, &expected_commit]);
+        let Some(payload) = SourcePublicationRepository::new(self.client.clone())
+            .read_control_payload("source_commit_receipt", &row, space)
             .await?
         else {
             return Ok(false);
         };
+        let receipt_entry = memo.receipt(self.client.incarnation_id(), space, &row, payload)?;
+        let receipt = receipt_entry.receipt();
         match &manifest.historical_adoption {
             Some(proof) => {
-                if receipt.historical_import.as_ref()
-                    != Some(
-                        &crate::historical_adoption::HistoricalCommitProvenance::for_manifest(
-                            &manifest,
-                        )?,
-                    )
+                if receipt.historical_import.as_ref() != Some(&entry.provenance()?)
                     || !proof.document_matches(mapping, document, revision, accepted)?
                 {
                     return Ok(false);

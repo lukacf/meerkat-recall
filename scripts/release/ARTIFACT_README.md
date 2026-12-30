@@ -22,8 +22,10 @@ The [snapshot guide](docs/snapshot-durability.md) and
 [embedded commit guide](docs/embedded-durable-commits.md) describe durable storage
 and restore boundaries. Keep the original independent recovery journal outside
 replaced data and backup trees. Do not infer successful recovery from liveness.
-Native archives also include `service/README.md`, systemd and launchd templates;
-installing the archive does not load or start them. The complete source-checkout
+Native archives include systemd and launchd templates for manual registration.
+On macOS, keep `ProcessType` set to `Interactive` and check the running PID with
+`sudo taskinfo PID` as described in the [service guide](service/README.md).
+The complete source-checkout
 [build and verification recipe](scripts/release/README.md) is included for reference;
 its source-build commands require the separately reviewed Git checkout.
 

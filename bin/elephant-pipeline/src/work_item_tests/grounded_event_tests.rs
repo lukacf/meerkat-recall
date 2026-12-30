@@ -163,6 +163,7 @@ impl Extractor for EventExtractor {
                         }
                     }),
                     event_title: Some(TITLE.into()),
+                    temporal_scope: None,
                     event_lineage_key: self.explicit_lineage.then(|| LINEAGE.into()),
                     subject_entity_id: None,
                     subject_entity_type: Some("person".into()),
@@ -248,6 +249,7 @@ async fn publish(explicit_lineage: bool) -> (StorageClient, AcceptedSourceIntake
             revision_id: Some("event-evidence-v1".into()),
             idempotency_key: Some(format!("event-oracle:{}", uuid::Uuid::new_v4())),
             expected_generation: None,
+            decision: None,
         },
     ))
     .await

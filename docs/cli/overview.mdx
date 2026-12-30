@@ -191,6 +191,11 @@ After discard, rerun against the fresh target and verify representative evidence
 graph and policy reads before any separately authorized application cutover.
 
 
+For both transfer modes, run `meerkat-recall migrate` on the destination
+after the last offline transfer or delta and before serving it. This installs
+the household change log. Enabling its triggers during import would create
+extra rows outside the verified destination inventory.
+
 ## Adopt a prepared historical snapshot
 
 The preservation path uses `data-migrate --preservation-plan` with a verified

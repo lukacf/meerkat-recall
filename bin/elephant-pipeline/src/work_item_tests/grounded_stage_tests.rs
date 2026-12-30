@@ -456,6 +456,9 @@ impl Fixture {
         );
         source.external_id = Some(format!("stage-oracle:{}", uuid::Uuid::new_v4()));
         source.timestamp = source_timestamp;
+        if source_timestamp.is_some() {
+            source.metadata["timestamp_basis"] = serde_json::json!("authored");
+        }
         source
             .set_manual_doc_template(&ManualDocTemplate {
                 doc_id: RecordId::new_v4(TableName::Doc).to_string(),
@@ -472,6 +475,7 @@ impl Fixture {
             revision_id: Some("employment-v1".into()),
             idempotency_key: Some(format!("stage-oracle:{}", uuid::Uuid::new_v4())),
             expected_generation: None,
+            decision: None,
         };
         let submitted = (source.clone(), control.clone());
         let prepared = Box::pin(PreparedSourceIntake::prepare(&storage, source, control))
@@ -566,6 +570,7 @@ impl Fixture {
             revision_id: Some(revision.into()),
             idempotency_key: Some(format!("stage-oracle:{}", uuid::Uuid::new_v4())),
             expected_generation: Some(current.publication.generation.clone()),
+            decision: None,
         };
         let submitted = (changed.clone(), control.clone());
         let prepared = Box::pin(PreparedSourceIntake::prepare(storage, changed, control))

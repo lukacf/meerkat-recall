@@ -79,10 +79,11 @@ impl ReadEligibility {
             return Err(integrity("event action reference bound exceeded"));
         }
         for link in &event.assertion_refs {
-            if let Some(disposition) = ActionDispositionRepository::new(self.storage.clone())
-                .current(&event.base.space_id, link.id(), authorize)
-                .await?
-            {
+            if let Some(disposition) = super::optional_proof(
+                ActionDispositionRepository::new(self.storage.clone())
+                    .current(&event.base.space_id, link.id(), authorize)
+                    .await,
+            )? {
                 self.observe_snapshot_epoch(&event.base.space_id).await?;
                 dispositions.push(disposition);
             }

@@ -37,8 +37,11 @@ mod definition;
 mod fence_recheck;
 #[path = "read_historical_transition.rs"]
 mod historical_transition;
+mod household_rows;
+pub(crate) mod review_cache;
 #[path = "read_snapshot_graph.rs"]
 mod snapshot_graph;
+pub(crate) use household_rows::HouseholdRows;
 
 type SourceKey = (String, String);
 type ObservedSnapshotEpochs = Arc<Mutex<BTreeMap<String, Option<String>>>>;
@@ -50,6 +53,7 @@ type ObservedDefinitions =
 
 /// Read-only access to canonical publication and immutable lineage.
 pub struct ReadEligibility {
+    household_rows: Option<Arc<HouseholdRows>>,
     storage: StorageClient,
     observed_snapshot_epochs: ObservedSnapshotEpochs,
     observed_heads: ObservedHeads,
@@ -73,6 +77,7 @@ pub struct ReadEligibility {
     /// Current source support per record for this request; retains nothing
     /// outside a fenced read request.
     support_memo: Arc<crate::read_support_memo::SupportMemo>,
+    cancellations: Option<Arc<crate::assertion_review::CancellationCandidates>>,
 }
 
 tokio::task_local! {
@@ -123,10 +128,44 @@ pub(crate) async fn request_control_payload<F>(
 where
     F: std::future::Future<Output = StorageResult<Option<String>>>,
 {
+    crate::identity_review::household::changes::control(table, row);
     match REQUEST_CONTROL_CACHE.try_with(Arc::clone) {
-        Ok(cache) => cache.payload(incarnation, table, space, row, fetch).await,
+        Ok(cache) => {
+            let payload = cache.payload(incarnation, table, space, row, fetch).await?;
+            if table == "source_commit_receipt" && payload.is_none() {
+                cache
+                    .missing_receipt
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(payload)
+        }
         Err(_) => fetch.await,
     }
+}
+
+// Only for one optional evidence or review proof. Canonical replay, writes
+// and the final request fence must still report conflicts to their callers.
+pub(crate) fn optional_proof<T>(result: StorageResult<Option<T>>) -> StorageResult<Option<T>> {
+    match result {
+        Err(
+            crate::StorageError::Conflict(_)
+            | crate::StorageError::NotFound(_)
+            | crate::StorageError::ErasureInProgress,
+        ) => Ok(None),
+        other => other,
+    }
+}
+
+// A newly inserted review receipt must never fill a previously missing
+// input to a carried proof. Outside the request fence always recompute.
+pub(crate) fn all_receipts_present() -> bool {
+    REQUEST_CONTROL_CACHE
+        .try_with(|cache| {
+            !cache
+                .missing_receipt
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .unwrap_or(false)
 }
 
 /// Inside a fenced read request, read every not yet retained row of `rows`
@@ -135,12 +174,24 @@ where
 /// of those rows are then served from the cache and rechecked by the final
 /// fence like any first read. A failed prefetch is ignored: the later reads
 /// read the rows themselves and return their own errors.
-async fn prefetch_control_rows(storage: &StorageClient, table: &str, space: &str, rows: &[String]) {
-    let Ok(cache) = REQUEST_CONTROL_CACHE.try_with(Arc::clone) else {
-        return;
-    };
+pub(crate) async fn prefetch_control_rows(
+    storage: &StorageClient,
+    table: &str,
+    space: &str,
+    rows: &[String],
+) {
+    let _ = prefetch_payloads(storage, table, space, rows).await;
+}
+
+async fn prefetch_payloads(
+    storage: &StorageClient,
+    table: &str,
+    space: &str,
+    rows: &[String],
+) -> Option<Vec<Option<String>>> {
+    let cache = REQUEST_CONTROL_CACHE.try_with(Arc::clone).ok()?;
     let publication = SourcePublicationRepository::new(storage.clone());
-    let _ = cache
+    cache
         .prefetch(
             storage.incarnation_id(),
             table,
@@ -152,7 +203,8 @@ async fn prefetch_control_rows(storage: &StorageClient, table: &str, space: &str
                     .await
             },
         )
-        .await;
+        .await?
+        .ok()
 }
 
 /// Control-payload counters of the request in progress on this task.
@@ -191,15 +243,16 @@ async fn verify_control_payloads(
     storage: &StorageClient,
     cache: &crate::read_control_cache::ControlCache,
 ) -> StorageResult<()> {
+    let retained = cache.take_retained()?;
     #[cfg(any(test, feature = "test-utils"))]
     let _ = FENCE_CONTROL_LOG.try_with(|log| {
         if let Ok(mut log) = log.lock() {
-            log.push(cache.retained());
+            log.push(retained.clone());
         }
     });
     // Retained rows come in (table, space, row) order: read each group at once.
     let mut groups: Vec<(ControlGroup, ControlRows)> = Vec::new();
-    for (key, first) in cache.retained() {
+    for (key, first) in retained {
         match groups.last_mut() {
             Some(((table, space), rows)) if *table == key.table && *space == key.space => {
                 rows.push((key.row, first));
@@ -207,20 +260,44 @@ async fn verify_control_payloads(
             _ => groups.push(((key.table, key.space), vec![(key.row, first)])),
         }
     }
-    for ((table, space), rows) in groups {
-        let keys: Vec<String> = rows.iter().map(|(row, _)| row.clone()).collect();
-        let current = SourcePublicationRepository::new(storage.clone())
-            .read_control_payloads_fresh(table, &space, &keys)
-            .await?;
-        if rows
+    // Keep at most two bounded store queries in flight on the request task.
+    // Every row, including a missing first read, still has to compare equal.
+    let mut batches = Vec::new();
+    for (group, rows) in &groups {
+        for chunk in rows.chunks(crate::source_publication::CONTROL_READ_BATCH) {
+            batches.push((group, chunk));
+        }
+    }
+    let mut batches = batches.into_iter();
+    while let Some((group, chunk)) = batches.next() {
+        let first = verify_control_batch(storage, group, chunk);
+        if let Some((other, rows)) = batches.next() {
+            tokio::try_join!(first, verify_control_batch(storage, other, rows))?;
+        } else {
+            first.await?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_control_batch(
+    storage: &StorageClient,
+    (table, space): &ControlGroup,
+    rows: &[(String, Option<String>)],
+) -> StorageResult<()> {
+    let keys: Vec<String> = rows.iter().map(|(row, _)| row.clone()).collect();
+    let current = SourcePublicationRepository::new(storage.clone())
+        .read_control_payloads_fresh(table, space, &keys)
+        .await?;
+    if current.len() != rows.len()
+        || rows
             .iter()
             .zip(current)
             .any(|((_, first), current)| current != *first)
-        {
-            return Err(crate::StorageError::Conflict(
-                "Publication control row changed during read; retry".into(),
-            ));
-        }
+    {
+        return Err(crate::StorageError::Conflict(
+            "Publication control row changed during read; retry".into(),
+        ));
     }
     Ok(())
 }
@@ -236,12 +313,16 @@ async fn fenced_read<F: std::future::Future>(
 ) -> StorageResult<F::Output> {
     let reader = ReadEligibility {
         support_memo: Arc::new(crate::read_support_memo::SupportMemo::request()),
+        cancellations: Some(Arc::default()),
         ..ReadEligibility::new(storage)
     };
     let request_control = Arc::clone(&control);
     let read = REQUEST_READER.scope(reader, async {
+        let started = std::time::Instant::now();
         let output = future.await;
+        let assembled = std::time::Instant::now();
         let reader = REQUEST_READER.with(|reader| ReadEligibility {
+            household_rows: None,
             storage: reader.storage.clone(),
             observed_snapshot_epochs: reader.observed_snapshot_epochs.clone(),
             observed_heads: reader.observed_heads.clone(),
@@ -254,16 +335,33 @@ async fn fenced_read<F: std::future::Future>(
             closure_memo: reader.closure_memo.clone(),
             closure_scope: None,
             support_memo: reader.support_memo.clone(),
+            cancellations: reader.cancellations.clone(),
         });
         final_fence_test_delay().await;
-        let verified = match reader.verify_current().await {
+        let current_start = std::time::Instant::now();
+        let current = reader.verify_current().await;
+        let controls_start = std::time::Instant::now();
+        let verified = match current {
             Ok(()) => verify_control_payloads(&reader.storage, &request_control).await,
+            failed => failed,
+        };
+        let control_us = controls_start.elapsed().as_micros();
+        let verified = match verified {
+            Ok(()) => {
+                reader
+                    .observations
+                    .review_proofs
+                    .finish(&reader.storage)
+                    .await
+            }
             failed => failed,
         };
         let stats = reader.epoch_cache.stats();
         if stats != crate::read_epoch_cache::Stats::default() {
             tracing::info!(
                 target: "recall_read_epoch_cache",
+                assemble_ms = assembled.duration_since(started).as_millis(),
+                fence_ms = assembled.elapsed().as_millis(),
                 hits = stats.hits,
                 fills = stats.fills,
                 revalidations = stats.revalidations,
@@ -298,6 +396,8 @@ async fn fenced_read<F: std::future::Future>(
         if payloads != crate::read_control_cache::Stats::default() {
             tracing::info!(
                 target: "recall_read_control_cache",
+                verify_current_us = controls_start.duration_since(current_start).as_micros(),
+                control_us,
                 fetched = payloads.fetched,
                 reused = payloads.reused,
                 fence_ok = verified.is_ok(),
@@ -447,6 +547,32 @@ fn fence_backoff(attempt: usize) -> std::time::Duration {
     bound.mul_f64(fraction)
 }
 
+// REST and MCP translate a failed household verification into a surface
+// error inside the fenced future. Signal the outer retry loop as well, so
+// the last fresh attempt can still return independently authorized people.
+#[derive(Clone, Copy, PartialEq)]
+enum HouseholdRead {
+    Full,
+    Final,
+    Changed,
+    WithoutLinks,
+}
+
+tokio::task_local! {
+    static HOUSEHOLD_READ: std::cell::Cell<HouseholdRead>;
+}
+
+pub(crate) fn household_changed() -> crate::StorageError {
+    let _ = HOUSEHOLD_READ.try_with(|state| state.set(HouseholdRead::Changed));
+    crate::StorageError::Conflict("Household identity changed during read".into())
+}
+
+pub(crate) fn omit_household_links() -> bool {
+    HOUSEHOLD_READ
+        .try_with(|state| state.get() == HouseholdRead::WithoutLinks)
+        .unwrap_or(false)
+}
+
 /// [`with_read_fence`] that re-runs a read its final fence refused.
 ///
 /// A refusal means a source publication or envelope changed while the read
@@ -468,8 +594,27 @@ where
     Fut: std::future::Future,
 {
     let mut attempt = 0;
+    let mut changed = false;
     loop {
-        match with_read_fence(storage.clone(), read(attempt)).await {
+        let mode = if changed && attempt + 1 == attempts {
+            HouseholdRead::WithoutLinks
+        } else if attempt > 0 && attempt + 1 == attempts {
+            HouseholdRead::Final
+        } else {
+            HouseholdRead::Full
+        };
+        let fenced = Box::pin(with_read_fence(storage.clone(), read(attempt)));
+        let result = HOUSEHOLD_READ
+            .scope(std::cell::Cell::new(mode), async {
+                let result = fenced.await;
+                if HOUSEHOLD_READ.with(std::cell::Cell::get) == HouseholdRead::Changed {
+                    changed = true;
+                    return result.and(Err(household_changed()));
+                }
+                result
+            })
+            .await;
+        match result {
             Err(crate::StorageError::Conflict(reason)) if attempt + 1 < attempts => {
                 READ_FENCE_RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let backoff = fence_backoff(attempt);
@@ -689,11 +834,47 @@ pub struct CurrentEvidence {
     pub quote: String,
 }
 
+/// The purpose of discovery determines which reviewed events belong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadView {
+    /// Search, including verified evidence of a change.
+    Current,
+    /// Explicit historical reads, including obsolete listings.
+    History,
+    /// Scheduled commitments, excluding verified cancellation notices.
+    Upcoming,
+}
+
+impl From<bool> for ReadView {
+    fn from(include_lapsed: bool) -> Self {
+        if include_lapsed {
+            Self::History
+        } else {
+            Self::Current
+        }
+    }
+}
+
 /// A record whose returned projection can remove obsolete support references.
 #[async_trait]
 pub trait CurrentRead: Clone + Serialize + Send + Sync {
     /// Root envelope for authorization and source support.
     fn read_base(&self) -> &BaseFields;
+
+    /// Evidence IDs worth reading with this assertion's support index entry.
+    fn assertion_evidence(&self) -> Option<&EvidenceSpan> {
+        None
+    }
+
+    /// Whether an authorized assessment advises omitting this row from current discovery.
+    fn likely_lapsed(&self) -> bool {
+        false
+    }
+
+    /// Whether a verified decision removes this row from the reader's default current view.
+    fn exclude_from_current_discovery(&self) -> bool {
+        self.likely_lapsed()
+    }
 
     /// Optional action-state response projection. Adapters supply per-table
     /// evidence scopes separately from the ordinary root-read authorization.
@@ -705,6 +886,29 @@ pub trait CurrentRead: Clone + Serialize + Send + Sync {
         Ok(())
     }
 
+    /// Apply authorized action projections and decide whether to include the
+    /// record in discovery. Direct reads include lapsed records for history.
+    async fn project_for_view(
+        &mut self,
+        reader: &ReadEligibility,
+        authorize: &ReadAuthorization<'_>,
+        include_lapsed: bool,
+    ) -> StorageResult<bool> {
+        self.project_action_state(reader, authorize).await?;
+        Ok(include_lapsed || !self.exclude_from_current_discovery())
+    }
+
+    /// Project this row before pagination for the requested discovery surface.
+    async fn project_for_read(
+        &mut self,
+        reader: &ReadEligibility,
+        authorize: &ReadAuthorization<'_>,
+        view: ReadView,
+    ) -> StorageResult<bool> {
+        self.project_for_view(reader, authorize, view == ReadView::History)
+            .await
+    }
+
     /// Check current support and remove references that no longer contribute.
     async fn retain_current(
         &mut self,
@@ -714,6 +918,64 @@ pub trait CurrentRead: Clone + Serialize + Send + Sync {
 }
 
 impl ReadEligibility {
+    /// Project the reviews of already eligible assertions in one page window.
+    /// Callers admit at most as many as could still fit in the result. Poll
+    /// within the calling task so every read shares its original authorization,
+    /// control cache, retry mode and final fence. A slow receipt must not hold
+    /// up admission of the next proof once another slot is free.
+    pub async fn project_reviews<T: CurrentRead>(
+        &self,
+        rows: Vec<T>,
+        authorize: &ReadAuthorization<'_>,
+        view: ReadView,
+    ) -> Vec<(T, StorageResult<bool>)> {
+        use futures::{stream, StreamExt};
+
+        let mut results = stream::iter(rows.into_iter().enumerate())
+            .map(|(index, mut row)| async move {
+                let result = row.project_for_read(self, authorize, view).await;
+                (index, row, result)
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+        // Surface errors and withheld records in the same order as serial reads.
+        results.sort_unstable_by_key(|(index, _, _)| *index);
+        results
+            .into_iter()
+            .map(|(_, row, result)| (row, result))
+            .collect()
+    }
+
+    /// Capture only one review input's sources, independently of the other
+    /// results already evaluated in this request. The outer response fences a
+    /// positive review against the space epoch before returning it.
+    pub(crate) fn review_input(storage: StorageClient) -> Self {
+        Self {
+            household_rows: None,
+            storage,
+            observed_snapshot_epochs: Arc::default(),
+            observed_heads: Arc::default(),
+            observed_sources: Arc::default(),
+            observed_definitions: Arc::default(),
+            // Share only raw inputs and pure decoding. Source observations belong
+            // to this claim and are part of its exact evidence digest.
+            pure_memo: REQUEST_READER
+                .try_with(|r| r.pure_memo.clone())
+                .unwrap_or_default(),
+            observed_source_rows: Arc::default(),
+            observations: Arc::default(),
+            epoch_cache: Arc::default(),
+            closure_memo: Arc::default(),
+            closure_scope: None,
+            support_memo: Arc::new(
+                REQUEST_READER
+                    .try_with(|r| r.support_memo.review_input())
+                    .unwrap_or_else(|_| crate::read_support_memo::SupportMemo::request()),
+            ),
+            cancellations: None,
+        }
+    }
     /// A reader whose pure memo and epoch cache retain nothing: the pre-memo
     /// behavior.
     #[cfg(test)]
@@ -772,6 +1034,7 @@ impl ReadEligibility {
     #[must_use]
     pub fn new(storage: StorageClient) -> Self {
         Self {
+            household_rows: None,
             storage,
             observed_snapshot_epochs: REQUEST_READER
                 .try_with(|reader| reader.observed_snapshot_epochs.clone())
@@ -801,6 +1064,9 @@ impl ReadEligibility {
                 .try_with(|reader| reader.closure_memo.clone())
                 .unwrap_or_default(),
             closure_scope: None,
+            cancellations: REQUEST_READER
+                .try_with(|reader| reader.cancellations.clone())
+                .unwrap_or_default(),
             support_memo: REQUEST_READER
                 .try_with(|reader| reader.support_memo.clone())
                 .unwrap_or_default(),
@@ -817,6 +1083,7 @@ impl ReadEligibility {
     #[must_use]
     pub fn with_closure_scope(&self, scope: &str) -> Self {
         Self {
+            household_rows: self.household_rows.clone(),
             storage: self.storage.clone(),
             observed_snapshot_epochs: self.observed_snapshot_epochs.clone(),
             observed_heads: self.observed_heads.clone(),
@@ -829,6 +1096,7 @@ impl ReadEligibility {
             closure_memo: self.closure_memo.clone(),
             closure_scope: Some(Arc::from(scope)),
             support_memo: self.support_memo.clone(),
+            cancellations: self.cancellations.clone(),
         }
     }
 
@@ -843,6 +1111,11 @@ impl ReadEligibility {
         space: &str,
         source: &elephant_types::RecordId,
     ) -> StorageResult<Option<SourceHead>> {
+        crate::identity_review::household::changes::record(source);
+        crate::identity_review::household::changes::control(
+            "source_head",
+            &crate::source_publication::head_key(space, source),
+        );
         let cache_key = source.to_string();
         let current = if let Some(hit) = self.epoch_cache.head(space, &cache_key) {
             hit
@@ -888,6 +1161,7 @@ impl ReadEligibility {
         space: &str,
         id: &elephant_types::RecordId,
     ) -> StorageResult<Option<Source>> {
+        crate::identity_review::household::changes::record(id);
         if !self.epoch_cache.active() {
             return SourceRepository::new(self.storage.clone())
                 .get(space, id)
@@ -952,10 +1226,13 @@ impl ReadEligibility {
         }
     }
 
-    // Snapshot certificates also depend on independent rows which have no
-    // source head. Capture before any dependency read and share across all
-    // adapters in the response; the final fence rejects any intervening edit.
-    async fn observe_snapshot_epoch(&self, space: &str) -> StorageResult<()> {
+    /// Mark the start of candidate discovery before a read defers projection.
+    /// Inside a fenced request all readers share this first observation, so
+    /// intervening writes trigger revalidation even for rows scanned early.
+    ///
+    /// # Errors
+    /// Returns storage or observation errors if the epoch cannot be recorded.
+    pub async fn observe_snapshot_epoch(&self, space: &str) -> StorageResult<()> {
         // A later different value is not refused here: the final fence
         // compares the first observation and, when it moved, rechecks every
         // closure node and support answer this read relied on.
@@ -1249,6 +1526,117 @@ impl ReadEligibility {
         self.project_with_tail(record, authorize, Tail::Batch)
     }
 
+    // A newly accepted revision changes the generation before publication.
+    // A retained import receipt can then be genuine but no longer authorize
+    // this row. Withhold the row, including a rewritten snapshot descendant.
+    async fn current_import_receipt(
+        &self,
+        space: &str,
+        commit: &str,
+    ) -> StorageResult<Option<Arc<crate::read_pure_memo::ReceiptEntry>>> {
+        optional_proof(
+            crate::canonical_commit::CanonicalRepository::new(self.storage.clone())
+                .receipt_read_only_memo(space, commit, self, &self.pure_memo)
+                .await,
+        )
+    }
+
+    async fn begin_projection<T: CurrentRead>(
+        &self,
+        record: &T,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<Option<crate::read_epoch_cache::Projection>> {
+        if record.read_base().deleted_at.is_some() || !authorize(record.read_base()) {
+            return Ok(None);
+        }
+        self.observe_projected_row(record.read_base(), record);
+        // Record boundary: cached heads and source rows are served only
+        // inside a projection, under tokens reconfirmed here.
+        let projection = crate::read_epoch_cache::EpochCache::enter(&self.epoch_cache);
+        self.confirm_cache_tokens().await;
+        // Verify the exact stored domain row before projection removes evidence
+        // or rewrites text. A source head and a record ID alone cannot certify
+        // a row that was changed outside the canonical transaction.
+        if record.read_base().id.table() != TableName::Source
+            && !self
+                .matches_content_support(record.read_base(), record)
+                .await?
+        {
+            return Ok(None);
+        }
+        if crate::canonical_commit::is_derived_graph_table(record.read_base().id.table())
+            && record.read_base().id.table() != TableName::KnowledgeViewDefinition
+            && !self.base_support(record.read_base(), authorize).await?
+        {
+            return Ok(None);
+        }
+        if crate::canonical_commit::is_derived_graph_table(record.read_base().id.table()) {
+            for support in self
+                .current_support(&record.read_base().space_id, &record.read_base().id)
+                .await?
+            {
+                // A snapshot-graph record is read through its snapshot
+                // closure, which authorizes and checks every dependency it
+                // reaches (endpoints, subjects, participants, transitively)
+                // and registers the canonical epoch the final fence
+                // rechecks. A native rewrite retires the support to
+                // `historical_origin`; the closure obligation stays.
+                if let Some(history) = support
+                    .historical_unknown
+                    .as_ref()
+                    .or(support.historical_origin.as_ref())
+                {
+                    let Some(receipt) = self
+                        .current_import_receipt(&support.space_id, &history.commit_id)
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    if let Some(publication) = receipt.receipt().publication_authority.as_ref() {
+                        if let Some(manifest) =
+                            SourcePublicationManifestRepository::new(self.storage.clone())
+                                .get_memo(&support.space_id, publication, &self.pure_memo)
+                                .await?
+                        {
+                            if manifest
+                                .manifest()
+                                .historical_adoption
+                                .as_ref()
+                                .is_some_and(|proof| proof.snapshot_graph.is_some())
+                                && !self
+                                    .snapshot_graph_evidence(record.read_base(), authorize)
+                                    .await?
+                            {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(projection))
+    }
+
+    /// A review needs the exact quotation admitted by assertion projection.
+    /// Keep its observations on this input's own reader through the full fence.
+    pub(crate) async fn project_review_evidence(
+        &self,
+        row: &Assertion,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<Option<CurrentEvidence>> {
+        let Some(_projection) = self.begin_projection(row, authorize).await? else {
+            return Ok(None);
+        };
+        let evidence = self
+            .evidence_nested(&row.base.space_id, &row.evidence, authorize)
+            .await?;
+        let retained = self
+            .assertion_is_current(row, evidence.as_ref(), authorize)
+            .await?;
+        self.verify_current().await?;
+        Ok(if retained { evidence } else { None })
+    }
+
     fn project_with_tail<'a, T: CurrentRead + 'a>(
         &'a self,
         mut record: T,
@@ -1257,80 +1645,9 @@ impl ReadEligibility {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StorageResult<Option<T>>> + Send + 'a>>
     {
         Box::pin(async move {
-            if record.read_base().deleted_at.is_some() || !authorize(record.read_base()) {
+            let Some(_projection) = self.begin_projection(&record, authorize).await? else {
                 return Ok(None);
-            }
-            self.observe_projected_row(record.read_base(), &record);
-            // Record boundary: cached heads and source rows are served only
-            // inside a projection, under tokens reconfirmed here.
-            let _projection = crate::read_epoch_cache::EpochCache::enter(&self.epoch_cache);
-            self.confirm_cache_tokens().await;
-            // Verify the exact stored domain row before projection removes evidence
-            // or rewrites text. A source head and a record ID alone cannot certify
-            // a row that was changed outside the canonical transaction.
-            if record.read_base().id.table() != TableName::Source
-                && !self
-                    .matches_content_support(record.read_base(), &record)
-                    .await?
-            {
-                return Ok(None);
-            }
-            if crate::canonical_commit::is_derived_graph_table(record.read_base().id.table())
-                && record.read_base().id.table() != TableName::KnowledgeViewDefinition
-                && !self.base_support(record.read_base(), authorize).await?
-            {
-                return Ok(None);
-            }
-            if crate::canonical_commit::is_derived_graph_table(record.read_base().id.table()) {
-                for support in self
-                    .current_support(&record.read_base().space_id, &record.read_base().id)
-                    .await?
-                {
-                    // A snapshot-graph record is read through its snapshot
-                    // closure, which authorizes and checks every dependency it
-                    // reaches (endpoints, subjects, participants, transitively)
-                    // and registers the canonical epoch the final fence
-                    // rechecks. A native rewrite retires the support to
-                    // `historical_origin`; the closure obligation stays.
-                    if let Some(history) = support
-                        .historical_unknown
-                        .as_ref()
-                        .or(support.historical_origin.as_ref())
-                    {
-                        let receipt =
-                            crate::canonical_commit::CanonicalRepository::new(self.storage.clone())
-                                .receipt_read_only_memo(
-                                    &support.space_id,
-                                    &history.commit_id,
-                                    self,
-                                    &self.pure_memo,
-                                )
-                                .await?;
-                        if let Some(publication) = receipt
-                            .as_deref()
-                            .and_then(|receipt| receipt.receipt().publication_authority.as_ref())
-                        {
-                            if let Some(manifest) =
-                                SourcePublicationManifestRepository::new(self.storage.clone())
-                                    .get_memo(&support.space_id, publication, &self.pure_memo)
-                                    .await?
-                            {
-                                if manifest
-                                    .manifest()
-                                    .historical_adoption
-                                    .as_ref()
-                                    .is_some_and(|proof| proof.snapshot_graph.is_some())
-                                    && !self
-                                        .snapshot_graph_evidence(record.read_base(), authorize)
-                                        .await?
-                                {
-                                    return Ok(None);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            };
             let retained = record.retain_current(self, authorize).await?;
             match tail {
                 Tail::Full => self.verify_current().await?,
@@ -1339,6 +1656,90 @@ impl ReadEligibility {
             }
             Ok(retained.then_some(record))
         })
+    }
+
+    /// Classify an endpoint refusal without logging row contents or identifiers.
+    pub(crate) async fn identity_endpoint_refusal(
+        &self,
+        row: &Entity,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<&'static str> {
+        if row.base.is_deleted() || !authorize(&row.base) {
+            return Ok("authorization");
+        }
+        if !self.matches_content_support(&row.base, row).await? {
+            return Ok("fingerprint");
+        }
+        if !self.base_support(&row.base, authorize).await? {
+            return Ok("support");
+        }
+        Ok("snapshot_closure")
+    }
+
+    /// Check only the intrinsic fields of an explicitly delegated snapshot
+    /// anchor. The caller omits all handles, aliases and identity keys. With
+    /// no subjects or provenance links, handle evidence is the only outgoing
+    /// entity reference. Ordinary entity reads still require the full graph.
+    pub(crate) async fn identity_anchor_in_batch(
+        &self,
+        row: &Entity,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<bool> {
+        let base = &row.base;
+        if !base.subjects.is_empty()
+            || !base.provenance.sources.is_empty()
+            || base.is_deleted()
+            || !authorize(base)
+        {
+            return Ok(false);
+        }
+        self.observe_snapshot_epoch(&base.space_id).await?;
+        self.observe_projected_row(base, row);
+        let _projection = crate::read_epoch_cache::EpochCache::enter(&self.epoch_cache);
+        self.confirm_cache_tokens().await;
+        let support = self.current_support(&base.space_id, &base.id).await?;
+        if !support_matches_record(base, row, &support)?
+            || !self.base_support(base, authorize).await?
+        {
+            return Ok(false);
+        }
+        // Require the original snapshot membership as well as current row
+        // support, including after a canonical edit of the anchor summary.
+        for entry in support {
+            let Some(origin) = entry
+                .historical_unknown
+                .as_ref()
+                .or(entry.historical_origin.as_ref())
+            else {
+                continue;
+            };
+            let receipt = self
+                .current_import_receipt(&base.space_id, &origin.commit_id)
+                .await?;
+            let Some(publication) = receipt
+                .as_deref()
+                .and_then(|r| r.receipt().publication_authority.as_ref())
+            else {
+                continue;
+            };
+            let Some(manifest) = SourcePublicationManifestRepository::new(self.storage.clone())
+                .get_memo(&base.space_id, publication, &self.pure_memo)
+                .await?
+            else {
+                continue;
+            };
+            manifest.validate()?;
+            if manifest
+                .manifest()
+                .historical_adoption
+                .as_ref()
+                .and_then(|proof| proof.snapshot_graph.as_ref())
+                .is_some_and(|graph| graph.original_rows_sha256.contains_key(&base.id))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Filter a candidate page, preserving ranking among eligible records.
@@ -1423,25 +1824,37 @@ impl ReadEligibility {
         if head.published_revision.is_none() {
             return Ok(false);
         }
-        // A renderer may transform raw input. The original completion binds
-        // the entire document and revision; equal text alone is not authority.
-        // revision() owns the stored text_hash check, including the one
-        // historical exception it allows.
-        for revision in DocRevisionRepository::new(self.storage.clone())
-            .find_by_doc(&doc.base.id)
+        // Completion requires this exact document mapping in both directions.
+        // Resolve its only possible revision by ID instead of reading every
+        // revision of the document. revision() still proves the reverse link,
+        // accepted source, text hash and full completion.
+        let space = &doc.base.space_id;
+        let Some(mapping) = SourcePublicationManifestRepository::new(self.storage.clone())
+            .source_revision_for_document(space, &doc.base.id)
             .await?
+        else {
+            return Ok(false);
+        };
+        if mapping.space_id != *space
+            || mapping.doc_id != doc.base.id
+            || mapping.doc_revision_id.table() != TableName::DocRevision
+            || mapping.publication.source_id != source.base.id
+            || Some(&mapping.publication.revision_id) != head.published_revision.as_ref()
         {
-            if revision.base.space_id == doc.base.space_id
-                && authorize(&revision.base)
-                && self
-                    .revision(&revision, authorize)
-                    .await?
-                    .is_some_and(|(published_doc, _)| published_doc == *doc)
-            {
-                return Ok(true);
-            }
+            return Ok(false);
         }
-        Ok(false)
+        let Some(revision) = DocRevisionRepository::new(self.storage.clone())
+            .get(space, &mapping.doc_revision_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(revision.base.id == mapping.doc_revision_id
+            && revision.doc.id() == &doc.base.id
+            && self
+                .revision(&revision, authorize)
+                .await?
+                .is_some_and(|(published_doc, _)| published_doc == *doc))
     }
 
     /// Exact immutable revision eligibility, independent of pending doc renders.
@@ -1462,10 +1875,17 @@ impl ReadEligibility {
         {
             return Ok(None);
         }
-        let Some(doc) = DocRepository::new(self.storage.clone())
-            .get(space, revision.doc.id())
-            .await?
-        else {
+        let Some(doc) = (match self
+            .household_rows(space)
+            .and_then(|rows| rows.docs.get(revision.doc.id()))
+        {
+            Some(row) => Some(row.clone()),
+            None => {
+                DocRepository::new(self.storage.clone())
+                    .get(space, revision.doc.id())
+                    .await?
+            }
+        }) else {
             return Ok(None);
         };
         if doc.base.deleted_at.is_some()
@@ -1516,7 +1936,13 @@ impl ReadEligibility {
                 return Ok(None);
             }
             if !SourcePublicationManifestRepository::new(self.storage.clone())
-                .completed_document_revision_is_current(&mapping, &doc, revision, &accepted)
+                .completed_document_revision_with_memo(
+                    &mapping,
+                    &doc,
+                    revision,
+                    &accepted,
+                    &self.pure_memo,
+                )
                 .await?
             {
                 return Ok(None);
@@ -1690,10 +2116,17 @@ impl ReadEligibility {
         if span.start >= span.end {
             return Ok(None);
         }
-        let Some(revision) = DocRevisionRepository::new(self.storage.clone())
-            .get(space, span.revision.id())
-            .await?
-        else {
+        let Some(revision) = (match self
+            .household_rows(space)
+            .and_then(|rows| rows.revisions.get(span.revision.id()))
+        {
+            Some(row) => Some(row.clone()),
+            None => {
+                DocRevisionRepository::new(self.storage.clone())
+                    .get(space, span.revision.id())
+                    .await?
+            }
+        }) else {
             return Ok(None);
         };
         let Some((doc, source)) = self.revision(&revision, authorize).await? else {
@@ -1780,8 +2213,8 @@ impl ReadEligibility {
             let support = self.current_support(&base.space_id, &base.id).await?;
             // Structural filtering must not erase authorization dependencies on
             // intermediate retired sources which contributed original graph bytes.
-            let originals = SourcePublicationRepository::new(self.storage.clone())
-                .support_for_record(&base.space_id, &base.id)
+            let originals = self
+                .projection_support(&base.space_id, &base.id, None)
                 .await?;
             for original in &originals {
                 if original.historical_unknown.is_some()
@@ -1810,9 +2243,7 @@ impl ReadEligibility {
                     if source.base.deleted_at.is_some() || !authorize(&source.base) {
                         return Ok(false);
                     }
-                    let original = SourcePublicationRepository::new(self.storage.clone())
-                        .support_for_record(&base.space_id, &base.id)
-                        .await?;
+                    let original = self.original_support(&base.space_id, &base.id).await?;
                     let mut replaced = false;
                     for entry in original.iter().filter(|entry| entry.source_id == *id) {
                         if self
@@ -1894,6 +2325,127 @@ impl ReadEligibility {
         Ok(false)
     }
 
+    /// Warm one bounded window of raw support rows for an assertion search.
+    /// On a busy index or invalid batch the normal individual checks decide
+    /// each record. Native storage already has a direct support lookup.
+    pub async fn prefetch_assertion_support<T: CurrentRead>(&self, records: &[T]) {
+        if self.storage.embedded_store().is_some()
+            || REQUEST_READER.try_with(|_| ()).is_err()
+            || records.len() < 2
+        {
+            return;
+        }
+        let space = &records[0].read_base().space_id;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut revisions = std::collections::BTreeSet::new();
+        for row in records.iter().take(32) {
+            let Some(span) = row.assertion_evidence() else {
+                return;
+            };
+            if row.read_base().space_id != *space {
+                return;
+            }
+            ids.insert(row.read_base().id.clone());
+            ids.insert(span.revision.id().clone());
+            revisions.insert(span.revision.id().clone());
+            if let Some(node) = &span.node {
+                ids.insert(node.id().clone());
+            }
+        }
+        let Ok(Some(epoch)) = self.observe_support_epoch(space).await else {
+            return;
+        };
+        self.prefetch_review_controls(space, &revisions).await;
+        let ids: Vec<_> = ids.into_iter().collect();
+        if let Ok(rows) = SourcePublicationRepository::new(self.storage.clone())
+            .household_support(space, &ids)
+            .await
+        {
+            self.support_memo
+                .seed_originals(self.storage.incarnation_id(), space, &epoch, rows);
+        }
+    }
+
+    /// Follow the bounded window's revision bindings to the raw rows needed
+    /// by both the evidence check and its independent review proof. A mapping
+    /// is only a read hint. Neither a verdict nor a source head is prefetched.
+    async fn prefetch_review_controls(
+        &self,
+        space: &str,
+        revisions: &std::collections::BTreeSet<RecordId>,
+    ) {
+        use crate::source_publication as source;
+        use crate::source_publication_manifest as manifest;
+        use crate::source_revision_decisions::{history_key, latest_key};
+
+        let keys: Vec<_> = revisions
+            .iter()
+            .map(|id| manifest::mapping_key(space, id))
+            .collect();
+        let Some(rows) =
+            prefetch_payloads(&self.storage, manifest::REVISION_TABLE, space, &keys).await
+        else {
+            return;
+        };
+        let mut documents = Vec::new();
+        let mut publications = Vec::new();
+        let mut decisions = Vec::new();
+        let mut operations = Vec::new();
+        for (id, raw) in revisions.iter().zip(rows) {
+            let Some(payload) = raw else { continue };
+            let Ok(mapping) = source::decode_payload::<manifest::SourceDocumentMapping>(&payload)
+            else {
+                continue;
+            };
+            let p = &mapping.publication;
+            if mapping.space_id != space
+                || mapping.doc_revision_id != *id
+                || id.table() != TableName::DocRevision
+                || mapping.doc_id.table() != TableName::Doc
+                || p.source_id.table() != TableName::Source
+            {
+                continue;
+            }
+            documents.push(manifest::mapping_key(space, &mapping.doc_id));
+            publications.push(manifest::manifest_key(space, p));
+            decisions.push(source::revision_key(space, &p.source_id, &p.revision_id));
+            decisions.push(latest_key(space, &p.source_id, &p.revision_id));
+            decisions.push(history_key(space, &p.source_id, &p.operation_id));
+            operations.push(p.operation_id.clone());
+        }
+        // Keep reads sequential: docs and assertions may share the same store.
+        for (table, keys) in [
+            (manifest::DOCUMENT_TABLE, documents),
+            (manifest::MANIFEST_TABLE, publications.clone()),
+            (manifest::COMPLETION_TABLE, publications),
+            (source::REVISION_TABLE, decisions),
+            (source::OPERATION_TABLE, operations),
+        ] {
+            prefetch_control_rows(&self.storage, table, space, &keys).await;
+        }
+    }
+
+    async fn projection_support(
+        &self,
+        space: &str,
+        id: &RecordId,
+        observed: Option<&str>,
+    ) -> StorageResult<Vec<SourceEffectSupport>> {
+        if let Some((epoch, rows)) =
+            self.support_memo
+                .original(self.storage.incarnation_id(), space, id)
+        {
+            let unchanged = match observed {
+                Some(token) => token == epoch,
+                None => self.observe_support_epoch(space).await?.as_deref() == Some(&epoch),
+            };
+            if unchanged {
+                return Ok(rows);
+            }
+        }
+        self.original_support(space, id).await
+    }
+
     /// Retained historical evidence may be superseded only by an actual current
     /// historical certificate for this same source and physical graph record.
     /// Ordinary stale supports and missing/corrupt history still refuse reads.
@@ -1908,6 +2460,17 @@ impl ReadEligibility {
         Box<dyn std::future::Future<Output = StorageResult<Vec<SourceEffectSupport>>> + Send + 'a>,
     > {
         Box::pin(async move {
+            crate::identity_review::household::changes::record(record);
+            // An empty set has no structural filtering or source observations.
+            // The batch validated its index nonce, and Household::verify
+            // rejects any intervening change to this space's canonical epoch.
+            if self
+                .household_rows(space)
+                .and_then(|rows| rows.supports.get(record))
+                .is_some_and(Vec::is_empty)
+            {
+                return Ok(Vec::new());
+            }
             if REQUEST_READER.try_with(|_| ()).is_err() {
                 // Outside a fenced request: counted, never retained, and no
                 // epoch read.
@@ -1918,7 +2481,7 @@ impl ReadEligibility {
                         space,
                         record,
                         None,
-                        self.compute_current_support(space, record),
+                        self.compute_current_support(space, record, None),
                     )
                     .await?;
                 self.observe_support_answer(space, record, &answer);
@@ -1937,8 +2500,8 @@ impl ReadEligibility {
                     self.storage.incarnation_id(),
                     space,
                     record,
-                    epoch,
-                    self.compute_current_support(space, record),
+                    epoch.clone(),
+                    self.compute_current_support(space, record, epoch.as_deref()),
                 )
                 .await?;
             self.observe_support_answer(space, record, &answer);
@@ -1951,13 +2514,15 @@ impl ReadEligibility {
         &'a self,
         space: &'a str,
         record: &'a elephant_types::RecordId,
+        epoch: Option<&'a str>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = StorageResult<Vec<SourceEffectSupport>>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let all = SourcePublicationRepository::new(self.storage.clone())
-                .support_for_record(space, record)
-                .await?;
+            let all = match epoch {
+                Some(token) => self.projection_support(space, record, Some(token)).await?,
+                None => self.original_support(space, record).await?,
+            };
             self.prefetch_historical_controls(&all).await;
             let mut current = Vec::new();
             for entry in &all {
@@ -2156,8 +2721,8 @@ impl ReadEligibility {
         {
             return Ok(false);
         }
-        let Some(receipt) = crate::canonical_commit::CanonicalRepository::new(self.storage.clone())
-            .receipt_read_only_memo(&support.space_id, &history.commit_id, self, &self.pure_memo)
+        let Some(receipt) = self
+            .current_import_receipt(&support.space_id, &history.commit_id)
             .await?
         else {
             return Ok(false);
@@ -2644,6 +3209,55 @@ const fn manual_authority(base: &BaseFields) -> bool {
 
 #[async_trait]
 impl CurrentRead for Assertion {
+    fn assertion_evidence(&self) -> Option<&EvidenceSpan> {
+        Some(&self.evidence)
+    }
+    fn likely_lapsed(&self) -> bool {
+        self.currentness.as_ref().is_some_and(|a| {
+            a.state == Some(elephant_types::records::assertion::Currentness::LikelyLapsed)
+        })
+    }
+    fn exclude_from_current_discovery(&self) -> bool {
+        self.likely_lapsed()
+            || self
+                .currentness
+                .as_ref()
+                .is_some_and(|assessment| assessment.state.is_none())
+    }
+    async fn project_action_state(
+        &mut self,
+        reader: &ReadEligibility,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<()> {
+        self.project_for_view(reader, authorize, true).await?;
+        Ok(())
+    }
+    async fn project_for_view(
+        &mut self,
+        reader: &ReadEligibility,
+        authorize: &ReadAuthorization<'_>,
+        include_lapsed: bool,
+    ) -> StorageResult<bool> {
+        self.currentness = None;
+        let space = &self.base.space_id;
+        reader.observe_snapshot_epoch(space).await?;
+        let Some(review) =
+            Box::pin(reader.observed_review(space, &self.base.id, authorize)).await?
+        else {
+            return Ok(true);
+        };
+        reader.observe_snapshot_epoch(space).await?;
+        let occurrence = crate::assertion_review::occurrence_target(self)
+            || review.assessment.statement_class
+                == Some(elephant_types::publication::StatementClass::DatedOccurrence);
+        self.currentness = Some(Box::new(review.assessment));
+        if occurrence {
+            // Disagreement and older single-pass decisions remain inspectable
+            // without suppressing a listing that its event still exposes.
+            return Ok(include_lapsed || review.changed_start.is_none());
+        }
+        Ok(include_lapsed || !self.exclude_from_current_discovery())
+    }
     fn read_base(&self) -> &BaseFields {
         &self.base
     }
@@ -2655,61 +3269,66 @@ impl CurrentRead for Assertion {
         let evidence = reader
             .evidence_nested(&self.base.space_id, &self.evidence, authorize)
             .await?;
+        reader
+            .assertion_is_current(self, evidence.as_ref(), authorize)
+            .await
+    }
+}
+
+impl ReadEligibility {
+    async fn assertion_is_current(
+        &self,
+        row: &Assertion,
+        evidence: Option<&CurrentEvidence>,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<bool> {
         let Some(evidence) = evidence else {
             // Manual source-less assertions retain separate intrinsic authority;
             // an empty placeholder never produces a grounded evidence quote.
             // Empty-span evidence admission is conjunctive with either authority:
             // checked here for manual authority, and by the snapshot closure's
             // own verification of this root otherwise (memoized per request).
-            if !(self.evidence.start == self.evidence.end
-                && self.base.provenance.sources.is_empty())
-            {
+            if !(row.evidence.start == row.evidence.end && row.base.provenance.sources.is_empty()) {
                 return Ok(false);
             }
-            let zero = self.evidence.start == 0;
+            let zero = row.evidence.start == 0;
             if zero
-                && (if manual_authority(&self.base) {
-                    reader.empty_span_evidence(self, authorize).await?
+                && (if manual_authority(&row.base) {
+                    self.empty_span_evidence(row, authorize).await?
                 } else {
-                    reader
-                        .snapshot_graph_evidence(&self.base, authorize)
-                        .await?
+                    self.snapshot_graph_evidence(&row.base, authorize).await?
                 })
             {
                 return Ok(true);
             }
             // An imported record's empty span (at any offset) may instead rest
             // on its current historical document-group support.
-            return reader.historical_group_empty_span(self, authorize).await;
+            return self.historical_group_empty_span(row, authorize).await;
         };
         if let Some(source) = &evidence.source {
             let sources: std::collections::BTreeSet<_> =
-                self.base.provenance.sources.iter().collect();
+                row.base.provenance.sources.iter().collect();
             if sources != std::collections::BTreeSet::from([&source.base.id]) {
                 // A snapshot root may cite an independently adopted document.
                 // The original assertion stays source-less: its own import
                 // authority and exact current document evidence are conjunctive.
-                if sources.is_empty()
-                    && reader
-                        .snapshot_graph_evidence(&self.base, authorize)
-                        .await?
-                {
+                if sources.is_empty() && self.snapshot_graph_evidence(&row.base, authorize).await? {
                     return Ok(true);
                 }
                 // Imported source-less evidence retains its original provenance.
                 // Exact membership comes from the actual historical commit,
                 // never from a fabricated source edge on the assertion itself.
-                let support = reader
-                    .current_support(&self.base.space_id, &self.base.id)
+                let support = self
+                    .current_support(&row.base.space_id, &row.base.id)
                     .await?;
                 let mut certified = false;
                 for entry in support.iter().filter(|entry| {
                     entry.source_id == source.base.id && entry.historical_unknown.is_some()
                 }) {
-                    if !reader.historical_support_is_current(entry).await? {
+                    if !self.historical_support_is_current(entry).await? {
                         continue;
                     }
-                    let Some(head) = reader.head(&entry.space_id, &entry.source_id).await? else {
+                    let Some(head) = self.head(&entry.space_id, &entry.source_id).await? else {
                         continue;
                     };
                     let publication = elephant_types::publication::PublicationFence {
@@ -2719,8 +3338,8 @@ impl CurrentRead for Assertion {
                         operation_id: head.operation_id,
                     };
                     let Some(manifest) =
-                        SourcePublicationManifestRepository::new(reader.storage.clone())
-                            .get_memo(&entry.space_id, &publication, &reader.pure_memo)
+                        SourcePublicationManifestRepository::new(self.storage.clone())
+                            .get_memo(&entry.space_id, &publication, &self.pure_memo)
                             .await?
                     else {
                         continue;
@@ -2739,9 +3358,9 @@ impl CurrentRead for Assertion {
                     return Ok(false);
                 }
             }
-            if let Some(head) = reader.head(&self.base.space_id, &source.base.id).await? {
-                let support = reader
-                    .current_support(&self.base.space_id, &self.base.id)
+            if let Some(head) = self.head(&row.base.space_id, &source.base.id).await? {
+                let support = self
+                    .current_support(&row.base.space_id, &row.base.id)
                     .await?;
                 if !support.iter().any(|entry| {
                     entry.source_id == source.base.id
@@ -2751,7 +3370,7 @@ impl CurrentRead for Assertion {
                     return Ok(false);
                 }
             }
-        } else if !self.base.provenance.sources.is_empty() {
+        } else if !row.base.provenance.sources.is_empty() {
             return Ok(false);
         }
         Ok(true)
@@ -2785,6 +3404,74 @@ impl CurrentRead for Event {
     ) -> StorageResult<()> {
         Box::pin(reader.project_action_dispositions(self, authorize)).await
     }
+    async fn project_for_view(
+        &mut self,
+        reader: &ReadEligibility,
+        authorize: &ReadAuthorization<'_>,
+        include_lapsed: bool,
+    ) -> StorageResult<bool> {
+        self.project_for_read(reader, authorize, include_lapsed.into())
+            .await
+    }
+
+    async fn project_for_read(
+        &mut self,
+        reader: &ReadEligibility,
+        authorize: &ReadAuthorization<'_>,
+        view: ReadView,
+    ) -> StorageResult<bool> {
+        if let Some(metadata) = self.metadata.as_object_mut() {
+            metadata.remove("recall_occurrence_role");
+        }
+        self.project_action_state(reader, authorize).await?;
+        let Some(start) = self.time_start else {
+            return Ok(true);
+        };
+        if view == ReadView::History || self.assertion_refs.is_empty() {
+            return Ok(true);
+        }
+        // A reader outside a fenced request must not reuse a stale nomination.
+        let candidates = reader.cancellations.clone().unwrap_or_default();
+        let mut has_notice = false;
+        for link in &self.assertion_refs {
+            let review = Box::pin(crate::assertion_review::visible_review(
+                &reader.storage,
+                &self.base.space_id,
+                link.id(),
+                authorize,
+            ))
+            .await?;
+            if review.and_then(|review| review.changed_start) == Some(start) {
+                continue;
+            }
+            if !Box::pin(candidates.verified_notice(
+                &reader.storage,
+                &self.base.space_id,
+                link.id(),
+                start,
+                authorize,
+            ))
+            .await?
+            {
+                // Independent support keeps the event discoverable without a role.
+                reader.observe_snapshot_epoch(&self.base.space_id).await?;
+                return Ok(true);
+            }
+            has_notice = true;
+        }
+        reader.observe_snapshot_epoch(&self.base.space_id).await?;
+        // All surviving support is cancellation evidence. If none survived,
+        // the entire listing lapsed and belongs only in history.
+        if !has_notice || view == ReadView::Upcoming {
+            return Ok(false);
+        }
+        if !self.metadata.is_object() {
+            let original = self.metadata.take();
+            self.metadata = serde_json::json!({"recall_original_metadata": original});
+        }
+        self.metadata["recall_occurrence_role"] = serde_json::json!("cancellation_evidence");
+        Ok(true)
+    }
     fn read_base(&self) -> &BaseFields {
         &self.base
     }
@@ -2797,6 +3484,7 @@ impl CurrentRead for Event {
         // adapter projection, including callers that do not request it.
         if let Some(metadata) = self.metadata.as_object_mut() {
             metadata.remove("recall_action_dispositions");
+            metadata.remove("recall_occurrence_role");
         }
         let assertion_count = self.assertion_refs.len();
         let source_count = self.source_refs.len();

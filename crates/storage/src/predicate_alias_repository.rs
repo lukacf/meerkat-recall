@@ -299,7 +299,7 @@ impl Repository<PredicateAlias> for PredicateAliasRepository {
         let mut response = self
             .client
             .query_bind(
-                &format!("SELECT {PREDICATE_ALIAS_PROJECTION} FROM predicate_alias WHERE id = $id"),
+                &format!("SELECT {PREDICATE_ALIAS_PROJECTION} FROM $id WHERE meta::tb(id) = 'predicate_alias'"),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(&record.base.id) },
             )
             .await?;
@@ -324,7 +324,7 @@ impl Repository<PredicateAlias> for PredicateAliasRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {PREDICATE_ALIAS_PROJECTION} FROM predicate_alias WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {PREDICATE_ALIAS_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'predicate_alias'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -453,7 +453,7 @@ impl PredicateAliasRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {PREDICATE_ALIAS_PROJECTION} FROM predicate_alias WHERE id = $id AND space_id = $space_id"
+                    "SELECT {PREDICATE_ALIAS_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'predicate_alias'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

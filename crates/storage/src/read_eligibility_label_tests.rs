@@ -143,3 +143,42 @@ async fn source_less_and_head_less_revisions_never_excuse_a_label() {
             .is_none());
     }
 }
+
+#[tokio::test]
+async fn review_uses_the_single_authorized_quotation_from_projection() {
+    let client = StorageClient::new_embedded().await.unwrap();
+    let revision = document_with_revision(&client, None, &digest(TEXT)).await;
+    let mut claim = super::tests::assertion();
+    claim.base = base(TableName::Assertion);
+    claim.evidence.revision = Link::new(revision.base.id.clone());
+    claim.evidence.end = u32::try_from(TEXT.len()).unwrap();
+    claim.evidence.quote_hash = digest(TEXT);
+    let visits = std::sync::atomic::AtomicUsize::new(0);
+    let allow = |base: &BaseFields| {
+        if base.id == revision.base.id {
+            visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    };
+    let evidence = crate::assertion_review::review_evidence(&client, &claim, &allow)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.quote, TEXT);
+    assert_eq!(visits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    for denied in [&claim.base.id, revision.doc.id(), &revision.base.id] {
+        assert!(
+            crate::assertion_review::review_evidence(&client, &claim, &|base| &base.id != denied)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    claim.evidence.quote_hash = wrong_label();
+    assert!(
+        crate::assertion_review::review_evidence(&client, &claim, &allow)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

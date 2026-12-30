@@ -220,6 +220,7 @@ async fn accepted_gap(embedded: bool) {
             revision_id: Some("watch-gap-r2".into()),
             idempotency_key: Some("watch-gap-original-acceptance".into()),
             expected_generation: Some(first.publication.generation.clone()),
+            decision: None,
         },
     ))
     .await

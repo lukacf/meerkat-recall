@@ -168,6 +168,7 @@ async fn fixture(embedded: bool) -> Fixture {
             revision_id: Some("watch-r2".into()),
             idempotency_key: Some("original-watch-r2".into()),
             expected_generation: Some(accepted.publication.generation),
+            decision: None,
         },
     ))
     .await

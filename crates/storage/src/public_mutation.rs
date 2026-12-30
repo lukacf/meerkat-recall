@@ -876,6 +876,7 @@ impl PublicMutation {
                 dependencies,
                 effects,
                 outbox,
+                ..CanonicalPlan::default()
             },
         };
         #[cfg(test)]

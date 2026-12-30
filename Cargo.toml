@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
 exclude = [
-    # Historical Recall 0.1 provider backports; not used by 0.9.
+    # Historical provider backports superseded by the registry SDK.
+    "vendor/meerkat-llm-core-0.9.18",
     "vendor/meerkat-llm-core-0.8.51",
     "vendor/meerkat-openai-0.8.51",
     "vendor/meerkat-gemini-0.8.51",
@@ -10,7 +11,6 @@ exclude = [
     "vendor/surrealdb-core-2.6.5",
     "vendor/surrealdb-2.6.5",
     "vendor/reblessive-0.4.3",
-    "vendor/meerkat-llm-core-0.9.18",
     "vendor/rmcp-1.8.0",
     "vendor/rusqlite-0.37.0",
     "vendor/tokenizers-0.22.2",
@@ -60,7 +60,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 authors = ["Elephant Team"]
 license = "MIT OR Apache-2.0"
@@ -69,15 +69,15 @@ rust-version = "1.97.0"
 
 [workspace.dependencies]
 # Meerkat - keep the facade and direct family dependencies on one release.
-meerkat = { version = "=0.9.18", default-features = false, features = ["anthropic", "openai", "gemini", "memory-store", "mcp", "session-compaction", "comms"] }
-meerkat-core = { version = "=0.9.18" }
-meerkat-copilot = { version = "=0.9.18", default-features = false }
-meerkat-mcp = { version = "=0.9.18" }
-meerkat-runtime = { version = "=0.9.18" }
-meerkat-skills = { version = "=0.9.18", default-features = false }
+meerkat = { version = "=0.9.40", default-features = false, features = ["anthropic", "openai", "gemini", "memory-store", "mcp", "session-compaction", "comms"] }
+meerkat-core = { version = "=0.9.40" }
+meerkat-copilot = { version = "=0.9.40", default-features = false }
+meerkat-mcp = { version = "=0.9.40" }
+meerkat-runtime = { version = "=0.9.40" }
+meerkat-skills = { version = "=0.9.40", default-features = false }
 # Test-only: checks current default capabilities and historical model resolution.
 # Version-unified with the meerkat facade above.
-meerkat-models = { version = "=0.9.18" }
+meerkat-models = { version = "=0.9.40" }
 
 # Async runtime
 tokio = { version = "1.43", features = ["full"] }
@@ -218,11 +218,6 @@ surrealdb = { path = "vendor/surrealdb-2.6.5" }
 # Retain the tree runner's cleanup owner across cancellation of finish().
 # Scope, upstream checksums and regression evidence are recorded beside the copy.
 reblessive = { path = "vendor/reblessive-0.4.3" }
-
-# Provider HTTP clients never resend a request transparently: one authorized
-# provider call is one physical request. Scope, upstream checksums and the
-# transport evidence are recorded beside the copy.
-meerkat-llm-core = { path = "vendor/meerkat-llm-core-0.9.18" }
 
 # Backport bounded non-streaming HTTP bodies while preserving the shared SDK API.
 # See the adjacent provenance, security scope and transport regression evidence.

@@ -41,7 +41,7 @@ fn version_id(key: &str) -> StorageResult<Thing> {
     Ok(Thing::from((TABLE, Id::String(key.into()))))
 }
 
-async fn version(
+pub(super) async fn version(
     client: &StorageClient,
     lineage: &Lineage,
     key: &str,

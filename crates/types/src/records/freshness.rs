@@ -9,6 +9,63 @@ use std::str::FromStr;
 use crate::error::TypeError;
 use crate::records::base::BaseFields;
 
+/// Independent reviewer output retained with its exact evidence receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPass {
+    /// Judgement of this assertion version.
+    pub state: super::assertion::Currentness,
+    /// Grounding category for that judgement.
+    pub basis: ReviewBasis,
+    /// Classification inferred for the cited claim.
+    pub statement_class: crate::publication::StatementClass,
+    /// Whether this individual claim is uncertain in the source.
+    pub unconfirmed: bool,
+    /// Proposed next time to ask about this claim.
+    pub review_by: Option<DateTime<Utc>>,
+    /// Short reason, available under owner authorization.
+    pub rationale: String,
+    /// Confidence limitations, if any.
+    pub uncertainty: String,
+    /// IDs of the cited assertions.
+    pub evidence: Vec<crate::RecordId>,
+}
+
+/// Kind of positive evidence behind a decision, separate from its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBasis {
+    /// The cited claim itself continues to apply.
+    DirectEvidence,
+    /// A time-limited state states an explicit end.
+    DeclaredEnd,
+    /// Later evidence changes an earlier fact.
+    Correction,
+    /// Later evidence explicitly withdraws an earlier event or task.
+    Cancellation,
+    /// A subsequent statement changes the claim's practical applicability.
+    LaterContext,
+    /// The available evidence does not settle it.
+    InsufficientEvidence,
+}
+
+/// Evidence and maintenance receipt behind an assertion applicability review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssertionReview {
+    /// Canonical Recall maintenance transaction that approved this version.
+    pub receipt_id: String,
+    /// All evidence shown to the reviewer, including its current source authority.
+    pub inputs: std::collections::BTreeMap<crate::RecordId, String>,
+    /// Cited conclusion, recorded separately from assertion resolution.
+    pub assessment: super::assertion::CurrentnessAssessment,
+    /// Two fresh governed decisions. Older single-pass receipts have no pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passes: Option<[ReviewPass; 2]>,
+    /// Outcome given directly by the authenticated, named reviewing principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted: Option<ReviewPass>,
+}
+
 /// Decay model for freshness computation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,6 +184,10 @@ pub struct Freshness {
     #[serde(flatten)]
     pub base: BaseFields,
 
+    /// Contextual assessment written by Recall maintenance for an assertion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion_review: Option<AssertionReview>,
+
     /// Target record ID (rel, attribute, entity, etc.).
     pub target: String,
 
@@ -167,6 +228,20 @@ pub struct Freshness {
     /// Demotion threshold that triggered demotion (if demoted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub demotion_threshold: Option<f32>,
+}
+
+impl Freshness {
+    /// Stable derived row for one exact target.
+    #[must_use]
+    pub fn for_target_id(space: &str, target: &crate::RecordId) -> crate::RecordId {
+        crate::RecordId::new(
+            crate::TableName::Freshness,
+            uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_URL,
+                format!("{space}:{target}").as_bytes(),
+            ),
+        )
+    }
 }
 
 #[cfg(test)]

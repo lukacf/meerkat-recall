@@ -699,6 +699,7 @@ mod tests {
                     revision_id: Some("facade-r2".into()),
                     idempotency_key: Some("facade-r2".into()),
                     expected_generation: Some(original.publication.generation.clone()),
+                    decision: None,
                 },
                 ..IngestTextRequest::default()
             };

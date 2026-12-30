@@ -1221,6 +1221,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capped_hygiene_replans_select_the_same_exact_predicate_names() {
+        use crate::maintenance_commit::PlanningTruthMaintenanceStorage;
+        let registry_id = |n| RecordId::new(TableName::PredicateRegistry, uuid::Uuid::from_u128(n));
+        let config = PredicateHygieneConfig::default().with_max_predicates(2);
+        for embedded in [true, false] {
+            let storage = setup_hygiene_backend(embedded).await;
+            let repository = PredicateRegistryRepository::new(storage.clone());
+            let mut persistent = make_predicate("B", None, 1);
+            persistent.base.id = registry_id(40);
+            let persistent = repository.create(persistent).await.expect("stored B");
+
+            // Same discoveries in two independent, uncommitted plans. ID
+            // order would admit A/B on the first attempt and D/a on the next.
+            for staged in [
+                [("A", 10), ("a", 60), ("D", 80)],
+                [("D", 1), ("a", 2), ("A", 90)],
+            ] {
+                let planning =
+                    PlanningTruthMaintenanceStorage::new(storage.clone(), "test_space", None)
+                        .await
+                        .expect("capture");
+                for (name, id) in staged {
+                    let mut row = make_predicate(name, None, 0);
+                    row.base.id = registry_id(id);
+                    planning.stage(None, row).expect("stage discovery");
+                }
+                let provider = PartitionBatchProvider::new(None);
+                let result = prepare_predicate_hygiene_sweep(
+                    &planning,
+                    &storage,
+                    "test_space",
+                    &config,
+                    &provider,
+                    None,
+                )
+                .await
+                .expect("prepare hygiene");
+                assert_eq!(result.predicates_scanned, 2);
+                assert_eq!(
+                    *provider.requests.lock().expect("requests"),
+                    vec![vec!["A", "B"]]
+                );
+                let plan = planning.prepared_plan().expect("plan");
+                assert!(plan
+                    .dependencies
+                    .iter()
+                    .any(|r| r.base().id == persistent.base.id));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn predicate_partition_batch_preserves_vector_mapping_and_omits_singletons() {
         let groups = vec![
             vec![

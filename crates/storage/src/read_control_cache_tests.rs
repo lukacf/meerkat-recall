@@ -519,6 +519,82 @@ async fn current_support_prefetches_its_receipts_and_manifests() {
     }
 }
 
+#[tokio::test]
+async fn review_controls_batch_by_table_and_refuse_changed_bindings() {
+    use crate::source_publication_manifest as manifest;
+    for embedded in [false, true] {
+        let f = support_fixture(embedded).await;
+        let mut mappings = Vec::new();
+        for generation in ["first", "second", "third"] {
+            let publication =
+                super::historical_support_tests::manifest(&f.source, &f.record, generation);
+            let mapping = publication.documents[0].clone();
+            for (table, id) in [
+                (manifest::REVISION_TABLE, &mapping.doc_revision_id),
+                (manifest::DOCUMENT_TABLE, &mapping.doc_id),
+            ] {
+                put(
+                    &f.client,
+                    table,
+                    &manifest::mapping_key("s", id),
+                    &mapping,
+                    &f.source,
+                )
+                .await;
+            }
+            mappings.push(mapping);
+        }
+        let revisions = mappings.iter().map(|m| m.doc_revision_id.clone()).collect();
+        let fenced = with_read_fence(f.client.clone(), async {
+            let reader = ReadEligibility::new(f.client.clone());
+            reader.prefetch_review_controls("s", &revisions).await;
+            let first = control_cache_stats().unwrap();
+            assert_eq!(first.fetched, 6);
+            reader.prefetch_review_controls("s", &revisions).await;
+            let repo = SourcePublicationManifestRepository::new(f.client.clone());
+            for mapping in &mappings {
+                assert_eq!(
+                    repo.source_revision_for_document_revision("s", &mapping.doc_revision_id)
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    Some(mapping)
+                );
+                assert_eq!(
+                    repo.source_revision_for_document("s", &mapping.doc_id)
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    Some(mapping)
+                );
+                assert!(repo
+                    .completion("s", &mapping.publication)
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert!(SourcePublicationRepository::new(f.client.clone())
+                    .revision_at_publication("s", &mapping.publication)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+            let after = control_cache_stats().unwrap();
+            assert_eq!(after.fetched, first.fetched);
+            assert!(after.reused >= 12);
+            put(
+                &f.client,
+                manifest::DOCUMENT_TABLE,
+                &manifest::mapping_key("s", &mappings[0].doc_id),
+                &mappings[1],
+                &f.source,
+            )
+            .await;
+        })
+        .await;
+        assert!(matches!(fenced, Err(crate::StorageError::Conflict(_))));
+    }
+}
+
 /// A first read of a row that lands while a prefetch is reading it stays the
 /// request's value: the prefetch serves it and does not replace it.
 #[tokio::test]

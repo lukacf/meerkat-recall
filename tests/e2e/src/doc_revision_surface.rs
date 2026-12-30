@@ -203,6 +203,7 @@ async fn actual_publication_reads(storage: StorageClient) -> anyhow::Result<()> 
         &storage,
         next_source,
         IntakeControl {
+            decision: None,
             revision_id: Some("http-revision-R2".into()),
             idempotency_key: Some("http-revision-R2-original".into()),
             expected_generation: Some(first.publication.generation.clone()),

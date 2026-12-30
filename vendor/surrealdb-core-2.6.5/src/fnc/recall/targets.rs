@@ -12,7 +12,7 @@
 //! the same journal-identity and space prefix, under a separate domain, so a
 //! target never equals an identity token and nothing stored is plaintext.
 use super::{field, invalid, json_reference_id, recall_reference_tokens, MAX_DECODED_BYTES};
-use super::{MAX_DEPTH, MAX_NODES};
+use super::MAX_DEPTH;
 use crate::err::Error;
 use crate::sql::{Id, Number, Thing, Value};
 use hmac::{Hmac, Mac};
@@ -26,6 +26,9 @@ const TARGET_KEY: u8 = 2;
 /// Arrays of at least this many floats are search vectors, emptied by the
 /// storage inventory before its collectors run.
 const SEARCH_VECTOR_MIN_LEN: usize = 8;
+// The optional broad index can stop early and mark the row incomplete.
+// Keep its original work bound independent of exact membership capacity.
+const MAX_NODES: usize = 1_000_000;
 
 /// Store-bound target hasher. Clone the prefixed state per target.
 pub(super) struct TargetMac(Hmac<Sha256>);

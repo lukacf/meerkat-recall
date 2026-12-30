@@ -123,6 +123,7 @@ async fn request(
                 .collect(),
             extension_effects: Vec::new(),
             outbox: vec![event],
+            ..CanonicalPlan::default()
         },
     }
 }
@@ -495,6 +496,7 @@ fn published_snapshot() -> SourceRevision {
         revision_id: "r1".into(),
         content_hash: source.hash.clone(),
         accepted_at: Utc::now(),
+        review: None,
         source,
     }
 }

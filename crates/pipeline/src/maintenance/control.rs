@@ -148,13 +148,41 @@ impl EvidenceBlockMemo {
     }
 }
 
+/// In-memory scheduling hints. A restart simply begins revalidation at the first ID.
+#[derive(Clone, Debug, Default)]
+pub struct ReviewCursor(Arc<Mutex<HashMap<String, ReviewPosition>>>);
+
+#[derive(Debug, Default)]
+pub(super) struct ReviewPosition {
+    pub unchanged: Option<elephant_types::RecordId>,
+    pub neighbors: usize,
+    pub invalid: Option<elephant_types::RecordId>,
+    // Per-target retry hints contain no evidence or model output.
+    pub invalid_attempts:
+        HashMap<elephant_types::RecordId, (String, chrono::DateTime<chrono::Utc>)>,
+}
+
+impl ReviewCursor {
+    pub(super) fn update<T>(&self, space: &str, f: impl FnOnce(&mut ReviewPosition) -> T) -> T {
+        let mut spaces = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(spaces.entry(space.to_owned()).or_default())
+    }
+}
+
 /// Everything a maintenance worker hands to one sweep.
 #[derive(Clone, Debug, Default)]
 pub struct MaintenanceControl {
+    /// Periodic sweeps let due or active source publications run first.
+    pub yield_to_publications: bool,
     /// The worker's shutdown request.
     pub cancel: MaintenanceCancel,
     /// Deterministic evidence refusals to idle on; `None` re-runs every sweep.
     pub evidence_memo: Option<EvidenceBlockMemo>,
+    /// Tracks the next cold review to revalidate across periodic sweeps.
+    pub review_cursor: ReviewCursor,
     /// Test seam: runs before each sweep phase's commit (a concurrent writer).
     #[cfg(test)]
     pub(crate) before_phase_commit: Option<PhaseCommitHook>,

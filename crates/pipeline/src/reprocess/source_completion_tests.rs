@@ -286,6 +286,8 @@ async fn retain_original_claim_evidence(
             subject_entity_type: Some("person".into()),
             object_entity_type: None,
             significance: Some("medium".into()),
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".into(),
         })
         .await

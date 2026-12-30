@@ -7,7 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.9.4] - Candidate
+## [0.9.5] - 2026-12-30
+
+### Upgrade
+
+- Back up the store, configuration and recovery journal together before upgrading.
+  Run `meerkat-recall migrate` with the same configuration as `serve`.
+  Migrations 053 and 054 add protected identity decisions and change tracking
+  for household reads. Restore the matching backup to roll back.
+- For a new offline import, run `migrate` after the last `data-migrate` or
+  `data-migrate-delta` and before starting the server. This keeps runtime
+  change tracking out of the sealed transfer inventory.
+- For macOS launchd installations, set `ProcessType` to `Interactive` and
+  reload the job at the next restart. The server checks for a scheduling
+  limit at startup and logs how to check the process with `taskinfo`.
+
+### Review and retrieval
+
+- Record and withdraw owner decisions, review dated claims against their
+  original sources, and distinguish scheduled events from cancellations,
+  relayed warnings and standing facts.
+- Review identity matches across independently published records. Human
+  decisions take precedence over model advice. Grouped merges apply atomically.
+- Export visible assertions in pages and recheck previously disclosed entity
+  and assertion pages under the reader's current access.
+- Retain distinct citations during deduplication. Filter and rank candidates
+  before projecting large result pages, batch support reads and reuse verified
+  reviews while their evidence and authorization remain current.
+
+### Publication and recovery
+
+- Reject NUL in source text before reserving an operation. Retain the prior
+  publication when a replacement lacks evidence for shared records, report
+  the cause and stop retrying deterministic refusals.
+- Bound contention between staging and finalization, retain shared predicates
+  on withdrawal and invalidate stale freshness projections.
+- Reduce copying during embedded snapshots, recovery and maintenance. Walk
+  nested reference values iteratively and support larger publication records.
+
+### Dependencies
+
+- Update the HTML sanitizer `ammonia` to 4.1.11 for RUSTSEC-2026-0716.
+- Pin the Meerkat SDK to 0.9.40 and update `serde_json` to 1.0.157.
+  Native provider clients now use the published `meerkat-llm-core` directly.
+  Both client builders leave retries of refused HTTP/2 requests to the SDK.
 
 ### Extraction
 
@@ -21,41 +64,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   before creating a timeline event. Supported standing facts remain available
   as assertions. For sources that share a time zone, `PIPELINE_SOURCE_LOCAL_TIMEZONE`
   can supply the IANA zone for times written without an offset.
-
-### Fixes
-
-- Assertion extraction can use a source's declared time before ingestion has
-  populated the timestamp field. It reads RFC 3339 metadata from the source
-  associated with the document revision. When the source supplies no usable
-  timestamp, extraction leaves the time unspecified.
-
-### Meerkat 0.9 integration
-- Build against a copy of `meerkat-llm-core` 0.9.18 with one change: the
-  provider HTTP client the adapters use for Recall's requests no longer resends
-  a request transparently when an HTTP/2 peer refuses it. One authorized
-  provider call is one physical request; a transport refusal now reaches the
-  SDK's visible retry policy. The other Meerkat crates stay unmodified registry
-  dependencies. The original archive checksum, the patch and the file inventory
-  are recorded beside the copy and in `vendor/meerkat-provider-upstream.json`.
+- To date a document, provide an RFC 3339 timestamp and set `timestamp_basis`
+  to `authored`, `sent` or `published` on the same metadata record. Extraction
+  keeps observation time and the reference for relative dates separate.
 
 ### Container image
 
 - Include the patched reblessive, rmcp and rusqlite source trees, their
   backport notes and patches, and their upstream checksums in the runtime image.
 
-## [0.9.3] - Candidate
-
 ### API and providers
+
 - Keep managed source-inventory cursors valid across requests to the same listener.
 - Support republication of a terminally failed direct intake as a new operation
   after checking the current source revision and write permissions.
 - Accept `include_total: false` on entity and assertion searches. Unranked
-  searches can stop after the next visible row. Ranked searches and callers
-  requesting exact totals retain their existing behavior.
-- Use the Meerkat 0.9.18 Copilot Responses dialect on the four supported GitHub
+  searches can stop after the next visible row. Ranked assertion searches
+  can stop projecting results once the visible page and lookahead are known.
+- Use the Copilot Responses dialect on the four supported GitHub
   Copilot API roots. Requests continue through the existing provider authorizer.
 
 ### Storage
+
 - Skip embedding-table scans for logical replacement and retraction. Physical
   erasure continues to inspect the full inventory.
 - Register the source retraction inverse schema. Add native keyed references
@@ -68,10 +98,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add point lookups and request-local caching for support checks on reads.
 
 ### Native archives
+
 - Package matching macOS arm64 crash symbols with the executable digest and
   image UUID. Offline macOS builds verify the cached static ONNX runtime.
 
 ### Fixes
+
 - Await the managed local database connection's accepted work and shutdown after
   workers and API requests drain, before the Tokio runtime exits. Retain the
   original shutdown deadline and report incomplete database close as failure.

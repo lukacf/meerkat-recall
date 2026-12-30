@@ -291,7 +291,7 @@ impl OccurrenceEvidence {
 /// node-local to revision-global offset translation; arbitrary moves invalidate
 /// the receipt even if the same quote occurs elsewhere in the revision.
 pub(crate) fn support_input(assertion: &RawAssertion) -> Value {
-    json!({
+    let mut claim = json!({
         "revision": assertion.evidence_span.revision.id().to_string(),
         "node": assertion.evidence_span.node.as_ref().map(|node| node.id().to_string()),
         "quote_hash": assertion.evidence_span.quote_hash,
@@ -311,7 +311,12 @@ pub(crate) fn support_input(assertion: &RawAssertion) -> Value {
         "event_lineage": assertion.event_lineage_key,
         "confidence": assertion.confidence,
         "significance": assertion.significance,
-    })
+    });
+    // Preserve fingerprints for receipts issued before temporal scope was supported.
+    if let Some(scope) = &assertion.temporal_scope {
+        claim["temporal_scope"] = json!(scope);
+    }
+    claim
 }
 
 fn support_fingerprint(assertion: &RawAssertion, verifier: &str) -> String {
@@ -548,6 +553,13 @@ pub(crate) fn support_candidates(
             let quote = text.get(
                 assertion.evidence_span.start as usize..assertion.evidence_span.end as usize,
             )?;
+            if assertion
+                .temporal_scope
+                .as_ref()
+                .is_some_and(|scope| !scope.grounded_in(quote))
+            {
+                return None;
+            }
             Some(SupportCandidate {
                 index,
                 claim: support_input(assertion),
@@ -563,22 +575,38 @@ pub(crate) fn support_candidates(
         .collect()
 }
 
+fn validate_support_response(
+    identities: &[&str],
+    candidates: &[SupportCandidate],
+    indices: impl ExactSizeIterator<Item = usize>,
+) -> Result<(), PipelineError> {
+    for identity in identities {
+        if identity.trim().is_empty() {
+            return Err(PipelineError::ValidationError(
+                "Missing support verifier identity".into(),
+            ));
+        }
+        reject_reserved_identity(identity)?;
+    }
+    let expected: std::collections::BTreeSet<_> =
+        candidates.iter().map(|candidate| candidate.index).collect();
+    if indices.len() != expected.len()
+        || indices.collect::<std::collections::BTreeSet<_>>() != expected
+    {
+        return Err(super::invalid_model_output(
+            "Support verifier must return exactly one decision for every candidate",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_support_verdicts(
     assertions: &mut [RawAssertion],
     candidates: &[SupportCandidate],
     verdicts: &[SupportVerdict],
     model: &str,
 ) -> Result<(), PipelineError> {
-    let expected: std::collections::BTreeSet<_> =
-        candidates.iter().map(|candidate| candidate.index).collect();
-    let returned: std::collections::BTreeSet<_> =
-        verdicts.iter().map(|verdict| verdict.index).collect();
-    if model.trim().is_empty() || verdicts.len() != expected.len() || returned != expected {
-        return Err(PipelineError::ValidationError(
-            "Support verifier must return exactly one decision for every candidate".into(),
-        ));
-    }
-    reject_reserved_identity(model)?;
+    validate_support_response(&[model], candidates, verdicts.iter().map(|v| v.index))?;
     for verdict in verdicts {
         let assertion = assertions.get_mut(verdict.index).ok_or_else(|| {
             PipelineError::ValidationError("Support verifier returned an invalid index".into())
@@ -649,16 +677,7 @@ pub(crate) fn apply_support_verdicts_before_occurrence_contract(
     verdicts: &[SupportVerdict],
     model: &str,
 ) -> Result<(), PipelineError> {
-    let expected: std::collections::BTreeSet<_> =
-        candidates.iter().map(|candidate| candidate.index).collect();
-    let returned: std::collections::BTreeSet<_> =
-        verdicts.iter().map(|verdict| verdict.index).collect();
-    if model.trim().is_empty() || verdicts.len() != expected.len() || returned != expected {
-        return Err(PipelineError::ValidationError(
-            "Support verifier must return exactly one decision for every candidate".into(),
-        ));
-    }
-    reject_reserved_identity(model)?;
+    validate_support_response(&[model], candidates, verdicts.iter().map(|v| v.index))?;
     for verdict in verdicts {
         let assertion = assertions.get_mut(verdict.index).ok_or_else(|| {
             PipelineError::ValidationError("Support verifier returned an invalid index".into())
@@ -680,21 +699,11 @@ pub(crate) fn apply_occurrence_support_verdicts(
     model: &str,
     occurrence_identity: &str,
 ) -> Result<(), PipelineError> {
-    let expected: std::collections::BTreeSet<_> =
-        candidates.iter().map(|candidate| candidate.index).collect();
-    let returned: std::collections::BTreeSet<_> =
-        verdicts.iter().map(|verdict| verdict.index).collect();
-    if model.trim().is_empty()
-        || occurrence_identity.trim().is_empty()
-        || verdicts.len() != expected.len()
-        || returned != expected
-    {
-        return Err(PipelineError::ValidationError(
-            "Support verifier must return exactly one decision for every candidate".into(),
-        ));
-    }
-    reject_reserved_identity(model)?;
-    reject_reserved_identity(occurrence_identity)?;
+    validate_support_response(
+        &[model, occurrence_identity],
+        candidates,
+        verdicts.iter().map(|v| v.index),
+    )?;
     for verdict in verdicts {
         let assertion = assertions.get_mut(verdict.index).ok_or_else(|| {
             PipelineError::ValidationError("Support verifier returned an invalid index".into())
@@ -743,6 +752,7 @@ mod tests {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,
@@ -750,6 +760,26 @@ mod tests {
             object_entity_type: None,
             significance: None,
         }
+    }
+
+    #[test]
+    fn temporal_scope_is_grounded_and_part_of_the_verified_claim() {
+        use elephant_types::records::assertion::{TemporalKind, TemporalScope};
+        let mut claim = boolean_claim();
+        let original = support_input(&claim);
+        assert!(original.get("temporal_scope").is_none());
+        claim.temporal_scope = Some(TemporalScope {
+            unconfirmed: None,
+            kind: TemporalKind::TimeLimitedState,
+            basis: QUOTE.into(),
+            expected_end: Some("next week".into()),
+        });
+        assert!(support_candidates(std::slice::from_mut(&mut claim), QUOTE).is_empty());
+        claim.temporal_scope.as_mut().unwrap().expected_end = None;
+        let accepted = support_candidates(std::slice::from_mut(&mut claim), QUOTE);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].claim["temporal_scope"]["basis"], QUOTE);
+        assert_ne!(accepted[0].claim, original);
     }
 
     #[test]
@@ -799,6 +829,23 @@ mod tests {
         // The descriptor never strips predicate negation or infers that this
         // double-negative proposition is supported by a negative quotation.
         assert!(raw.validate_support().is_err());
+    }
+
+    #[test]
+    fn incomplete_support_is_distinct_from_missing_identity() {
+        let mut assertions = [boolean_claim()];
+        let candidates = support_candidates(&mut assertions, QUOTE);
+        assert!(matches!(
+            apply_support_verdicts(&mut assertions, &candidates, &[], "fixture"),
+            Err(PipelineError::ExtractionFailure {
+                code: "extraction_output_invalid",
+                ..
+            })
+        ));
+        assert!(matches!(
+            apply_support_verdicts(&mut assertions, &candidates, &[], ""),
+            Err(PipelineError::ValidationError(_))
+        ));
     }
 
     #[test]

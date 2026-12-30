@@ -786,6 +786,10 @@ const fn default_max_candidates_per_sweep() -> usize {
     50
 }
 
+const fn default_reviews_per_round() -> usize {
+    1
+}
+
 /// Maintenance worker configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaintenanceWorkerConfig {
@@ -807,6 +811,9 @@ pub struct MaintenanceWorkerConfig {
     /// Maximum candidate pairs per sweep.
     #[serde(default = "default_max_candidates_per_sweep")]
     pub max_candidates_per_sweep: usize,
+    /// Number of currentness targets to review per round. Zero disables these reviews.
+    #[serde(default = "default_reviews_per_round")]
+    pub reviews_per_round: usize,
 }
 
 /// Multimodal render configuration.
@@ -883,6 +890,7 @@ impl Default for MaintenanceWorkerConfig {
             model: default_maintenance_model(),
             auto_merge_threshold: default_auto_merge_threshold(),
             max_candidates_per_sweep: default_max_candidates_per_sweep(),
+            reviews_per_round: default_reviews_per_round(),
         }
     }
 }
@@ -910,6 +918,10 @@ impl MaintenanceWorkerConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or_else(default_max_candidates_per_sweep),
+            reviews_per_round: env::var("PIPELINE_MAINTENANCE_REVIEWS_PER_ROUND")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(default_reviews_per_round),
         }
     }
 
@@ -953,6 +965,7 @@ mod tests {
         assert!((config.promote.confidence_threshold - 0.90).abs() < f64::EPSILON);
         assert_eq!(config.multimodal.model, "gpt-6.1-sol");
         assert_eq!(config.maintenance.model, "gpt-6.1-sol");
+        assert_eq!(config.maintenance.reviews_per_round, 1);
         assert_eq!(default_disambiguation_model(), "claude-sonnet-5-5");
         assert_eq!(config.embed.model, "text-embedding-3-large");
         assert_eq!(config.embed.dims, 3072);
@@ -967,6 +980,17 @@ mod tests {
         let decoded: PipelineConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded.db_url, config.db_url);
         assert_eq!(decoded.embed.enabled, config.embed.enabled);
+    }
+
+    #[test]
+    fn currentness_round_budget_defaults_and_overrides() {
+        let old: MaintenanceWorkerConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(old.reviews_per_round, 1);
+        for limit in [0, 4] {
+            let config: MaintenanceWorkerConfig =
+                serde_json::from_value(serde_json::json!({"reviews_per_round": limit})).unwrap();
+            assert_eq!(config.reviews_per_round, limit);
+        }
     }
 
     #[test]

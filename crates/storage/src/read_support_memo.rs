@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use elephant_types::RecordId;
 
@@ -77,6 +77,9 @@ struct Entry {
 pub struct SupportMemo {
     retain: bool,
     entries: Mutex<HashMap<Key, Entry>>,
+    // One small window of raw index results. Keep these separate from
+    // structurally filtered answers and never retain caller decisions.
+    originals: Arc<Mutex<HashMap<Key, Entry>>>,
     computed: AtomicU64,
     reused: AtomicU64,
 }
@@ -87,6 +90,15 @@ impl SupportMemo {
         Self {
             retain: true,
             ..Self::default()
+        }
+    }
+
+    /// Reuse the same epoch-checked raw window for the review. Compute
+    /// filtered support again to capture this input's own source observations.
+    pub(crate) fn review_input(&self) -> Self {
+        Self {
+            originals: Arc::clone(&self.originals),
+            ..Self::request()
         }
     }
 
@@ -140,6 +152,53 @@ impl SupportMemo {
             }
         }
         Ok(current)
+    }
+
+    pub(crate) fn seed_originals(
+        &self,
+        incarnation: usize,
+        space: &str,
+        epoch: &str,
+        rows: std::collections::BTreeMap<RecordId, Vec<SourceEffectSupport>>,
+    ) {
+        if !self.retain {
+            return;
+        }
+        if let Ok(mut entries) = self.originals.lock() {
+            entries.clear();
+            for (record, support) in rows {
+                let key = Key {
+                    incarnation,
+                    space: space.to_owned(),
+                    record,
+                };
+                entries.insert(
+                    key,
+                    Entry {
+                        epoch: epoch.to_owned(),
+                        support,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn original(
+        &self,
+        incarnation: usize,
+        space: &str,
+        record: &RecordId,
+    ) -> Option<(String, Vec<SourceEffectSupport>)> {
+        let key = Key {
+            incarnation,
+            space: space.to_owned(),
+            record: record.clone(),
+        };
+        self.originals
+            .lock()
+            .ok()?
+            .get(&key)
+            .map(|entry| (entry.epoch.clone(), entry.support.clone()))
     }
 
     pub fn stats(&self) -> Stats {

@@ -349,7 +349,7 @@ impl SourcePublicationRepository {
         contact: Option<&crate::source_contact_intake::PreparedSourceContact>,
         documents: Option<&crate::source_document_guards::PreparedDocGuards>,
     ) -> StorageResult<WatchSourceAcceptance> {
-        self.accept_inner_outcome(
+        Box::pin(self.accept_inner_outcome(
             request,
             None,
             None,
@@ -357,7 +357,8 @@ impl SourcePublicationRepository {
             None,
             documents,
             Some(producer),
-        )
+            crate::source_publication::RevisionDecision::Retain,
+        ))
         .await
     }
 

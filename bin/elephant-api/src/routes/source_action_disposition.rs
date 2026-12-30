@@ -26,6 +26,10 @@ use std::sync::Arc;
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     #[serde(default)]
+    previous_disposition: Option<String>,
+    #[serde(default)]
+    withdraw: bool,
+    #[serde(default)]
     expected_action_fingerprint: Option<String>,
     subject_entity: RecordId,
     owner_statement: EvidenceSpan,
@@ -48,7 +52,7 @@ fn unavailable() -> (StatusCode, Json<ApiError>) {
         Json(ApiError::internal("Action disposition storage unavailable")),
     )
 }
-fn authorization<'a>(
+pub(super) fn authorization<'a>(
     state: &'a AssertionsState,
     principal: &'a AuthPrincipal,
 ) -> impl Fn(&BaseFields) -> bool + Send + Sync + 'a {
@@ -121,28 +125,58 @@ pub(super) async fn close(
             return Err(proposal_conflict());
         }
     }
-    Box::pin(repository.close_replanning(
-        &space,
-        epoch,
-        &principal.subject,
-        CloseActionInput {
-            action_id: id,
-            subject_entity: body.subject_entity,
-            owner_statement: body.owner_statement,
-            reason: body.reason,
-            effective_at: body.effective_at,
-        },
-        &authorization(&state, &principal),
-        &authority,
-    ))
-    .await
-    .map(Json)
-    .map_err(super::super::source_intake::storage_error)
+    let input = CloseActionInput {
+        action_id: id,
+        subject_entity: body.subject_entity,
+        owner_statement: body.owner_statement,
+        reason: body.reason,
+        effective_at: body.effective_at,
+    };
+    let allowed = authorization(&state, &principal);
+    let result = if let Some(previous) = &body.previous_disposition {
+        Box::pin(repository.change(
+            &space,
+            epoch,
+            &principal.subject,
+            input,
+            body.withdraw,
+            previous,
+            &allowed,
+        ))
+        .await
+    } else if body.withdraw {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::validation(
+                "Expected the owner's preceding disposition fingerprint",
+            )),
+        ));
+    } else {
+        Box::pin(repository.close_replanning(
+            &space,
+            epoch,
+            &principal.subject,
+            input,
+            &allowed,
+            &authority,
+        ))
+        .await
+    };
+    result
+        .map(Json)
+        .map_err(super::super::source_intake::storage_error)
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WordQuery {
+    #[serde(default)]
+    include_withdrawn: bool,
 }
 pub(super) async fn get(
     State(state): State<Arc<AssertionsState>>,
     axum::Extension(principal): axum::Extension<AuthPrincipal>,
     Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<WordQuery>,
 ) -> ApiResult<Option<ActionDisposition>> {
     let space = require_space_id(&principal)?;
     state
@@ -156,11 +190,14 @@ pub(super) async fn get(
             Json(ApiError::validation("Invalid action identity")),
         )
     })?;
-    ActionDispositionRepository::new(storage.clone())
-        .current(&space, &id, &authorization(&state, &principal))
+    let repository = ActionDispositionRepository::new(storage.clone());
+    let word = Box::pin(repository.latest_word(&space, &id, &authorization(&state, &principal)))
         .await
-        .map(Json)
-        .map_err(super::super::source_intake::storage_error)
+        .map_err(super::super::source_intake::storage_error)?;
+    drop(repository);
+    Ok(Json(word.filter(|word| {
+        query.include_withdrawn || word.state == "closed_by_owner"
+    })))
 }
 
 fn proposal_conflict() -> (StatusCode, Json<ApiError>) {

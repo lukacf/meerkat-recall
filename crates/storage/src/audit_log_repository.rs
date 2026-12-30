@@ -157,7 +157,7 @@ impl Repository<AuditLog> for AuditLogRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {AUDIT_LOG_PROJECTION} FROM audit_log WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {AUDIT_LOG_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'audit_log'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -470,7 +470,7 @@ impl AuditLogRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {AUDIT_LOG_PROJECTION} FROM audit_log WHERE id = $id AND space_id = $space_id"
+                    "SELECT {AUDIT_LOG_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'audit_log'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )

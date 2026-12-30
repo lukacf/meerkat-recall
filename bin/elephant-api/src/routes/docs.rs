@@ -3167,6 +3167,7 @@ mod tests {
                     revision_id: Some("v2".into()),
                     idempotency_key: Some("v2".into()),
                     expected_generation: Some(first_result.operation.source_generation.clone()),
+                    decision: None,
                 },
             }))),
         )

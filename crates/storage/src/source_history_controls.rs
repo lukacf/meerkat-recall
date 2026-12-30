@@ -989,6 +989,9 @@ fn migration_sql(name: &str) -> Option<&'static str> {
         "source_retraction_inverse" => Some(include_str!(
             "../../migrations/sql/051_source_retraction_inverse.surql"
         )),
+        "protected_identity_decisions" => Some(include_str!(
+            "../../migrations/sql/053_protected_identity.surql"
+        )),
         _ => None,
     }
 }

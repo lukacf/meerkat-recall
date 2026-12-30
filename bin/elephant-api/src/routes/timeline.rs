@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use elephant_policy::RecordAttributes;
 use elephant_storage::public_mutation::PublicMutation;
+use elephant_storage::read_eligibility::ReadView;
 
 #[path = "timeline_mutation.rs"]
 mod mutation;
@@ -130,7 +131,15 @@ impl TimelineEventRepo for EventRepository {
     }
 
     async fn get_upcoming(&self, space_id: &str, days: u32) -> StorageResult<Vec<Event>> {
-        Self::get_upcoming(self, space_id, days).await
+        // Scan the same bounded window as MCP. Only visible occurrences
+        // count towards the smaller HTTP response limit.
+        self.get_upcoming_at(
+            space_id,
+            days,
+            chrono::Utc::now(),
+            elephant_storage::UPCOMING_SCAN_LIMIT,
+        )
+        .await
     }
 
     async fn get_with_deleted(
@@ -323,14 +332,17 @@ async fn filter_authorized_events(
     state: &TimelineState,
     principal: &AuthPrincipal,
     events: Vec<Event>,
-    scope: &str,
+    limit: usize,
+    view: ReadView,
 ) -> Result<Vec<Event>, (StatusCode, Json<ApiError>)> {
-    super::current_read::filter(
+    super::current_read::filter_prepared_view(
         state.storage.as_ref(),
         &state.authz,
-        principal,
+        &state.authz.prepare(principal),
         events,
-        scope,
+        "read:event",
+        limit,
+        view,
     )
     .await
 }
@@ -353,8 +365,9 @@ async fn search_events(
         }
     }
 
+    let wanted = req.limit.saturating_add(1);
     let mut criteria = SearchCriteria::new()
-        .with_limit(req.limit)
+        .with_limit(wanted.clamp(50, 200))
         .with_space_id(space_id);
     if let Some(q) = req.query {
         criteria = criteria.with_query(q);
@@ -372,25 +385,41 @@ async fn search_events(
         criteria = criteria.with_mode(mode);
     }
 
-    let result = state.event_repo.search(&criteria).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError::internal(e.to_string())),
-        )
-    })?;
-
-    let mut results = result.results;
-    if !include_candidates {
-        results.retain(|event| event.status != EventStatus::Candidate);
+    // Repository cursors can name a withheld row. Use them only to scan,
+    // returning the last visible ID once a further visible row is known.
+    let mut filtered = Vec::new();
+    while req.limit > 0 && filtered.len() < wanted {
+        let result = state.event_repo.search(&criteria).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError::internal(e.to_string())),
+            )
+        })?;
+        let mut results = result.results;
+        if !include_candidates {
+            results.retain(|event| event.status != EventStatus::Candidate);
+        }
+        let remaining = wanted - filtered.len();
+        filtered.extend(
+            filter_authorized_events(&state, &principal, results, remaining, ReadView::Current)
+                .await?,
+        );
+        if !result.has_more || result.cursor.is_none() || result.cursor == criteria.cursor {
+            break;
+        }
+        criteria.cursor = result.cursor;
     }
-    let filtered =
-        filter_authorized_events(state.as_ref(), &principal, results, "read:event").await?;
+    let has_more = filtered.len() > req.limit;
+    filtered.truncate(req.limit);
+    let cursor = has_more
+        .then(|| filtered.last().map(|event| event.base.id.id().to_string()))
+        .flatten();
     let total = filtered.len();
 
     Ok(Json(EventSearchResponse {
         results: filtered,
-        cursor: result.cursor,
-        has_more: result.has_more,
+        cursor,
+        has_more,
         total,
     }))
 }
@@ -408,9 +437,11 @@ async fn create_event(
     event.base.space_id.clone_from(&space_id);
 
     let mutation = mutation::begin(&state, &principal, &space_id).await?;
-    mutation::save(&state, &principal, mutation, None, event, false)
-        .await
-        .map(|Json(event)| (StatusCode::CREATED, Json(event)))
+    Box::pin(mutation::save(
+        &state, &principal, mutation, None, event, false,
+    ))
+    .await
+    .map(|Json(event)| (StatusCode::CREATED, Json(event)))
 }
 
 /// GET /v1/timeline/{id} - Get event by ID.
@@ -501,7 +532,15 @@ async fn update_event(
             Json(ApiError::validation("Event identity differs from URL")),
         ));
     }
-    mutation::save(&state, &principal, mutation, Some(&observed), event, false).await
+    Box::pin(mutation::save(
+        &state,
+        &principal,
+        mutation,
+        Some(&observed),
+        event,
+        false,
+    ))
+    .await
 }
 
 /// DELETE /v1/timeline/{id} - Soft delete event.
@@ -631,8 +670,14 @@ async fn get_recent(
             if !query.include_candidates {
                 events.retain(|event| event.status != EventStatus::Candidate);
             }
-            let filtered =
-                filter_authorized_events(state.as_ref(), &principal, events, "read:event").await?;
+            let filtered = filter_authorized_events(
+                state.as_ref(),
+                &principal,
+                events,
+                query.limit,
+                ReadView::Current,
+            )
+            .await?;
             Ok(Json(filtered))
         }
         Err(e) => Err((
@@ -669,8 +714,14 @@ async fn get_upcoming(
             if !query.include_candidates {
                 events.retain(|event| event.status != EventStatus::Candidate);
             }
-            let filtered =
-                filter_authorized_events(state.as_ref(), &principal, events, "read:event").await?;
+            let filtered = filter_authorized_events(
+                state.as_ref(),
+                &principal,
+                events,
+                elephant_storage::DEFAULT_UPCOMING_LIMIT,
+                ReadView::Upcoming,
+            )
+            .await?;
             Ok(Json(filtered))
         }
         Err(e) => Err((
@@ -709,7 +760,15 @@ async fn batch_events(
                 .get_with_deleted(&space_id, &event.base.id)
                 .await
                 .map_err(|error| ApiError::storage(&error))?;
-            mutation::save(&state, &principal, mutation, observed.as_ref(), event, true).await
+            Box::pin(mutation::save(
+                &state,
+                &principal,
+                mutation,
+                observed.as_ref(),
+                event,
+                true,
+            ))
+            .await
         })
         .await;
         match result {

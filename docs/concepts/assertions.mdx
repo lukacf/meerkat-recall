@@ -118,6 +118,18 @@ processing; archival can retain older resolved evidence for provenance while
 excluding it from normal active queries. The record's tier is distinct from
 its resolution state and from a work item's status.
 
+## Temporal scope and contextual review
+
+A source can describe a standing fact, a dated occurrence, a time-limited state, or a task. When the quote supports one of these readings, the extractor records it in `temporal_scope` with the verbatim `basis`. An explicit end date or condition stays in the source's words in `expected_end`. Older assertions can have no temporal scope.
+
+Recall runs entity identity disambiguation and assertion currentness through its own maintenance agent runtime. Each task selects its evidence, uses its space-approved model operation, and validates the result before committing a change.
+
+For currentness, the worker reviews published decision-bearing claims when due, source-grounded temporal claims, and existing `requires_action` assertions. It reads the original quote and up to eleven eligible statements from the same space and policy. These can concern a shared entity or name the same event on a different record. Each sweep makes at most one new currentness decision using the space’s approved truth-maintenance model. When this binding is unavailable, the worker skips contextual review.
+
+For example, a project note may ask someone to book an audit after approval. A later note shelving the project can support `likely_lapsed`. A subsequent note reinstating the audit can support `likely_current`. An old booking request alone calls for `needs_confirmation`. A backfilled newsletter keeps its authored date even if the application discovered it today. A cancellation or correction must cite a related source document whose date establishes the later statement. The occurrence date in an invitation and the day the invitation was imported cannot establish publication order. Each review binds the claim version, its passages, and all other statements supplied to the reviewer. Two independent governed passes assess the claim. Recall stores each field they agree on. Disagreement over the state leaves it unset. An invalid answer creates no assessment. Recall revisits the claim when its evidence changes, its next review falls due, or a supported end passes. An unsettled assessment becomes eligible again after one day.
+
+Current assertion discovery omits a visible `likely_lapsed` or unsettled assessment by default. Direct assertion reads keep the source citation and resolution status. The assessment is visible only while its source records are current and the caller can read all inputs used by the agent. Owner closure continues to require an explicit owner decision.
+
 ## Next steps
 
 - [Assertions API](/api/assertions) lists, searches, and retrieves evidence records.

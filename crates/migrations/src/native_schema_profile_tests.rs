@@ -128,7 +128,17 @@ async fn canonical_definitions(client: &StorageClient) -> Result<Vec<Definition>
         info.keys().map(String::as_str).eq(categories),
         "pristine_schema_unknown_db_category",
     )?;
-    for category in ["accesses", "apis", "configs", "models", "params", "users"] {
+    // Migration 054 installs one public feature marker. No operator-defined
+    // parameter or alternate value may enter the exported profile.
+    require(
+        info.get("params").is_some_and(|params| {
+            params.len() == 1 && params.get("recall_household_changes_v1").is_some_and(|sql| {
+                sql == "DEFINE PARAM $recall_household_changes_v1 VALUE true PERMISSIONS FULL"
+            })
+        }),
+        "pristine_schema_unexpected_parameter",
+    )?;
+    for category in ["accesses", "apis", "configs", "models", "users"] {
         require(
             info.get(category).is_some_and(BTreeMap::is_empty),
             "pristine_schema_unexpected_sensitive_definition",
@@ -288,8 +298,11 @@ async fn capture_pristine() -> Result<Vec<Stage>> {
         .await
         .map_err(Error::other)?;
     require(
-        schema_files().len() == 49,
-        "pristine_schema_requires_final_049_entry_registry",
+        schema_files().len() == 50
+            && schema_files()
+                .last()
+                .is_some_and(|(name, _)| *name == "protected_identity_decisions"),
+        "pristine_schema_requires_protected_identity_registry",
     )?;
     let original = directory.0.join("original");
     let before = stage(&client, &original, "fresh-migrations-registry").await?;
@@ -407,15 +420,21 @@ fn migration_inventory(root: &Path) -> Result<Vec<serde_json::Value>> {
             .is_none_or(|name| name != "049_reference_targets.surql")
     });
     paths.sort();
+    // The additive 054 marker is installed by apply_schema outside the
+    // receipt registry. Include its actual compiled bytes in profile inputs.
+    let migrations = schema_files().iter().copied().chain(std::iter::once((
+        "household_changes",
+        super::schema::HOUSEHOLD_CHANGES,
+    )));
     require(
-        paths.len() == 49 && paths.len() == schema_files().len(),
+        paths.len() == schema_files().len() + 1,
         "pristine_schema_runtime_migration_set_differs",
     )?;
     let mut inventory = Vec::new();
     // File numbers rise with the registry order. They are contiguous through
     // 048; 049 and 050 are never registered, so the entry after 048 is 051.
     let mut previous = 0_u32;
-    for (index, (path, (name, compiled))) in paths.iter().zip(schema_files()).enumerate() {
+    for (index, (path, (name, compiled))) in paths.iter().zip(migrations).enumerate() {
         let filename = path
             .file_name()
             .and_then(|value| value.to_str())

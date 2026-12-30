@@ -662,6 +662,15 @@ mod model {
             // Recall's source-bound operations do not approve provider-hosted
             // web search. Keep their MCP/function tools and suppress SDK defaults.
             build.override_web_search = meerkat::ToolCategoryOverride::Disable;
+            // Session compaction mounts a handover tool even when memory is
+            // disabled. Source-bound jobs may only use their existing tools.
+            let no_handover = meerkat_core::ToolFilter::Deny(
+                [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+                    .into_iter()
+                    .collect(),
+            );
+            let allowed = build.initial_tool_filter.take().unwrap_or_default();
+            build.set_initial_tool_filter(allowed.narrowed_by(&no_handover));
             // Reusing a process fallback table could dispatch an unapproved model.
             build.model_fallback = Some(Default::default());
             build.agent_llm_client_override = None;

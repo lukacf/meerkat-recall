@@ -65,6 +65,7 @@ pub(crate) const ASSERTION_PROJECTION: &str = r"
     subject_entity_type,
     object_entity_type,
     significance,
+    temporal_scope,
     lifecycle_tier
 ";
 
@@ -101,6 +102,7 @@ pub(crate) struct AssertionDb {
     subject_entity_type: Option<String>,
     object_entity_type: Option<String>,
     significance: Option<String>,
+    temporal_scope: Option<elephant_types::records::assertion::TemporalScope>,
     lifecycle_tier: Option<String>,
 }
 
@@ -254,6 +256,8 @@ impl TryFrom<AssertionDb> for Assertion {
             subject_entity_type: db.subject_entity_type,
             object_entity_type: db.object_entity_type,
             significance: db.significance,
+            temporal_scope: db.temporal_scope.map(Box::new),
+            currentness: None,
             lifecycle_tier: db.lifecycle_tier.unwrap_or_else(|| "active".to_string()),
         })
     }
@@ -304,6 +308,53 @@ impl AssertionRepository {
     #[must_use]
     pub const fn new(client: StorageClient) -> Self {
         Self { client }
+    }
+
+    /// Pages active stored candidates in ID order. Apply the case-sensitive
+    /// raw predicate substring before the limit. Visibility still requires projection.
+    ///
+    /// # Errors
+    /// Returns storage and decoding errors to the caller.
+    pub async fn list_page(
+        &self,
+        space_id: &str,
+        limit: usize,
+        cursor: Option<&RecordId>,
+        predicate: Option<&str>,
+    ) -> StorageResult<Vec<Assertion>> {
+        // Qualified cursors historically compare as public record strings.
+        // Normalize before using UUID-only ranges or embedded RecordId ordering.
+        let cursor = match cursor {
+            Some(id) if id.table() != TableName::Assertion => {
+                if id.to_string().as_str() > "assertion:" {
+                    return Ok(Vec::new());
+                }
+                None
+            }
+            _ => cursor,
+        };
+        if let Some(store) = self.client.embedded_store() {
+            if let Some(needle) = predicate {
+                return store
+                    .assertion_predicate_page(space_id, needle, limit, cursor)
+                    .await;
+            }
+            return store.assertion_page(space_id, limit, cursor).await;
+        }
+
+        crate::table_keyset_page::logical_id_page(
+            &self.client,
+            crate::table_keyset_page::LogicalTable::Assertions { predicate },
+            ASSERTION_PROJECTION,
+            space_id,
+            limit,
+            cursor,
+            |row: &AssertionDb| &row.id,
+        )
+        .await?
+        .into_iter()
+        .map(Assertion::try_from)
+        .collect()
     }
 
     /// Shares the client for preparation through the canonical transaction owner.
@@ -611,6 +662,12 @@ impl AssertionRepository {
                 }
             },
         );
+        if let Some(scope) = &item.temporal_scope {
+            obj.insert(
+                "temporal_scope".into(),
+                crate::surreal::json_to_surreal(serde_json::json!(scope))?,
+            );
+        }
         let evidence_json = serde_json::to_value(&item.evidence).map_err(|e| {
             StorageError::SerializationError(format!("Failed to serialize evidence: {e}"))
         })?;
@@ -835,40 +892,7 @@ impl Repository<Assertion> for AssertionRepository {
         limit: usize,
         cursor: Option<&RecordId>,
     ) -> StorageResult<Vec<Assertion>> {
-        if let Some(store) = self.client.embedded_store() {
-            return store
-                .list::<Assertion>(space_id, limit, cursor, false)
-                .await;
-        }
-
-        let query = if cursor.is_some() {
-            format!(
-                "SELECT {ASSERTION_PROJECTION} FROM assertion WHERE space_id = $space_id AND deleted_at IS NONE AND id > $cursor ORDER BY id LIMIT {limit}"
-            )
-        } else {
-            format!(
-                "SELECT {ASSERTION_PROJECTION} FROM assertion WHERE space_id = $space_id AND deleted_at IS NONE ORDER BY id LIMIT {limit}"
-            )
-        };
-
-        let mut response = self
-            .client
-            .query_bind(
-                &query,
-                crate::bindings! {
-                    "cursor" => cursor.map_or(surrealdb::sql::Value::None, |r| {
-                        surrealdb::sql::Value::from(crate::surreal::thing_from_record_id(r))
-                    }),
-                    "space_id" => space_id
-                },
-            )
-            .await?;
-
-        let items: Vec<AssertionDb> = response
-            .take(0)
-            .map_err(|e| StorageError::QueryError(format!("Failed to parse assertions: {e}")))?;
-
-        items.into_iter().map(Assertion::try_from).collect()
+        self.list_page(space_id, limit, cursor, None).await
     }
 }
 
@@ -1721,7 +1745,89 @@ mod tests {
             subject_entity_type: None,
             object_entity_type: None,
             significance: None,
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn predicate_pages_track_membership_and_merge_substrings_in_id_order() {
+        let repositories = [setup_embedded_repo().await, setup_test_repo().await];
+        for repo in repositories {
+            let mut rows = Vec::new();
+            for (i, predicate) in ["act", "in_action", "ACT", "act", "action", "réact", "act"]
+                .iter()
+                .enumerate()
+            {
+                let mut item = create_test_assertion_with_id(
+                    &format!("assertion:00000000-0000-0000-0000-{i:012x}"),
+                    "subject",
+                    predicate,
+                    None,
+                );
+                if i == 6 {
+                    item.base.space_id = "other".into();
+                }
+                rows.push(repo.create(item).await.unwrap());
+            }
+            let space = "test_space";
+            repo.delete(space, &rows[3].base.id).await.unwrap();
+            let foreign = RecordId::new_v4(TableName::Entity);
+            assert!(repo
+                .list(space, 100, Some(&foreign))
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(repo
+                .list_page(space, 100, Some(&foreign), Some(""))
+                .await
+                .unwrap()
+                .is_empty());
+            for needle in ["act", "ACT", "éa", "", "' OR true", "missing"] {
+                let expected: Vec<_> = repo
+                    .list(space, 100, None)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|a| a.predicate_raw.contains(needle))
+                    .map(|a| a.base.id)
+                    .collect();
+                let mut ids = Vec::new();
+                loop {
+                    let page = repo
+                        .list_page(space, 2, ids.last(), Some(needle))
+                        .await
+                        .unwrap();
+                    assert!(page.len() <= 2);
+                    if page.is_empty() {
+                        break;
+                    }
+                    ids.extend(page.into_iter().map(|row| row.base.id));
+                    assert!(ids.len() <= expected.len());
+                }
+                assert_eq!(ids, expected, "{needle}");
+            }
+            repo.restore(space, &rows[3].base.id).await.unwrap();
+            let mut changed = rows[0].clone();
+            changed.predicate_raw = "other".to_owned();
+            repo.update(space, &rows[0].base.id, changed).await.unwrap();
+            let page = repo
+                .list_page(space, 100, Some(&rows[0].base.id), Some("act"))
+                .await
+                .unwrap();
+            assert_eq!(
+                page.into_iter().map(|row| row.base.id).collect::<Vec<_>>(),
+                [1, 3, 4, 5].map(|i| rows[i].base.id.clone())
+            );
+            let new = repo.list_page(space, 1, None, Some("other")).await.unwrap();
+            assert_eq!(new[0].base.id, rows[0].base.id);
+            assert_eq!(
+                repo.list_page(space, 1, None, Some("act")).await.unwrap()[0]
+                    .base
+                    .id,
+                rows[1].base.id
+            );
         }
     }
 

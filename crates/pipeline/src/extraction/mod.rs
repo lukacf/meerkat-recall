@@ -54,3 +54,33 @@ pub use verification_snapshot::{
 
 #[cfg(feature = "meerkat-extraction")]
 pub use agentic_extractor::*;
+
+// Only malformed model proposals and support decisions carry this code.
+// Authority, request correlation and immutable input checks stay separate.
+fn invalid_model_output(detail: &'static str) -> crate::PipelineError {
+    crate::PipelineError::ExtractionFailure {
+        stage: "output_validation",
+        code: "extraction_output_invalid",
+        detail: detail.into(),
+    }
+}
+
+/// Recognize a monetary amount only when the currency marker qualifies the entire label.
+/// Both callers pass trimmed, lower-case text.
+pub(crate) fn is_currency_amount(label: &str) -> bool {
+    ["kr", "sek", "usd", "eur", "gbp", "$", "€", "£"]
+        .iter()
+        .filter_map(|unit| {
+            label
+                .strip_prefix(unit)
+                .or_else(|| label.strip_suffix(unit))
+        })
+        .any(|amount| {
+            amount.bytes().any(|byte| byte.is_ascii_digit())
+                && amount.chars().all(|ch| {
+                    ch.is_ascii_digit()
+                        || ch.is_whitespace()
+                        || matches!(ch, '.' | ',' | '+' | '-' | '\'' | '’')
+                })
+        })
+}

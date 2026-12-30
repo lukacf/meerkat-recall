@@ -1159,7 +1159,7 @@ async fn copy_snapshot(
         validate_legacy_purge_receipt(row)?;
     }
     println!("Applying target schema ...");
-    elephant_migrations::apply_schema(dst)
+    elephant_migrations::apply_transfer_schema(dst)
         .await
         .map_err(|e| anyhow::anyhow!("apply schema: {e}"))?;
 
@@ -2617,6 +2617,22 @@ mod tests {
         assert_eq!(report["tables"]["entity"], 1);
         assert_eq!(report["destination"]["entity"].as_array().unwrap().len(), 1);
         assert_generated_transfer_epochs(&dst, &report).await;
+        assert!(!dst
+            .list_tables()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t == "household_change"));
+        assert!(elephant_migrations::apply_transfer_schema(&dst)
+            .await
+            .is_err());
+        elephant_migrations::apply_schema(&dst).await.unwrap();
+        assert!(dst
+            .list_tables()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t == "household_change"));
         assert_eq!(
             report["destination"]["source_erasure_guard"]
                 .as_array()

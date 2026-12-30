@@ -590,3 +590,7 @@ pub use reader::{read_current_source, read_historical_source, SourceRead};
 #[path = "historical_source_pair_projection.rs"]
 mod projection;
 pub(crate) use projection::{prepare_projection_rebindings, replay_projection_identities};
+
+#[path = "historical_source_pair_merge.rs"]
+mod merge;
+pub(crate) use merge::observe_merge_custody;

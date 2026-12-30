@@ -67,7 +67,7 @@ fn unsupported_output() -> serde_json::Value {
         "object_literal":null, "evidence":{"start":0,"end":TEXT.len(),"quote":TEXT},
         "confidence":0.99,"source_event_time":null,"source_event_time_precision":null,
         "event_title":"Moss acquisition completed","subject_entity_id":null,
-        "subject_entity_type":"org","object_entity_id":null,"object_entity_type":"org","significance":"high"
+        "subject_entity_type":"org","object_entity_id":null,"object_entity_type":"org","significance":"high","temporal_scope":null
     }]})
 }
 

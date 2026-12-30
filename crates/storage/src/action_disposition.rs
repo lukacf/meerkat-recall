@@ -36,6 +36,9 @@ pub struct CloseActionInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionDisposition {
+    /// Immediately preceding authenticated word; absent on the original closure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_disposition: Option<String>,
     /// Version of the serialized historical proof.
     pub version: u32,
     /// Recorded `closed_by_owner` disposition, separate from truth and resolution status.
@@ -261,6 +264,7 @@ impl ActionDispositionRepository {
                 input.clone(),
                 authorize,
                 &mut planned,
+                None,
             ))
             .await;
             match closed {
@@ -344,13 +348,50 @@ impl ActionDispositionRepository {
         input: CloseActionInput,
         authorize: &ReadAuthorization<'_>,
     ) -> StorageResult<ActionDisposition> {
-        Box::pin(self.close_planned(space, epoch, actor, input, authorize, &mut None)).await
+        Box::pin(self.close_planned(space, epoch, actor, input, authorize, &mut None, None)).await
+    }
+    /// Change an existing owner word under its exact visible fingerprint. An authenticated
+    /// person can withdraw their own closure, then explicitly close the action again.
+    ///
+    /// # Errors
+    /// Rejects a stale word, different withdrawing principal, unreadable evidence or moved epoch.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The operation binds the authenticated actor, evidence, epoch and exact preceding disposition."
+    )]
+    pub async fn change(
+        &self,
+        space: &str,
+        epoch: String,
+        actor: &str,
+        input: CloseActionInput,
+        withdraw: bool,
+        previous: &str,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<ActionDisposition> {
+        if previous.is_empty() || previous.len() > 256 {
+            return Err(conflict("invalid preceding disposition"));
+        }
+        Box::pin(self.close_planned(
+            space,
+            epoch,
+            actor,
+            input,
+            authorize,
+            &mut None,
+            Some((withdraw, previous)),
+        ))
+        .await
     }
     /// One close attempt. `planned` holds the first attempt's dependency
     /// fingerprints; a later attempt must plan exactly the same ones.
     #[expect(
         clippy::too_many_lines,
         reason = "Keep the ordered read, authorization and commit sequence in one place."
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Every closure or withdrawal binds exact input and previous proof."
     )]
     async fn close_planned(
         &self,
@@ -360,6 +401,7 @@ impl ActionDispositionRepository {
         input: CloseActionInput,
         authorize: &ReadAuthorization<'_>,
         planned: &mut Option<BTreeMap<RecordId, String>>,
+        change: Option<(bool, &str)>,
     ) -> StorageResult<ActionDisposition> {
         validate_close_input(actor, &input)?;
         let canonical = CanonicalRepository::new(self.client.clone());
@@ -387,8 +429,15 @@ impl ActionDispositionRepository {
             .evidence(space, &input.owner_statement, authorize)
             .await?
             .ok_or_else(|| conflict("owner statement unavailable or denied"))?;
-        let fingerprint = request_fingerprint(space, actor, &input)?;
-        if let Some(existing) = self.current(space, &input.action_id, authorize).await? {
+        let fingerprint = transition_fingerprint(space, actor, &input, change)?;
+        let key = transition_id(
+            space,
+            &input.action_id,
+            change.map(|(_, previous)| previous),
+        );
+        if let Some(existing) =
+            Box::pin(self.read_word(space, &input.action_id, &key, authorize)).await?
+        {
             if existing.request_fingerprint != fingerprint {
                 return Err(conflict("action is already closed by another disposition"));
             }
@@ -397,6 +446,20 @@ impl ActionDispositionRepository {
             }
             return Ok(existing);
         }
+        let prior = if let Some((withdraw, previous)) = change {
+            let word = Box::pin(self.latest_word(space, &input.action_id, authorize))
+                .await?
+                .ok_or_else(|| conflict("preceding owner word unavailable"))?;
+            if word.request_fingerprint != previous
+                || (word.state == "closed_by_owner") != withdraw
+                || (withdraw && word.actor != actor)
+            {
+                return Err(conflict("preceding owner word changed"));
+            }
+            Some(word)
+        } else {
+            None
+        };
         let mut dependencies = vec![
             CanonicalRecord::Assertion(Box::new(target.clone())),
             CanonicalRecord::Entity(Box::new(subject)),
@@ -409,6 +472,25 @@ impl ActionDispositionRepository {
                     .await?
                     .ok_or_else(|| conflict("owner evidence node changed"))?,
             );
+        }
+        if let Some(word) = prior {
+            for id in word
+                .dependency_fingerprints
+                .keys()
+                .chain(std::iter::once(&word.audit_id))
+            {
+                let dependency = CanonicalRecord::load(&self.client, space, id)
+                    .await?
+                    .ok_or_else(|| conflict("preceding owner evidence unavailable"))?;
+                // latest_word checked the preceding statement in its own reader.
+                // Its sources also belong in this transition's commit fences.
+                if let CanonicalRecord::Source(source) = &dependency {
+                    if !reader.source(source, authorize).await? {
+                        return Err(conflict("preceding owner evidence unavailable"));
+                    }
+                }
+                dependencies.push(dependency);
+            }
         }
         let (sources, observed_sources) = reader.action_source_fences(space).await?;
         dependencies.extend(observed_sources);
@@ -429,6 +511,7 @@ impl ActionDispositionRepository {
             dependency_fingerprints,
             &fingerprint,
             self.legacy_join.as_ref(),
+            change,
         )?;
         reader.verify_current().await?;
         drop(reader);
@@ -461,6 +544,7 @@ impl ActionDispositionRepository {
                     }],
                     extension_effects: vec![],
                     outbox: vec![],
+                    ..CanonicalPlan::default()
                 },
             })
             .await?;
@@ -480,12 +564,63 @@ impl ActionDispositionRepository {
         action: &RecordId,
         authorize: &ReadAuthorization<'_>,
     ) -> StorageResult<Option<ActionDisposition>> {
+        Ok(Box::pin(self.latest_word(space, action, authorize))
+            .await?
+            .filter(|word| word.state == "closed_by_owner"))
+    }
+    /// Last certified owner word, including explicit withdrawal, for this reader.
+    ///
+    /// # Errors
+    /// Returns storage errors or a conflict when the evidence changes in flight.
+    pub async fn latest_word(
+        &self,
+        space: &str,
+        action: &RecordId,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<Option<ActionDisposition>> {
         let canonical = CanonicalRepository::new(self.client.clone());
         let epoch = canonical.observe_epoch(space).await?;
-        let Some(receipt) = canonical
-            .receipt_read_only(space, &commit_id(space, action))
-            .await?
-        else {
+        let mut previous: Option<ActionDisposition> = None;
+        loop {
+            let prior = previous
+                .as_ref()
+                .map(|word| word.request_fingerprint.as_str());
+            let key = transition_id(space, action, prior);
+            if canonical.receipt_read_only(space, &key).await?.is_none() {
+                if canonical.observe_epoch(space).await? != epoch {
+                    return Err(conflict("action disposition dependencies changed"));
+                }
+                drop(canonical);
+                return Ok(previous);
+            }
+            let Some(word) = Box::pin(self.read_word(space, action, &key, authorize)).await? else {
+                return Ok(None);
+            };
+            if word.previous_disposition.as_deref() != prior
+                || previous.as_ref().is_some_and(|p| {
+                    word.state == p.state
+                        || (word.state == "withdrawn_by_owner" && p.actor != word.actor)
+                })
+            {
+                return Err(integrity("owner word history inconsistent"));
+            }
+            previous = Some(word);
+        }
+    }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Verify the original receipt, actor, complete evidence closure, and final epoch before returning any owner word."
+    )]
+    async fn read_word(
+        &self,
+        space: &str,
+        action: &RecordId,
+        key: &str,
+        authorize: &ReadAuthorization<'_>,
+    ) -> StorageResult<Option<ActionDisposition>> {
+        let canonical = CanonicalRepository::new(self.client.clone());
+        let epoch = canonical.observe_epoch(space).await?;
+        let Some(receipt) = canonical.receipt_read_only(space, key).await? else {
             return Ok(None);
         };
         let result: ActionDisposition = serde_json::from_value(
@@ -524,7 +659,7 @@ impl ActionDispositionRepository {
         }
         let mut dependencies = Vec::new();
         for (id, fingerprint) in &result.dependency_fingerprints {
-            let Some(row) = CanonicalRecord::load(&self.client, space, id).await? else {
+            let Some(row) = Box::pin(CanonicalRecord::load(&self.client, space, id)).await? else {
                 return Ok(None);
             };
             if row.base().deleted_at.is_some()
@@ -542,7 +677,16 @@ impl ActionDispositionRepository {
             reason: result.reason.clone(),
             effective_at: result.effective_at,
         };
-        if request_fingerprint(space, &result.actor, &input)? != result.request_fingerprint {
+        if transition_fingerprint(
+            space,
+            &result.actor,
+            &input,
+            result
+                .previous_disposition
+                .as_deref()
+                .map(|p| (result.state == "withdrawn_by_owner", p)),
+        )? != result.request_fingerprint
+        {
             return Err(integrity("action disposition input differs"));
         }
         let reader = ReadEligibility::new(self.client.clone());
@@ -552,8 +696,7 @@ impl ActionDispositionRepository {
             .ok_or_else(|| conflict("action no longer available"))?;
         if !action_target_matches(&target, &result.subject_entity)
             || reader.project(target, authorize).await?.is_none()
-            || reader
-                .evidence(space, &result.owner_statement, authorize)
+            || Box::pin(reader.evidence(space, &result.owner_statement, authorize))
                 .await?
                 .is_none()
         {
@@ -577,11 +720,14 @@ impl ActionDispositionRepository {
     }
 }
 fn action_target_matches(target: &elephant_types::records::Assertion, subject: &RecordId) -> bool {
-    target
+    (target
         .predicate_id
         .as_deref()
         .unwrap_or(&target.predicate_raw)
         == "requires_action"
+        || target.temporal_scope.as_ref().is_some_and(|scope| {
+            scope.kind == elephant_types::records::assertion::TemporalKind::Task
+        }))
         && target.subject_entity.as_ref().map(elephant_types::Link::id) == Some(subject)
 }
 fn validate_close_input(actor: &str, input: &CloseActionInput) -> StorageResult<()> {
@@ -618,9 +764,14 @@ fn validate_current_receipt(
     receipt: &crate::canonical_commit::CanonicalCommitReceipt,
     result: &ActionDisposition,
 ) -> StorageResult<()> {
-    if result.version != 1
-        || result.state != "closed_by_owner"
-        || &result.action_id != action
+    if !matches!(
+        (
+            result.version,
+            result.previous_disposition.is_some(),
+            result.state.as_str()
+        ),
+        (1, false, "closed_by_owner") | (2, true, "closed_by_owner" | "withdrawn_by_owner")
+    ) || &result.action_id != action
         || receipt.historical_import.is_some()
         || receipt.publication_authority.is_some()
         || receipt.input_fingerprint != result.request_fingerprint
@@ -645,8 +796,9 @@ fn make_disposition(
     dependency_fingerprints: BTreeMap<RecordId, String>,
     fingerprint: &str,
     legacy_join: Option<&LegacyPolicyJoin>,
+    change: Option<(bool, &str)>,
 ) -> StorageResult<(String, ActionDisposition, AuditLog)> {
-    let commit_id = commit_id(space, &input.action_id);
+    let commit_id = transition_id(space, &input.action_id, change.map(|(_, p)| p));
     let audit_id = RecordId::new(
         TableName::AuditLog,
         uuid::Uuid::new_v5(
@@ -656,8 +808,14 @@ fn make_disposition(
     );
     let now = Utc::now();
     let mut result = ActionDisposition {
-        version: 1,
-        state: "closed_by_owner".into(),
+        previous_disposition: change.map(|(_, p)| p.to_owned()),
+        version: if change.is_some() { 2 } else { 1 },
+        state: if change.is_some_and(|(withdraw, _)| withdraw) {
+            "withdrawn_by_owner"
+        } else {
+            "closed_by_owner"
+        }
+        .into(),
         action_id: input.action_id.clone(),
         subject_entity: input.subject_entity.clone(),
         reason: input.reason,
@@ -762,6 +920,7 @@ fn verify_original_plan(
             }],
             extension_effects: vec![],
             outbox: vec![],
+            ..CanonicalPlan::default()
         },
     };
     if crate::canonical_commit::canonical_plan_fingerprint(&request)? != receipt.plan_fingerprint
@@ -781,6 +940,25 @@ fn request_fingerprint(
 ) -> StorageResult<String> {
     source_support_fingerprint(
         &serde_json::json!({"version":1,"space":space,"actor":actor,"input":input}),
+    )
+}
+fn transition_fingerprint(
+    space: &str,
+    actor: &str,
+    input: &CloseActionInput,
+    change: Option<(bool, &str)>,
+) -> StorageResult<String> {
+    match change {
+        None => request_fingerprint(space, actor, input),
+        Some((withdraw, previous)) => source_support_fingerprint(
+            &serde_json::json!({"version":2,"space":space,"actor":actor,"input":input,"withdraw":withdraw,"previous":previous}),
+        ),
+    }
+}
+fn transition_id(space: &str, action: &RecordId, previous: Option<&str>) -> String {
+    previous.map_or_else(
+        || commit_id(space, action),
+        |p| stable_key(&["owner-action-successor-v2", space, &action.to_string(), p]),
     )
 }
 fn commit_id(space: &str, action: &RecordId) -> String {

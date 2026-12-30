@@ -158,6 +158,10 @@ fn app(storage: &StorageClient, principal: Principal) -> Router {
         .merge(crate::routes::work_item_routes().with_state(Arc::new(
             crate::routes::work_items::WorkItemsState::new(storage.clone(), authz.clone()),
         )))
+        .merge(crate::routes::viewer_disclosure::router(
+            storage.clone(),
+            authz.clone(),
+        ))
         .merge(crate::routes::entity_routes().with_state(Arc::new(
             crate::routes::entities::AppState::new(storage.clone(), authz.clone()),
         )))
@@ -615,6 +619,24 @@ async fn read_only_runtime_rejects_mutations_even_for_bypass_principals() {
             .status(),
         StatusCode::OK
     );
+    let bootstrap = request(
+        router.clone(),
+        "POST",
+        "/v1/entities/search",
+        json!({"include_total":false,"include_disclosure":true}),
+    )
+    .await;
+    assert_eq!(bootstrap.status(), StatusCode::OK);
+    let disclosure = json_body(bootstrap).await["disclosure"].clone();
+    let recheck = request(
+        router.clone(),
+        "POST",
+        "/v1/viewer/entities/recheck",
+        json!({"receipt":disclosure}),
+    )
+    .await;
+    assert_eq!(recheck.status(), StatusCode::OK);
+    assert_eq!(json_body(recheck).await["records"], json!([]));
     assert_eq!(
         request(router.clone(), "GET", "/v1/spaces", Value::Null)
             .await

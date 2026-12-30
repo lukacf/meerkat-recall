@@ -53,6 +53,7 @@ async fn request(f: &Fixture, commit_id: &str, before: &Doc, after: &Doc) -> Can
             }],
             extension_effects: Vec::new(),
             outbox: Vec::new(),
+            ..CanonicalPlan::default()
         },
     }
 }

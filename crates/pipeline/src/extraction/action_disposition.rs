@@ -1,5 +1,6 @@
 //! A model may suggest an exact action link. It cannot assert ownership or close
 //! an action; authenticated disposition is a separate canonical mutation.
+use super::invalid_model_output as invalid;
 use crate::PipelineError;
 use elephant_types::RecordId;
 use serde::{Deserialize, Serialize};
@@ -66,9 +67,6 @@ pub(crate) fn parse_action_disposition_proposals(
         results.push(proposal);
     }
     Ok(results)
-}
-fn invalid(message: &str) -> PipelineError {
-    PipelineError::ValidationError(message.into())
 }
 #[cfg(test)]
 mod tests {

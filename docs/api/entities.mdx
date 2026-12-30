@@ -124,6 +124,18 @@ returned cursor unchanged with the same filters for the next page.
 `include_deleted`. It returns the same `succeeded` / `failed` envelope as batch
 writes. Each failed item identifies its original index.
 
+### Recheck a disclosed entity page
+
+Set `"include_disclosure": true` in a live, unranked entity search request
+with a limit of 1 to 100. For directory traversal, `"include_total": false`
+avoids requesting a complete authorized count. Both the continuation and
+the page's `disclosure` receipt are bound to this grant and entity-type filter.
+After storing the returned entities, post `{"receipt":"<disclosure>"}` to
+`/v1/viewer/entities/recheck`. The response lists current upserts and removals
+for those delivered IDs in ID order. A merged-away or newly unreadable entity
+has the same `gone` shape as a deletion. Follow the receipt replacement,
+expiry and resync rules in [Recheck a disclosed page](/api/assertions#recheck-a-disclosed-page).
+
 ## Relationships and context
 
 `GET /v1/entities/{id}/with-relations` returns `entity`, `outgoing_relations`, and
@@ -145,3 +157,64 @@ contain full relationship objects; `relations` is populated for traversal
 depths greater than one. Its envelope differs from MCP
 [`get_entity_context_bundle`](/mcp/tools#get_entity_context_bundle).
 See [searching](/guides/searching).
+
+## Standing human identity decisions
+
+Use `GET /v1/identity/decisions/{left}/{right}` for two distinct entity IDs in
+the selected space. Either order identifies the same pair. The reader needs a
+current space grant, `read:entity`, and current read access to both endpoints
+and their source support. A hidden or absent endpoint returns `404`. Reading a
+pair that has never been answered returns `pair_version: 0`, `standing: null`
+and an empty `history`.
+
+A person can answer with `PUT` to the same URL. Send the version and opaque
+`endpoint_snapshot` from that person's GET. The snapshot expires after 15
+minutes. Both the verified bearer and its current space grant must explicitly
+allow `manage:identity:decision`. The authentication verifier must map the
+caller to a human in a trusted identity domain. Recall records that domain,
+actor ID, and the server time.
+
+```json
+{"answer":"different","expected_version":0,"endpoint_snapshot":"<from GET>"}
+```
+
+The response includes the current `pair_version`, the `standing` human event,
+the caller's `my_decision_version`, and the ordered `history`. A successful
+write also returns `recorded_version`. If access or data changes while the
+response is being assembled, a committed write returns only
+`recorded_version` and `refresh_required: true`. Read the pair again under
+current authorization. The standing event's `action.answer`
+is `same` or `different`. A reader applying a record-level link must check
+this pair in the reader's current space. The decision applies to the two
+stored entities. Occurrence-level identity, component membership and
+automatic review outcomes are handled separately. Answers leave graph rows
+and aliases intact.
+
+Use `POST /v1/identity/decisions/{left}/{right}/withdraw` to withdraw the
+person's exact active version. A fresh GET supplies all three values.
+
+```json
+{"decision_version":3,"expected_version":5,"endpoint_snapshot":"<from GET>"}
+```
+
+Each person's newest answer supersedes their earlier answer. Among different
+people's active answers, the newest stands. Withdrawing it reveals the latest
+remaining active answer. `history[].state` distinguishes `in_force`,
+`displaced`, `superseded`, `withdrawn` and the `withdrawal` event itself.
+If `my_decision_version` is null, omit `decision_version` to leave the pair
+as it stands. A changed pair, changed endpoint or stale snapshot returns
+`409 identity_decision_stale`. Attempting to withdraw another person's
+answer or a superseded version returns `409 identity_decision_not_owned`.
+
+To configure human writers on the server, set `RECALL_IDENTITY_DECISION_HUMANS_FILE`
+to a trusted local JSON file with this shape and restart the API.
+
+```json
+{"issuer":"accounts.example","audience":"recall","trust_domain":"example-people","human_subjects":["alice","bob"]}
+```
+
+The issuer and audience must exactly match the server's `JWT_ISSUER` and
+`JWT_AUDIENCE`. Each listed subject must identify an individual human under
+that issuer. The server verifies their bearer signature, subject, issuer and
+audience before applying this mapping. Other subjects can read decisions when
+authorized. The mapping grants no space membership, scopes, or clearance.

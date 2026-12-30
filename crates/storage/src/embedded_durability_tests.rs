@@ -42,6 +42,10 @@ fn wal_path(root: &Path) -> PathBuf {
     root.join("live.snapshot.durable/commits.wal")
 }
 
+#[cfg(target_os = "linux")]
+#[path = "embedded_memory_tests.rs"]
+mod memory;
+
 #[tokio::test]
 #[expect(
     clippy::significant_drop_tightening,

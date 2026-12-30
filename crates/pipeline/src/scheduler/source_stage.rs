@@ -8,7 +8,7 @@ use elephant_storage::{
     Repository, StorageClient, WorkArtifactRepository, WorkItemRepository, WorkRunRepository,
 };
 use elephant_types::provider_binding::SpaceConfigToken;
-use elephant_types::publication::{PublicationFence, SourceVisibility};
+use elephant_types::publication::{PublicationFence, SourceRevision, SourceVisibility};
 use elephant_types::records::work::WorkArtifact;
 use elephant_types::{RecordId, TableName};
 use serde_json::Value;
@@ -135,6 +135,31 @@ impl SourceStageContext {
             context.ensure_current(storage).await?;
         }
         Ok(context)
+    }
+
+    pub(crate) async fn revision_for_extraction(
+        &self,
+        storage: &StorageClient,
+        space: &str,
+        source: &RecordId,
+    ) -> Result<SourceRevision, PipelineError> {
+        self.require_source(source)?;
+        let revision = SourcePublicationRepository::new(storage.clone())
+            .revision_at_publication(space, &self.publication)
+            .await?
+            .ok_or_else(|| invalid("source revision absent for extraction"))?;
+        if revision.source_id != *source
+            || revision.source.base.id != *source
+            || revision.space_id != space
+            || revision.revision_id != self.publication.revision_id
+            || revision
+                .review
+                .as_ref()
+                .is_some_and(|review| review.decision_revision != revision.revision_id)
+        {
+            return Err(invalid("source revision changed for extraction"));
+        }
+        Ok(revision)
     }
 
     pub(crate) fn require_source(&self, source: &RecordId) -> Result<(), PipelineError> {

@@ -17,6 +17,8 @@ use walkdir::WalkDir;
 
 mod certify_historical;
 mod data_migrate;
+#[cfg(any(target_os = "macos", test))]
+mod macos_qos;
 mod migration_archive;
 mod reindex_continue;
 mod service_token;
@@ -267,6 +269,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     auth_config
         .validate_server_config()
         .map_err(anyhow::Error::msg)?;
+    #[cfg(target_os = "macos")]
+    macos_qos::warn_if_clamped().await;
     let runtime =
         RuntimeManager::new_with_config_path(args.config.as_deref(), Some(!args.server_only))
             .await?;

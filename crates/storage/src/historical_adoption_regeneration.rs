@@ -840,6 +840,7 @@ impl PreparedHistoricalAuthority {
             committed_at: now,
         };
         let stored = StoredOperation {
+            has_review_record: false,
             receipt: operation,
             request_fingerprint: result.commit_id.clone(),
             input_fingerprint: result.commit_id.clone(),

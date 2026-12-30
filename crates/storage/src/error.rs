@@ -2,6 +2,11 @@
 
 use thiserror::Error;
 
+pub(crate) const DECISION_BASELINE_REQUIRED: &str =
+    "decision_inverse_requires_independent_baseline";
+pub(crate) const DECISION_SUPPORT_CHANGED: &str = "decision_independent_support_changed";
+pub(crate) const UNRESOLVED_SHARED_SUPPORT: &str = "source_erasure_unresolved_shared_support";
+
 /// Errors that can occur in storage operations.
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -79,6 +84,24 @@ impl From<surrealdb::Error> for StorageError {
 }
 
 impl StorageError {
+    /// A content-free publication refusal that needs a change to the stored
+    /// evidence before a fresh attempt can succeed.
+    #[must_use]
+    pub fn publication_refusal_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Conflict(code) if code == DECISION_BASELINE_REQUIRED => {
+                Some(DECISION_BASELINE_REQUIRED)
+            }
+            Self::Conflict(code) if code == DECISION_SUPPORT_CHANGED => {
+                Some(DECISION_SUPPORT_CHANGED)
+            }
+            Self::Conflict(code) if code == UNRESOLVED_SHARED_SUPPORT => {
+                Some(UNRESOLVED_SHARED_SUPPORT)
+            }
+            _ => None,
+        }
+    }
+
     /// Classifies a `SurrealDB` query error message into a more specific storage error.
     ///
     /// `SurrealDB` does not currently expose a stable, structured error type for

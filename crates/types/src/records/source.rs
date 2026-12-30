@@ -40,6 +40,24 @@ pub enum SourceType {
     Manual,
 }
 
+impl SourceType {
+    /// Stable wire name of the source type.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::Calendar => "calendar",
+            Self::Web => "web",
+            Self::Drive => "drive",
+            Self::Chat => "chat",
+            Self::DeviceFrame => "device_frame",
+            Self::DeviceVideo => "device_video",
+            Self::Transcript => "transcript",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for SourceType {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -308,6 +326,28 @@ pub struct Source {
 }
 
 impl Source {
+    /// Time declared by the source, preserving the existing typed field and legacy metadata spellings.
+    #[must_use]
+    pub fn declared_time(&self) -> Option<DateTime<Utc>> {
+        self.timestamp
+            .or_else(|| Self::declared_metadata_time(&self.metadata))
+    }
+
+    /// Parse the first present source-declared timestamp field using its wire format.
+    #[must_use]
+    pub fn declared_metadata_time(metadata: &serde_json::Value) -> Option<DateTime<Utc>> {
+        Self::declared_time_field(metadata)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&Utc))
+    }
+
+    pub(super) fn declared_time_field(metadata: &serde_json::Value) -> Option<&serde_json::Value> {
+        ["timestamp", "time", "published_at", "created_at"]
+            .iter()
+            .find_map(|key| metadata.get(*key))
+    }
+
     /// Creates a new source with minimal required fields.
     #[must_use]
     pub fn new(base: BaseFields, source_type: SourceType, hash: String) -> Self {

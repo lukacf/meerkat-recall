@@ -311,7 +311,6 @@ mod tests {
 
     #[tokio::test]
     #[expect(
-        clippy::large_futures,
         clippy::too_many_lines,
         reason = "Keep the original test oracle, fixture owners, and future lifetimes intact."
     )]
@@ -512,7 +511,7 @@ mod tests {
             let mutation = begin(&state, &principal, "canonical-timeline")
                 .await
                 .unwrap();
-            let Json(event) = save(&state, &principal, mutation, None, event, false)
+            let Json(event) = Box::pin(save(&state, &principal, mutation, None, event, false))
                 .await
                 .unwrap();
             entities
@@ -524,9 +523,16 @@ mod tests {
             let mutation = begin(&state, &principal, "canonical-timeline")
                 .await
                 .unwrap();
-            let Json(edited) = save(&state, &principal, mutation, Some(&event), proposed, false)
-                .await
-                .unwrap();
+            let Json(edited) = Box::pin(save(
+                &state,
+                &principal,
+                mutation,
+                Some(&event),
+                proposed,
+                false,
+            ))
+            .await
+            .unwrap();
             assert_eq!(edited.base.subjects, event.base.subjects);
             assert_eq!(edited.base.security, event.base.security);
             assert_eq!(edited.base.subjects_state, event.base.subjects_state);

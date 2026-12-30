@@ -182,6 +182,7 @@ async fn stale_delete_and_restore_refuse_reclassification_on_both_backends() {
                         after: Some(newer.clone().canonical()),
                     }],
                     outbox: vec![],
+                    ..CanonicalPlan::default()
                 },
             })
             .await
@@ -652,6 +653,8 @@ async fn cited_relationship_tuple_cannot_be_rewritten_under_unchanged_assertion(
                 subject_entity_type: None,
                 object_entity_type: None,
                 significance: None,
+                temporal_scope: None,
+                currentness: None,
                 lifecycle_tier: "active".into(),
             })
             .await

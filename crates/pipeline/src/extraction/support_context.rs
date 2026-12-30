@@ -178,6 +178,8 @@ pub(crate) struct SupportDocument<'a> {
     pub window_end: usize,
     /// Time the source declares for the document, if any.
     pub source_time: Option<DateTime<Utc>>,
+    /// Structured source metadata, when available for this extraction.
+    pub source_context: Option<&'a elephant_types::records::source_context::ReviewSourceContext>,
     /// Zone declared for the source's offset-less clock times, if any.
     pub local_timezone: Option<chrono_tz::Tz>,
     /// The guidance the extractor was given (purpose, extraction strategy,
@@ -471,7 +473,7 @@ pub(crate) fn evidence_digest(
 
 fn document_value(document: &SupportDocument<'_>) -> Value {
     let (operator_context, source_selected_guidance, source_metadata) = document.guidance.values();
-    json!({
+    let mut input = json!({
         "document": {
             "text": document.text,
             "selected_window": {
@@ -484,7 +486,14 @@ fn document_value(document: &SupportDocument<'_>) -> Value {
         "operator_context": operator_context,
         "source_selected_guidance": source_selected_guidance,
         "source_metadata": source_metadata,
-    })
+    });
+    if let Some(context) = document
+        .source_context
+        .filter(|c| **c != Default::default())
+    {
+        input["document"]["source_context"] = json!(context);
+    }
+    input
 }
 
 /// System prompt of the verifier for `context`. Quote-only without the
@@ -1062,6 +1071,7 @@ impl ProposedClaim {
                     "event_title": assertion.event_title,
                     "confidence": assertion.confidence,
                     "significance": assertion.significance,
+                    "temporal_scope": assertion.temporal_scope,
                 }),
                 evidence_start: assertion.evidence_span.start,
                 evidence_end: assertion.evidence_span.end,
@@ -1169,6 +1179,7 @@ mod tests {
             window_start: 0,
             window_end: TEXT.len(),
             source_time: Some("2026-11-13T09:00:00Z".parse().unwrap()),
+            source_context: None,
             local_timezone: zone,
             guidance: SupportGuidance::default(),
         }
@@ -1598,6 +1609,7 @@ mod tests {
             window_start: start,
             window_end: end,
             source_time: None,
+            source_context: None,
             local_timezone: None,
             guidance: SupportGuidance::default(),
         }
@@ -1625,6 +1637,7 @@ mod tests {
             source_event_time: None,
             source_event_time_precision: None,
             event_title: None,
+            temporal_scope: None,
             event_lineage_key: None,
             subject_entity_id: None,
             subject_entity_type: None,
@@ -2158,6 +2171,7 @@ mod tests {
                 source_event_time: None,
                 source_event_time_precision: None,
                 event_title: Some("Board".into()),
+                temporal_scope: None,
                 event_lineage_key: None,
                 subject_entity_id: Some("entity:hint".into()),
                 subject_entity_type: Some("person".into()),

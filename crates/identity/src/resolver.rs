@@ -643,6 +643,7 @@ fn is_builtin_storage_table(table_name: &str) -> bool {
                 // A merge must neither rewrite the payload-free physical fence
                 // nor relabel a standing delegation's immutable authority.
                 | "native_read_fence"
+                | "household_change"
                 | "watch_delegation"
         )
 }
@@ -651,7 +652,14 @@ async fn ensure_declared_extension_tables(
     storage: &StorageClient,
     registry: &ReferenceRegistry,
 ) -> IdentityResult<()> {
-    let undeclared = find_undeclared_extension_table(storage.list_tables().await?, registry);
+    // Only the native transfer owner has a source/native binding carrier.
+    let native = storage.embedded_store().is_none();
+    let tables = storage
+        .list_tables()
+        .await?
+        .into_iter()
+        .filter(|name| !(native && name == elephant_storage::historical_source_pair::TABLE));
+    let undeclared = find_undeclared_extension_table(tables, registry);
 
     if let Some(table_name) = undeclared {
         return Err(IdentityError::MergeConflict(format!(
@@ -826,6 +834,94 @@ fn union_angel_protectees_into_metadata(metadata: &mut Value, ids: &[String]) ->
     true
 }
 
+/// A public merge accepts either the original pair request or an explicit survivor and group.
+#[derive(Debug, Deserialize)]
+#[serde(untagged, bound(deserialize = "P: Deserialize<'de>"))]
+pub enum EntityMergeInput<P> {
+    /// Explicit survivor and one or more redirects.
+    Group(EntityMergeGroup),
+    /// Original transport-specific pair and strategy.
+    #[serde(deserialize_with = "deserialize_pair")]
+    Pair(P),
+}
+
+// Existing clients may send extra metadata on a pair. A request using any
+// group field must never fall back to executing a two-entity merge.
+fn deserialize_pair<'de, D, P>(input: D) -> Result<P, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    P: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    struct PairFields<P> {
+        #[serde(flatten)]
+        pair: P,
+        #[serde(
+            rename = "survivor_id",
+            alias = "merged_ids",
+            default,
+            deserialize_with = "reject_group_field"
+        )]
+        _group: (),
+    }
+    fn reject_group_field<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+        Err(serde::de::Error::custom(
+            "cannot combine group and pair merge fields",
+        ))
+    }
+    Ok(PairFields::<P>::deserialize(input)?.pair)
+}
+
+/// Explicit identities already judged equivalent by a caller.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityMergeGroup {
+    /// Entity whose identity survives.
+    pub survivor_id: String,
+    /// Entities to redirect to the survivor in one transaction.
+    pub merged_ids: Vec<String>,
+}
+
+impl EntityMergeGroup {
+    /// Maximum redirects accepted in one public request.
+    pub const MAX_REDIRECTS: usize = 100;
+
+    /// Resolve and validate all identities before loading the group.
+    ///
+    /// # Errors
+    /// Returns an error for an empty or oversized group, invalid or repeated identities.
+    pub fn parse(&self) -> IdentityResult<(RecordId, Vec<RecordId>)> {
+        if self.merged_ids.is_empty() || self.merged_ids.len() > Self::MAX_REDIRECTS {
+            return Err(IdentityError::MergeConflict(format!(
+                "a group must contain 1 to {} redirects",
+                Self::MAX_REDIRECTS
+            )));
+        }
+        let entity = |value: &str| {
+            let id = elephant_storage::parse_id(value, TableName::Entity)?;
+            if id.table() != TableName::Entity {
+                return Err(IdentityError::MergeConflict("expected an entity id".into()));
+            }
+            Ok(id)
+        };
+        let survivor = entity(&self.survivor_id)?;
+        let mut redirects = self
+            .merged_ids
+            .iter()
+            .map(|id| entity(id))
+            .collect::<IdentityResult<Vec<_>>>()?;
+        redirects.sort_unstable();
+        if redirects.binary_search(&survivor).is_ok()
+            || redirects.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(IdentityError::MergeConflict(
+                "group members must be distinct".into(),
+            ));
+        }
+        Ok((survivor, redirects))
+    }
+}
+
 /// Prepare a complete explicit equivalence without mutating canonical records.
 /// The caller authorizes all old/proposed envelopes before committing.
 ///
@@ -890,7 +986,14 @@ pub async fn prepare_entity_merge_on_plan(
     .await
 }
 
-async fn prepare_entity_merge_group(
+/// Prepare one atomic merge group.
+///
+/// The caller authorizes every old and proposed row envelope. Groups with several
+/// redirects require an explicitly selected survivor.
+///
+/// # Errors
+/// Returns an error for an invalid group, stale input, or incomplete dependencies.
+pub async fn prepare_entity_merge_group(
     storage: &StorageClient,
     space_id: &str,
     entity_a: &RecordId,
@@ -899,6 +1002,16 @@ async fn prepare_entity_merge_group(
     actor: &str,
     registry: &ReferenceRegistry,
 ) -> IdentityResult<elephant_storage::entity_merge_repository::PreparedEntityMerge> {
+    if others.len() > 1
+        && !matches!(
+            selection,
+            elephant_storage::entity_merge_repository::MergeSelection::KeepA
+        )
+    {
+        return Err(IdentityError::InvalidStrategy(
+            "group merges require an explicit survivor".into(),
+        ));
+    }
     prepare_entity_merge_group_on_plan(
         storage, space_id, entity_a, others, selection, actor, registry, None,
     )
@@ -922,6 +1035,11 @@ async fn prepare_entity_merge_group_on_plan(
     use elephant_storage::canonical_extension::{
         load_extension_rows, CanonicalExtensionEffect, NativeExtensionValue,
     };
+    if registry.owns_table(elephant_storage::historical_source_pair::TABLE) {
+        return Err(IdentityError::MergeConflict(
+            "historical source pair storage cannot be declared by an extension".into(),
+        ));
+    }
     let mut tables: Vec<_> = registry.tables().map(str::to_owned).collect();
     tables.sort();
     // Shared sweep callers install registry guards before capturing the outer
@@ -1489,12 +1607,18 @@ mod tests {
     fn private_core_controls_do_not_admit_similarly_named_extension_tables() {
         let registry = ReferenceRegistry::new();
         assert!(find_undeclared_extension_table(
-            ["native_read_fence".into(), "watch_delegation".into()],
+            [
+                "native_read_fence".into(),
+                "watch_delegation".into(),
+                "household_change".into()
+            ],
             &registry,
         )
         .is_none());
         for unknown in [
+            "historical_source_pair_v1_custom",
             "native_read_fence_custom",
+            "household_change_custom",
             "watch_delegation_custom",
             "native_custom",
             "watch_custom",
@@ -1504,6 +1628,7 @@ mod tests {
                 find_undeclared_extension_table(
                     [
                         "native_read_fence".into(),
+                        "household_change".into(),
                         "watch_delegation".into(),
                         unknown.into()
                     ],
@@ -1512,6 +1637,106 @@ mod tests {
                 Some(unknown.into()),
             );
         }
+    }
+
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "The native transfer and merge handles span both original-byte readback checks."
+    )]
+    #[test]
+    fn imported_store_merges_unrelated_entities_and_refuses_a_bound_input_or_unknown_table() {
+        use elephant_storage::entity_merge_repository::MergeSelection;
+        use elephant_storage::historical_source_pair as pair;
+        use elephant_storage::transfer_batch::{import_paired_batch, PairedTransferRecord};
+        use elephant_types::records::base::BaseFields;
+        use elephant_types::records::Entity;
+
+        tokio_test::block_on(async {
+            let client = StorageClient::new_memory().await.unwrap();
+            let make = |name: &str| {
+                Entity::new(
+                    BaseFields::new(
+                        RecordId::new_v4(TableName::Entity),
+                        "home".into(),
+                        "fixture".into(),
+                    ),
+                    "person".into(),
+                    name.into(),
+                )
+            };
+            let imported = make("Paired");
+            let original = serde_json::to_string_pretty(&imported).unwrap();
+            let row = PairedTransferRecord::from_json("entity", &original).unwrap();
+            let lineage = pair::Lineage {
+                initial_snapshot_sha256: "a".repeat(64),
+                initial_plan_sha256: "b".repeat(64),
+                source_space_id: "home".into(),
+                target_space_id: "home".into(),
+                logical_id: imported.base.id.clone(),
+            };
+            let snapshot = lineage.initial_snapshot_sha256.clone();
+            let plan = lineage.initial_plan_sha256.clone();
+            client
+                .with_transfer_barrier(
+                    &lineage.initial_snapshot_sha256,
+                    move |exclusive| async move {
+                        exclusive
+                            .query_checked(include_str!(
+                                "../../migrations/sql/039_private_reference_fence.surql"
+                            ))
+                            .await?;
+                        pair::initialize_transfer_schema(&exclusive).await?;
+                        import_paired_batch(&exclusive, &snapshot, &plan, &[row]).await?;
+                        exclusive.initialize_journal_identity().await
+                    },
+                )
+                .await
+                .unwrap();
+            client
+                .query_checked(include_str!(
+                    "../../migrations/sql/031_source_publication.surql"
+                ))
+                .await
+                .unwrap();
+            register_merge_space(&client, "home").await;
+            let repo = elephant_storage::EntityRepository::new(client.clone());
+            let a = repo.create(make("A")).await.unwrap();
+            let b = repo.create(make("B")).await.unwrap();
+            let registry = ReferenceRegistry::new();
+            let prepared = prepare_entity_merge(
+                &client,
+                "home",
+                &a.base.id,
+                &b.base.id,
+                MergeSelection::KeepA,
+                "reviewer",
+                &registry,
+            )
+            .await
+            .unwrap();
+            prepared.commit().await.unwrap();
+            assert!(
+                matches!(prepare_entity_merge(&client,"home",&a.base.id,&imported.base.id,MergeSelection::KeepA,"reviewer",&registry).await,
+                Err(IdentityError::StorageError(StorageError::Conflict(reason))) if reason=="historical_source_pair_bound_row")
+            );
+            let read = pair::read_current_source(&client, &lineage).await.unwrap();
+            assert_eq!(read.lexical.as_deref(), Some(original.as_str()));
+            assert_eq!(
+                pair::read_historical_source(&client, &lineage, &read.version_key)
+                    .await
+                    .unwrap()
+                    .lexical,
+                read.lexical
+            );
+            client
+                .query_checked("DEFINE TABLE historical_source_pair_v1_custom SCHEMALESS;")
+                .await
+                .unwrap();
+            assert!(
+                matches!(ensure_declared_extension_tables(&client,&registry).await,
+                Err(IdentityError::MergeConflict(message)) if message.contains("historical_source_pair_v1_custom"))
+            );
+        });
     }
 
     #[test]

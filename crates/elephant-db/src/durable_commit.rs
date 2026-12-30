@@ -150,7 +150,9 @@ impl ElephantDb {
                     }
                 }
             }
-            tx.state.validate_unique_constraints()?;
+            // Every touched typed table is dirty. The transaction validates
+            // those unique indexes before publishing, including on replay.
+            // Extension-only frames need no scan of unrelated typed rows.
             Ok(())
         })
     }
@@ -245,6 +247,31 @@ mod tests {
             .apply_recovery_batch(&delta)
             .expect("idempotent frame replay");
         assert_eq!(reopened.scan::<Entity>().expect("records").len(), 1);
+    }
+
+    #[test]
+    fn recovery_rejects_duplicate_keys_and_rolls_back_the_whole_frame() {
+        let db = ElephantDb::new();
+        let entry = |key: &str| {
+            let id = RecordId::new_v4(TableName::Assertion);
+            let value = serde_json::json!({
+                "id": id, "space_id": "named-a", "assertion_key": key
+            });
+            KernelMutation::Typed {
+                table: TableName::Assertion,
+                id,
+                value: Some(value),
+            }
+        };
+        db.apply_recovery_batch(&[entry("existing")]).unwrap();
+        let before = db.read_state().tables.clone();
+        let err = db
+            .apply_recovery_batch(&[entry("new"), entry("existing")])
+            .unwrap_err();
+        assert!(matches!(err, ElephantDbError::Conflict(_)));
+        assert_eq!(db.read_state().tables, before);
+        db.apply_recovery_batch(&[entry("new")]).unwrap();
+        assert_eq!(db.read_state().tables[&TableName::Assertion].len(), 2);
     }
 
     #[test]

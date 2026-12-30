@@ -313,6 +313,50 @@ impl EmbeddedStore {
         .await
     }
 
+    pub(crate) async fn identity_discovery_ids(
+        &self,
+        table: elephant_types::TableName,
+        space: &str,
+        offset: usize,
+        limit: usize,
+    ) -> StorageResult<Vec<RecordId>> {
+        self.with_import_read_guard(|db| Ok(db.identity_discovery_ids(table, space, offset, limit)))
+            .await
+    }
+
+    pub(crate) async fn identity_name_ids(
+        &self,
+        space: &str,
+        names: &[String],
+    ) -> StorageResult<Vec<RecordId>> {
+        self.with_import_read_guard(|db| Ok(db.identity_name_ids(space, names)))
+            .await
+    }
+
+    pub(crate) async fn identity_evidence_ids(
+        &self,
+        table: elephant_types::TableName,
+        space: &str,
+        a: &RecordId,
+        b: &RecordId,
+        limit: usize,
+    ) -> StorageResult<Vec<RecordId>> {
+        self.with_import_read_guard(|db| {
+            Ok(db.identity_evidence_ids(table, space, &a.to_string(), &b.to_string(), limit))
+        })
+        .await
+    }
+
+    pub(crate) async fn identity_pairs_on_file(
+        &self,
+        space: &str,
+        pairs: &std::collections::HashSet<(String, String)>,
+        decided_only: bool,
+    ) -> StorageResult<std::collections::HashSet<(String, String)>> {
+        self.with_import_read_guard(|db| Ok(db.identity_pairs_on_file(space, pairs, decided_only)))
+            .await
+    }
+
     /// Read bounded physical typed IDs under normal admission and import guards.
     pub(crate) async fn physical_record_ids_page(
         &self,
@@ -326,6 +370,14 @@ impl EmbeddedStore {
                 .map_err(Into::into)
         })
         .await
+    }
+
+    pub(crate) async fn identity_pair_hints(
+        &self,
+        space: &str,
+    ) -> StorageResult<Vec<(String, String)>> {
+        self.with_import_read_guard(|db| Ok(db.identity_pair_hints(space)))
+            .await
     }
 
     /// Read a bounded extension-row page without taking a mutation lock.
@@ -523,6 +575,20 @@ impl EmbeddedStore {
             .await
     }
 
+    pub(crate) async fn assertion_predicate_page(
+        &self,
+        space_id: &str,
+        predicate: &str,
+        limit: usize,
+        cursor: Option<&RecordId>,
+    ) -> StorageResult<Vec<Assertion>> {
+        self.with_import_read_guard(|db| {
+            db.assertion_predicate_page(space_id, predicate, limit, cursor)
+                .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Finds an assertion by its unique assertion key using the embedded index.
     pub async fn assertion_by_key(
         &self,
@@ -628,6 +694,20 @@ impl EmbeddedStore {
             rows.truncate(limit);
         }
         Ok(rows)
+    }
+
+    /// Reads active assertion rows in record ID order under import admission.
+    pub async fn assertion_page(
+        &self,
+        space_id: &str,
+        limit: usize,
+        cursor: Option<&RecordId>,
+    ) -> StorageResult<Vec<Assertion>> {
+        self.with_import_read_guard(|db| {
+            db.assertion_page(space_id, limit, cursor)
+                .map_err(Into::into)
+        })
+        .await
     }
 
     /// Scans an entire logical table.

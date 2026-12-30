@@ -20,6 +20,10 @@ pub enum ErrorCode {
     CapabilityDisabled,
     /// The accepted source generation or immutable revision conflicts.
     ConflictGeneration,
+    /// The pair or either displayed entity changed before a human answered.
+    IdentityDecisionStale,
+    /// Withdrawal must name this authenticated person's active decision.
+    IdentityDecisionNotOwned,
     /// A historical import's retraction has no recorded inverse, so it
     /// cannot be restored.
     RetractionNotReversible,
@@ -63,6 +67,8 @@ impl ErrorCode {
             Self::UnknownSpace | Self::NotFound => 404,
             Self::NotReady | Self::Unavailable => 503,
             Self::ConflictGeneration
+            | Self::IdentityDecisionStale
+            | Self::IdentityDecisionNotOwned
             | Self::SourceHasDependents
             | Self::RetractionNotReversible
             | Self::RestoreWindowExpired

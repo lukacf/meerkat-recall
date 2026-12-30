@@ -131,6 +131,8 @@ async fn scenario_m8_1_doc_produces_assertions() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     assertion_repo.create(assertion1).await?;
@@ -170,6 +172,8 @@ async fn scenario_m8_1_doc_produces_assertions() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     assertion_repo.create(assertion2).await?;
@@ -264,6 +268,8 @@ async fn scenario_m8_2_assertions_resolve_to_entities() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     let created = assertion_repo.create(assertion).await?;
@@ -378,6 +384,8 @@ async fn scenario_m8_3_resolved_assertions_produce_facts() -> anyhow::Result<()>
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     assertion_repo.create(assertion).await?;
@@ -488,6 +496,8 @@ async fn scenario_m8_4_partial_resolution_tracked() -> anyhow::Result<()> {
         subject_entity_type: None,
         object_entity_type: None,
         significance: None,
+        temporal_scope: None,
+        currentness: None,
         lifecycle_tier: "active".to_string(),
     };
     let created = assertion_repo.create(assertion).await?;

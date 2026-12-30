@@ -168,7 +168,7 @@ impl Repository<EntityMerge> for EntityMergeRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {ENTITY_MERGE_PROJECTION} FROM entity_merge WHERE id = $id AND space_id = $space_id AND deleted_at IS NONE"
+                    "SELECT {ENTITY_MERGE_PROJECTION} FROM $id WHERE space_id = $space_id AND deleted_at IS NONE AND meta::tb(id) = 'entity_merge'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -393,7 +393,7 @@ impl EntityMergeRepository {
             .client
             .query_bind(
                 &format!(
-                    "SELECT {ENTITY_MERGE_PROJECTION} FROM entity_merge WHERE id = $id AND space_id = $space_id"
+                    "SELECT {ENTITY_MERGE_PROJECTION} FROM $id WHERE space_id = $space_id AND meta::tb(id) = 'entity_merge'"
                 ),
                 crate::bindings! { "id" => crate::surreal::thing_from_record_id(id), "space_id" => space_id },
             )
@@ -768,6 +768,9 @@ impl PreparedEntityMerge {
         effects: Vec<CanonicalExtensionEffect>,
     ) -> StorageResult<()> {
         for effect in &effects {
+            if effect.id.tb == crate::historical_source_pair::TABLE {
+                return Err(merge_conflict("historical source pair storage is reserved"));
+            }
             crate::canonical_extension::validate_extension_effect(&self.request.space_id, effect)?;
             // Force complete envelope validation now, before transport approval.
             for row in [&effect.before, &effect.after].into_iter().flatten() {
@@ -804,6 +807,25 @@ impl PreparedEntityMerge {
             }
         }
         self.request.plan.extension_effects = effects;
+        // A refusal here drops only this speculative sweep pair. Include the
+        // physical audit/event creates before they are materialized at commit.
+        if self.client.embedded_store().is_none() {
+            let mut writes = self.request.plan.physical_write_ids();
+            writes.insert(crate::surreal::thing_from_record_id(&self.event_id()).to_string());
+            writes.extend(self.request.plan.effects.iter().filter_map(|effect| {
+                let row = effect.after.as_ref()?;
+                Some(
+                    crate::surreal::thing_from_record_id(&self.audit_id(&row.base().id))
+                        .to_string(),
+                )
+            }));
+            crate::historical_source_pair::observe_merge_custody(
+                &self.client,
+                &self.request.space_id,
+                &writes,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -868,8 +890,22 @@ impl PreparedEntityMerge {
                 plan.extension_effects.push(effect);
             }
         }
+        plan.merge_unbound_v1
+            .extend(self.request.plan.merge_unbound_v1);
         plan.outbox.extend(self.request.plan.outbox);
         Ok(plan)
+    }
+
+    fn audit_id(&self, target: &RecordId) -> RecordId {
+        merge_id(
+            TableName::AuditLog,
+            &self.request.commit_id,
+            &target.to_string(),
+        )
+    }
+
+    fn event_id(&self) -> RecordId {
+        merge_id(TableName::SystemEvent, &self.request.commit_id, "event")
     }
 
     fn prepare_propagation(&mut self) -> StorageResult<()> {
@@ -883,11 +919,7 @@ impl PreparedEntityMerge {
             };
             crate::public_mutation::inherit_public_envelope(&mut event_base, after.base())?;
             let mut base = after.base().clone();
-            base.id = merge_id(
-                TableName::AuditLog,
-                &self.request.commit_id,
-                &after.base().id.to_string(),
-            );
+            base.id = self.audit_id(&after.base().id);
             base.created_at = self.now;
             base.updated_at = self.now;
             base.deleted_at = None;
@@ -926,7 +958,7 @@ impl PreparedEntityMerge {
             base.subjects_state = envelope.subjects_state;
             crate::public_mutation::inherit_public_envelope(&mut event_base, &base)?;
         }
-        event_base.id = merge_id(TableName::SystemEvent, &self.request.commit_id, "event");
+        event_base.id = self.event_id();
         event_base.created_by.clone_from(&self.actor);
         event_base.created_at = self.now;
         event_base.updated_at = self.now;
@@ -937,6 +969,9 @@ impl PreparedEntityMerge {
             base: event_base, seq: 0, event_type: "entity.merged".into(),
             payload: serde_json::json!({"space_id":self.request.space_id,"event_type":"entity.merged","actor":self.actor,"survivor":self.outcome.survivor.base.id,"merged":self.outcome.merged,"records":changed,"extension_records":extension_records}),
         });
+        if self.client.embedded_store().is_none() {
+            self.request.plan.merge_unbound_v1 = self.request.plan.physical_write_ids();
+        }
         Ok(())
     }
 
@@ -1601,6 +1636,8 @@ mod canonical_merge_tests {
                 subject_entity_type: Some("person".into()),
                 object_entity_type: None,
                 significance: None,
+                temporal_scope: None,
+                currentness: None,
                 lifecycle_tier: "active".into(),
             })
             .await
@@ -2406,4 +2443,5 @@ mod canonical_merge_tests {
         surreal_merge_source_erasure_inverse,
         erase_input_preserves_independent_winner
     );
+    mod imported;
 }

@@ -113,6 +113,7 @@ async fn prepare(client: &StorageClient) -> (Entity, KnowledgeViewDefinition, Ca
                 event_type: "wiki.definitions_changed".into(),
                 payload: serde_json::json!({"count":1}),
             }],
+            ..CanonicalPlan::default()
         },
     };
     (entity, definition, request)

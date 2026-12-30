@@ -51,8 +51,10 @@ specific type becomes known.
 
 Aliases help retrieval; they do not establish identity on their own. The
 identity-key index and the promotion resolver decide reuse. The resolver
-checks all matching keys and type compatibility before selecting an existing
-entity.
+checks matching keys and type compatibility within the same source, grounded
+revision and authorization context. A name shared by two documents can therefore
+produce two independently supported entities. Merging them preserves source
+lineage. A later source still receives its own occurrence when its support differs.
 
 When compatible matches remain ambiguous, a configured disambiguator can
 choose among them. Without that disambiguator, the current fallback reuses the

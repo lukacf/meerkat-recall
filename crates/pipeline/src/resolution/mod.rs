@@ -2443,6 +2443,8 @@ mod agentic_resolution_tests {
             subject_entity_type: Some("person".to_string()),
             object_entity_type: Some("organization".to_string()),
             significance: Some("medium".to_string()),
+            temporal_scope: None,
+            currentness: None,
             lifecycle_tier: "active".to_string(),
         }
     }

@@ -1569,7 +1569,6 @@ async fn an_in_time_fence_conflict_is_not_a_deadline_expiry() {
 #[tokio::test]
 #[expect(
     clippy::significant_drop_tightening,
-    clippy::large_futures,
     reason = "Keep the storage fixture alive through every outcome checked."
 )]
 async fn a_fence_refused_read_is_reread_fresh_within_one_deadline() {

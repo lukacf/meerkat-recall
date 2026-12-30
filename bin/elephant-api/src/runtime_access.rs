@@ -36,10 +36,9 @@ fn is_query(method: &Method, path: Option<&str>) -> bool {
 }
 
 #[expect(
-    clippy::large_futures,
     clippy::redundant_pub_crate,
     clippy::too_many_lines,
-    reason = "Keep the crate-scoped middleware boundary and original dispatch future layout."
+    reason = "Keep the crate-scoped middleware boundary and ordered access checks."
 )]
 pub(crate) async fn enforce_runtime_access(
     State(runtime): State<Arc<RuntimeManager>>,

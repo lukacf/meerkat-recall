@@ -70,7 +70,17 @@ impl ProviderDispatchObserver for EpochObserver {
             return Ok(());
         }
         self.completed.lock().map_err(failure)?.insert(call.into());
-        if self.finishes.fetch_add(1, Ordering::SeqCst) == 0 {
+        let first = self.finishes.fetch_add(1, Ordering::SeqCst) == 0;
+        if self.introduce {
+            // Read the same operation under both search fences. The first
+            // must cache its absence, the second must see the new receipt.
+            let receipt = SourcePublicationRepository::new(self.storage.clone())
+                .operation_by_idempotency_key(&self.space, "semantic-input/fresh-source/fresh-r1")
+                .await
+                .map_err(failure)?;
+            assert_eq!(receipt.is_none(), first);
+        }
+        if first {
             // The actual first HTTP response and usage are complete, but search
             // has not yet rechecked its captured epoch. No fabricated provider error.
             if let Some(mutation) = &self.retract {
@@ -79,16 +89,27 @@ impl ProviderDispatchObserver for EpochObserver {
                     .await
                     .map_err(failure)?;
             } else if self.introduce {
-                fixture::publish(
-                    &self.storage,
-                    &self.space,
-                    "fresh-source",
-                    "fresh-r1",
-                    "Incident coordinator is Noor.",
-                    fixture::security("default", 0),
-                    &[],
-                )
+                // An independent publisher must not inherit the search request's
+                // task-local control cache or observe its own embedding callbacks.
+                let storage = self.storage.clone();
+                let space = self.space.clone();
+                tokio::spawn(async move {
+                    with_dispatch_credentials(
+                        Arc::new(spy::SpyCredentials),
+                        fixture::publish(
+                            &storage,
+                            &space,
+                            "fresh-source",
+                            "fresh-r1",
+                            "Incident coordinator is Noor.",
+                            fixture::security("default", 0),
+                            &[],
+                        ),
+                    )
+                    .await
+                })
                 .await
+                .map_err(failure)?
                 .map_err(failure)?;
             } else {
                 let mut base = BaseFields::new(

@@ -152,7 +152,9 @@ fn actual_identity_sweep_requires_approval_and_keeps_a_revoked_retry_pending() -
 }
 
 async fn identity_sweep_dispatch_contract() -> anyhow::Result<()> {
-    use elephant_pipeline::maintenance::{identity_sweep::run_identity_sweep, MaintenanceConfig};
+    use elephant_pipeline::maintenance::{
+        identity_sweep::run_identity_sweep, IdentityModelBinding, MaintenanceConfig,
+    };
     use elephant_storage::{EntityRepository, IdentityCandidateRepository, Repository};
     use elephant_types::records::entity::EntityType;
     use elephant_types::records::{Entity, IdentityCandidateStatus, SubjectsState};
@@ -226,8 +228,21 @@ async fn identity_sweep_dispatch_contract() -> anyhow::Result<()> {
                 Box::pin(run_identity_sweep(&client, space, &config)),
             )
             .await?;
-            anyhow::ensure!(blocked.skipped == 1 && endpoint.count()? == 0);
-            anyhow::ensure!(candidates.list(space, 10, None).await?.is_empty());
+            // Local nomination remains available without permission to send a dossier.
+            anyhow::ensure!(
+                blocked.model_binding == Some(IdentityModelBinding::MissingBinding)
+                    && blocked.model_unavailable == 1
+                    && blocked.candidates_evaluated == 0
+                    && blocked.auto_merged == 0
+                    && endpoint.count()? == 0,
+                "missing approval: {blocked:?}"
+            );
+            let local = candidates.list(space, 10, None).await?;
+            anyhow::ensure!(
+                local.len() == 1
+                    && local[0].status == IdentityCandidateStatus::Pending
+                    && local[0].signals["model_advice"] == "none"
+            );
             spy::edit(&configurations, space, |processing| {
                 processing
                     .bindings
@@ -250,7 +265,11 @@ async fn identity_sweep_dispatch_contract() -> anyhow::Result<()> {
                 "identity sweep dispatch phase=approved-return backend={backend:?} space={space}"
             );
             anyhow::ensure!(
-                proposed.proposed == 1 && proposed.auto_merged == 0 && endpoint.count()? == 1
+                proposed.proposed == 1
+                    && proposed.candidates_evaluated == 1
+                    && proposed.auto_merged == 0
+                    && endpoint.count()? == 1,
+                "approved review: {proposed:?}"
             );
             let request = endpoint
                 .requests()?
@@ -263,8 +282,12 @@ async fn identity_sweep_dispatch_contract() -> anyhow::Result<()> {
                     || request.credential == format!("spy-only-SEMANTICS_SPY_{dims}_GENERATE")
             );
             let rows = candidates.list(space, 10, None).await?;
-            anyhow::ensure!(rows.len() == 1 && rows[0].status == IdentityCandidateStatus::Pending);
-            let before = serde_json::to_value(&rows[0])?;
+            anyhow::ensure!(
+                rows.len() == 1
+                    && rows[0].base.id == local[0].base.id
+                    && rows[0].status == IdentityCandidateStatus::Pending
+                    && rows[0].signals["model_advice"] == "same"
+            );
             revoke(
                 &configurations,
                 space,
@@ -280,16 +303,20 @@ async fn identity_sweep_dispatch_contract() -> anyhow::Result<()> {
             )
             .await?;
             anyhow::ensure!(
-                revoked.skipped == 1 && revoked.auto_merged == 0 && endpoint.count()? == 1,
+                revoked.model_binding == Some(IdentityModelBinding::Revoked)
+                    && revoked.model_unavailable == 1
+                    && revoked.candidates_evaluated == 0
+                    && revoked.auto_merged == 0
+                    && endpoint.count()? == 1,
                 "pending candidate retry ignored current revocation"
             );
+            let pending = candidates.list(space, 10, None).await?;
             anyhow::ensure!(
-                serde_json::to_value(
-                    candidates
-                        .get(space, &rows[0].base.id)
-                        .await?
-                        .context("pending candidate disappeared")?
-                )? == before
+                pending.len() == 1
+                    && pending[0].base.id == local[0].base.id
+                    && pending[0].status == IdentityCandidateStatus::Pending
+                    && pending[0].decided_by.is_none()
+                    && pending[0].signals["model_advice"] == "none"
             );
             for id in input_ids {
                 let entity = entities

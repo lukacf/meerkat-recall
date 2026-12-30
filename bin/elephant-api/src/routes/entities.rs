@@ -757,35 +757,34 @@ async fn scan_entity_search(
 ) -> Result<super::SearchPage<EntityView>, (StatusCode, Json<ApiError>)> {
     // Disclosure tokens attest physical rows for the directory viewer.
     let allowed = identity_reader(&state.authz, principal);
-    let (mut people, mut ties) = {
-        let storage = state
+    let storage = || {
+        state
             .storage
             .as_ref()
-            .filter(|_| !include_disclosure && !criteria.include_deleted);
-        let mut people = Household::open(storage, space_id, &allowed, None)
+            .filter(|_| !include_disclosure && !criteria.include_deleted)
+    };
+    let mut people = Household::open(storage(), space_id, &allowed, None)
+        .await
+        .map_err(identity_unavailable)?;
+    let candidates = people
+        .tie_candidates(&criteria)
+        .await
+        .map_err(identity_unavailable)?;
+    let mut ties = if candidates.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        let visible = super::current_read::filter(
+            storage(),
+            &state.authz,
+            principal,
+            candidates,
+            "read:entity",
+        )
+        .await?;
+        people
+            .tie_order(visible, &criteria)
             .await
-            .map_err(identity_unavailable)?;
-        let candidates = people
-            .tie_candidates(&criteria)
-            .await
-            .map_err(identity_unavailable)?;
-        let ties = if candidates.is_empty() {
-            std::collections::BTreeMap::new()
-        } else {
-            let visible = super::current_read::filter(
-                storage,
-                &state.authz,
-                principal,
-                candidates,
-                "read:entity",
-            )
-            .await?;
-            people
-                .tie_order(visible, &criteria)
-                .await
-                .map_err(identity_unavailable)?
-        };
-        (people, ties)
+            .map_err(identity_unavailable)?
     };
     let mut collected = Vec::new();
     let mut total_authorized = 0usize;

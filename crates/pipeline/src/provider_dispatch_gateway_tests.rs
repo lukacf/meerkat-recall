@@ -391,6 +391,11 @@ async fn governed_agent_tool_policy_contract(
         ToolCategoryOverride::Disable,
     ] {
         let mut build = AgentBuildConfig::new("unapproved-model");
+        build.set_initial_tool_filter(meerkat_core::ToolFilter::Allow(
+            ["get_source", meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+                .into_iter()
+                .collect(),
+        ));
         build.override_web_search = requested;
         build.external_tools = Some(Arc::clone(&external));
         let provenance = context
@@ -400,6 +405,11 @@ async fn governed_agent_tool_policy_contract(
         assert_eq!(provenance.operation, operation);
         assert_eq!(build.model, "gpt-6.1-sol");
         assert_eq!(build.override_web_search, ToolCategoryOverride::Disable);
+        assert_eq!(
+            build.initial_tool_filter,
+            Some(meerkat_core::ToolFilter::Allow(["get_source"].into_iter().collect())),
+            "keep the caller's narrower policy and remove session handover"
+        );
         assert!(Arc::ptr_eq(
             build.external_tools.as_ref().unwrap(),
             &external

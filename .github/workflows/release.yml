@@ -74,7 +74,6 @@ jobs:
 
   build-binaries:
     name: Build ${{ matrix.target }} candidate
-    needs: [release-validate]
     permissions:
       contents: read
       id-token: write
@@ -191,7 +190,8 @@ jobs:
 
   install-candidates:
     name: Install and reopen ${{ matrix.target }} candidate
-    needs: build-binaries
+    # The native builds and validation can run concurrently on the same SHA.
+    needs: [release-validate, build-binaries]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -228,6 +228,4 @@ jobs:
           echo "$actual"
           [[ "$actual" == *" $version" ]]
           [[ "$("$install_dir/elephant" --version)" == "$actual" ]]
-          export ELEPHANT_DB=surreal-db SURREALDB_URL="rocksdb://$RUNNER_TEMP/recall-store"
-          "$install_dir/meerkat-recall" migrate
-          "$install_dir/meerkat-recall" migrate
+          python3 "$GITHUB_WORKSPACE/scripts/release/check_installed.py" "$install_dir/meerkat-recall"

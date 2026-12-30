@@ -147,6 +147,30 @@ pub mod schema {
 ///
 /// Returns an error if any schema statement fails.
 pub async fn apply_schema(client: &StorageClient) -> Result<(), String> {
+    initialize(client, true).await
+}
+
+/// Initialize an empty offline transfer target with the receipt-backed schema.
+///
+/// A historical baseline seals every physical row, including trigger effects.
+/// Install the optional household change log with `migrate` after the last
+/// offline delta, before the first serving session can cache household proofs.
+///
+/// # Errors
+/// Returns an error for an existing target or if schema initialization fails.
+pub async fn apply_transfer_schema(client: &StorageClient) -> Result<(), String> {
+    if !client
+        .list_tables()
+        .await
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        return Err("transfer schema requires an empty target".into());
+    }
+    initialize(client, false).await
+}
+
+async fn initialize(client: &StorageClient, household_changes: bool) -> Result<(), String> {
     if client.is_embedded() {
         return Ok(());
     }
@@ -167,14 +191,16 @@ pub async fn apply_schema(client: &StorageClient) -> Result<(), String> {
     // Like the optional runtime indexes, 054 is additive and has its own
     // marker. Older binaries require the exact existing receipt registry.
     // Only explicit init/migrate installs it. Serve remains read-only.
-    let ddl = format!(
-        "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
-        schema::HOUSEHOLD_CHANGES
-    );
-    client
-        .query_checked(&ddl)
-        .await
-        .map_err(|error| format!("Failed to install household changes: {error}"))?;
+    if household_changes {
+        let ddl = format!(
+            "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
+            schema::HOUSEHOLD_CHANGES
+        );
+        client
+            .query_checked(&ddl)
+            .await
+            .map_err(|error| format!("Failed to install household changes: {error}"))?;
+    }
     client
         .initialize_journal_identity()
         .await

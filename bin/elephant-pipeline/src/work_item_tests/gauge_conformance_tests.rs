@@ -3490,7 +3490,7 @@ fn case_a_malformed_original_quote_with_every_setting_off_fails_terminally_witho
 // after an agentic run without output.
 
 const SOURCE_TIME: &str = "2026-11-13T15:49:20+00:00";
-const SOURCE_TIME_STATED: &str = "\n\nSource timestamp:\n2026-11-13T15:49:20+00:00";
+const SOURCE_TIME_STATED: &str = r#""document_time":"2026-11-13T15:49:20Z""#;
 
 fn source_time() -> chrono::DateTime<Utc> {
     chrono::DateTime::parse_from_rfc3339(SOURCE_TIME)
@@ -3602,7 +3602,11 @@ fn case_the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the
                 1,
                 "{path}: the declared time is stated once"
             );
-            assert_eq!(prompt.matches("Source timestamp:").count(), 1, "{path}");
+            assert_eq!(prompt.matches(r#""document_time":"#).count(), 1, "{path}");
+            assert!(
+                prompt.contains(r#""document_time_basis":"authored""#),
+                "{path}"
+            );
         }
         assert_ne!(user_prompt(&large), user_prompt(&agentic));
 
@@ -3610,7 +3614,7 @@ fn case_the_source_timestamp_is_stated_on_the_large_text_direct_prompt_as_on_the
             let undated = Box::pin(extraction_request(threshold, false)).await;
             assert_eq!(is_direct(&undated), path == "direct", "{path}");
             assert!(
-                !user_prompt(&undated).contains("Source timestamp:"),
+                user_prompt(&undated).contains(r#""document_time":null"#),
                 "{path}: no time is stated for a source that declares none"
             );
         }
@@ -3948,13 +3952,12 @@ async fn gates_off_observation() -> Value {
     })
 }
 
-/// SHA-256 of the normalized default extraction capture, including temporal
-/// classification. Removing just the temporal schema property, its required
-/// entry, and the extractor and verifier instructions reproduces the prior
-/// 3b1cb22 baseline 994cf4d1790b7d7997f51929e2f5fb751a9dfbdac5343d7015f13b1989541030.
+/// SHA-256 of the normalized default extraction capture with qualified
+/// source clocks, task classification, and the 0.9.40 provider wire format.
+/// The verifier has no tools and the extractor has only `read_text_range`.
 /// Use `RECALL_GATES_OFF_CAPTURE` to compare the full wire and stored values.
 const EXPECTED_GATES_OFF_OBSERVATION: &str =
-    "09f4124ed09f93fa9971ccbf0992f7958df58ec6ea0baab82be646d27094e44e";
+    "64f4a830dbcbdefc27fc215f4aa9629a7c505ee55c36eee5bbb33d1faa348d6b";
 
 /// With every setting at its default, both extraction requests, both
 /// verifier requests (prompt, schema, candidates, parameters), the rejected

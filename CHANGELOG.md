@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Run `meerkat-recall migrate` with the same configuration as `serve`.
   Migrations 053 and 054 add protected identity decisions and change tracking
   for household reads. Restore the matching backup to roll back.
+- For a new offline import, run `migrate` after the last `data-migrate` or
+  `data-migrate-delta` and before starting the server. This keeps runtime
+  change tracking out of the sealed transfer inventory.
 - For macOS launchd installations, set `ProcessType` to `Interactive` and
   reload the job at the next restart. The server checks for a scheduling
   limit at startup and logs how to check the process with `taskinfo`.
@@ -61,10 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   before creating a timeline event. Supported standing facts remain available
   as assertions. For sources that share a time zone, `PIPELINE_SOURCE_LOCAL_TIMEZONE`
   can supply the IANA zone for times written without an offset.
-- Assertion extraction can use a source's declared time before ingestion has
-  populated the timestamp field. It reads RFC 3339 metadata from the source
-  associated with the document revision. When the source supplies no usable
-  timestamp, extraction leaves the time unspecified.
+- To date a document, provide an RFC 3339 timestamp and set `timestamp_basis`
+  to `authored`, `sent` or `published` on the same metadata record. Extraction
+  keeps observation time and the reference for relative dates separate.
 
 ### Container image
 

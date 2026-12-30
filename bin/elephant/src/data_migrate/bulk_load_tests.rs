@@ -10,7 +10,7 @@ async fn schema_client() -> StorageClient {
     let client = StorageClient::new_memory().await.unwrap();
     client
         .with_transfer_barrier(&"c".repeat(64), |exclusive| async move {
-            elephant_migrations::apply_schema(&exclusive)
+            elephant_migrations::apply_transfer_schema(&exclusive)
                 .await
                 .map_err(StorageError::DataIntegrityError)?;
             elephant_storage::historical_source_pair::initialize_transfer_schema(&exclusive).await

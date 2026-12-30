@@ -932,9 +932,8 @@ fn log_tool_error(
 }
 
 #[expect(
-    clippy::large_futures,
     clippy::too_many_lines,
-    reason = "Preserve the ordered profile authorization and dispatch flow with its original future layout."
+    reason = "Preserve the ordered profile authorization and dispatch flow."
 )]
 async fn call_tool_for_profile_unlogged(
     state: &McpState,

@@ -456,6 +456,9 @@ impl Fixture {
         );
         source.external_id = Some(format!("stage-oracle:{}", uuid::Uuid::new_v4()));
         source.timestamp = source_timestamp;
+        if source_timestamp.is_some() {
+            source.metadata["timestamp_basis"] = serde_json::json!("authored");
+        }
         source
             .set_manual_doc_template(&ManualDocTemplate {
                 doc_id: RecordId::new_v4(TableName::Doc).to_string(),

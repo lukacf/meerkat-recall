@@ -311,7 +311,6 @@ mod tests {
 
     #[tokio::test]
     #[expect(
-        clippy::large_futures,
         clippy::too_many_lines,
         reason = "Keep the original test oracle, fixture owners, and future lifetimes intact."
     )]

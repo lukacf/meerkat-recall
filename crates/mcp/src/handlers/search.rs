@@ -546,6 +546,7 @@ impl ToolHandler for UnifiedSearchHandler {
                     }
                     items.truncate(input.limit);
                     people.verify().await.map_err(identity_error)?;
+                    drop(people);
 
                     output.entities = Some(SearchBucket {
                         items,

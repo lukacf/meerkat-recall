@@ -10,6 +10,9 @@ use uuid::Uuid;
 use crate::{StorageClient, StorageError, StorageResult};
 
 const TABLE: &str = "space_grant";
+/// Each named comparison target is one scope, and a household or a small
+/// company has a few hundred people, schools and firms worth naming.
+pub const MAX_SCOPES: usize = 1024;
 
 #[derive(Deserialize)]
 struct GrantDb {
@@ -72,7 +75,7 @@ impl SpaceGrantRepository {
         ]
         .iter()
         .any(|value| value.trim().is_empty() || value.chars().any(char::is_control))
-            || grant.scopes.len() > 128
+            || grant.scopes.len() > MAX_SCOPES
             || grant
                 .scopes
                 .iter()

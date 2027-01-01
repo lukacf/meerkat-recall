@@ -2382,3 +2382,89 @@ fn event_projection_rule_is_off_unless_explicitly_turned_on() {
         assert!(occurrence_rule_from(Some(on)), "{on}");
     }
 }
+
+/// A record the administrator named is used as it stands: no copy, nothing
+/// from the document written to it, and never one narrower than the document.
+#[tokio::test]
+async fn named_record_replaces_the_per_document_copy_only_when_the_name_settles_it() {
+    use elephant_storage::identity_review::REVIEWER;
+    use elephant_storage::space_grant_repository::SpaceGrantRepository;
+    async fn record(fixture: &Fixture, name: &str, kind: &str, narrower: bool) -> Entity {
+        let mut base = BaseFields::new(
+            RecordId::new_v4(TableName::Entity),
+            SPACE.into(),
+            "admin".into(),
+        );
+        base.security = fixture.lineage.source.base.security.clone();
+        base.security.labels.clear();
+        base.security.level += i32::from(narrower);
+        EntityRepository::new(fixture.storage.clone())
+            .create(Entity::new(base, EntityType::new(kind), name.into()))
+            .await
+            .expect("record")
+    }
+    // (name, type, narrower, records with that name, used)
+    for (name, kind, narrower, count, used) in [
+        (" NORTHSTAR ", "org", false, 1, true),
+        ("Northstar", "person", false, 1, false),
+        ("Northstar", "org", true, 1, false),
+        ("Northstar", "org", false, 2, false),
+        ("Northstar Ltd", "org", false, 1, false),
+        ("Åsa", "person", false, 1, false),
+    ] {
+        let mut fixture = Fixture::new().await;
+        fixture.raw.subject_entity_type = Some("person".into());
+        fixture.raw.object_entity_type = Some("org".into());
+        let mut scopes = std::collections::BTreeSet::from(["review:identity".to_string()]);
+        let mut named = Vec::new();
+        for _ in 0..count {
+            let row = record(&fixture, name, kind, narrower).await;
+            scopes.insert(format!("name:identity:{}", row.base.id));
+            named.push(row);
+        }
+        SpaceGrantRepository::new(fixture.storage.clone())
+            .replace(
+                elephant_types::space_grant::SpaceGrant {
+                    space_id: SPACE.into(),
+                    subject: REVIEWER.into(),
+                    generation: String::new(),
+                    active: true,
+                    scopes,
+                    updated_by: "admin".into(),
+                    updated_at: Utc::now(),
+                },
+                None,
+            )
+            .await
+            .expect("grant");
+        let plan = fixture
+            .prepare(&[fixture.raw.clone()])
+            .await
+            .expect("plan")
+            .plan;
+        let after = || plan.effects.iter().filter_map(|e| e.after.as_ref());
+        let created = after()
+            .filter(|r| matches!(r, CanonicalRecord::Entity(_)))
+            .count();
+        assert_eq!(created, if used { 1 } else { 2 }, "{name} {kind}");
+        let linked = after().any(|r| match r {
+            CanonicalRecord::Assertion(row) => named.iter().any(|n| {
+                row.object_entity
+                    .as_ref()
+                    .is_some_and(|o| o.id() == &n.base.id)
+                    || row
+                        .subject_entity
+                        .as_ref()
+                        .is_some_and(|s| s.id() == &n.base.id)
+            }),
+            _ => false,
+        });
+        assert_eq!(linked, used, "{name} {kind}");
+        assert_eq!(
+            plan.dependencies.iter().any(
+                |r| matches!(r, CanonicalRecord::Entity(row) if row.base.id == named[0].base.id)
+            ),
+            used
+        );
+    }
+}

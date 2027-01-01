@@ -16,7 +16,7 @@ use crate::{
 };
 use elephant_types::provider_binding::{ModelBindingProvenance, ModelOperation};
 use elephant_types::records::assertion::{Assertion, ResolutionStatus};
-use elephant_types::records::entity::EntityStatus;
+use elephant_types::records::entity::{EntityStatus, EntityType};
 use elephant_types::records::Entity;
 use elephant_types::space_grant::SpaceGrant;
 use elephant_types::{RecordId, TableName};
@@ -44,6 +44,94 @@ pub fn anchors(grant: &SpaceGrant) -> impl Iterator<Item = RecordId> + '_ {
         .filter(|id| id.table() == TableName::Entity)
 }
 
+/// Targets whose exact name the space administrator lets stand for the
+/// record itself (`name:identity:<entity>`). Reserve it for names with one
+/// bearer in the space: a household member, a school, a company.
+pub fn named(grant: &SpaceGrant) -> impl Iterator<Item = RecordId> + '_ {
+    grant
+        .scopes
+        .iter()
+        .filter_map(|s| s.strip_prefix("name:identity:")?.parse::<RecordId>().ok())
+        .filter(|id| id.table() == TableName::Entity)
+}
+
+/// One spelling for name comparisons: single spaces, lower case.
+#[must_use]
+pub fn normalized_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether this name settles that a mention is the named record: its display
+/// name or an alias, and the same type. "topic" is what an extractor says when
+/// it does not know. That is enough for a school or a product, but not for a
+/// person or a group: a family's name is also the name of its chat workspace.
+/// A person's single given name never settles anything. Every class has an Alex.
+#[must_use]
+pub fn bears_name(record: &Entity, name: &str, kind: &EntityType) -> bool {
+    let name = normalized_name(name);
+    let (own, other) = (record.entity_type.as_str(), kind.as_str());
+    !name.is_empty()
+        && (own == other
+            || ((own == "topic" || other == "topic")
+                && ![own, other]
+                    .iter()
+                    .any(|kind| matches!(*kind, "person" | "group"))))
+        && (own != "person" || name.contains(' '))
+        && std::iter::once(&record.display_name)
+            .chain(&record.aliases)
+            .any(|known| normalized_name(known) == name)
+}
+
+/// Whether the administrator's own list already answers this pair.
+#[must_use]
+pub fn settled_by_name(grant: &SpaceGrant, left: &Entity, right: &Entity) -> bool {
+    let listed = |id: &RecordId| named(grant).any(|named| &named == id);
+    match (listed(&left.base.id), listed(&right.base.id)) {
+        (true, false) => bears_name(left, &right.display_name, &right.entity_type),
+        (false, true) => bears_name(right, &left.display_name, &left.entity_type),
+        _ => false,
+    }
+}
+
+/// The live records a new document may use directly, see [`named`]. Linking a
+/// fact to a record some of its readers may not see hides its subject from
+/// them, so name only records the whole space may read.
+pub async fn named_records(storage: &StorageClient, space: &str) -> StorageResult<Vec<Entity>> {
+    let Some(grant) = grant(storage, space).await? else {
+        return Ok(Vec::new());
+    };
+    let ids: Vec<_> = named(&grant).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = EntityRepository::new(storage.clone())
+        .get_many(space, &ids, false)
+        .await?;
+    rows.retain(|row| {
+        row.status == EntityStatus::Active
+            && row.redirect_to.is_none()
+            && !crate::entity_repository::is_source_inventory_entity(row)
+    });
+    Ok(rows)
+}
+
+/// Whether the live delegation still stands behind a stored review. Naming
+/// another comparison target gives the grant a new generation but takes
+/// nothing back from the pairs judged against the targets it still names.
+/// Without this, every added target voids every earlier join at once.
+#[must_use]
+pub fn covers(grant: &SpaceGrant, pair: &EntityPair, review: &MachineReview) -> bool {
+    let listed = || named(grant).any(|id| id == pair.left || id == pair.right);
+    grant.active
+        && grant.scopes.contains("review:identity")
+        && (!review.named || listed())
+        && (review.generation == grant.generation
+            || anchors(grant).any(|id| id == pair.left || id == pair.right))
+}
+
 /// One isolated pass. Absence of an answer is an abstention.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Vote {
@@ -67,6 +155,10 @@ pub struct MachineReview {
     /// Omitted for legacy receipts, whose fingerprints cover the original encoding.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub limited_anchor: bool,
+    /// The administrator's list settles this pair by name ([`settled_by_name`]).
+    /// No model was asked and no passage is cited. Rechecked at read time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
     /// Grounding records, rechecked at read time.
     pub claims: Vec<RecordId>,
     /// Incomplete, uncertain and conflicting passes are pending.
@@ -74,9 +166,13 @@ pub struct MachineReview {
 }
 
 impl MachineReview {
-    /// Only two equal, reasoned, affirmative judgements of Same or Different decide.
+    /// Only two equal, reasoned, affirmative judgements of Same or Different
+    /// decide, or the administrator's own list.
     #[must_use]
     pub fn answer(&self) -> Option<Answer> {
+        if self.named {
+            return Some(Answer::Same);
+        }
         let [first, second] = self.votes.as_slice() else {
             return None;
         };
@@ -104,10 +200,24 @@ pub struct Material {
     unchanged_endpoints: Vec<RecordId>,
     /// Each side needs distinguishing context.
     pub sufficient: bool,
+    /// The administrator's list settles the pair without any context.
+    pub named: bool,
     /// Whether a snapshot anchor contributed only its intrinsic fields.
     pub limited_anchor: bool,
     /// Missing context in canonical left/right order, without record data.
     pub missing: [Option<&'static str>; 2],
+}
+
+impl Material {
+    /// A judgement needs context on both sides. A name on the list needs the
+    /// list to still say so.
+    fn supports(&self, review: &MachineReview) -> bool {
+        if review.named {
+            self.named
+        } else {
+            self.sufficient
+        }
+    }
 }
 
 /// Dispatch diagnostics carry only fixed categories.
@@ -259,6 +369,7 @@ async fn build_material(
     let repo = EntityRepository::new(storage.clone());
     let reader = ReadEligibility::new(storage.clone());
     let mut profiles = Vec::new();
+    let mut rows = Vec::new();
     let mut unchanged_endpoints = Vec::new();
     let mut bindings = Vec::new();
     let mut missing = [Some("no_passage"); 2];
@@ -344,8 +455,13 @@ async fn build_material(
             row.base.subjects_state,
             row.base.provenance.sources
         ]));
+        rows.push(row);
     }
     drop(repo);
+    let named = match rows.as_slice() {
+        [left, right] => settled_by_name(delegation, left, right),
+        _ => false,
+    };
     let assertions = AssertionRepository::new(storage.clone());
     let mut passages = Vec::new();
     let mut heads = Vec::new();
@@ -453,6 +569,7 @@ async fn build_material(
         claims,
         unchanged_endpoints,
         sufficient: missing == [None, None],
+        named,
         limited_anchor,
         missing,
     }))
@@ -642,7 +759,7 @@ async fn prove_review(
     let Some(delegation) = grant(storage, space).await? else {
         return Ok(None);
     };
-    if delegation.generation != review.generation {
+    if !covers(&delegation, pair, &review) {
         return Ok(None);
     }
     match SpaceConfigRepository::new(storage.clone())
@@ -673,7 +790,7 @@ async fn prove_review(
         return Ok(None);
     };
     Ok(
-        (body.digest == review.input && (body.sufficient || review.answer().is_none()))
+        (body.digest == review.input && (body.supports(&review) || review.answer().is_none()))
             .then_some((review, body)),
     )
 }

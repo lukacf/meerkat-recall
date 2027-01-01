@@ -46,13 +46,6 @@ pub(super) struct Round {
     anchors: Vec<Entity>,
 }
 
-fn normalized(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
 impl Round {
     pub async fn new(
         planning: &PlanningTruthMaintenanceStorage,
@@ -85,10 +78,17 @@ impl Round {
         !self.anchors.is_empty()
     }
 
+    /// Whether the administrator lists any name that settles a pair.
+    pub fn names(&self) -> bool {
+        self.grant
+            .as_ref()
+            .is_some_and(|grant| identity_review::named(grant).next().is_some())
+    }
+
     // Only an unambiguous full name or alias can nominate an administrator's
     // anchor. A name never establishes identity and a shared surname is not enough.
     fn anchor(&self, row: &Entity) -> Option<&Entity> {
-        let name = normalized(&row.display_name);
+        let name = identity_review::normalized_name(&row.display_name);
         if name.is_empty() {
             return None;
         }
@@ -98,7 +98,7 @@ impl Round {
                 &a.entity_type,
             ) && std::iter::once(&a.display_name)
                 .chain(&a.aliases)
-                .any(|n| normalized(n) == name)
+                .any(|n| identity_review::normalized_name(n) == name)
         });
         let only = matches.next()?;
         matches.next().is_none().then_some(only)
@@ -121,7 +121,7 @@ impl Round {
             .anchors
             .iter()
             .flat_map(|row| std::iter::once(&row.display_name).chain(&row.aliases))
-            .map(|name| normalized(name))
+            .map(|name| identity_review::normalized_name(name))
             .filter(|name| !name.is_empty())
             .collect();
         names.sort_unstable();
@@ -168,13 +168,14 @@ impl Round {
         space: &str,
         fresh: &[RecordId],
         result: &mut IdentitySweepResult,
-    ) -> Result<Vec<(RecordId, RecordId)>, PipelineError> {
+    ) -> Result<Vec<((RecordId, RecordId), bool)>, PipelineError> {
         result.entities_scanned += fresh.len();
         let rows = EntityRepository::new(storage.clone())
             .get_many(space, fresh, false)
             .await?;
         let by_id: HashMap<_, _> = rows.iter().map(|row| (&row.base.id, row)).collect();
         let mut pairs = Vec::new();
+        let mut settled = HashSet::new();
         for id in fresh {
             let Some(row) = by_id.get(id) else { continue };
             if row.status != EntityStatus::Active
@@ -185,6 +186,13 @@ impl Round {
             }
             if let Some(anchor) = self.anchor(row) {
                 let pair = EntityPair::new(id.clone(), anchor.base.id.clone())?;
+                if self
+                    .grant
+                    .as_ref()
+                    .is_some_and(|grant| identity_review::settled_by_name(grant, row, anchor))
+                {
+                    settled.insert(ordered_pair_key(&pair.left, &pair.right));
+                }
                 pairs.push((pair.left, pair.right));
             }
         }
@@ -197,8 +205,80 @@ impl Round {
         let closed = identity_discovery::pairs_on_file(storage, space, &pairs, delegated).await?;
         pairs.retain(|(a, b)| !closed.contains(&ordered_pair_key(a, b)));
         result.skipped += probes - pairs.len();
-        Ok(pairs)
+        Ok(pairs
+            .into_iter()
+            .map(|pair| {
+                let by_name = settled.contains(&ordered_pair_key(&pair.0, &pair.1));
+                (pair, by_name)
+            })
+            .collect())
     }
+}
+
+/// The administrator's list already answers this pair. Record that without
+/// asking a model. Two reviewers who agreed on Different keep their answer.
+#[allow(clippy::too_many_arguments)]
+async fn settle(
+    planning: &PlanningTruthMaintenanceStorage,
+    storage: &StorageClient,
+    key: EntityPair,
+    grant: &SpaceGrant,
+    binding: &ModelBindingProvenance,
+    receipt: &str,
+    result: &mut IdentitySweepResult,
+    allowed: &elephant_storage::read_eligibility::ReadAuthorization<'_>,
+) -> Result<Probe, PipelineError> {
+    let space = &grant.space_id;
+    let Some(body) = Box::pin(identity_review::material(
+        storage,
+        space,
+        &key,
+        &[],
+        grant,
+        allowed,
+    ))
+    .await?
+    .filter(|body| body.named) else {
+        result.skipped += 1;
+        return Ok(Probe::Counted);
+    };
+    if identity_review::stored(storage, space, &key)
+        .await?
+        .is_some_and(|old| {
+            old.answer() == Some(Answer::Different)
+                || (old.named
+                    && old.input == body.digest
+                    && old.binding == *binding
+                    && identity_review::covers(grant, &key, &old))
+        })
+    {
+        result.skipped += 1;
+        return Ok(Probe::Counted);
+    }
+    let review = MachineReview {
+        receipt: receipt.to_owned(),
+        generation: grant.generation.clone(),
+        binding: binding.clone(),
+        input: body.digest,
+        limited_anchor: false,
+        named: true,
+        claims: Vec::new(),
+        votes: Vec::new(),
+    };
+    let record_key = identity_review::key(space, &key);
+    let version = elephant_storage::canonical_commit::source_support_fingerprint(&review)?;
+    let mut plan = planning.prepared_plan()?;
+    let before = plan.clone();
+    plan.identity_reviews.push(identity_review::PairWrite {
+        pair: key,
+        grant: grant.clone(),
+        review,
+    });
+    planning.adopt_plan(&before, plan)?;
+    result.pair_reviews.insert(record_key, version);
+    result.proposed += 1;
+    result.named += 1;
+    Ok(Probe::Counted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -232,6 +312,12 @@ where
     let record_key = identity_review::key(space, &key);
     if result.pair_reviews.contains_key(&record_key) {
         return Ok(Probe::Counted);
+    }
+    if identity_review::settled_by_name(grant, &pair.entity_a, &pair.entity_b) {
+        return Box::pin(settle(
+            planning, storage, key, grant, binding, receipt, result, &allowed,
+        ))
+        .await;
     }
     let mut first = Vec::new();
     let mut reserve = Vec::new();
@@ -300,7 +386,7 @@ where
             (old.input == body.digest
                 || (old.answer().is_some() && old.input == body.legacy_digest))
                 && old.binding == *binding
-                && old.generation == grant.generation
+                && identity_review::covers(grant, &key, &old)
         })
     {
         result.skipped += 1;
@@ -312,6 +398,7 @@ where
         binding: binding.clone(),
         input: body.digest,
         limited_anchor: body.limited_anchor,
+        named: false,
         claims: body.claims.iter().map(|row| row.base.id.clone()).collect(),
         votes: Vec::new(),
     };

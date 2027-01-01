@@ -171,6 +171,9 @@ pub struct IdentitySweepResult {
     /// Nominations retained after model advice failed.
     #[serde(default)]
     pub model_errors: usize,
+    /// Proposals the administrator's list settled by name, without a model.
+    #[serde(default)]
+    pub named: usize,
     /// Same-domain pairs left to review across different reader restrictions.
     #[serde(default)]
     pub partition_deferred: usize,
@@ -230,7 +233,7 @@ impl std::fmt::Display for MaintenanceSweepResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "entity_hygiene({} scanned, {} retired, {} rels deleted, {} rels repointed, {} assertions superseded, {} assertions repointed) | rels({} scanned, {} slots, {} merged) | assertions({} scanned, {} slots, {} superseded) | identity({} scanned, {} eval, {} merged, {} proposed, {} rejected, {} cross-domain, {} skipped incompatible, {} mixed restrictions, {} model unavailable, {} model errors, binding {:?}) | types({} scanned, {} reclassified) | predicates({} scanned, {} aliased, {} proposed, {} registered, {} unverifiable, {} contributors checked, {} max per name) | embeddings({} scanned, {} embedded, {} failed) | recovery({} examined, {} requeued, {} too recent, {} out of attempts)",
+            "entity_hygiene({} scanned, {} retired, {} rels deleted, {} rels repointed, {} assertions superseded, {} assertions repointed) | rels({} scanned, {} slots, {} merged) | assertions({} scanned, {} slots, {} superseded) | identity({} scanned, {} eval, {} merged, {} proposed, {} by name, {} rejected, {} cross-domain, {} skipped incompatible, {} mixed restrictions, {} model unavailable, {} model errors, binding {:?}) | types({} scanned, {} reclassified) | predicates({} scanned, {} aliased, {} proposed, {} registered, {} unverifiable, {} contributors checked, {} max per name) | embeddings({} scanned, {} embedded, {} failed) | recovery({} examined, {} requeued, {} too recent, {} out of attempts)",
             self.entity_hygiene.scanned,
             self.entity_hygiene.retired,
             self.entity_hygiene.relationships_deleted,
@@ -247,6 +250,7 @@ impl std::fmt::Display for MaintenanceSweepResult {
             self.identity.candidates_evaluated,
             self.identity.auto_merged,
             self.identity.proposed,
+            self.identity.named,
             self.identity.rejected,
             self.identity.cross_domain_pairs,
             self.identity.skipped_incompatible,

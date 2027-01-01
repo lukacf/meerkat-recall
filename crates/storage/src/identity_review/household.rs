@@ -1,5 +1,5 @@
 //! Request-local household views. A designation can affect search order.
-//! Only a currently authorized direct edge can combine person records.
+//! Only a currently authorized direct edge can combine records.
 mod batch;
 mod cache;
 pub(crate) mod changes;
@@ -232,8 +232,9 @@ impl<'a> Household<'a> {
         Ok(view)
     }
 
-    /// Only rank already authorized results. Designation applies to every
-    /// entity type, while direct links remain specific to people.
+    /// Only rank already authorized results. Designation and direct links
+    /// apply to every entity type: schools and companies collect one record
+    /// per document just as people do.
     pub fn preferred(&self, view: &EntityView) -> bool {
         !view.linked_records.is_empty() || self.named_anchor(&view.entity)
     }
@@ -468,8 +469,7 @@ impl<'a> Household<'a> {
         else {
             return Ok(None);
         };
-        if row.entity_type.as_str() != "person"
-            || is_source_inventory_entity(&row)
+        if is_source_inventory_entity(&row)
             || self
                 .attribution
                 .is_some_and(|name| !entity_is_attributed_to(&row, name))
@@ -688,34 +688,32 @@ impl<'a> Household<'a> {
     async fn resolve_with_limit(&mut self, row: Entity, limit: usize) -> StorageResult<EntityView> {
         if let Some(client) = self.storage {
             self.ranked_anchor |= self.anchors.contains(&row.base.id);
-            if row.entity_type.as_str() == "person" {
-                if limit == usize::MAX {
-                    Box::pin(self.load_group(client, &row.base.id, false)).await?;
-                } else {
-                    self.search_group(client, &row.base.id).await?;
-                    if self.partial.contains(&row.base.id) {
-                        let mut view = EntityView::from(row);
-                        view.linked_records_partial = Some(true);
-                        if let Some(progress) = self
-                            .progress
-                            .as_ref()
-                            .filter(|group| group.anchor.base.id == view.entity.base.id)
-                        {
-                            view.linked_records = progress
-                                .members
-                                .iter()
-                                .take(limit)
-                                .map(|(row, citations)| Original::new(row, citations))
-                                .collect();
-                        }
-                        return Ok(view);
+            if limit == usize::MAX {
+                Box::pin(self.load_group(client, &row.base.id, false)).await?;
+            } else {
+                self.search_group(client, &row.base.id).await?;
+                if self.partial.contains(&row.base.id) {
+                    let mut view = EntityView::from(row);
+                    view.linked_records_partial = Some(true);
+                    if let Some(progress) = self
+                        .progress
+                        .as_ref()
+                        .filter(|group| group.anchor.base.id == view.entity.base.id)
+                    {
+                        view.linked_records = progress
+                            .members
+                            .iter()
+                            .take(limit)
+                            .map(|(row, citations)| Original::new(row, citations))
+                            .collect();
                     }
+                    return Ok(view);
                 }
-                if let Some(root) = self.owners.get(&row.base.id) {
-                    let group = &self.groups[root];
-                    if !group.members.is_empty() {
-                        return Ok(group.view(limit));
-                    }
+            }
+            if let Some(root) = self.owners.get(&row.base.id) {
+                let group = &self.groups[root];
+                if !group.members.is_empty() {
+                    return Ok(group.view(limit));
                 }
             }
         }

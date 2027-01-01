@@ -78,7 +78,7 @@ pub async fn attach(
             continue;
         };
         if body.digest != review.input
-            || !body.sufficient
+            || !body.supports(review)
             || body.claims.len() != review.claims.len()
         {
             continue;

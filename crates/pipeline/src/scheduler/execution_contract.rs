@@ -666,6 +666,22 @@ mod tests {
     }
 
     #[test]
+    fn source_replacement_refusals_stop_retries_but_moved_inputs_can_retry() {
+        for error in [
+            StorageError::Conflict("source_erasure_shared_semantic_reference".into()),
+            StorageError::Conflict("source_support_fingerprint_changed".into()),
+            StorageError::SourceHasDependents(vec!["dependent".into()]),
+        ] {
+            let failure = anyhow::Error::new(error).context("source replacement");
+            assert_eq!(classify_failure(&failure), FailureClass::Terminal);
+        }
+        for code in ["canonical_epoch_changed", "canonical_inputs_changed"] {
+            let failure = anyhow::Error::new(StorageError::Conflict(code.into()));
+            assert_eq!(classify_failure(&failure), FailureClass::Transient);
+        }
+    }
+
+    #[test]
     fn a_refused_seal_or_format_update_is_terminal_and_other_conflicts_stay_transient() {
         use crate::scheduler::verdict_seal::is_integrity_failure;
         use elephant_storage::work_run_repository::WRITE_ONCE_CONFLICT;

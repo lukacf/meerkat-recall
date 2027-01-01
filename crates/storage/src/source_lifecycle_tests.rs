@@ -1559,6 +1559,62 @@ fn source_scrub_preserves_semantics_and_refuses_unattributed_payload() {
     assert!(after.base.provenance.sources.is_empty());
 }
 
+#[test]
+fn source_scrub_takes_only_the_removed_evidence_out_of_a_truth_slot() {
+    let (revision, node, kept_revision, kept_node) = (
+        RecordId::new_v4(TableName::DocRevision),
+        RecordId::new_v4(TableName::DocNode),
+        RecordId::new_v4(TableName::DocRevision),
+        RecordId::new_v4(TableName::DocNode),
+    );
+    let evidence = |revision: &RecordId, node: &RecordId| {
+        serde_json::json!({"assertion": RecordId::new_v4(TableName::Assertion),
+            "span": {"revision": revision, "node": node, "start": 0, "end": 4,
+                "quote_hash": "0000"},
+            "time_basis": "observed_at", "time_value": Utc::now()})
+    };
+    let claim = || RecordId::new_v4(TableName::Rel).to_string();
+    let (shared, own, retired) = (claim(), claim(), RecordId::new_v4(TableName::Rel));
+    let mut slot = serde_json::to_value(BaseFields::new(
+        RecordId::new_v4(TableName::TruthSlot),
+        "erase-a".into(),
+        "test".into(),
+    ))
+    .unwrap();
+    slot.as_object_mut().unwrap().extend(
+        serde_json::json!({
+            "slot_key": "k", "slot_type": "rel", "subject_entity": "entity:x",
+            "predicate_id": "p", "computed_at": Utc::now(), "security_hash": "h",
+            "current_values": [
+                {"claim_id": shared, "confidence": 0.9, "status": "approved",
+                 "evidence": [evidence(&revision, &node), evidence(&kept_revision, &kept_node)]},
+                {"claim_id": own, "confidence": 0.8, "status": "approved",
+                 "evidence": [evidence(&revision, &node)]},
+                {"claim_id": retired.to_string(), "confidence": 0.7, "status": "approved",
+                 "evidence": [evidence(&kept_revision, &kept_node)]},
+            ],
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let slot: elephant_types::records::TruthSlot = serde_json::from_value(slot).unwrap();
+    let mut row = CanonicalRecord::TruthSlot(Box::new(slot.clone()));
+    let removed = BTreeSet::from([revision.id(), node.id(), retired.id()]);
+    assert!(scrub_source_lineage(&mut row, &removed).unwrap());
+    let CanonicalRecord::TruthSlot(after) = row else {
+        unreachable!()
+    };
+    assert!(after.stale && after.stale_reason.is_some());
+    assert_eq!(after.current_values.len(), 1);
+    assert_eq!(after.current_values[0].claim_id, shared);
+    assert_eq!(after.current_values[0].evidence.len(), 1);
+    // A slot that does not name what is removed keeps its state.
+    let mut row = CanonicalRecord::TruthSlot(Box::new(slot));
+    let other = BTreeSet::from([RecordId::new_v4(TableName::DocNode).id()]);
+    assert!(!scrub_source_lineage(&mut row, &other).unwrap());
+}
+
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."

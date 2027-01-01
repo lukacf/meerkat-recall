@@ -1920,7 +1920,7 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "elephant"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1940,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-api"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1985,7 +1985,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-auth"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-benchmarks"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-calibration"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-db"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "chrono",
  "elephant-types",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-dev-readiness"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-e2e"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2112,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-embeddings"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "async-trait",
  "elephant-db",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-extensions"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "elephant-identity",
  "elephant-types",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-identity"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-knowledge-views"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "chrono",
  "elephant-migrations",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-mcp"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-migrations"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "chrono",
  "elephant-storage",
@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-outbox"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2251,7 +2251,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-pipeline"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-pipeline-bin"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-policy"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "elephant-types",
  "proptest",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-scenarios"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-storage"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "elephant-types"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "chrono",
  "derive_more",
@@ -4758,7 +4758,7 @@ dependencies = [
 
 [[package]]
 name = "meerkat-recall-bin"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9753,7 +9753,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "clap",

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.6] - 2027-01-01
+
+### Fixed
+
+- Keep records backed by a published historical import readable while a newer
+  revision is pending or refused. A completed replacement, retraction or erasure
+  still invalidates the old evidence.
+- Remove retired evidence and unsupported values from truth slots and mark
+  affected slots stale for recomputation.
+- Stop retrying source replacements blocked by shared semantic references,
+  changed support fingerprints or dependent sources. Resolve the underlying
+  conflict before submitting the replacement again.
+- Let predicate maintenance finish when a retired entry still owns its name.
+  The retired predicate stays retired.
+- Skip redundant checks on unmerged entity links in assertion searches without
+  an attribution filter. Redirects and attribution still require readable entities.
+- Match every search word across event titles and summaries in any order.
+  Rank matches before paging, with recent and upcoming events first, older
+  events newest first and undated events last.
+
+### Upgrade
+
+- This patch adds no schema migration. Restart paginated event searches after
+  upgrading so that each page uses the new ordering.
+
 ## [0.9.5] - 2026-12-30
 
 ### Upgrade

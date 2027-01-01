@@ -228,6 +228,55 @@ async fn memo_and_no_memo_readers_agree_and_identical_payloads_decode_once() {
     }
 }
 
+/// A newer revision accepted and then refused moves the head and publishes nothing:
+/// what rests on the published import must stay readable. Retracting it must not.
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep each fixture store alive through every head it is given."
+)]
+async fn an_unpublished_replacement_keeps_the_import_it_would_replace() {
+    for embedded in [true, false] {
+        let f = fixture(embedded).await;
+        let published = f.manifests[1].publication.revision_id.clone();
+        let head = |desired: Option<&str>, lifecycle| SourceHead {
+            space_id: "s".into(),
+            source_id: f.source.clone(),
+            generation: "accepted-later".into(),
+            desired_revision: desired.map(Into::into),
+            published_revision: Some(published.clone()),
+            operation_id: "refused".into(),
+            lifecycle,
+            updated_at: Utc::now(),
+        };
+        for (next, readable) in [
+            (head(Some("next"), SourceVisibility::Active), true),
+            // The same revision under another generation is not this import's publication.
+            (head(Some(&published), SourceVisibility::Active), false),
+            (head(None, SourceVisibility::Active), false),
+            (head(None, SourceVisibility::Retracted), false),
+            (head(Some("next"), SourceVisibility::Erasing), false),
+            (head(Some("next"), SourceVisibility::Erased), false),
+        ] {
+            put(
+                &f.client,
+                "source_head",
+                &head_key("s", &f.source),
+                &next,
+                &f.source,
+            )
+            .await;
+            let reader = ReadEligibility::new(f.client.clone());
+            let current = reader.current_support("s", &f.record).await;
+            assert_eq!(
+                current.is_ok_and(|support| support == vec![f.supports[1].clone()]),
+                readable,
+                "{next:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[expect(
     clippy::significant_drop_tightening,

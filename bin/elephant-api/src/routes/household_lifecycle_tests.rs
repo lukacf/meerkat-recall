@@ -1,5 +1,5 @@
-//! A pending revision can invalidate a review receipt and an import receipt
-//! independently. Keep the person and unrelated claims visible on both APIs.
+//! A pending revision invalidates source-bound reviews, but leaves the published
+//! import readable. Check the exact surviving claims on both APIs.
 use super::*;
 use elephant_mcp::handlers::{
     assertions::SearchAssertionsHandler, GetEntityHandler, SearchEntitiesHandler, ToolDispatcher,
@@ -45,7 +45,8 @@ async fn check_surfaces(
     anchor: &RecordId,
     copies: &[(RecordId, RecordId)],
     phase: &str,
-    expected: usize,
+    expected_links: usize,
+    hidden_claims: &[usize],
 ) {
     let owner = caller("owner", PrincipalKind::Human, SCOPES, 5);
     let query = json!({"query":"Jordan","limit":20,"use_vector":false});
@@ -76,7 +77,7 @@ async fn check_surfaces(
     ] {
         assert_eq!(row["id"], json!(anchor), "{phase}: {row}");
         let links = row["linked_records"].as_array().unwrap();
-        assert_eq!(links.len(), expected, "{phase}: {row}");
+        assert_eq!(links.len(), expected_links, "{phase}: {row}");
         assert!(links
             .iter()
             .any(|link| link["id"] == json!(copies.last().unwrap().0)));
@@ -93,13 +94,13 @@ async fn check_surfaces(
     let tool = tool(storage, "search_assertions", query).await;
     for results in [&claims["results"], &tool["data"]["items"]] {
         let rows = results.as_array().unwrap();
-        assert!(
-            rows.iter()
-                .any(|row| row["id"] == json!(copies.last().unwrap().1)),
-            "{phase}: {results}"
-        );
-        if expected == 1 {
-            assert_eq!(rows.len(), 1, "{phase}: {results}");
+        assert_eq!(rows.len(), copies.len() - hidden_claims.len(), "{phase}");
+        for (index, (_, claim)) in copies.iter().enumerate() {
+            assert_eq!(
+                rows.iter().any(|row| row["id"] == json!(claim)),
+                !hidden_claims.contains(&index),
+                "{phase}: claim {index}"
+            );
         }
     }
 }
@@ -354,6 +355,7 @@ async fn lifecycle() {
         &copies,
         "published",
         13,
+        &[],
     ))
     .await;
 
@@ -373,8 +375,16 @@ async fn lifecycle() {
     .await;
     Box::pin(race_publication(&storage, &anchor)).await;
     let accepted = Box::pin(update_during_search(&storage, &app, &owner, &anchor)).await;
+    // The native rewrite of claim 1 has its own authority. All untouched
+    // claims still refer to published imports, including the pending ones.
     Box::pin(check_surfaces(
-        &storage, &app, &anchor, &copies, "accepted", 1,
+        &storage,
+        &app,
+        &anchor,
+        &copies,
+        "accepted",
+        1,
+        &[1],
     ))
     .await;
     assert!(
@@ -407,21 +417,39 @@ async fn lifecycle() {
     let head = repo.head(SPACE, source).await.unwrap().unwrap();
     assert_eq!(head.published_revision, accepted.desired_revision);
     Box::pin(check_surfaces(
-        &storage, &app, &anchor, &copies, "replaced", 1,
+        &storage,
+        &app,
+        &anchor,
+        &copies,
+        "replaced",
+        1,
+        &[0, 1],
     ))
     .await;
     Box::pin(repo.retract(mutation(&repo, source, "delete").await))
         .await
         .unwrap();
     Box::pin(check_surfaces(
-        &storage, &app, &anchor, &copies, "deleted", 1,
+        &storage,
+        &app,
+        &anchor,
+        &copies,
+        "deleted",
+        1,
+        &[0, 1],
     ))
     .await;
     Box::pin(repo.erase_live(mutation(&repo, source, "erase").await))
         .await
         .unwrap();
     Box::pin(check_surfaces(
-        &storage, &app, &anchor, &copies, "erased", 1,
+        &storage,
+        &app,
+        &anchor,
+        &copies,
+        "erased",
+        1,
+        &[0, 1],
     ))
     .await;
 }

@@ -2,14 +2,22 @@
 //! import readable. Check the exact surviving claims on both APIs.
 use super::*;
 use elephant_mcp::handlers::{
-    assertions::SearchAssertionsHandler, GetEntityHandler, SearchEntitiesHandler, ToolDispatcher,
-    UnifiedSearchHandler,
+    assertions::SearchAssertionsHandler, GetEntityHandler, GetEntityWithRelationsHandler,
+    SearchEntitiesHandler, ToolDispatcher, UnifiedSearchHandler,
 };
+use elephant_storage::RelRepository;
 use elephant_storage::{
     source_publication_manifest::metadata_fixture::publish_metadata_revision, AcceptSourceRevision,
     SourceMutation, SourcePublicationRepository, SourceRepository,
 };
-use elephant_types::{publication::SourcePrecondition, records::SourceType};
+use elephant_types::{
+    publication::SourcePrecondition,
+    records::{
+        predicate::{Cardinality, PredicateSemantics, SemanticsStatus},
+        rel::{ClaimStatus, Rel},
+        SourceType,
+    },
+};
 
 const SCOPES: &[&str] = &[
     "read:entity",
@@ -32,6 +40,7 @@ async fn tool(storage: &StorageClient, name: &'static str, params: Value) -> Val
     tools.register(SearchEntitiesHandler::new(storage.clone()));
     tools.register(UnifiedSearchHandler::new(storage.clone()));
     tools.register(GetEntityHandler::new(storage.clone()));
+    tools.register(GetEntityWithRelationsHandler::new(storage.clone()));
     tools.register(SearchAssertionsHandler::new(storage.clone()));
     tokio::spawn(async move { Box::pin(tools.execute(name, params)).await })
         .await
@@ -103,6 +112,80 @@ async fn check_surfaces(
             );
         }
     }
+}
+
+/// Opening a joined record shows what every readable original relates to.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the fixture and its repository handles alive through all assertions"
+)]
+async fn check_connections(
+    storage: &StorageClient,
+    anchor: &RecordId,
+    copies: &[(RecordId, RecordId)],
+    expected: usize,
+) {
+    // Two documents say the same thing about two copies. The joined record
+    // says it once, and names the other end. Several schools do not
+    // contradict each other, so neither statement shows as disputed.
+    elephant_storage::PredicateRegistryRepository::new(storage.clone())
+        .upsert_semantics(
+            SPACE,
+            "attends",
+            PredicateSemantics {
+                cardinality: Cardinality::Many,
+                ..PredicateSemantics::default()
+            },
+            SemanticsStatus::Configured,
+            "",
+        )
+        .await
+        .unwrap();
+    for from in [anchor, &copies.last().unwrap().0] {
+        let base = |table| BaseFields::new(RecordId::new_v4(table), SPACE.into(), "test".into());
+        let school = EntityRepository::new(storage.clone())
+            .create(Entity::new(
+                base(TableName::Entity),
+                EntityType::new("org"),
+                "Elm School".into(),
+            ))
+            .await
+            .unwrap();
+        RelRepository::new(storage.clone())
+            .create(Rel {
+                base: base(TableName::Rel),
+                subject: Link::new(from.clone()),
+                object: Link::new(school.base.id),
+                rel_type: "attends".into(),
+                status: ClaimStatus::Disputed,
+                confidence: 0.9,
+                validity_window: None,
+                evidence: Vec::new(),
+                temporal_audit: None,
+            })
+            .await
+            .unwrap();
+    }
+    let open = tool(storage, "get_entity_with_relations", json!({"id":anchor})).await;
+    assert_eq!(
+        open["data"]["entity"]["linked_records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        expected,
+        "{open}"
+    );
+    let outgoing = open["data"]["outgoing_relations"].as_array().unwrap();
+    assert_eq!(outgoing.len(), 1, "{open}");
+    assert_eq!(outgoing[0]["out_name"], "Elm School", "{open}");
+    assert_eq!(outgoing[0]["status"], "candidate", "{open}");
+    let raw = tool(
+        storage,
+        "get_entity_with_relations",
+        json!({"id":anchor,"original":true}),
+    )
+    .await;
+    assert!(raw["data"]["entity"].get("linked_records").is_none());
 }
 
 async fn mutation(
@@ -452,4 +535,5 @@ async fn lifecycle() {
         &[0, 1],
     ))
     .await;
+    Box::pin(check_connections(&storage, &anchor, &copies, 1)).await;
 }

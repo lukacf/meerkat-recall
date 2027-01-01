@@ -25,7 +25,9 @@ use elephant_storage::{
 use elephant_types::ids::TableName;
 use elephant_types::mcp_simple::CreateEntitySimpleInput;
 use elephant_types::records::entity::{EntityStatus, EntityType};
-use elephant_types::records::Entity;
+use elephant_types::records::predicate::Cardinality;
+use elephant_types::records::rel::ClaimStatus;
+use elephant_types::records::{Entity, Rel};
 use elephant_types::BaseFieldsBuilder;
 
 use crate::coercion::coerce_params;
@@ -843,6 +845,188 @@ impl ToolHandler for GetEntityHandler {
     }
 }
 
+/// Originals listed on a joined record. Each is readable by its own ID.
+const LINKED_PREVIEW: usize = 20;
+/// Distinct relationships shown on a joined record.
+const CONNECTIONS: usize = 80;
+
+/// A relationship with the names of both ends, where this reader may see them.
+#[derive(Debug, Serialize)]
+struct Connection {
+    #[serde(flatten)]
+    rel: Rel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    out_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectedEntity {
+    entity: EntityView,
+    outgoing_relations: Vec<Connection>,
+    incoming_relations: Vec<Connection>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    relations_truncated: bool,
+}
+
+/// The relationships of one record, or of every record joined into one. Each
+/// document states them again, so a joined record shows each statement once:
+/// the best readable copy. Single records keep every row.
+async fn connections(
+    ctx: &ToolContext,
+    repo: &EntityRepository,
+    space: &str,
+    ids: &[elephant_types::RecordId],
+) -> McpResult<(Vec<Connection>, Vec<Connection>, bool)> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let failed = |e: elephant_storage::StorageError| McpError::ExecutionError(e.to_string());
+    let own: BTreeSet<_> = ids.iter().collect();
+    let joined = ids.len() > 1;
+    let mut rels = repo.relations_touching(space, ids).await.map_err(failed)?;
+    rels.retain(|rel| !(joined && own.contains(rel.subject.id()) && own.contains(rel.object.id())));
+    let ends: BTreeSet<_> = rels
+        .iter()
+        .flat_map(|rel| [rel.subject.id().clone(), rel.object.id().clone()])
+        .collect();
+    let ends: Vec<_> = ends.into_iter().collect();
+    let mut names = HashMap::new();
+    for chunk in ends.chunks(256) {
+        for row in repo.get_many(space, chunk, false).await.map_err(failed)? {
+            names.insert(row.base.id.clone(), row);
+        }
+    }
+    let name = |id: &elephant_types::RecordId| {
+        names.get(id).map_or_else(
+            || id.to_string(),
+            |row| elephant_storage::identity_review::normalized_name(&row.display_name),
+        )
+    };
+    let standing = |rel: &Rel| match rel.status {
+        ClaimStatus::Approved => 0,
+        ClaimStatus::Candidate => 1,
+        ClaimStatus::Disputed => 2,
+        _ => 3,
+    };
+    rels.sort_by(|a, b| {
+        standing(a)
+            .cmp(&standing(b))
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+            .then_with(|| b.base.created_at.cmp(&a.base.created_at))
+            .then_with(|| a.base.id.cmp(&b.base.id))
+    });
+    let mut truncated = false;
+    let visible = if joined {
+        // Statements in order of their best copy. When that copy is not
+        // readable here, the next one may be.
+        let mut order = Vec::new();
+        let mut statements: BTreeMap<_, std::collections::VecDeque<Rel>> = BTreeMap::new();
+        for rel in rels {
+            let outgoing = own.contains(rel.subject.id());
+            let other = name(if outgoing {
+                rel.object.id()
+            } else {
+                rel.subject.id()
+            });
+            // "has_class" and "has class" are one relationship.
+            let key = (
+                outgoing,
+                rel.rel_type.to_lowercase().replace('_', " "),
+                other,
+            );
+            if !statements.contains_key(&key) {
+                order.push(key.clone());
+            }
+            statements.entry(key).or_default().push_back(rel);
+        }
+        let mut shown: BTreeMap<usize, Rel> = BTreeMap::new();
+        let mut open: Vec<usize> = (0..order.len()).collect();
+        while !open.is_empty() && shown.len() < CONNECTIONS {
+            let batch: Vec<_> = open
+                .drain(..open.len().min(CONNECTIONS - shown.len()))
+                .collect();
+            let mut tried = HashMap::new();
+            let mut rows = Vec::new();
+            for index in batch {
+                if let Some(rel) = statements
+                    .get_mut(&order[index])
+                    .and_then(std::collections::VecDeque::pop_front)
+                {
+                    tried.insert(rel.base.id.clone(), index);
+                    rows.push(rel);
+                }
+            }
+            for rel in crate::current_read::filter(ctx, rows, "read:relationship").await? {
+                if let Some(index) = tried.remove(&rel.base.id) {
+                    shown.insert(index, rel);
+                }
+            }
+            open.extend(
+                tried
+                    .into_values()
+                    .filter(|index| !statements[&order[*index]].is_empty()),
+            );
+            open.sort_unstable();
+        }
+        truncated = !open.is_empty();
+        shown.into_values().collect()
+    } else {
+        crate::current_read::filter(ctx, rels, "read:relationship").await?
+    };
+    let readable = |id: &elephant_types::RecordId| {
+        names
+            .get(id)
+            .filter(|row| {
+                household::authorized(&row.base, |base, scope| {
+                    crate::current_read::authorized(ctx, base, scope)
+                })
+            })
+            .map(|row| row.display_name.clone())
+    };
+    // "Disputed" on a relationship that may have several values only says that
+    // nothing has confirmed it a second time. A child's two parents do not
+    // contradict each other.
+    let mut many = BTreeMap::new();
+    for rel in &visible {
+        if rel.status == ClaimStatus::Disputed && !many.contains_key(&rel.rel_type) {
+            let rule =
+                elephant_storage::PredicateRegistryRepository::new(repo.storage_client().clone())
+                    .find_by_predicate_id(space, &rel.rel_type)
+                    .await
+                    .map_err(failed)?;
+            let several = rule
+                .and_then(|row| row.semantics)
+                .is_some_and(|rule| rule.cardinality == Cardinality::Many);
+            many.insert(rel.rel_type.clone(), several);
+        }
+    }
+    let (mut outgoing, mut incoming) = (Vec::new(), Vec::new());
+    for mut rel in visible {
+        if rel.status == ClaimStatus::Disputed && many.get(&rel.rel_type) == Some(&true) {
+            rel.status = ClaimStatus::Candidate;
+        }
+        let connection = Connection {
+            in_name: readable(rel.subject.id()),
+            out_name: readable(rel.object.id()),
+            rel,
+        };
+        // A record related to itself appears on both sides, as before.
+        if own.contains(connection.rel.subject.id()) {
+            if own.contains(connection.rel.object.id()) {
+                incoming.push(Connection {
+                    rel: connection.rel.clone(),
+                    in_name: connection.in_name.clone(),
+                    out_name: connection.out_name.clone(),
+                });
+            }
+            outgoing.push(connection);
+        } else {
+            incoming.push(connection);
+        }
+    }
+    Ok((outgoing, incoming, truncated))
+}
+
 /// Handler for `get_entity_with_relations` tool.
 pub struct GetEntityWithRelationsHandler {
     repo: EntityRepository,
@@ -866,7 +1050,9 @@ impl ToolHandler for GetEntityWithRelationsHandler {
 
     fn description(&self) -> &'static str {
         concat!(
-            "Get an entity with its relationships.\n\n",
+            "Get an entity with its relationships. A record joined from several ",
+            "documents shows the relationships of all of them, one per distinct ",
+            "statement, with the names of both ends.\n\n",
             "Example:\n",
             r#"{ "id": "entity:f47ac10b-58cc-4372-a567-0e02b2c3d479" }"#,
         )
@@ -880,13 +1066,18 @@ impl ToolHandler for GetEntityWithRelationsHandler {
                 "id": {
                     "type": "string",
                     "description": "Entity ID"
-                }
+                },
+                "original": {"type":"boolean","description":"Return the physical record without resolving household links."}
             }
         })
     }
 
     async fn execute(&self, ctx: &ToolContext, params: Value) -> McpResult<Value> {
         let params = coerce_params(params, &self.input_schema());
+        let original = params
+            .get("original")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let input: GetEntityInput = serde_json::from_value(params)
             .map_err(|e| McpError::InvalidParameters(e.to_string()))?;
 
@@ -899,40 +1090,45 @@ impl ToolHandler for GetEntityWithRelationsHandler {
 
         let rid = parse_id(&input.id, TableName::Entity)
             .map_err(|e| McpError::InvalidParameters(e.to_string()))?;
-        match self.repo.get_with_relations(&space_id, &rid).await {
-            Ok(Some(mut entity)) => {
+        match self.repo.get(&space_id, &rid).await {
+            Ok(Some(entity)) => {
                 if let Err(reason) =
                     ctx.authz
-                        .authorize_record_read(&ctx.principal, &entity.entity, "read:entity")
+                        .authorize_record_read(&ctx.principal, &entity, "read:entity")
                 {
                     let response: ToolResponse<()> =
                         ToolResponse::error(format!("Access denied: {reason}"));
                     return serde_json::to_value(response)
                         .map_err(|e| McpError::ExecutionError(e.to_string()));
                 }
-                entity.entity =
-                    crate::current_read::require(ctx, entity.entity, "read:entity").await?;
-
-                let outgoing_relations = crate::current_read::filter(
-                    ctx,
-                    entity.outgoing_relations,
-                    "read:relationship",
+                let entity = crate::current_read::require(ctx, entity, "read:entity").await?;
+                let allowed = identity_reader(ctx);
+                let mut people = Household::open(
+                    (!original).then_some(self.repo.storage_client()),
+                    &space_id,
+                    &allowed,
+                    None,
                 )
-                .await?;
-                let incoming_relations = crate::current_read::filter(
-                    ctx,
-                    entity.incoming_relations,
-                    "read:relationship",
-                )
-                .await?;
-
-                let entity = elephant_storage::EntityWithRelations {
-                    entity: entity.entity,
+                .await
+                .map_err(identity_error)?;
+                let mut view = people.resolve(entity).await.map_err(identity_error)?;
+                people.verify().await.map_err(identity_error)?;
+                drop(people);
+                let ids: Vec<_> = std::iter::once(view.entity.base.id.clone())
+                    .chain(view.linked_records.iter().map(|row| row.id.clone()))
+                    .collect();
+                let (outgoing_relations, incoming_relations, relations_truncated) =
+                    connections(ctx, &self.repo, &space_id, &ids).await?;
+                if view.linked_records.len() > LINKED_PREVIEW {
+                    view.linked_record_count = Some(view.linked_records.len());
+                    view.linked_records.truncate(LINKED_PREVIEW);
+                }
+                let response = ToolResponse::success(ConnectedEntity {
+                    entity: view,
                     outgoing_relations,
                     incoming_relations,
-                };
-
-                let response = ToolResponse::success(entity);
+                    relations_truncated,
+                });
                 serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
             }
             Ok(None) => {

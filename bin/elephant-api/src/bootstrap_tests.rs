@@ -180,6 +180,25 @@ async fn classified_bootstrap_creates_exact_space_and_revocable_service_grant() 
             .0,
             StatusCode::FORBIDDEN
         );
+        // The HTTP and storage limits must agree for large identity grants.
+        let identity_path = format!("/v1/spaces/{space}/grants/recall:maintenance:identity");
+        let mut targets: Vec<_> = (0..1024)
+            .map(|i| format!("anchor:identity:entity:{}", uuid::Uuid::from_u128(i)))
+            .collect();
+        targets.push("review:identity".into());
+        for expected in [StatusCode::BAD_REQUEST, StatusCode::OK] {
+            let (status, response) = call(
+                &app,
+                &bootstrap,
+                Method::PUT,
+                &identity_path,
+                space,
+                json!({"active":true,"scopes":targets,"expected_generation":null}),
+            )
+            .await;
+            assert_eq!(status, expected, "{response}");
+            targets.remove(0);
+        }
         let scopes = json!(["read:space_config", "read:entity"]);
         let grant_path = format!("/v1/spaces/{space}/grants/normal-service");
         let (status, grant) = call(

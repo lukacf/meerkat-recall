@@ -88,7 +88,7 @@ async fn put_grant(
         .0;
     if subject.trim().is_empty()
         || subject.len() > 256
-        || request.scopes.len() > 128
+        || request.scopes.len() > elephant_storage::space_grant_repository::MAX_SCOPES
         || request.scopes.iter().any(|scope| {
             scope.is_empty() || scope.len() > 128 || scope.chars().any(char::is_control)
         })

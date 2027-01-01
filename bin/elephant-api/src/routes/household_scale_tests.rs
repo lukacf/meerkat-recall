@@ -339,6 +339,7 @@ async fn seed(
             .unwrap();
             assert!(material.sufficient);
             let review = identity_review::MachineReview {
+                named: false,
                 receipt: commit_id.clone(),
                 generation: grant.generation.clone(),
                 binding: binding.clone(),

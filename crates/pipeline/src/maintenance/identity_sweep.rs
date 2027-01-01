@@ -33,6 +33,8 @@ const MAX_IDENTITY_TOKEN_FANOUT: usize = 40;
 const ENTITY_PAGE: usize = 64;
 const PENDING_PAGE: usize = 32;
 const PAIR_PROBES: usize = 64;
+/// A round of joins by name is bounded by time first, see `REVIEW_ROUND_BUDGET`.
+const NAMED_PROBES: usize = 4 * PAIR_PROBES;
 #[cfg(feature = "meerkat-extraction")]
 const IDENTITY_LLM_MAX_OUTPUT_TOKENS: u32 = 12_000;
 #[cfg(feature = "meerkat-extraction")]
@@ -221,15 +223,28 @@ pub(super) async fn prepare_identity_phase(
         let limit = config
             .max_candidates_per_sweep
             .min(config.reviews_per_round.max(1));
-        'pages: while result.pair_probes < PAIR_PROBES {
-            let page = window.page(PAIR_PROBES - result.pair_probes, &mut next);
+        // Joins by name ask no model. They neither use up the reviews nor
+        // wait behind them, so a round looks further than it could review.
+        let probes = if round.names() {
+            NAMED_PROBES
+        } else {
+            PAIR_PROBES
+        };
+        'pages: while result.pair_probes < probes {
+            let page = window.page((probes - result.pair_probes).min(PAIR_PROBES), &mut next);
             if page.is_empty() {
                 break;
             }
             let candidates = round
                 .anchor_pairs(storage, space_id, page, &mut result)
                 .await?;
-            for ids in candidates {
+            for (ids, by_name) in candidates {
+                if !by_name && result.proposed - result.named >= limit {
+                    if probes == PAIR_PROBES {
+                        break 'pages;
+                    }
+                    continue;
+                }
                 Box::pin(evaluate_pair_isolated(
                     planning,
                     storage,
@@ -241,9 +256,7 @@ pub(super) async fn prepare_identity_phase(
                     &mut result,
                 ))
                 .await?;
-                if result.proposed >= limit
-                    || (result.proposed > 0 && started.elapsed() >= super::REVIEW_ROUND_BUDGET)
-                {
+                if result.proposed > 0 && started.elapsed() >= super::REVIEW_ROUND_BUDGET {
                     break 'pages;
                 }
             }
@@ -2673,6 +2686,127 @@ mod tests {
         }
     }
 
+    /// A name on the administrator's list joins without a model or a passage,
+    /// for every type. A given name alone does not, and the join ends with the
+    /// listing.
+    #[tokio::test]
+    async fn a_listed_name_joins_without_a_model_until_it_is_unlisted() {
+        use elephant_storage::identity_review::{household::Household, REVIEWER};
+        use elephant_storage::space_grant_repository::SpaceGrantRepository;
+        const SPACE: &str = "test_space";
+        for embedded in [true, false] {
+            let storage = identity_review_fixture(embedded).await;
+            let repo = EntityRepository::new(storage.clone());
+            let mut school = make_entity("Elm School", EntityType::new("org"));
+            school.summary = Some("School in Northtown".into());
+            let school = repo.create(school).await.unwrap();
+            let mut person = make_entity("Jordan Example", EntityType::new("person"));
+            person.aliases.push("Jordan".into());
+            let person = repo.create(person).await.unwrap();
+            let mut copies = Vec::new();
+            for (name, kind) in [
+                ("elm  school", "topic"),
+                ("Jordan Example", "person"),
+                ("Jordan", "person"),
+                ("Jordan Example", "topic"),
+            ] {
+                let mut copy = make_entity(name, EntityType::new(kind));
+                copy.base.security.policy_id = "household-v1".into();
+                copies.push(repo.create(copy).await.unwrap());
+            }
+            let grants = SpaceGrantRepository::new(storage.clone());
+            let first = delegate_anchor(&grants, &school).await;
+            let mut listed = first.clone();
+            for row in [&school, &person] {
+                listed
+                    .scopes
+                    .insert(format!("anchor:identity:{}", row.base.id));
+                listed
+                    .scopes
+                    .insert(format!("name:identity:{}", row.base.id));
+            }
+            let listed = grants
+                .replace(listed, Some(&first.generation))
+                .await
+                .unwrap();
+            let plan = PlanningTruthMaintenanceStorage::new(storage.clone(), SPACE, None)
+                .await
+                .unwrap();
+            let round = machine::Round::new(&plan, &storage, SPACE, "identity_sweep")
+                .await
+                .unwrap();
+            let binding = identity_model_binding(&storage, SPACE)
+                .await
+                .unwrap()
+                .binding
+                .unwrap();
+            let mut output = IdentitySweepResult::default();
+            for (copy, target) in copies.iter().zip([&school, &person, &person, &person]) {
+                let pair = current_pair(&plan, SPACE, &copy.base.id, &target.base.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Box::pin(machine::review(
+                    &plan,
+                    &storage,
+                    &pair,
+                    &listed,
+                    &binding,
+                    &round.receipt,
+                    &mut output,
+                    |_| async { panic!("a listed name needs no model") },
+                ))
+                .await
+                .unwrap();
+            }
+            assert_eq!((output.proposed, output.named), (2, 2));
+            Box::pin(plan.commit("identity_sweep", SPACE, &serde_json::json!({}), &output))
+                .await
+                .unwrap();
+            let mut view = Household::open(Some(&storage), SPACE, &|_| true, None)
+                .await
+                .unwrap();
+            for (copy, target) in copies
+                .iter()
+                .zip([Some(&school), Some(&person), None, None])
+            {
+                let found = view.resolve(copy.clone()).await.unwrap();
+                assert_eq!(
+                    found.entity.base.id,
+                    target.map_or(&copy.base.id, |row| &row.base.id).clone()
+                );
+            }
+            view.verify().await.unwrap();
+            // A reader who may not see the copy does not learn of it.
+            let hidden = |base: &BaseFields| base.id != copies[0].base.id;
+            let mut narrow = Household::open(Some(&storage), SPACE, &hidden, None)
+                .await
+                .unwrap();
+            assert!(narrow
+                .resolve(school.clone())
+                .await
+                .unwrap()
+                .linked_records
+                .is_empty());
+            let current = grants.get(SPACE, REVIEWER).await.unwrap().unwrap();
+            let mut unlisted = current.clone();
+            unlisted
+                .scopes
+                .remove(&format!("name:identity:{}", school.base.id));
+            grants
+                .replace(unlisted, Some(&current.generation))
+                .await
+                .unwrap();
+            let mut after = Household::open(Some(&storage), SPACE, &|_| true, None)
+                .await
+                .unwrap();
+            for (row, joined) in [(&school, false), (&person, true)] {
+                let found = after.resolve(row.clone()).await.unwrap();
+                assert_eq!(!found.linked_records.is_empty(), joined);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn delegated_review_is_blind_private_direct_and_revocable() {
         use elephant_storage::identity_review;
@@ -2682,11 +2816,13 @@ mod tests {
         for embedded in [true, false] {
             let storage = identity_review_fixture(embedded).await;
             let repo = EntityRepository::new(storage.clone());
-            let mut imported = make_entity("Jordan Example", EntityType::new("person"));
+            // Schools and companies collect copies exactly as people do.
+            let kind = || EntityType::new(if embedded { "person" } else { "org" });
+            let mut imported = make_entity("Jordan Example", kind());
             imported.summary = Some("Parent of Alex at Elm school".into());
             imported.aliases.push("J. Example".into());
             let anchor = repo.create(imported).await.unwrap();
-            let mut new = make_entity("Jordan Example", EntityType::new("person"));
+            let mut new = make_entity("Jordan Example", kind());
             new.base.security.policy_id = "household-v1".into();
             new.base.security.level = 2;
             let other = repo.create(new).await.unwrap();
@@ -2743,13 +2879,11 @@ mod tests {
             let grant = delegate_anchor(&grants, &anchor).await;
             let mut copies = Vec::new();
             for index in 0..5 {
-                let mut copy = make_entity("  j.   EXAMPLE ", EntityType::new("person"));
+                let mut copy = make_entity("  j.   EXAMPLE ", kind());
                 copy.base.created_at = chrono::Utc::now() + chrono::Duration::seconds(index + 1);
                 copies.push(repo.create(copy).await.unwrap().base.id);
             }
-            repo.create(make_entity("Example", EntityType::new("person")))
-                .await
-                .unwrap();
+            repo.create(make_entity("Example", kind())).await.unwrap();
             let plan = PlanningTruthMaintenanceStorage::new(storage.clone(), SPACE, None)
                 .await
                 .unwrap();
@@ -2773,7 +2907,8 @@ mod tests {
                 .unwrap();
             assert_eq!(stats.entities_scanned, 6);
             assert_eq!(nominations.len(), 6);
-            for (pair, id) in nominations.iter().zip(copies.iter().rev()) {
+            for ((pair, by_name), id) in nominations.iter().zip(copies.iter().rev()) {
+                assert!(!by_name);
                 assert_eq!(
                     ordered_pair_key(&pair.0, &pair.1),
                     ordered_pair_key(id, &anchor.base.id)
@@ -2992,10 +3127,48 @@ mod tests {
             .await
             .unwrap();
             assert!(unchanged.is_empty());
-            let mut revoked = grant.clone();
+            // Naming one more target takes nothing back. Dropping the target
+            // this pair was judged against does.
+            let scope = format!("anchor:identity:{}", anchor.base.id);
+            let mut wider = grant.clone();
+            wider
+                .scopes
+                .insert(format!("anchor:identity:{}", copies[0]));
+            let wider = grants
+                .replace(wider, Some(&grant.generation))
+                .await
+                .unwrap();
+            assert_ne!(wider.generation, grant.generation);
+            let mut narrower = wider.clone();
+            narrower.scopes.remove(&scope);
+            let mut kept = grant.clone();
+            for (delegation, split) in [(narrower, false), (wider, true)] {
+                let current = grants
+                    .get(SPACE, identity_review::REVIEWER)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut reader = Household::open(Some(&storage), SPACE, &|_| true, None)
+                    .await
+                    .unwrap();
+                let view = reader.resolve(other.clone()).await.unwrap();
+                assert_eq!(view.linked_records.is_empty(), split);
+                assert_eq!(
+                    identity_review::decision(&storage, SPACE, &key, &|_| true)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    !split
+                );
+                kept = grants
+                    .replace(delegation, Some(&current.generation))
+                    .await
+                    .unwrap();
+            }
+            let mut revoked = kept.clone();
             revoked.active = false;
             grants
-                .replace(revoked, Some(&grant.generation))
+                .replace(revoked, Some(&kept.generation))
                 .await
                 .unwrap();
             assert!(people.verify().await.is_err());

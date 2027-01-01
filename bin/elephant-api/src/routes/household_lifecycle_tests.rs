@@ -2,14 +2,22 @@
 //! import readable. Check the exact surviving claims on both APIs.
 use super::*;
 use elephant_mcp::handlers::{
-    assertions::SearchAssertionsHandler, GetEntityHandler, SearchEntitiesHandler, ToolDispatcher,
-    UnifiedSearchHandler,
+    assertions::SearchAssertionsHandler, GetEntityHandler, GetEntityWithRelationsHandler,
+    SearchEntitiesHandler, ToolDispatcher, UnifiedSearchHandler,
 };
+use elephant_storage::RelRepository;
 use elephant_storage::{
     source_publication_manifest::metadata_fixture::publish_metadata_revision, AcceptSourceRevision,
     SourceMutation, SourcePublicationRepository, SourceRepository,
 };
-use elephant_types::{publication::SourcePrecondition, records::SourceType};
+use elephant_types::{
+    publication::SourcePrecondition,
+    records::{
+        predicate::{Cardinality, PredicateSemantics, SemanticsStatus},
+        rel::{ClaimStatus, Rel},
+        SourceType,
+    },
+};
 
 const SCOPES: &[&str] = &[
     "read:entity",
@@ -21,17 +29,31 @@ const SCOPES: &[&str] = &[
     "read:relationship",
 ];
 
+async fn tool(storage: &StorageClient, name: &'static str, params: Value) -> Value {
+    Box::pin(tool_without(storage, name, params, "")).await
+}
+
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep the fixture and its repository handles alive through all assertions"
 )]
-async fn tool(storage: &StorageClient, name: &'static str, params: Value) -> Value {
+async fn tool_without(
+    storage: &StorageClient,
+    name: &'static str,
+    params: Value,
+    missing: &str,
+) -> Value {
     let mut ctx = household_tool_context(storage);
-    ctx.principal.scopes = SCOPES.iter().map(|s| (*s).to_owned()).collect();
+    ctx.principal.scopes = SCOPES
+        .iter()
+        .filter(|s| **s != missing)
+        .map(|s| (*s).to_owned())
+        .collect();
     let mut tools = ToolDispatcher::new(ctx);
     tools.register(SearchEntitiesHandler::new(storage.clone()));
     tools.register(UnifiedSearchHandler::new(storage.clone()));
     tools.register(GetEntityHandler::new(storage.clone()));
+    tools.register(GetEntityWithRelationsHandler::new(storage.clone()));
     tools.register(SearchAssertionsHandler::new(storage.clone()));
     tokio::spawn(async move { Box::pin(tools.execute(name, params)).await })
         .await
@@ -103,6 +125,160 @@ async fn check_surfaces(
             );
         }
     }
+}
+
+/// Opening a joined record shows what every readable original relates to.
+async fn check_connections(
+    storage: &StorageClient,
+    anchor: &RecordId,
+    copies: &[(RecordId, RecordId)],
+    expected: usize,
+) {
+    // Two documents say the same thing about two copies. The joined record
+    // says it once, and names the other end. Several schools do not
+    // contradict each other, so neither statement shows as disputed.
+    elephant_storage::PredicateRegistryRepository::new(storage.clone())
+        .upsert_semantics(
+            SPACE,
+            "attends",
+            PredicateSemantics {
+                cardinality: Cardinality::Many,
+                ..PredicateSemantics::default()
+            },
+            SemanticsStatus::Configured,
+            "",
+        )
+        .await
+        .unwrap();
+    for from in [anchor, &copies.last().unwrap().0] {
+        let base = |table| BaseFields::new(RecordId::new_v4(table), SPACE.into(), "test".into());
+        let school = EntityRepository::new(storage.clone())
+            .create(Entity::new(
+                base(TableName::Entity),
+                EntityType::new("org"),
+                "Elm School".into(),
+            ))
+            .await
+            .unwrap();
+        RelRepository::new(storage.clone())
+            .create(Rel {
+                base: base(TableName::Rel),
+                subject: Link::new(from.clone()),
+                object: Link::new(school.base.id),
+                rel_type: "attends".into(),
+                status: ClaimStatus::Disputed,
+                confidence: 0.9,
+                validity_window: None,
+                evidence: Vec::new(),
+                temporal_audit: None,
+            })
+            .await
+            .unwrap();
+    }
+    let open = tool(storage, "get_entity_with_relations", json!({"id":anchor})).await;
+    assert_eq!(
+        open["data"]["entity"]["linked_records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        expected,
+        "{open}"
+    );
+    // Listing sources is a right of its own. Opening the two records is enough
+    // to see that they are one, and the passages behind it still need theirs.
+    for (missing, linked) in [
+        ("read:source", expected),
+        ("read:doc:raw", 0),
+        ("read:assertion", 0),
+    ] {
+        let view = tool_without(storage, "get_entity", json!({"id":anchor}), missing).await;
+        assert_eq!(view["data"]["id"], json!(anchor), "{view}");
+        let shown = view["data"]["linked_records"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert_eq!(shown, linked, "without {missing}: {view}");
+    }
+    let no_edges = tool_without(
+        storage,
+        "get_entity_with_relations",
+        json!({"id":anchor}),
+        "read:relationship",
+    )
+    .await;
+    assert_eq!(
+        no_edges["data"]["outgoing_relations"],
+        json!([]),
+        "{no_edges}"
+    );
+    assert_eq!(
+        no_edges["data"]["incoming_relations"],
+        json!([]),
+        "{no_edges}"
+    );
+    let outgoing = open["data"]["outgoing_relations"].as_array().unwrap();
+    assert_eq!(outgoing.len(), 1, "{open}");
+    assert_eq!(outgoing[0]["out_name"], "Elm School", "{open}");
+    assert_eq!(outgoing[0]["status"], "candidate", "{open}");
+    let raw = tool(
+        storage,
+        "get_entity_with_relations",
+        json!({"id":anchor,"original":true}),
+    )
+    .await;
+    assert!(raw["data"]["entity"].get("linked_records").is_none());
+
+    // The edge is independently readable. The other endpoint has a public
+    // row but its name is backed by a source above this reader's clearance.
+    let base = |table| BaseFields::new(RecordId::new_v4(table), SPACE.into(), "test".into());
+    let mut parent = base(TableName::Source);
+    parent.security.level = 8;
+    let source = SourceRepository::new(storage.clone())
+        .create(elephant_types::records::Source::new(
+            parent,
+            SourceType::Manual,
+            "private-school-source".into(),
+        ))
+        .await
+        .unwrap();
+    let mut endpoint = base(TableName::Entity);
+    endpoint.provenance.sources.push(source.base.id);
+    let school = EntityRepository::new(storage.clone())
+        .create(Entity::new(
+            endpoint,
+            EntityType::new("org"),
+            "Restricted school".into(),
+        ))
+        .await
+        .unwrap();
+    RelRepository::new(storage.clone())
+        .create(Rel {
+            base: base(TableName::Rel),
+            subject: Link::new(copies.last().unwrap().0.clone()),
+            object: Link::new(school.base.id),
+            rel_type: "visits".into(),
+            status: ClaimStatus::Approved,
+            confidence: 1.0,
+            validity_window: None,
+            evidence: Vec::new(),
+            temporal_audit: None,
+        })
+        .await
+        .unwrap();
+    let restricted = tool_without(
+        storage,
+        "get_entity_with_relations",
+        json!({"id":anchor}),
+        "read:source",
+    )
+    .await;
+    let edges = restricted["data"]["outgoing_relations"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{restricted}");
+    let visits = edges
+        .iter()
+        .find(|rel| rel["rel_type"] == "visits")
+        .unwrap();
+    assert!(visits.get("out_name").is_none(), "{restricted}");
+    assert!(!restricted.to_string().contains("Restricted school"));
 }
 
 async fn mutation(
@@ -359,6 +535,29 @@ async fn lifecycle() {
     ))
     .await;
 
+    // HTTP and MCP must agree when reading a published join without source access.
+    let scopes: Vec<_> = SCOPES
+        .iter()
+        .copied()
+        .filter(|scope| *scope != "read:source")
+        .collect();
+    let reader = caller("owner", PrincipalKind::Human, &scopes, 5);
+    let (status, row) = send(
+        &app,
+        "GET",
+        &format!("/v1/entities/{anchor}"),
+        &reader,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(
+        row["linked_records"].as_array().unwrap().len(),
+        copies.len()
+    );
+    let view = tool_without(&storage, "get_entity", json!({"id":anchor}), "read:source").await;
+    assert_eq!(view["data"]["linked_records"], row["linked_records"]);
+
     let before = AssertionRepository::new(storage.clone())
         .get(SPACE, &copies[1].1)
         .await
@@ -452,4 +651,5 @@ async fn lifecycle() {
         &[0, 1],
     ))
     .await;
+    Box::pin(check_connections(&storage, &anchor, &copies, 1)).await;
 }

@@ -2077,6 +2077,56 @@ impl EntityRepository {
             incoming_relations: incoming,
         }))
     }
+
+    /// Relationships with either end among these entities, each once. Both
+    /// ends are live. A joined record has one entity per document.
+    pub async fn relations_touching(
+        &self,
+        space_id: &str,
+        ids: &[RecordId],
+    ) -> StorageResult<Vec<Rel>> {
+        let mut found = std::collections::BTreeMap::new();
+        if self.backend.embedded_store().is_some() {
+            for id in ids {
+                if let Some(row) = self.get_with_relations(space_id, id).await? {
+                    for rel in row
+                        .outgoing_relations
+                        .into_iter()
+                        .chain(row.incoming_relations)
+                    {
+                        found.insert(rel.base.id.to_string(), rel);
+                    }
+                }
+            }
+            return Ok(found.into_values().collect());
+        }
+        for chunk in ids.chunks(256) {
+            let things: Vec<_> = chunk
+                .iter()
+                .map(|id| surrealdb::sql::Value::Thing(crate::surreal::thing_from_record_id(id)))
+                .collect();
+            let mut response = self
+                .backend
+                .query_bind(
+                    &format!(
+                        "SELECT {REL_PROJECTION} FROM rel WHERE space_id = $space_id AND (`in` IN $ids OR `out` IN $ids) AND deleted_at IS NONE AND `in`.deleted_at IS NONE AND `out`.deleted_at IS NONE"
+                    ),
+                    crate::bindings! {
+                        "ids" => surrealdb::sql::Value::Array(surrealdb::sql::Array::from(things)),
+                        "space_id" => space_id
+                    },
+                )
+                .await?;
+            let rows: Vec<crate::rel_repository::RelDb> = response
+                .take(0)
+                .map_err(|e| StorageError::QueryError(format!("Failed to parse rels: {e}")))?;
+            for row in rows {
+                let rel = Rel::try_from(row)?;
+                found.insert(rel.base.id.to_string(), rel);
+            }
+        }
+        Ok(found.into_values().collect())
+    }
 }
 
 fn normalize_inventory_entity_label(value: &str) -> String {

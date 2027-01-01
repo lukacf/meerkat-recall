@@ -198,8 +198,7 @@ impl Household<'_> {
             return;
         };
         if [&progress.anchor, row].iter().any(|e| {
-            e.entity_type.as_str() != "person"
-                || crate::is_source_inventory_entity(e)
+            crate::is_source_inventory_entity(e)
                 || self
                     .attribution
                     .is_some_and(|name| !crate::entity_repository::entity_is_attributed_to(e, name))
@@ -254,8 +253,8 @@ impl Household<'_> {
                 _ => return Ok(Vec::new()),
             }
         };
-        reviews.retain(|(_, review)| {
-            review.generation == grant.generation && review.binding == binding
+        reviews.retain(|(pair, review)| {
+            crate::identity_review::covers(&grant, pair, review) && review.binding == binding
         });
         let receipt_ids = reviews
             .iter()
@@ -355,7 +354,7 @@ impl Household<'_> {
                 )?;
                 let decision = match material {
                     Some(ReviewInput::Available(body))
-                        if body.digest == review.input && body.sufficient =>
+                        if body.digest == review.input && body.supports(review) =>
                     {
                         Some(Decision {
                             answer: review.answer(),
@@ -539,8 +538,7 @@ impl Household<'_> {
         self.certify_passages(client, reviews, &mut dependencies, &mut inputs)
             .await?;
         inputs.endpoints.retain(|_, row| {
-            row.entity_type.as_str() == "person"
-                && !crate::is_source_inventory_entity(row)
+            !crate::is_source_inventory_entity(row)
                 && self
                     .attribution
                     .is_none_or(|name| crate::entity_repository::entity_is_attributed_to(row, name))

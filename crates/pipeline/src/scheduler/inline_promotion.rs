@@ -404,6 +404,10 @@ async fn prepare_group(
         ));
     }
     lineage.validate_assertions(assertions)?;
+    let named = NamedRecords {
+        storage,
+        rows: elephant_storage::identity_review::named_records(storage, space_id).await?,
+    };
     capture.dependency(CanonicalRecord::Source(Box::new(lineage.source.clone())))?;
     capture.dependency(CanonicalRecord::Doc(Box::new(lineage.doc.clone())))?;
     capture.dependency(CanonicalRecord::DocRevision(Box::new(
@@ -464,6 +468,8 @@ async fn prepare_group(
         // 1. Resolve or create subject entity
         let subject_entity_link = Box::pin(resolve_or_create_entity(
             &entity_repo,
+            &named,
+            capture,
             space_id,
             raw.subject_entity_id.as_deref(),
             &raw.subject_text,
@@ -487,6 +493,8 @@ async fn prepare_group(
                 Some(
                     Box::pin(resolve_or_create_entity(
                         &entity_repo,
+                        &named,
+                        capture,
                         space_id,
                         raw.object_entity_id.as_deref(),
                         object_text,
@@ -937,8 +945,52 @@ async fn merge_or_create_rel(
     Ok((existing_rel.clone(), EventOperation::Update))
 }
 
+/// Records the space administrator lets an exact name stand for. Without them
+/// every document leaves its own record of each person and company it mentions.
+struct NamedRecords<'a> {
+    storage: &'a StorageClient,
+    rows: Vec<Entity>,
+}
+
+impl NamedRecords<'_> {
+    async fn matching(
+        &self,
+        display_name: &str,
+        entity_type: &EntityType,
+        lineage: &GroundingLineage,
+    ) -> Result<Option<&Entity>, PipelineError> {
+        // Check uniqueness before filtering. A restriction on one namesake
+        // cannot make another namesake a definitive match.
+        let mut found = self.rows.iter().filter(|row| {
+            elephant_storage::identity_review::bears_name(row, display_name, entity_type)
+        });
+        let Some(only) = found.next() else {
+            return Ok(None);
+        };
+        if found.next().is_some() {
+            return Ok(None);
+        }
+        // A name settles identity only. The document must cover the record's
+        // restrictions and its current source support independently.
+        let document = lineage_entity_base(lineage);
+        let allowed = |base: &BaseFields| {
+            let mut required = base.clone();
+            if required.id == only.base.id && required.subjects_state == SubjectsState::Unknown {
+                // Entity reads derive the implicit subject from the entity ID.
+                required.subjects_state = SubjectsState::Complete;
+            }
+            crate::maintenance_commit::contains_authorization(&document, &required).unwrap_or(false)
+        };
+        let reader = elephant_storage::read_eligibility::ReadEligibility::new(self.storage.clone());
+        let current = reader.project(only.clone(), &allowed).await?;
+        Ok((current.as_ref() == Some(only)).then_some(only))
+    }
+}
+
 /// Resolves an existing entity by ID, or creates a new one.
 ///
+/// - A record the administrator named for this exact name comes first
+///   (see [`NamedRecords`]).
 /// - A provided `entity_id` is an untrusted extraction hint. Reuse requires
 ///   the same source revision, authorization, compatible type and known name.
 /// - Otherwise, identity-key matches are filtered by type compatibility;
@@ -949,6 +1001,8 @@ async fn merge_or_create_rel(
 #[allow(clippy::too_many_arguments)]
 async fn resolve_or_create_entity(
     entity_repo: &PlannedEntities,
+    named: &NamedRecords<'_>,
+    capture: &PlanCapture,
     space_id: &str,
     entity_id: Option<&str>,
     display_name: &str,
@@ -964,6 +1018,14 @@ async fn resolve_or_create_entity(
     let entity_type = entity_type_str
         .map(normalize_entity_type)
         .unwrap_or_else(|| EntityType::new("topic"));
+
+    if let Some(record) = named.matching(display_name, &entity_type, lineage).await? {
+        // Nothing from this document is written to the record: it keeps its
+        // own support and outlives the document. The commit only requires
+        // that it has not changed since this plan read it.
+        capture.dependency(CanonicalRecord::Entity(Box::new(record.clone())))?;
+        return Ok(Link::new(record.base.id.clone()));
+    }
 
     if let Some(record_id) = entity_id.and_then(|id| RecordId::from_str(id).ok()) {
         if let Some(entity) = entity_repo.get(space_id, &record_id).await? {

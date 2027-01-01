@@ -479,8 +479,10 @@ The scheduled identity sweep compares pages of 64 entity IDs. It walks the
 diagonal of the ordered pages first, then compares pages at increasing
 distances so that independently published endpoints on different pages meet.
 A private, space-local checkpoint stores ordinal offsets after the phase
-succeeds. It contains no endpoint IDs or source text. Each pass probes up to
-64 candidate keys and reads at most 32 existing candidate IDs. The configured
+succeeds. It contains no endpoint IDs or source text. An ordinary pass probes up to
+64 candidate keys and reads at most 32 existing candidate IDs. With designated
+names the anchor pass can probe 256 pairs. Exact name decisions do not consume
+the model review budget. The configured
 decision budget can reduce the work further.
 
 Equal identity keys and exact names can produce pending nominations. For
@@ -501,6 +503,26 @@ Recall records `model_advice` as `same`, `different`, or `insufficient` for a
 completed assessment. A nomination without a usable assessment records `none`.
 Sweep results report examined IDs, probed pairs, high-fanout buckets,
 nominations, model availability and mixed-restriction deferrals separately.
+
+A space administrator can delegate identity review to
+`recall:maintenance:identity` with an active `review:identity` grant. Add
+`anchor:identity:entity:<uuid>` for each comparison target. Adding a target
+preserves decisions whose targets, evidence and model binding still qualify.
+Grants accept up to 1,024 scopes.
+
+For a target with a unique name, also grant `name:identity:entity:<uuid>`.
+An exact display name or alias can then settle a matching mention without a
+model call. Matching ignores case and repeated whitespace. A single given
+name cannot settle a person. A topic cannot settle a person or group.
+A prior agreement on Different takes precedence. Removing the name scope
+ends name-based joins. During ingestion, a unique eligible match can reference
+the existing record directly. Removing the scope affects future matches and
+leaves existing physical references intact.
+
+Entity views can join any entity type. The reader must qualify for each
+original and its current source restrictions under `read:entity`. Listing the
+sources themselves requires `read:source`. Reviewed joins still require the
+reader to qualify for the cited assertions and passages.
 
 ## Active Truth Maintenance
 

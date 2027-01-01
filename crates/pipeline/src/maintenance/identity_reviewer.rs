@@ -85,8 +85,8 @@ impl Round {
             .is_some_and(|grant| identity_review::named(grant).next().is_some())
     }
 
-    // Only an unambiguous full name or alias can nominate an administrator's
-    // anchor. A name never establishes identity and a shared surname is not enough.
+    // A single matching anchor nominates a pair. Only an explicit name
+    // delegation can settle that pair without reviewing context.
     fn anchor(&self, row: &Entity) -> Option<&Entity> {
         let name = identity_review::normalized_name(&row.display_name);
         if name.is_empty() {

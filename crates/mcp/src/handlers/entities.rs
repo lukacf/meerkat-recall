@@ -870,43 +870,49 @@ struct ConnectedEntity {
     relations_truncated: bool,
 }
 
-/// The relationships of one record, or of every record joined into one. Each
-/// document states them again, so a joined record shows each statement once:
-/// the best readable copy. Single records keep every row.
+/// Return the best readable copy of each joined statement, or all physical rows.
 async fn connections(
     ctx: &ToolContext,
     repo: &EntityRepository,
     space: &str,
-    ids: &[elephant_types::RecordId],
+    view: &EntityView,
 ) -> McpResult<(Vec<Connection>, Vec<Connection>, bool)> {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     let failed = |e: elephant_storage::StorageError| McpError::ExecutionError(e.to_string());
-    let own: BTreeSet<_> = ids.iter().collect();
-    let joined = ids.len() > 1;
-    let mut rels = repo.relations_touching(space, ids).await.map_err(failed)?;
+    // The household view already projected these endpoints under this reader.
+    let mut names = HashMap::from([(
+        view.entity.base.id.clone(),
+        view.entity.display_name.clone(),
+    )]);
+    for row in &view.linked_records {
+        names.insert(row.id.clone(), row.display_name.clone());
+    }
+    let own: BTreeSet<_> = names.keys().cloned().collect();
+    let joined = own.len() > 1;
+    let ids: Vec<_> = own.iter().cloned().collect();
+    let mut rels = repo.relations_touching(space, &ids).await.map_err(failed)?;
     rels.retain(|rel| !(joined && own.contains(rel.subject.id()) && own.contains(rel.object.id())));
+    // Only readable relationships and names may affect ordering, grouping or
+    // truncation. An endpoint can have stricter source support than the edge.
+    let mut rels = crate::current_read::filter(ctx, rels, "read:relationship").await?;
     let ends: BTreeSet<_> = rels
         .iter()
-        .flat_map(|rel| [rel.subject.id().clone(), rel.object.id().clone()])
+        .flat_map(|rel| [rel.subject.id(), rel.object.id()])
+        .filter(|id| !own.contains(*id))
+        .cloned()
         .collect();
     let ends: Vec<_> = ends.into_iter().collect();
-    let mut names = HashMap::new();
     for chunk in ends.chunks(256) {
-        for row in repo.get_many(space, chunk, false).await.map_err(failed)? {
-            names.insert(row.base.id.clone(), row);
+        let rows = repo.get_many(space, chunk, false).await.map_err(failed)?;
+        for row in crate::current_read::filter(ctx, rows, "read:entity").await? {
+            names.insert(row.base.id, row.display_name);
         }
     }
-    let name = |id: &elephant_types::RecordId| {
-        names.get(id).map_or_else(
-            || id.to_string(),
-            |row| elephant_storage::identity_review::normalized_name(&row.display_name),
-        )
-    };
     let standing = |rel: &Rel| match rel.status {
         ClaimStatus::Approved => 0,
         ClaimStatus::Candidate => 1,
         ClaimStatus::Disputed => 2,
-        _ => 3,
+        ClaimStatus::Superseded => 3,
     };
     rels.sort_by(|a, b| {
         standing(a)
@@ -916,79 +922,36 @@ async fn connections(
             .then_with(|| a.base.id.cmp(&b.base.id))
     });
     let mut truncated = false;
-    let visible = if joined {
-        // Statements in order of their best copy. When that copy is not
-        // readable here, the next one may be.
-        let mut order = Vec::new();
-        let mut statements: BTreeMap<_, std::collections::VecDeque<Rel>> = BTreeMap::new();
-        for rel in rels {
+    if joined {
+        // The best readable copy sorts first. Unnamed endpoints stay distinct.
+        let mut seen = BTreeSet::new();
+        rels.retain(|rel| {
             let outgoing = own.contains(rel.subject.id());
-            let other = name(if outgoing {
+            let other = if outgoing {
                 rel.object.id()
             } else {
                 rel.subject.id()
-            });
-            // "has_class" and "has class" are one relationship.
-            let key = (
+            };
+            let endpoint = names
+                .get(other)
+                .map(|name| elephant_storage::identity_review::normalized_name(name))
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| other.clone());
+            seen.insert((
                 outgoing,
                 rel.rel_type.to_lowercase().replace('_', " "),
-                other,
-            );
-            if !statements.contains_key(&key) {
-                order.push(key.clone());
-            }
-            statements.entry(key).or_default().push_back(rel);
-        }
-        let mut shown: BTreeMap<usize, Rel> = BTreeMap::new();
-        let mut open: Vec<usize> = (0..order.len()).collect();
-        while !open.is_empty() && shown.len() < CONNECTIONS {
-            let batch: Vec<_> = open
-                .drain(..open.len().min(CONNECTIONS - shown.len()))
-                .collect();
-            let mut tried = HashMap::new();
-            let mut rows = Vec::new();
-            for index in batch {
-                if let Some(rel) = statements
-                    .get_mut(&order[index])
-                    .and_then(std::collections::VecDeque::pop_front)
-                {
-                    tried.insert(rel.base.id.clone(), index);
-                    rows.push(rel);
-                }
-            }
-            for rel in crate::current_read::filter(ctx, rows, "read:relationship").await? {
-                if let Some(index) = tried.remove(&rel.base.id) {
-                    shown.insert(index, rel);
-                }
-            }
-            open.extend(
-                tried
-                    .into_values()
-                    .filter(|index| !statements[&order[*index]].is_empty()),
-            );
-            open.sort_unstable();
-        }
-        truncated = !open.is_empty();
-        shown.into_values().collect()
-    } else {
-        crate::current_read::filter(ctx, rels, "read:relationship").await?
-    };
-    let readable = |id: &elephant_types::RecordId| {
-        names
-            .get(id)
-            .filter(|row| {
-                household::authorized(&row.base, |base, scope| {
-                    crate::current_read::authorized(ctx, base, scope)
-                })
-            })
-            .map(|row| row.display_name.clone())
-    };
+                endpoint,
+            ))
+        });
+        truncated = rels.len() > CONNECTIONS;
+        rels.truncate(CONNECTIONS);
+    }
     // "Disputed" on a relationship that may have several values only says that
     // nothing has confirmed it a second time. A child's two parents do not
     // contradict each other.
     let mut many = BTreeMap::new();
-    for rel in &visible {
-        if rel.status == ClaimStatus::Disputed && !many.contains_key(&rel.rel_type) {
+    for rel in &rels {
+        if joined && rel.status == ClaimStatus::Disputed && !many.contains_key(&rel.rel_type) {
             let rule =
                 elephant_storage::PredicateRegistryRepository::new(repo.storage_client().clone())
                     .find_by_predicate_id(space, &rel.rel_type)
@@ -1001,13 +964,13 @@ async fn connections(
         }
     }
     let (mut outgoing, mut incoming) = (Vec::new(), Vec::new());
-    for mut rel in visible {
+    for mut rel in rels {
         if rel.status == ClaimStatus::Disputed && many.get(&rel.rel_type) == Some(&true) {
             rel.status = ClaimStatus::Candidate;
         }
         let connection = Connection {
-            in_name: readable(rel.subject.id()),
-            out_name: readable(rel.object.id()),
+            in_name: names.get(rel.subject.id()).cloned(),
+            out_name: names.get(rel.object.id()).cloned(),
             rel,
         };
         // A record related to itself appears on both sides, as before.
@@ -1112,13 +1075,10 @@ impl ToolHandler for GetEntityWithRelationsHandler {
                 .await
                 .map_err(identity_error)?;
                 let mut view = people.resolve(entity).await.map_err(identity_error)?;
+                let (outgoing_relations, incoming_relations, relations_truncated) =
+                    connections(ctx, &self.repo, &space_id, &view).await?;
                 people.verify().await.map_err(identity_error)?;
                 drop(people);
-                let ids: Vec<_> = std::iter::once(view.entity.base.id.clone())
-                    .chain(view.linked_records.iter().map(|row| row.id.clone()))
-                    .collect();
-                let (outgoing_relations, incoming_relations, relations_truncated) =
-                    connections(ctx, &self.repo, &space_id, &ids).await?;
                 if view.linked_records.len() > LINKED_PREVIEW {
                     view.linked_record_count = Some(view.linked_records.len());
                     view.linked_records.truncate(LINKED_PREVIEW);
@@ -1843,6 +1803,43 @@ mod tests {
     use super::*;
     use elephant_types::records::base::Security;
     use elephant_types::records::entity::EntityStatus;
+
+    #[tokio::test]
+    async fn joined_source_uses_entity_scope_and_keeps_the_source_restrictions() {
+        use elephant_types::records::base::{BaseFields, SubjectsState};
+        use elephant_types::{Link, RecordId};
+
+        let mut ctx = security_test_context(StorageClient::new_embedded().await.unwrap());
+        let member = RecordId::new_v4(TableName::Entity);
+        ctx.principal.subject_allowlist = Some([member.clone()].into());
+        let mut source = BaseFields::new(
+            RecordId::new_v4(TableName::Source),
+            ctx.principal.space_id.clone(),
+            "fixture".into(),
+        );
+        source
+            .security
+            .policy_id
+            .clone_from(&ctx.principal.clearances[0].policy_id);
+        source.subjects = vec![Link::new(member)];
+        source.subjects_state = SubjectsState::Complete;
+        assert!(!ctx.principal.scopes.contains("read:source"));
+        assert!(identity_reader(&ctx)(&source));
+        let mut private = source.clone();
+        private.security.labels.push("private-source".into());
+        assert!(!identity_reader(&ctx)(&private));
+        private = source.clone();
+        private.security.handling.push("owner-only".into());
+        assert!(!identity_reader(&ctx)(&private));
+        private = source.clone();
+        private.security.level = ctx.principal.clearances[0].max_level + 1;
+        assert!(!identity_reader(&ctx)(&private));
+        source
+            .subjects
+            .push(Link::new(RecordId::new_v4(TableName::Entity)));
+        assert!(!identity_reader(&ctx)(&source));
+        drop(ctx);
+    }
 
     fn security_test_context(storage: StorageClient) -> ToolContext {
         use elephant_policy::{Clearance, Principal};

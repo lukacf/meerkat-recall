@@ -44,9 +44,7 @@ pub fn anchors(grant: &SpaceGrant) -> impl Iterator<Item = RecordId> + '_ {
         .filter(|id| id.table() == TableName::Entity)
 }
 
-/// Targets whose exact name the space administrator lets stand for the
-/// record itself (`name:identity:<entity>`). Reserve it for names with one
-/// bearer in the space: a household member, a school, a company.
+/// Targets with a unique name delegated through `name:identity:<entity>`.
 pub fn named(grant: &SpaceGrant) -> impl Iterator<Item = RecordId> + '_ {
     grant
         .scopes
@@ -64,11 +62,10 @@ pub fn normalized_name(name: &str) -> String {
         .to_lowercase()
 }
 
-/// Whether this name settles that a mention is the named record: its display
-/// name or an alias, and the same type. "topic" is what an extractor says when
-/// it does not know. That is enough for a school or a product, but not for a
-/// person or a group: a family's name is also the name of its chat workspace.
-/// A person's single given name never settles anything. Every class has an Alex.
+/// Match a full name or alias against a compatible entity type.
+///
+/// A topic may identify a school or product. People and groups require
+/// matching types, and a person's given name alone is insufficient.
 #[must_use]
 pub fn bears_name(record: &Entity, name: &str, kind: &EntityType) -> bool {
     let name = normalized_name(name);
@@ -96,9 +93,7 @@ pub fn settled_by_name(grant: &SpaceGrant, left: &Entity, right: &Entity) -> boo
     }
 }
 
-/// The live records a new document may use directly, see [`named`]. Linking a
-/// fact to a record some of its readers may not see hides its subject from
-/// them, so name only records the whole space may read.
+/// Active named targets. Promotion checks each match against the document's restrictions.
 pub async fn named_records(storage: &StorageClient, space: &str) -> StorageResult<Vec<Entity>> {
     let Some(grant) = grant(storage, space).await? else {
         return Ok(Vec::new());
@@ -118,10 +113,10 @@ pub async fn named_records(storage: &StorageClient, space: &str) -> StorageResul
     Ok(rows)
 }
 
-/// Whether the live delegation still stands behind a stored review. Naming
-/// another comparison target gives the grant a new generation but takes
-/// nothing back from the pairs judged against the targets it still names.
-/// Without this, every added target voids every earlier join at once.
+/// Check the live delegation for a stored review.
+///
+/// Adding comparison targets rotates the grant generation. An earlier
+/// decision can still apply while its target remains listed.
 #[must_use]
 pub fn covers(grant: &SpaceGrant, pair: &EntityPair, review: &MachineReview) -> bool {
     let listed = || named(grant).any(|id| id == pair.left || id == pair.right);
@@ -211,7 +206,7 @@ pub struct Material {
 impl Material {
     /// A judgement needs context on both sides. A name on the list needs the
     /// list to still say so.
-    fn supports(&self, review: &MachineReview) -> bool {
+    const fn supports(&self, review: &MachineReview) -> bool {
         if review.named {
             self.named
         } else {

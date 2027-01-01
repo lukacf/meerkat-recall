@@ -404,11 +404,13 @@ Search for entities by query and filters.
 ### get_entity
 **Profiles:** D, A, M, F
 
-Get a single entity by ID.
+Get an entity by ID. A joined result includes the readable originals in
+`linked_records`.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
 | `id` | string; required | Entity ID |
+| `original` | boolean, optional | Set to `true` to open the physical record by ID without resolving joins. |
 
 ```json
 { "id": "entity:f47ac10b-58cc-4372-a567-0e02b2c3d479" }
@@ -419,11 +421,17 @@ Get a single entity by ID.
 ### get_entity_with_relations
 **Profiles:** D, F
 
-Get an entity with its outgoing and incoming relationships.
+Get an entity with its outgoing and incoming relationships. A joined result
+collects relationships across all readable originals and shows each distinct
+statement once. The optional `in_name` and `out_name` fields identify readable
+endpoints. A joined view previews 20 originals and reports `linked_record_count`
+when there are more. It returns up to 80 relationships and sets
+`relations_truncated` when additional statements are available.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
 | `id` | string; required | Entity ID |
+| `original` | boolean, optional | Set to `true` to open the physical record by ID without resolving joins. |
 
 ```json
 { "id": "entity:f47ac10b-58cc-4372-a567-0e02b2c3d479" }

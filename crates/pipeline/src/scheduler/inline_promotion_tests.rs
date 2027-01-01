@@ -2389,7 +2389,7 @@ fn event_projection_rule_is_off_unless_explicitly_turned_on() {
 async fn named_record_replaces_the_per_document_copy_only_when_the_name_settles_it() {
     use elephant_storage::identity_review::REVIEWER;
     use elephant_storage::space_grant_repository::SpaceGrantRepository;
-    async fn record(fixture: &Fixture, name: &str, kind: &str, narrower: bool) -> Entity {
+    async fn record(fixture: &Fixture, name: &str, kind: &str, restriction: &str) -> Entity {
         let mut base = BaseFields::new(
             RecordId::new_v4(TableName::Entity),
             SPACE.into(),
@@ -2397,20 +2397,32 @@ async fn named_record_replaces_the_per_document_copy_only_when_the_name_settles_
         );
         base.security = fixture.lineage.source.base.security.clone();
         base.security.labels.clear();
-        base.security.level += i32::from(narrower);
+        match restriction {
+            "level" => base.security.level += 1,
+            "label" => base.security.labels.push("private".into()),
+            "handling" => base.security.handling.push("restricted".into()),
+            "subject" => base
+                .subjects
+                .push(Link::new(RecordId::new_v4(TableName::Entity))),
+            "" => (),
+            _ => panic!("unknown test case"),
+        }
         EntityRepository::new(fixture.storage.clone())
             .create(Entity::new(base, EntityType::new(kind), name.into()))
             .await
             .expect("record")
     }
-    // (name, type, narrower, records with that name, used)
-    for (name, kind, narrower, count, used) in [
-        (" NORTHSTAR ", "org", false, 1, true),
-        ("Northstar", "person", false, 1, false),
-        ("Northstar", "org", true, 1, false),
-        ("Northstar", "org", false, 2, false),
-        ("Northstar Ltd", "org", false, 1, false),
-        ("Åsa", "person", false, 1, false),
+    // (name, type, restriction, records with that name, used)
+    for (name, kind, restriction, count, used) in [
+        (" NORTHSTAR ", "org", "", 1, true),
+        ("Northstar", "person", "", 1, false),
+        ("Northstar", "org", "level", 1, false),
+        ("Northstar", "org", "label", 1, false),
+        ("Northstar", "org", "handling", 1, false),
+        ("Northstar", "org", "subject", 1, false),
+        ("Northstar", "org", "", 2, false),
+        ("Northstar Ltd", "org", "", 1, false),
+        ("Åsa", "person", "", 1, false),
     ] {
         let mut fixture = Fixture::new().await;
         fixture.raw.subject_entity_type = Some("person".into());
@@ -2418,7 +2430,7 @@ async fn named_record_replaces_the_per_document_copy_only_when_the_name_settles_
         let mut scopes = std::collections::BTreeSet::from(["review:identity".to_string()]);
         let mut named = Vec::new();
         for _ in 0..count {
-            let row = record(&fixture, name, kind, narrower).await;
+            let row = record(&fixture, name, kind, restriction).await;
             scopes.insert(format!("name:identity:{}", row.base.id));
             named.push(row);
         }

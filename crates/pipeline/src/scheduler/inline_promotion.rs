@@ -404,7 +404,10 @@ async fn prepare_group(
         ));
     }
     lineage.validate_assertions(assertions)?;
-    let named = NamedRecords::load(storage, space_id, &lineage).await?;
+    let named = NamedRecords {
+        storage,
+        rows: elephant_storage::identity_review::named_records(storage, space_id).await?,
+    };
     capture.dependency(CanonicalRecord::Source(Box::new(lineage.source.clone())))?;
     capture.dependency(CanonicalRecord::Doc(Box::new(lineage.doc.clone())))?;
     capture.dependency(CanonicalRecord::DocRevision(Box::new(
@@ -944,33 +947,43 @@ async fn merge_or_create_rel(
 
 /// Records the space administrator lets an exact name stand for. Without them
 /// every document leaves its own record of each person and company it mentions.
-#[derive(Default)]
-struct NamedRecords(Vec<Entity>);
+struct NamedRecords<'a> {
+    storage: &'a StorageClient,
+    rows: Vec<Entity>,
+}
 
-impl NamedRecords {
-    /// The list itself vouches for the readers. Policy and level still have to
-    /// fit this document.
-    async fn load(
-        storage: &StorageClient,
-        space_id: &str,
+impl NamedRecords<'_> {
+    async fn matching(
+        &self,
+        display_name: &str,
+        entity_type: &EntityType,
         lineage: &GroundingLineage,
-    ) -> Result<Self, PipelineError> {
-        let mut rows = elephant_storage::identity_review::named_records(storage, space_id).await?;
-        let document = lineage_entity_base(lineage).security;
-        rows.retain(|row| {
-            row.base.security.policy_id == document.policy_id
-                && row.base.security.level <= document.level
-        });
-        Ok(Self(rows))
-    }
-
-    /// The one record this name settles, if exactly one does.
-    fn matching(&self, display_name: &str, entity_type: &EntityType) -> Option<&Entity> {
-        let mut found = self.0.iter().filter(|row| {
+    ) -> Result<Option<&Entity>, PipelineError> {
+        // Check uniqueness before filtering. A restriction on one namesake
+        // cannot make another namesake a definitive match.
+        let mut found = self.rows.iter().filter(|row| {
             elephant_storage::identity_review::bears_name(row, display_name, entity_type)
         });
-        let only = found.next()?;
-        found.next().is_none().then_some(only)
+        let Some(only) = found.next() else {
+            return Ok(None);
+        };
+        if found.next().is_some() {
+            return Ok(None);
+        }
+        // A name settles identity only. The document must cover the record's
+        // restrictions and its current source support independently.
+        let document = lineage_entity_base(lineage);
+        let allowed = |base: &BaseFields| {
+            let mut required = base.clone();
+            if required.id == only.base.id && required.subjects_state == SubjectsState::Unknown {
+                // Entity reads derive the implicit subject from the entity ID.
+                required.subjects_state = SubjectsState::Complete;
+            }
+            crate::maintenance_commit::contains_authorization(&document, &required).unwrap_or(false)
+        };
+        let reader = elephant_storage::read_eligibility::ReadEligibility::new(self.storage.clone());
+        let current = reader.project(only.clone(), &allowed).await?;
+        Ok((current.as_ref() == Some(only)).then_some(only))
     }
 }
 
@@ -988,7 +1001,7 @@ impl NamedRecords {
 #[allow(clippy::too_many_arguments)]
 async fn resolve_or_create_entity(
     entity_repo: &PlannedEntities,
-    named: &NamedRecords,
+    named: &NamedRecords<'_>,
     capture: &PlanCapture,
     space_id: &str,
     entity_id: Option<&str>,
@@ -1006,7 +1019,7 @@ async fn resolve_or_create_entity(
         .map(normalize_entity_type)
         .unwrap_or_else(|| EntityType::new("topic"));
 
-    if let Some(record) = named.matching(display_name, &entity_type) {
+    if let Some(record) = named.matching(display_name, &entity_type, lineage).await? {
         // Nothing from this document is written to the record: it keeps its
         // own support and outlives the document. The commit only requires
         // that it has not changed since this plan read it.

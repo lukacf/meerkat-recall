@@ -29,13 +29,26 @@ const SCOPES: &[&str] = &[
     "read:relationship",
 ];
 
+async fn tool(storage: &StorageClient, name: &'static str, params: Value) -> Value {
+    Box::pin(tool_without(storage, name, params, "")).await
+}
+
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep the fixture and its repository handles alive through all assertions"
 )]
-async fn tool(storage: &StorageClient, name: &'static str, params: Value) -> Value {
+async fn tool_without(
+    storage: &StorageClient,
+    name: &'static str,
+    params: Value,
+    missing: &str,
+) -> Value {
     let mut ctx = household_tool_context(storage);
-    ctx.principal.scopes = SCOPES.iter().map(|s| (*s).to_owned()).collect();
+    ctx.principal.scopes = SCOPES
+        .iter()
+        .filter(|s| **s != missing)
+        .map(|s| (*s).to_owned())
+        .collect();
     let mut tools = ToolDispatcher::new(ctx);
     tools.register(SearchEntitiesHandler::new(storage.clone()));
     tools.register(UnifiedSearchHandler::new(storage.clone()));
@@ -175,6 +188,15 @@ async fn check_connections(
         expected,
         "{open}"
     );
+    // Listing sources is a right of its own. Opening the two records is enough
+    // to see that they are one, and the passages behind it still need theirs.
+    for (missing, linked) in [("read:source", expected), ("read:doc:raw", 0)] {
+        let view = tool_without(storage, "get_entity", json!({"id":anchor}), missing).await;
+        let shown = view["data"]["linked_records"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert_eq!(shown, linked, "without {missing}: {view}");
+    }
     let outgoing = open["data"]["outgoing_relations"].as_array().unwrap();
     assert_eq!(outgoing.len(), 1, "{open}");
     assert_eq!(outgoing[0]["out_name"], "Elm School", "{open}");

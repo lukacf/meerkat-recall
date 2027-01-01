@@ -90,14 +90,17 @@ pub fn authorized(base: &BaseFields, check: impl Fn(&BaseFields, &str) -> bool) 
             }
             check(&envelope, "read:entity")
         }
-        TableName::Source
-        | TableName::Doc
-        | TableName::DocRevision
-        | TableName::DocNode
-        | TableName::Assertion => check(
-            base,
-            crate::action_disposition::dependency_scope(base.id.table()),
-        ),
+        // An ordinary entity read checks its source's envelope under the
+        // entity's own scope. A join shows nothing beyond the two records, so
+        // it asks no more. Otherwise a reader without `read:source` opens
+        // every original one by one and never sees that they belong together.
+        TableName::Source => check(base, "read:entity"),
+        TableName::Doc | TableName::DocRevision | TableName::DocNode | TableName::Assertion => {
+            check(
+                base,
+                crate::action_disposition::dependency_scope(base.id.table()),
+            )
+        }
         _ => false,
     }
 }

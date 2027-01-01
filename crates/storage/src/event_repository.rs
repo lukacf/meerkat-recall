@@ -1122,6 +1122,65 @@ impl Repository<Event> for EventRepository {
     }
 }
 
+/// The words of a query. Each must occur in the title or the summary, in any order.
+fn query_words(criteria: &SearchCriteria) -> Vec<String> {
+    criteria
+        .query
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct RankedEvent {
+    id: surrealdb::sql::Thing,
+    #[serde(default)]
+    time_start: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Keep the last 24 hours in the upcoming group to include day-only events.
+/// Rank at full timestamp precision and break ties by ID on both backends.
+fn timeline_rank(time: Option<DateTime<Utc>>, cutoff: DateTime<Utc>) -> (u8, Duration) {
+    match time {
+        Some(time) if time > cutoff => (0, time - cutoff),
+        Some(time) => (1, cutoff - time),
+        None => (2, Duration::zero()),
+    }
+}
+
+fn timeline_page<T>(
+    mut rows: Vec<T>,
+    criteria: &SearchCriteria,
+    key: impl Fn(&T) -> (Option<DateTime<Utc>>, uuid::Uuid),
+) -> StorageResult<PaginatedResult<T>> {
+    let cutoff = Utc::now() - Duration::hours(UPCOMING_DAY_PRECISION_GRACE_HOURS);
+    rows.sort_by_cached_key(|row| {
+        let (time, id) = key(row);
+        (timeline_rank(time, cutoff), id)
+    });
+    let total = rows.len();
+    let start = if let Some(cursor) = &criteria.cursor {
+        let id = crate::parse_id(cursor, TableName::Event)
+            .map_err(|e| StorageError::QueryError(e.to_string()))?;
+        let after = id.id();
+        rows.iter()
+            .position(|row| key(row).1 == after)
+            .map_or(total, |pos| pos + 1)
+    } else {
+        0
+    };
+    let results: Vec<_> = rows.into_iter().skip(start).take(criteria.limit).collect();
+    let has_more = !results.is_empty() && start + results.len() < total;
+    let cursor = if has_more {
+        results.last().map(|row| key(row).1.to_string())
+    } else {
+        None
+    };
+    Ok(PaginatedResult::new(results, cursor, has_more, total))
+}
+
 impl EventRepository {
     /// Searches events with optional status filtering pushed down to SurrealDB.
     ///
@@ -1133,50 +1192,52 @@ impl EventRepository {
         criteria: &SearchCriteria,
         statuses: Option<&[EventStatus]>,
     ) -> StorageResult<PaginatedResult<Event>> {
+        let words = query_words(criteria);
         if let Some(store) = self.client.embedded_store() {
-            let statuses = statuses.map(<[elephant_types::records::EventStatus]>::to_vec);
-            return store
-                .search::<Event, _>(criteria, |event, criteria| {
-                    if let Some(query) = criteria.query.as_ref() {
-                        let query = query.to_ascii_lowercase();
-                        let title = event.title.to_ascii_lowercase();
-                        let summary = event.summary.as_deref().unwrap_or("").to_ascii_lowercase();
-                        if !title.contains(&query) && !summary.contains(&query) {
-                            return false;
-                        }
+            // Embedded search scans the table. Collect the matches in a single
+            // scan before paging instead of rescanning for every 200 events.
+            let mut events = store.scan::<Event>().await?;
+            events.retain(|event| {
+                if criteria
+                    .space_id
+                    .as_ref()
+                    .is_some_and(|space| *space != event.base.space_id)
+                    || (!criteria.include_deleted && event.base.is_deleted())
+                    || statuses
+                        .is_some_and(|list| !list.is_empty() && !list.contains(&event.status))
+                {
+                    return false;
+                }
+                if !words.is_empty() {
+                    let title = event.title.to_lowercase();
+                    let summary = event.summary.as_deref().unwrap_or_default().to_lowercase();
+                    if !words
+                        .iter()
+                        .all(|word| title.contains(word) || summary.contains(word))
+                    {
+                        return false;
                     }
-
-                    if let Some(entities) = criteria.entities.as_ref() {
-                        if !entities.is_empty() {
-                            let mode = criteria.mode.as_deref().unwrap_or("any");
-                            let contains = |entity: &String| {
-                                event
-                                    .base
-                                    .subjects
-                                    .iter()
-                                    .any(|subject| subject.id().to_string() == *entity)
-                            };
-                            let matched = if mode == "all" {
-                                entities.iter().all(contains)
-                            } else {
-                                entities.iter().any(contains)
-                            };
-                            if !matched {
-                                return false;
-                            }
-                        }
-                    }
-
-                    statuses
-                        .as_ref()
-                        .is_none_or(|statuses| statuses.contains(&event.status))
-                })
-                .await;
-        }
-
-        #[derive(Deserialize)]
-        struct CountResult {
-            total: usize,
+                }
+                let Some(entities) = criteria.entities.as_ref().filter(|list| !list.is_empty())
+                else {
+                    return true;
+                };
+                let contains = |entity: &String| {
+                    event
+                        .base
+                        .subjects
+                        .iter()
+                        .any(|subject| subject.id().to_string() == *entity)
+                };
+                if criteria.mode.as_deref() == Some("all") {
+                    entities.iter().all(contains)
+                } else {
+                    entities.iter().any(contains)
+                }
+            });
+            return timeline_page(events, criteria, |event| {
+                (event.time_start, event.base.id.id())
+            });
         }
 
         let mut conditions = Vec::new();
@@ -1194,16 +1255,11 @@ impl EventRepository {
             );
         }
 
-        if let Some(query) = criteria.query.as_ref() {
+        if !words.is_empty() {
             conditions.push(
-                "(string::lowercase(title) CONTAINS string::lowercase($query) \
-                 OR string::lowercase(IF summary IS NONE THEN '' ELSE summary END) CONTAINS string::lowercase($query))"
-                    .to_string(),
+                "array::all($words, |$word| string::lowercase(title) CONTAINS $word OR string::lowercase(summary ?? '') CONTAINS $word)".to_string(),
             );
-            bindings.insert(
-                "query".to_string(),
-                surrealdb::sql::Value::from(query.clone()),
-            );
+            bindings.insert("words".to_string(), surrealdb::sql::Value::from(words));
         }
 
         if let Some(entities) = criteria.entities.as_ref() {
@@ -1237,57 +1293,64 @@ impl EventRepository {
             }
         }
 
-        if let Some(cursor) = criteria.cursor.as_ref() {
-            let rid = crate::parse_id(cursor, TableName::Event)
-                .map_err(|e| StorageError::QueryError(e.to_string()))?;
-            conditions.push("id > $cursor".to_string());
-            bindings.insert(
-                "cursor".to_string(),
-                surrealdb::sql::Value::from(crate::surreal::thing_from_record_id(&rid)),
-            );
-        }
-
         let where_clause = if conditions.is_empty() {
             String::new()
         } else {
             format!("WHERE {}", conditions.join(" AND "))
         };
 
-        let query = format!(
-            "SELECT {EVENT_PROJECTION} FROM event {where_clause} ORDER BY id LIMIT {}",
-            criteria.limit + 1
-        );
-
-        let mut response = self.client.query_bind(&query, bindings.clone()).await?;
+        // Rank only IDs and timestamps, then fetch the selected page.
+        // Reapply the filters in case a row changed between the two reads.
+        let mut response = self
+            .client
+            .query_bind(
+                &format!("SELECT id, time_start FROM event {where_clause}"),
+                bindings.clone(),
+            )
+            .await?;
+        let ranked: Vec<RankedEvent> = response
+            .take(0)
+            .map_err(|e| StorageError::QueryError(format!("Failed to rank event search: {e}")))?;
+        let rows = ranked
+            .into_iter()
+            .map(|row| Ok((crate::surreal::record_id_from_thing(&row.id)?.id(), row)))
+            .collect::<StorageResult<Vec<_>>>()?;
+        let page = timeline_page(rows, criteria, |(id, row)| (row.time_start, *id))?;
+        if page.results.is_empty() {
+            return Ok(PaginatedResult::new(Vec::new(), None, false, page.total));
+        }
+        let mut order = std::collections::HashMap::new();
+        let ids: Vec<_> = page
+            .results
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, row))| {
+                order.insert(id, index);
+                surrealdb::sql::Value::from(row.id)
+            })
+            .collect();
+        bindings.insert("ids".to_string(), surrealdb::sql::Value::from(ids));
+        let mut response = self
+            .client
+            .query_bind(
+                &format!("SELECT {EVENT_PROJECTION} FROM $ids {where_clause}"),
+                bindings,
+            )
+            .await?;
         let rows: Vec<EventDb> = response
             .take(0)
             .map_err(|e| StorageError::QueryError(format!("Failed to parse event search: {e}")))?;
-        let mut events: Vec<Event> = rows
+        let mut events = rows
             .into_iter()
             .map(Event::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-
-        let has_more = events.len() > criteria.limit;
-        if has_more {
-            events.truncate(criteria.limit);
-        }
-
-        let next_cursor = if has_more {
-            events.last().map(|event| {
-                let id_str = event.base.id.to_string();
-                id_str.split(':').nth(1).unwrap_or(&id_str).to_string()
-            })
-        } else {
-            None
-        };
-
-        let count_query = format!("SELECT count() as total FROM event {where_clause} GROUP ALL");
-        let mut count_response = self.client.query_bind(&count_query, bindings).await?;
-        let counts: Vec<CountResult> =
-            crate::response::take_first(&mut count_response, "Failed to parse event count")?;
-        let total = counts.first().map_or(0, |count| count.total);
-
-        Ok(PaginatedResult::new(events, next_cursor, has_more, total))
+        events.sort_by_key(|event| order.get(&event.base.id.id()).copied());
+        Ok(PaginatedResult::new(
+            events,
+            page.cursor,
+            page.has_more,
+            page.total,
+        ))
     }
 }
 
@@ -1882,6 +1945,59 @@ mod tests {
             .unwrap();
         assert_eq!(filtered.results.len(), 1);
         assert_eq!(filtered.results[0].status, EventStatus::Approved);
+    }
+
+    /// The coming ones first and soonest first, then the past from the latest, then
+    /// those without a time; every word counts, wherever it stands; pages do not overlap.
+    #[tokio::test]
+    async fn test_event_search_ranks_by_time_across_pages() {
+        check_search_pages(&setup_test_repo().await).await;
+        let embedded = StorageClient::new_embedded().await.unwrap();
+        check_search_pages(&EventRepository::new(embedded)).await;
+    }
+
+    async fn check_search_pages(repo: &EventRepository) {
+        let now = Utc::now();
+        let days = |n: i64| Some(now + chrono::Duration::days(n));
+        for (title, time) in [
+            ("School trip, last year", days(-300)),
+            ("Trip with the school in spring", days(90)),
+            ("Undated trip", None),
+            ("School trip next week", days(7)),
+            ("School trip last week", days(-8)),
+            ("School photo", days(2)),
+        ] {
+            let mut event = make_event("space_a", title, EventStatus::Approved, time);
+            if time.is_none() {
+                event.summary = Some("Organized by the school".into());
+            }
+            repo.create(event).await.unwrap();
+        }
+        let mut criteria = SearchCriteria::new()
+            .with_space_id("space_a".to_string())
+            .with_query("school TRIP")
+            .with_limit(2);
+        let mut titles = Vec::new();
+        loop {
+            let page = repo.search_filtered(&criteria, None).await.unwrap();
+            assert_eq!(page.total, 5);
+            assert!(titles.len() < page.total);
+            titles.extend(page.results.into_iter().map(|event| event.title));
+            if !page.has_more {
+                break;
+            }
+            criteria.cursor = page.cursor;
+        }
+        assert_eq!(
+            titles,
+            [
+                "School trip next week",
+                "Trip with the school in spring",
+                "School trip last week",
+                "School trip, last year",
+                "Undated trip",
+            ]
+        );
     }
 
     #[tokio::test]

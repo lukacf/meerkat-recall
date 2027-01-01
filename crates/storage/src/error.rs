@@ -6,6 +6,9 @@ pub(crate) const DECISION_BASELINE_REQUIRED: &str =
     "decision_inverse_requires_independent_baseline";
 pub(crate) const DECISION_SUPPORT_CHANGED: &str = "decision_independent_support_changed";
 pub(crate) const UNRESOLVED_SHARED_SUPPORT: &str = "source_erasure_unresolved_shared_support";
+pub(crate) const SHARED_SEMANTIC_REFERENCE: &str = "source_erasure_shared_semantic_reference";
+pub(crate) const SOURCE_HAS_DEPENDENTS: &str = "source_has_dependents";
+pub(crate) const SUPPORT_FINGERPRINT_CHANGED: &str = "source_support_fingerprint_changed";
 
 /// Errors that can occur in storage operations.
 #[derive(Debug, Error)]
@@ -98,6 +101,17 @@ impl StorageError {
             Self::Conflict(code) if code == UNRESOLVED_SHARED_SUPPORT => {
                 Some(UNRESOLVED_SHARED_SUPPORT)
             }
+            // A surviving record's own content names what would go: no retry changes that.
+            Self::Conflict(code) if code == SHARED_SEMANTIC_REFERENCE => {
+                Some(SHARED_SEMANTIC_REFERENCE)
+            }
+            // Seen on an unchanged epoch (a moved one is reported as that): the row was
+            // changed since its support was recorded, and stays so until it is supported anew.
+            Self::Conflict(code) if code == SUPPORT_FINGERPRINT_CHANGED => {
+                Some(SUPPORT_FINGERPRINT_CHANGED)
+            }
+            // Other sources rest on this one until they are changed themselves.
+            Self::SourceHasDependents(_) => Some(SOURCE_HAS_DEPENDENTS),
             _ => None,
         }
     }

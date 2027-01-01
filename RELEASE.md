@@ -26,7 +26,7 @@ committed, removing it from the latest tree does not remove it from history.
 
 ## Distribution contract
 
-The current source declares Meerkat Recall `0.9.5` and pins the Meerkat SDK
+The current source declares Meerkat Recall `0.9.6` and pins the Meerkat SDK
 to `0.9.40`, including the test dependency on `meerkat-llm-core`. The provider
 inventory records the registry checksums and source commit. Recall has no
 direct Meta dependency. Record this integration's exact versions and live acceptance

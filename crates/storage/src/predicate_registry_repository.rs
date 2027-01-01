@@ -221,6 +221,38 @@ impl PredicateRegistryRepository {
         self.create(record).await
     }
 
+    /// The names of soft-deleted entries. They still hold their unique place, so a
+    /// name among them cannot be registered as a new entry.
+    ///
+    /// # Errors
+    /// Returns the store's read failures.
+    pub async fn retired_names(
+        &self,
+        space_id: &str,
+    ) -> StorageResult<std::collections::HashSet<String>> {
+        if let Some(store) = self.client.embedded_store() {
+            return Ok(store
+                .scan::<PredicateRegistry>()
+                .await?
+                .into_iter()
+                .filter(|row| row.base.space_id == space_id && row.base.is_deleted())
+                .map(|row| row.predicate_id)
+                .collect());
+        }
+        let mut response = self
+            .client
+            .query_bind(
+                "SELECT VALUE predicate_id FROM predicate_registry \
+                 WHERE space_id = $space_id AND deleted_at IS NOT NONE",
+                crate::bindings! { "space_id" => space_id },
+            )
+            .await?;
+        let names: Vec<String> = response
+            .take(0)
+            .map_err(|e| StorageError::QueryError(format!("Failed to read retired names: {e}")))?;
+        Ok(names.into_iter().collect())
+    }
+
     /// Converts a PredicateRegistry to a SurrealDB value for insertion.
     pub(crate) fn predicate_registry_to_value(item: &PredicateRegistry) -> StorageResult<Value> {
         let mut obj = crate::surreal::base_fields_to_object(&item.base)?;

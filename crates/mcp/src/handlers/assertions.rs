@@ -1431,10 +1431,14 @@ impl SearchAssertionsHandler {
 
     /// Load only the caller's current entity projections. An assertion can be
     /// readable even when its linked entity or a merge survivor is unavailable.
+    /// With `merged_only`, entities that are not merged are left out before the
+    /// access check: without an attribution filter such an entity changes nothing
+    /// in the answer, and checking a person with thousands of supports takes seconds.
     async fn visible_link_entities(
         &self,
         ctx: &ToolContext,
         ids: &[RecordId],
+        merged_only: bool,
     ) -> McpResult<Vec<Entity>> {
         if ids.is_empty()
             || crate::authz::authorize_preflight_scope(&ctx.authz, &ctx.principal, "read:entity")
@@ -1442,11 +1446,17 @@ impl SearchAssertionsHandler {
         {
             return Ok(Vec::new());
         }
-        let rows = self
+        let mut rows = self
             .entity_repo
             .get_many(&ctx.principal.space_id, ids, false)
             .await
             .map_err(|error| McpError::ExecutionError(error.to_string()))?;
+        if merged_only {
+            rows.retain(Entity::is_merged);
+        }
+        if rows.is_empty() {
+            return Ok(rows);
+        }
         crate::current_read::filter(ctx, rows, "read:entity").await
     }
 
@@ -1474,17 +1484,19 @@ impl SearchAssertionsHandler {
         if wanted.is_empty() {
             return Ok(());
         }
-        let entities = Box::pin(self.visible_link_entities(ctx, &wanted)).await?;
+        let entities =
+            Box::pin(self.visible_link_entities(ctx, &wanted, attributed_to.is_none())).await?;
         let survivor_ids: Vec<_> = entities
             .iter()
             .filter(|entity| entity.is_merged())
             .filter_map(|entity| entity.redirect_to.as_ref().map(|link| link.id().clone()))
             .collect();
-        let survivors: HashMap<_, _> = Box::pin(self.visible_link_entities(ctx, &survivor_ids))
-            .await?
-            .into_iter()
-            .map(|entity| (entity.base.id.clone(), entity))
-            .collect();
+        let survivors: HashMap<_, _> =
+            Box::pin(self.visible_link_entities(ctx, &survivor_ids, false))
+                .await?
+                .into_iter()
+                .map(|entity| (entity.base.id.clone(), entity))
+                .collect();
         for entity in entities {
             let mut cached = CachedEntityLink::default();
             if let Some(target) = entity.redirect_to.as_ref().filter(|_| entity.is_merged()) {

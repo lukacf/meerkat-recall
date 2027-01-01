@@ -26,7 +26,8 @@ use crate::canonical_commit::{
 };
 use crate::erasure_journal::ErasureIntent;
 use crate::error::{
-    DECISION_BASELINE_REQUIRED, DECISION_SUPPORT_CHANGED, UNRESOLVED_SHARED_SUPPORT,
+    DECISION_BASELINE_REQUIRED, DECISION_SUPPORT_CHANGED, SHARED_SEMANTIC_REFERENCE,
+    SOURCE_HAS_DEPENDENTS, SUPPORT_FINGERPRINT_CHANGED, UNRESOLVED_SHARED_SUPPORT,
 };
 use crate::source_publication::{
     authorization_snapshot_tx, check_authorized_snapshot, check_precondition, conflict,
@@ -61,11 +62,11 @@ fn retraction_reason(error: &crate::StorageError) -> &'static str {
         "lifecycle_original_operation_changed",
         "canonical_epoch_changed",
         "canonical_inputs_changed",
-        "source_support_fingerprint_changed",
+        SUPPORT_FINGERPRINT_CHANGED,
         "source_erasure_unresolved_shared_support",
         "source_erasure_historical_baseline_unresolved",
         "source_erasure_historical_lineage_unresolved",
-        "source_erasure_shared_semantic_reference",
+        SHARED_SEMANTIC_REFERENCE,
         "source_continuation_references_erased_identity",
         "decision_inverse_ambiguous_array",
         "decision_inverse_ambiguous_type",
@@ -82,7 +83,7 @@ fn retraction_reason(error: &crate::StorageError) -> &'static str {
             .copied()
             .find(|&known| known == code.as_str())
             .unwrap_or("other_conflict"),
-        StorageError::SourceHasDependents(_) => "source_has_dependents",
+        StorageError::SourceHasDependents(_) => SOURCE_HAS_DEPENDENTS,
         StorageError::ErasureInProgress => "erasure_in_progress",
         StorageError::DataIntegrityError(_) => "data_integrity",
         _ => "other_storage_error",
@@ -317,7 +318,7 @@ impl InventoryRow {
 /// such as a corrupted survivor proof or a journal disagreeing with the
 /// inventory) keeps the reserved, fail-closed purge.
 const CLEAN_ERASURE_REFUSALS: &[&str] = &[
-    "source_erasure_shared_semantic_reference",
+    SHARED_SEMANTIC_REFERENCE,
     "source_erasure_requires_shared_aggregate_reconciliation",
     UNRESOLVED_SHARED_SUPPORT,
     "source_erasure_historical_baseline_unresolved",
@@ -326,7 +327,7 @@ const CLEAN_ERASURE_REFUSALS: &[&str] = &[
     "source_erasure_survivor_references_erased_identity",
     "source_support_continuation_references_erased_identity",
     "source_continuation_references_erased_identity",
-    "source_support_fingerprint_changed",
+    SUPPORT_FINGERPRINT_CHANGED,
     "canonical_epoch_changed",
     "conflict_generation",
 ];
@@ -1816,11 +1817,18 @@ impl SourcePublicationRepository {
                 {
                     return Err(crate::StorageError::Conflict(code));
                 }
-                // Both plans use the same decision ledger before reading inventory.
+                // Both plans use the same decision ledger before reading inventory, and
+                // scrub the same surviving rows.
                 Err(error)
                     if matches!(
                         error.publication_refusal_code(),
-                        Some(DECISION_BASELINE_REQUIRED | DECISION_SUPPORT_CHANGED)
+                        Some(
+                            DECISION_BASELINE_REQUIRED
+                                | DECISION_SUPPORT_CHANGED
+                                | SHARED_SEMANTIC_REFERENCE
+                                | SOURCE_HAS_DEPENDENTS
+                                | SUPPORT_FINGERPRINT_CHANGED
+                        )
                     ) =>
                 {
                     return Err(error)
@@ -2753,7 +2761,7 @@ impl SourcePublicationRepository {
                     if effect.after.is_some()
                         || invalidation.refreshed.get(&support.record_id) != Some(support)
                     {
-                        return Err(conflict("source_support_fingerprint_changed"));
+                        return Err(conflict(SUPPORT_FINGERPRINT_CHANGED));
                     }
                     refreshed_deletes.insert(support.record_id.clone(), support.clone());
                 }
@@ -3327,7 +3335,7 @@ impl SourcePublicationRepository {
                             .is_some_and(|stamp| stamp.covers(support, &fingerprint))
                 })
             }) {
-                return Err(conflict("source_support_fingerprint_changed"));
+                return Err(conflict(SUPPORT_FINGERPRINT_CHANGED));
             }
             let mut record = if let Some(effect) = plan.inverse_effects.iter().find(|effect| {
                 effect
@@ -3704,7 +3712,7 @@ impl SourcePublicationRepository {
                     .get(&support.record_id)
                     .is_some_and(|stamp| stamp.covers(support, &fingerprint))
             {
-                return Err(conflict("source_support_fingerprint_changed"));
+                return Err(conflict(SUPPORT_FINGERPRINT_CHANGED));
             }
             if record.base().is_deleted() {
                 // An ineligible tombstone grants no fact authority. Its pointer
@@ -4928,6 +4936,39 @@ fn rel_follows_removed_endpoint(value: &serde_json::Value, removed: &BTreeSet<Uu
     endpoint_removed && !other_evidence
 }
 
+/// A truth slot is a computed answer: its claims are the shared records, and it
+/// is recomputed from them. Losing a source removes that source's evidence, and a
+/// value nothing supports any more, and leaves the slot stale for recomputation.
+fn scrub_truth_slot(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    removed: &BTreeSet<Uuid>,
+) {
+    let Some(serde_json::Value::Array(values)) = fields.get_mut("current_values") else {
+        return;
+    };
+    let mut changed = false;
+    values.retain_mut(|value| {
+        if value
+            .get("claim_id")
+            .is_some_and(|claim| contains_reference(claim, removed))
+        {
+            changed = true;
+            return false;
+        }
+        let Some(serde_json::Value::Array(evidence)) = value.get_mut("evidence") else {
+            return true;
+        };
+        let before = evidence.len();
+        evidence.retain(|item| !contains_reference(item, removed));
+        changed |= evidence.len() != before;
+        evidence.len() == before || !evidence.is_empty()
+    });
+    if changed {
+        fields.insert("stale".into(), true.into());
+        fields.insert("stale_reason".into(), "source_evidence_removed".into());
+    }
+}
+
 pub(crate) fn scrub_source_lineage(
     record: &mut CanonicalRecord,
     removed: &BTreeSet<Uuid>,
@@ -4961,6 +5002,14 @@ pub(crate) fn scrub_source_lineage(
             values.retain(|value| !contains_reference(value, removed));
         }
     }
+    if matches!(record, CanonicalRecord::TruthSlot(_)) {
+        if let Some(fields) = value
+            .get_mut("record")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            scrub_truth_slot(fields, removed);
+        }
+    }
     if contains_reference(&value, removed) {
         // Which fields still name what the erasure removes decides whether the
         // scrubbable set is missing a field or the content is genuinely shared.
@@ -4971,7 +5020,7 @@ pub(crate) fn scrub_source_lineage(
             fields = ?fields,
             "source erasure shared semantic reference remains"
         );
-        return Err(conflict("source_erasure_shared_semantic_reference"));
+        return Err(conflict(SHARED_SEMANTIC_REFERENCE));
     }
     if value == original {
         return Ok(false);
@@ -5374,7 +5423,7 @@ impl SourcePublicationRepository {
         }
         let planned: StorageResult<LifecyclePlan> = async {
             if fault == ErasureFault::RefusedPlan {
-                return Err(conflict("source_erasure_shared_semantic_reference"));
+                return Err(conflict(SHARED_SEMANTIC_REFERENCE));
             }
             let mut plan = self.prepare_lifecycle_plan(space, source, true).await?;
             // The durable original intent also identifies replay from backups that

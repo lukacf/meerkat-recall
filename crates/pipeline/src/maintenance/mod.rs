@@ -1983,6 +1983,26 @@ mod tests {
             matches!(&outcome, Err(error) if control::is_evidence_authorization_failure(error)),
             "{outcome:?}"
         );
+
+        // A retired entry keeps its unique name: the sweep passes it by.
+        let entry = registry
+            .find_by_predicate_id(space_id, "attends_school")
+            .await
+            .expect("find")
+            .expect("registered above");
+        registry
+            .delete(space_id, &entry.base.id)
+            .await
+            .expect("retire");
+        let again = sync_predicate_registry_from_graph(&storage, space_id)
+            .await
+            .expect("a retired name does not fail the sweep");
+        assert!(registry
+            .find_by_predicate_id(space_id, "attends_school")
+            .await
+            .expect("find")
+            .is_none());
+        assert_eq!(again.scanned, result.scanned);
     }
 
     /// A registration inherits the first verifiable contributor in a stable

@@ -1526,9 +1526,8 @@ impl ReadEligibility {
         self.project_with_tail(record, authorize, Tail::Batch)
     }
 
-    // A newly accepted revision changes the generation before publication.
-    // A retained import receipt can then be genuine but no longer authorize
-    // this row. Withhold the row, including a rewritten snapshot descendant.
+    // A retained receipt must still authorize the published revision, including
+    // when the head generation belongs to an unpublished successor.
     async fn current_import_receipt(
         &self,
         space: &str,
@@ -2683,53 +2682,71 @@ impl ReadEligibility {
         &self,
         support: &SourceEffectSupport,
     ) -> StorageResult<bool> {
+        Ok(support.historical_unknown.is_none()
+            || self.current_historical_manifest(support).await?.is_some())
+    }
+
+    /// The import receipt names the original publication. While its successor
+    /// is pending or refused, only the desired revision owns the head generation.
+    async fn current_historical_manifest(
+        &self,
+        support: &SourceEffectSupport,
+    ) -> StorageResult<Option<Arc<crate::read_pure_memo::ManifestEntry>>> {
         let Some(history) = &support.historical_unknown else {
-            return Ok(true);
+            return Ok(None);
         };
         if support.independent
             || support.last_commit_id.as_deref() != Some(history.commit_id.as_str())
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(head) = self.head(&support.space_id, &support.source_id).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        if head.published_revision.as_deref() != Some(support.source_revision.as_str()) {
-            return Ok(false);
-        }
-        let publication = elephant_types::publication::PublicationFence {
-            source_id: support.source_id.clone(),
-            generation: head.generation,
-            revision_id: support.source_revision.clone(),
-            operation_id: head.operation_id,
-        };
-        let Some(entry) = SourcePublicationManifestRepository::new(self.storage.clone())
-            .get_memo(&support.space_id, &publication, &self.pure_memo)
-            .await?
-        else {
-            return Ok(false);
-        };
-        entry.validate()?;
-        let manifest = entry.manifest();
-        let Some(proof) = &manifest.historical_adoption else {
-            return Ok(false);
-        };
-        if proof.snapshot_sha256 != history.snapshot_sha256
-            || proof.plan_id != history.plan_id
-            || proof.commit_id(manifest) != history.commit_id
-            || proof.graph_fingerprints.get(&support.record_id) != Some(&support.record_fingerprint)
+        if head.lifecycle != SourceVisibility::Active
+            || head.published_revision.as_deref() != Some(support.source_revision.as_str())
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(receipt) = self
             .current_import_receipt(&support.space_id, &history.commit_id)
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let receipt = receipt.receipt();
-        Ok(receipt.publication_authority.as_ref() == Some(&publication)
-            && receipt.historical_import.as_ref() == Some(&entry.provenance()?))
+        let Some(publication) = &receipt.publication_authority else {
+            return Ok(None);
+        };
+        let publication_revision_matches = publication.revision_id == support.source_revision;
+        if publication.source_id != support.source_id
+            || !publication_revision_matches
+            || (head.desired_revision == head.published_revision
+                && (head.generation != publication.generation
+                    || head.operation_id != publication.operation_id))
+        {
+            return Ok(None);
+        }
+        let Some(entry) = SourcePublicationManifestRepository::new(self.storage.clone())
+            .get_memo(&support.space_id, publication, &self.pure_memo)
+            .await?
+        else {
+            return Ok(None);
+        };
+        entry.validate()?;
+        let manifest = entry.manifest();
+        let Some(proof) = &manifest.historical_adoption else {
+            return Ok(None);
+        };
+        if proof.snapshot_sha256 != history.snapshot_sha256
+            || proof.plan_id != history.plan_id
+            || proof.commit_id(manifest) != history.commit_id
+            || proof.graph_fingerprints.get(&support.record_id) != Some(&support.record_fingerprint)
+            || receipt.historical_import.as_ref() != Some(&entry.provenance()?)
+        {
+            return Ok(None);
+        }
+        Ok(Some(entry))
     }
 
     async fn retain_evidence(
@@ -3325,23 +3342,7 @@ impl ReadEligibility {
                 for entry in support.iter().filter(|entry| {
                     entry.source_id == source.base.id && entry.historical_unknown.is_some()
                 }) {
-                    if !self.historical_support_is_current(entry).await? {
-                        continue;
-                    }
-                    let Some(head) = self.head(&entry.space_id, &entry.source_id).await? else {
-                        continue;
-                    };
-                    let publication = elephant_types::publication::PublicationFence {
-                        source_id: entry.source_id.clone(),
-                        generation: head.generation,
-                        revision_id: entry.source_revision.clone(),
-                        operation_id: head.operation_id,
-                    };
-                    let Some(manifest) =
-                        SourcePublicationManifestRepository::new(self.storage.clone())
-                            .get_memo(&entry.space_id, &publication, &self.pure_memo)
-                            .await?
-                    else {
+                    let Some(manifest) = self.current_historical_manifest(entry).await? else {
                         continue;
                     };
                     let Some(proof) = manifest.manifest().historical_adoption.as_ref() else {

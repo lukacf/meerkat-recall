@@ -1360,11 +1360,14 @@ Create a timeline event with explicit evidence references. Meerkat Recall requir
 ### search_events
 **Profiles:** D, A, M, F
 
-Search domain timeline events in the caller's space.
+Search timeline events in the caller's space. Events starting within the past
+24 hours or in the future appear first, earliest start first. Older events
+follow in reverse chronological order, then events without a start time.
+Pass `next_cursor` back with the same filters to continue.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
-| `query` | string; optional | Search query |
+| `query` | string; optional | Each whitespace-separated word must occur in the title or summary, in any order. Matching ignores case. |
 | `limit` | integer; optional; default 50 | Max results (max 100) |
 | `cursor` | string; optional | Pagination cursor |
 | `include_deleted` | boolean; optional; default false | Include deleted events |

@@ -570,6 +570,16 @@ impl CanonicalRepository {
                     .await?
                     .ok_or_else(|| conflict("receipt_source_not_current"))?;
                 let head = reader.head(space, fence.source_id()).await?;
+                if receipt.historical_import.is_some()
+                    && source.base.deleted_at.is_none()
+                    && still_published(
+                        head.as_ref(),
+                        &fence,
+                        receipt.publication_authority.as_ref(),
+                    )
+                {
+                    continue;
+                }
                 check_replay_source(&source, head.as_ref(), &fence)?;
             }
         }
@@ -3690,6 +3700,36 @@ pub(crate) fn receipt_authority(receipt: &CanonicalCommitReceipt) -> Vec<Publish
         });
     }
     authority
+}
+
+/// Whether the fence's revision is still the published one while a newer revision
+/// has been accepted and not published: it is in work, or was refused for good. The
+/// head then carries the newer generation, but the import it replaces stays in
+/// force, and with it every record that rests on it.
+fn still_published(
+    head: Option<&SourceHead>,
+    fence: &PublishedSourceFence,
+    publication: Option<&elephant_types::publication::PublicationFence>,
+) -> bool {
+    let PublishedSourceFence::Head {
+        source_id,
+        published_revision,
+        generation,
+    } = fence
+    else {
+        return false;
+    };
+    publication.is_some_and(|published| {
+        published.source_id == *source_id
+            && published.generation == *generation
+            && published.revision_id == *published_revision
+    }) && head.is_some_and(|head| {
+        head.source_id == *source_id
+            && head.lifecycle == SourceVisibility::Active
+            && head.desired_revision.is_some()
+            && head.desired_revision != head.published_revision
+            && head.published_revision.as_deref() == Some(published_revision.as_str())
+    })
 }
 
 fn check_replay_source(

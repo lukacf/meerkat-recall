@@ -486,6 +486,11 @@ pub(super) async fn predicates(
     .into_iter()
     .map(|row| row.predicate_id)
     .collect();
+    // A name whose last source was withdrawn is in use again. Its old entry still
+    // holds the unique place; creating a second one failed every sweep.
+    let retired = PredicateRegistryRepository::new(storage.clone())
+        .retired_names(space)
+        .await?;
     // Every contributor of each name, in discovery order: a registration
     // inherits the first one whose evidence verifies.
     let mut discovered: BTreeMap<String, Vec<_>> = BTreeMap::new();
@@ -507,6 +512,10 @@ pub(super) async fn predicates(
     };
     for (name, inputs) in discovered {
         if !known.insert(name.clone()) {
+            continue;
+        }
+        if retired.contains(&name) {
+            tracing::info!(space, "skipping registration of a retired predicate");
             continue;
         }
         let mut checked = 0;

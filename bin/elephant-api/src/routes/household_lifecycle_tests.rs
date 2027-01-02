@@ -219,6 +219,20 @@ async fn check_connections(
     assert_eq!(outgoing.len(), 1, "{open}");
     assert_eq!(outgoing[0]["out_name"], "Elm School", "{open}");
     assert_eq!(outgoing[0]["status"], "candidate", "{open}");
+    // Filter by the readable endpoint or predicate and resume by visible offset.
+    for (ask, count) in [
+        (json!({"relation":"Attend"}), 1),
+        (json!({"relation":"owns"}), 0),
+        (json!({"about":"elm"}), 1),
+        (json!({"about":"oak"}), 0),
+        (json!({"offset":1}), 0),
+    ] {
+        let mut params = ask.clone();
+        params["id"] = json!(anchor);
+        let view = tool(storage, "get_entity_with_relations", params).await;
+        let rows = view["data"]["outgoing_relations"].as_array().unwrap();
+        assert_eq!(rows.len(), count, "{ask}: {view}");
+    }
     let raw = tool(
         storage,
         "get_entity_with_relations",
@@ -279,6 +293,15 @@ async fn check_connections(
         .unwrap();
     assert!(visits.get("out_name").is_none(), "{restricted}");
     assert!(!restricted.to_string().contains("Restricted school"));
+    let by_hidden_name = tool_without(
+        storage,
+        "get_entity_with_relations",
+        json!({"id":anchor,"about":"restricted"}),
+        "read:source",
+    )
+    .await;
+    assert_eq!(by_hidden_name["data"]["outgoing_relations"], json!([]));
+    assert!(by_hidden_name["data"].get("relation_kinds").is_none());
 }
 
 async fn mutation(

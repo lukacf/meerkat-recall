@@ -12,6 +12,7 @@ use crate::entity_repository::{
 use crate::read_eligibility::{ReadAuthorization, ReadEligibility};
 use crate::{EntityRepository, Repository, SearchCriteria, StorageClient, StorageResult};
 pub(crate) use cache::Cache;
+pub use cache::RelationshipPrefix;
 use elephant_types::records::base::SubjectsState;
 use elephant_types::records::{BaseFields, Entity};
 use elephant_types::{Link, RecordId, TableName};

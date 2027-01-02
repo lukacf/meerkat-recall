@@ -80,14 +80,30 @@ impl Round {
 
     /// Whether the administrator lists any name that settles a pair.
     pub fn names(&self) -> bool {
-        self.grant
-            .as_ref()
-            .is_some_and(|grant| identity_review::named(grant).next().is_some())
+        self.grant.as_ref().is_some_and(|grant| {
+            identity_review::named(grant).next().is_some()
+                || identity_review::stated(grant).next().is_some()
+        })
     }
 
     // A single matching anchor nominates a pair. Only an explicit name
     // delegation can settle that pair without reviewing context.
     fn anchor(&self, row: &Entity) -> Option<&Entity> {
+        // A stated pair needs no common name.
+        if let Some(grant) = &self.grant {
+            for pair in identity_review::stated(grant) {
+                let target = if pair.left == row.base.id {
+                    pair.right
+                } else if pair.right == row.base.id {
+                    pair.left
+                } else {
+                    continue;
+                };
+                if let Some(anchor) = self.anchors.iter().find(|a| a.base.id == target) {
+                    return Some(anchor);
+                }
+            }
+        }
         let name = identity_review::normalized_name(&row.display_name);
         if name.is_empty() {
             return None;
@@ -135,14 +151,43 @@ impl Round {
                 known.insert(pair.left);
             }
         }
-        let ids = identity_discovery::name_ids(storage, space, &names).await?;
+        let mut ids = identity_discovery::name_ids(storage, space, &names).await?;
+        if let Some(grant) = &self.grant {
+            let mut found: HashSet<_> = ids.iter().cloned().collect();
+            ids.extend(
+                identity_review::stated(grant)
+                    .flat_map(|pair| [pair.left, pair.right])
+                    .filter(|id| found.insert(id.clone())),
+            );
+        }
         let (mut fresh, seen): (Vec<_>, Vec<_>) = ids
             .into_iter()
             .filter(|id| !anchors.contains(id))
             .partition(|id| !known.contains(id));
+        // What the list settles and nobody recorded yet goes first, oldest
+        // imports included. It asks no model, so it never holds up a review,
+        // and it is recorded once.
+        let mut settled = Vec::new();
+        if let Some(grant) = self.grant.as_ref().filter(|_| self.names()) {
+            let repo = EntityRepository::new(storage.clone());
+            for chunk in fresh.chunks(256) {
+                for row in repo.get_many(space, chunk, false).await? {
+                    if self
+                        .anchor(&row)
+                        .is_some_and(|anchor| identity_review::settled_by_name(grant, &row, anchor))
+                    {
+                        settled.push(row.base.id);
+                    }
+                }
+            }
+            let first: HashSet<_> = settled.iter().cloned().collect();
+            fresh.retain(|id| !first.contains(id));
+        }
         // Keep the newest half in front. Rotate the rest, including previous
         // abstentions, so an unsupported prefix cannot hide older evidence.
-        let head = fresh.len().min(PAIR_PROBES / 2);
+        let head = settled.len() + fresh.len().min(PAIR_PROBES / 2);
+        settled.append(&mut fresh);
+        let mut fresh = settled;
         fresh.extend(seen);
         let tail = &mut fresh[head..];
         let offset = if prior.pair < tail.len() {
@@ -217,55 +262,26 @@ impl Round {
 
 /// The administrator's list already answers this pair. Record that without
 /// asking a model. Two reviewers who agreed on Different keep their answer.
-#[allow(clippy::too_many_arguments)]
-async fn settle(
+fn settle(
     planning: &PlanningTruthMaintenanceStorage,
-    storage: &StorageClient,
     key: EntityPair,
+    input: String,
     grant: &SpaceGrant,
     binding: &ModelBindingProvenance,
     receipt: &str,
     result: &mut IdentitySweepResult,
-    allowed: &elephant_storage::read_eligibility::ReadAuthorization<'_>,
 ) -> Result<Probe, PipelineError> {
-    let space = &grant.space_id;
-    let Some(body) = Box::pin(identity_review::material(
-        storage,
-        space,
-        &key,
-        &[],
-        grant,
-        allowed,
-    ))
-    .await?
-    .filter(|body| body.named) else {
-        result.skipped += 1;
-        return Ok(Probe::Counted);
-    };
-    if identity_review::stored(storage, space, &key)
-        .await?
-        .is_some_and(|old| {
-            old.answer() == Some(Answer::Different)
-                || (old.named
-                    && old.input == body.digest
-                    && old.binding == *binding
-                    && identity_review::covers(grant, &key, &old))
-        })
-    {
-        result.skipped += 1;
-        return Ok(Probe::Counted);
-    }
     let review = MachineReview {
         receipt: receipt.to_owned(),
         generation: grant.generation.clone(),
         binding: binding.clone(),
-        input: body.digest,
+        input,
         limited_anchor: false,
         named: true,
         claims: Vec::new(),
         votes: Vec::new(),
     };
-    let record_key = identity_review::key(space, &key);
+    let record_key = identity_review::key(&grant.space_id, &key);
     let version = elephant_storage::canonical_commit::source_support_fingerprint(&review)?;
     let mut plan = planning.prepared_plan()?;
     let before = plan.clone();
@@ -298,6 +314,23 @@ where
 {
     let space = &pair.entity_a.base.space_id;
     let key = EntityPair::new(pair.entity_a.base.id.clone(), pair.entity_b.base.id.clone())?;
+    let record_key = identity_review::key(space, &key);
+    if result.pair_reviews.contains_key(&record_key) {
+        return Ok(Probe::Counted);
+    }
+    if let Some(input) = identity_review::named_input(grant, &pair.entity_a, &pair.entity_b)? {
+        if let Some(old) = identity_review::stored(storage, space, &key).await? {
+            if old.answer() == Some(Answer::Different)
+                || (old.binding == *binding
+                    && identity_review::covers(grant, &key, &old)
+                    && old.matches_named_input(&input, &pair.entity_a, &pair.entity_b)?)
+            {
+                result.skipped += 1;
+                return Ok(Probe::Counted);
+            }
+        }
+        return settle(planning, key, input, grant, binding, receipt, result);
+    }
     let mut domains = [pair.entity_a.base.clone(), pair.entity_b.base.clone()];
     for domain in &mut domains {
         domain
@@ -309,16 +342,6 @@ where
             crate::maintenance_commit::contains_authorization(domain, base).unwrap_or(false)
         })
     };
-    let record_key = identity_review::key(space, &key);
-    if result.pair_reviews.contains_key(&record_key) {
-        return Ok(Probe::Counted);
-    }
-    if identity_review::settled_by_name(grant, &pair.entity_a, &pair.entity_b) {
-        return Box::pin(settle(
-            planning, storage, key, grant, binding, receipt, result, &allowed,
-        ))
-        .await;
-    }
     let mut first = Vec::new();
     let mut reserve = Vec::new();
     for id in [&key.left, &key.right] {

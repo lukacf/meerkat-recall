@@ -508,7 +508,9 @@ A space administrator can delegate identity review to
 `recall:maintenance:identity` with an active `review:identity` grant. Add
 `anchor:identity:entity:<uuid>` for each comparison target. Adding a target
 preserves decisions whose targets, evidence and model binding still qualify.
-Grants accept up to 1,024 scopes.
+Grants accept up to 1,024 scopes. To join a specific record to an anchor
+even when their names differ, add `same:identity:<copy-uuid>=<anchor-uuid>`.
+This grants one direct pair. It does not designate a name for future imports.
 
 For a target with a unique name, also grant `name:identity:entity:<uuid>`.
 An exact display name or alias can then settle a matching mention without a
@@ -519,10 +521,20 @@ ends name-based joins. During ingestion, a unique eligible match can reference
 the existing record directly. Removing the scope affects future matches and
 leaves existing physical references intact.
 
+The sweep prioritizes new pairs settled by the administrator. Their proof
+binds the two IDs, normalized display names and types. A change to a summary
+or an unrelated alias preserves the decision. The current grant must still
+settle the pair, including any alias used to match it. Earlier full-profile
+receipts remain valid while their original inputs still match. Model reviews
+continue to require their original evidence.
+
 Entity views can join any entity type. The reader must qualify for each
 original and its current source restrictions under `read:entity`. Listing the
 sources themselves requires `read:source`. Reviewed joins still require the
-reader to qualify for the cited assertions and passages.
+reader to qualify for the cited assertions and passages. If an import fails
+current source support, the joined view omits that original and its edges.
+A readable relationship alone cannot establish that the reader may see the
+identity of an otherwise restricted original.
 
 ## Active Truth Maintenance
 

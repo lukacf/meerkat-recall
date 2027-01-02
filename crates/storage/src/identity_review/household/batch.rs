@@ -353,9 +353,7 @@ impl Household<'_> {
                     .map(Some),
                 )?;
                 let decision = match material {
-                    Some(ReviewInput::Available(body))
-                        if body.digest == review.input && body.supports(review) =>
-                    {
+                    Some(ReviewInput::Available(body)) if body.certifies(review) => {
                         Some(Decision {
                             answer: review.answer(),
                             version: source_support_fingerprint(review)?,
@@ -647,6 +645,12 @@ mod tests {
         assert!(matches!(denied.restore_group(&client, &root), Lookup::Miss));
         let mut next = Household::open(None, "a", &|_| true, None).await?;
         next.stamp = Some(stamp);
+        next.storage = Some(&client);
+        let prefix = BTreeMap::from([(0, None), (1, Some([7; 32]))]);
+        next.remember_relationship_prefix([1; 32], 1, prefix.clone());
+        assert_eq!(next.relationship_prefix([1; 32], 1), Some(prefix));
+        assert!(next.relationship_prefix([2; 32], 1).is_none());
+        assert!(next.relationship_prefix([1; 32], 2).is_none());
         next.neighbors = first.neighbors;
         next.anchors = first.anchors;
         assert!(matches!(
@@ -672,6 +676,8 @@ mod tests {
         client.household_cache.advance(&client, &current).await?;
         let mut changed = Household::open(None, "a", &|_| true, None).await?;
         changed.stamp = Some(current);
+        changed.storage = Some(&client);
+        assert!(changed.relationship_prefix([1; 32], 1).is_none());
         assert!(matches!(
             changed.restore_group(&client, &root),
             Lookup::Refresh(_)

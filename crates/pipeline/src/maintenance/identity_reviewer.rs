@@ -247,16 +247,25 @@ impl Round {
             .model
             .as_ref()
             .is_some_and(|model| model.binding.is_some());
-        let closed = identity_discovery::pairs_on_file(storage, space, &pairs, delegated).await?;
+        // Storage accepts 64 pairs per lookup. Classify the whole window
+        // before a slow model call can consume the round on its first page.
+        let mut closed = HashSet::new();
+        for chunk in pairs.chunks(PAIR_PROBES) {
+            closed
+                .extend(identity_discovery::pairs_on_file(storage, space, chunk, delegated).await?);
+        }
         pairs.retain(|(a, b)| !closed.contains(&ordered_pair_key(a, b)));
         result.skipped += probes - pairs.len();
-        Ok(pairs
+        let mut candidates: Vec<_> = pairs
             .into_iter()
             .map(|pair| {
                 let by_name = settled.contains(&ordered_pair_key(&pair.0, &pair.1));
                 (pair, by_name)
             })
-            .collect())
+            .collect();
+        // Keep discovery order within each group, including rotated old pairs.
+        candidates.sort_by_key(|(_, by_name)| !by_name);
+        Ok(candidates)
     }
 }
 

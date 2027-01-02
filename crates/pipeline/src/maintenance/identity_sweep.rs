@@ -231,7 +231,7 @@ pub(super) async fn prepare_identity_phase(
             PAIR_PROBES
         };
         'pages: while result.pair_probes < probes {
-            let page = window.page((probes - result.pair_probes).min(PAIR_PROBES), &mut next);
+            let page = window.page(probes - result.pair_probes, &mut next);
             if page.is_empty() {
                 break;
             }
@@ -239,11 +239,15 @@ pub(super) async fn prepare_identity_phase(
                 .anchor_pairs(storage, space_id, page, &mut result)
                 .await?;
             for (ids, by_name) in candidates {
-                if !by_name && result.proposed - result.named >= limit {
-                    if probes == PAIR_PROBES {
-                        break 'pages;
-                    }
+                let reviewed = result.proposed - result.named;
+                let expired = started.elapsed() >= super::REVIEW_ROUND_BUDGET;
+                // Leave room for one review even when the name pass used
+                // the full minute. Neither class consumes the other's quota.
+                if by_name && expired && result.named > 0 {
                     continue;
+                }
+                if !by_name && (reviewed >= limit || (expired && reviewed > 0)) {
+                    break 'pages;
                 }
                 Box::pin(evaluate_pair_isolated(
                     planning,
@@ -256,9 +260,6 @@ pub(super) async fn prepare_identity_phase(
                     &mut result,
                 ))
                 .await?;
-                if result.proposed > 0 && started.elapsed() >= super::REVIEW_ROUND_BUDGET {
-                    break 'pages;
-                }
             }
         }
         return Ok((result, Some((prior, next))));
@@ -2683,6 +2684,55 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn listed_pairs_precede_reviews_across_lookup_pages() {
+        use elephant_storage::space_grant_repository::SpaceGrantRepository;
+
+        const SPACE: &str = "test_space";
+        for embedded in [true, false] {
+            let storage = identity_review_fixture(embedded).await;
+            let repo = EntityRepository::new(storage.clone());
+            let person = |name| make_entity(name, EntityType::new("person"));
+            let mut anchor = person("Jordan Example");
+            anchor.aliases.push("Jordan".into());
+            let anchor = repo.create(anchor).await.unwrap();
+            let grants = SpaceGrantRepository::new(storage.clone());
+            let mut grant = delegate_anchor(&grants, &anchor).await;
+            let generation = grant.generation.clone();
+            grant
+                .scopes
+                .insert(format!("name:identity:{}", anchor.base.id));
+            grants.replace(grant, Some(&generation)).await.unwrap();
+
+            // A previously reviewed copy can rotate behind an entire page
+            // of ambiguous given names when the administrator adds a spelling.
+            let mut ids = Vec::new();
+            for _ in 0..PAIR_PROBES {
+                ids.push(repo.create(person("Jordan")).await.unwrap().base.id);
+            }
+            ids.push(repo.create(person("Jordan Example")).await.unwrap().base.id);
+            let plan = PlanningTruthMaintenanceStorage::new(storage.clone(), SPACE, None)
+                .await
+                .unwrap();
+            let round = machine::Round::new(&plan, &storage, SPACE, "identity_sweep")
+                .await
+                .unwrap();
+            let mut stats = IdentitySweepResult::default();
+            let scheduled = round
+                .anchor_pairs(&storage, SPACE, &ids, &mut stats)
+                .await
+                .unwrap();
+            assert_eq!(stats.entities_scanned, ids.len());
+            assert_eq!(stats.pair_probes, ids.len());
+            assert_eq!(scheduled.len(), ids.len());
+            assert!(scheduled[0].1);
+            for ((pair, named), id) in scheduled[1..].iter().zip(&ids) {
+                assert!(!named);
+                assert!(pair.0 == *id || pair.1 == *id);
+            }
         }
     }
 

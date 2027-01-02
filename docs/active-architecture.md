@@ -892,6 +892,11 @@ receipts commit under the same exclusive barrier. Final persistence seals those
 receipts before readiness returns. Replay keeps the old physical source identity
 and never follows an external key to a newly created incarnation.
 
+For local native stores, the checkpoint drains periodic database writers
+before reading history and holds them through the engine's final comparison
+and physical copy. This keeps changefeed timestamp writes out of the interval
+between the two reads. The drain uses the original checkpoint deadline.
+
 Native erasure treats the exact bare deferred-index marker as internal state
 that requires removal and reconstruction. Full-text reconstruction also writes
 a table-local state key outside the ordinary index prefix. Generation checks

@@ -112,7 +112,71 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub struct Cache(Mutex<VecDeque<Arc<Entry>>>);
+pub struct Cache(Mutex<VecDeque<Arc<Entry>>>, Mutex<VecDeque<Page>>);
+
+/// Progress through a ranked relationship scan. Each consumed rank holds
+/// either a digest for deduplication or a skip. No record content is cached.
+pub type RelationshipPrefix = BTreeMap<usize, Option<[u8; 32]>>;
+
+struct Page {
+    created: Instant,
+    stamp: Stamp,
+    query: [u8; 32],
+    offset: usize,
+    prefix: Arc<RelationshipPrefix>,
+}
+
+impl Household<'_> {
+    /// Skip an already consumed prefix on a stable store. A miss replays
+    /// the visible offset under the ordinary read checks.
+    pub fn relationship_prefix(
+        &self,
+        query: [u8; 32],
+        offset: usize,
+    ) -> Option<RelationshipPrefix> {
+        let stamp = self.stamp.as_ref()?;
+        let pages = self.storage?.household_cache.1.lock().ok()?;
+        let page = pages.iter().rev().find(|page| {
+            page.offset == offset
+                && page.query == query
+                && &page.stamp == stamp
+                && page.created.elapsed() < MAX_AGE
+        })?;
+        let prefix = Arc::clone(&page.prefix);
+        drop(pages);
+        Some((*prefix).clone())
+    }
+
+    /// Reuse only scan positions. Each subsequent result needs fresh proof.
+    pub fn remember_relationship_prefix(
+        &self,
+        query: [u8; 32],
+        offset: usize,
+        prefix: RelationshipPrefix,
+    ) {
+        let (Some(client), Some(stamp)) = (self.storage, &self.stamp) else {
+            return;
+        };
+        if prefix.len() > MAX_ENVELOPES {
+            return;
+        }
+        if let Ok(mut pages) = client.household_cache.1.lock() {
+            pages.retain(|page| {
+                page.created.elapsed() < MAX_AGE && (page.query != query || page.offset != offset)
+            });
+            if pages.len() >= MAX_GROUPS {
+                pages.pop_front();
+            }
+            pages.push_back(Page {
+                created: Instant::now(),
+                stamp: stamp.clone(),
+                query,
+                offset,
+                prefix: Arc::new(prefix),
+            });
+        }
+    }
+}
 
 impl std::fmt::Debug for Cache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

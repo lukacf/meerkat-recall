@@ -2725,6 +2725,16 @@ mod tests {
                     .scopes
                     .insert(format!("name:identity:{}", row.base.id));
             }
+            // An explicitly stated pair does not need a shared name.
+            let mut stated = make_entity("Jo", EntityType::new("person"));
+            stated.base.security.policy_id = "default".into();
+            let stated = repo.create(stated).await.unwrap();
+            listed.scopes.insert(format!(
+                "same:identity:{}={}",
+                stated.base.id.id(),
+                person.base.id.id()
+            ));
+            copies.push(stated);
             let listed = grants
                 .replace(listed, Some(&first.generation))
                 .await
@@ -2735,13 +2745,34 @@ mod tests {
             let round = machine::Round::new(&plan, &storage, SPACE, "identity_sweep")
                 .await
                 .unwrap();
+            // What the list settles comes first, the pair without a common
+            // name included. Given names and vague types wait for reviewers.
+            let mut window = round
+                .anchor_window(&storage, SPACE, &DiscoveryPosition::default())
+                .await
+                .unwrap();
+            let mut seen = IdentitySweepResult::default();
+            let nominated = round
+                .anchor_pairs(
+                    &storage,
+                    SPACE,
+                    window.page(PAIR_PROBES, &mut DiscoveryPosition::default()),
+                    &mut seen,
+                )
+                .await
+                .unwrap();
+            let order: Vec<_> = nominated.iter().map(|(_, by_name)| *by_name).collect();
+            assert_eq!(order, [true, true, true, false, false]);
             let binding = identity_model_binding(&storage, SPACE)
                 .await
                 .unwrap()
                 .binding
                 .unwrap();
             let mut output = IdentitySweepResult::default();
-            for (copy, target) in copies.iter().zip([&school, &person, &person, &person]) {
+            for (copy, target) in copies
+                .iter()
+                .zip([&school, &person, &person, &person, &person])
+            {
                 let pair = current_pair(&plan, SPACE, &copy.base.id, &target.base.id)
                     .await
                     .unwrap()
@@ -2759,16 +2790,45 @@ mod tests {
                 .await
                 .unwrap();
             }
-            assert_eq!((output.proposed, output.named), (2, 2));
+            assert_eq!((output.proposed, output.named), (3, 3));
             Box::pin(plan.commit("identity_sweep", SPACE, &serde_json::json!({}), &output))
                 .await
                 .unwrap();
+            // The old, full-profile proof and the new, name-only proof
+            // both count. A changed display name still requires a new proof.
+            let copy = &copies[4];
+            let key = EntityPair::new(copy.base.id.clone(), person.base.id.clone()).unwrap();
+            let (mut prior, body) =
+                elephant_storage::identity_review::certified(&storage, SPACE, &key, &|_| true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let input = body.named.unwrap();
+            assert_eq!(prior.input, input);
+            prior.input = body.digest;
+            assert!(prior.matches_named_input(&input, copy, &person).unwrap());
+            let mut changed = copy.clone();
+            changed.display_name = "A different name".into();
+            let changed_input =
+                elephant_storage::identity_review::named_input(&listed, &person, &changed)
+                    .unwrap()
+                    .unwrap();
+            assert_ne!(changed_input, input);
+            assert!(!prior
+                .matches_named_input(&changed_input, &changed, &person)
+                .unwrap());
+            // A new spelling or summary on the record changes neither name.
+            let mut renamed = person.clone();
+            renamed.aliases.push("J. Example".into());
+            renamed.summary = Some("Parent of Alex".into());
+            repo.update(SPACE, &person.base.id, renamed).await.unwrap();
             let mut view = Household::open(Some(&storage), SPACE, &|_| true, None)
                 .await
                 .unwrap();
-            for (copy, target) in copies
-                .iter()
-                .zip([Some(&school), Some(&person), None, None])
+            for (copy, target) in
+                copies
+                    .iter()
+                    .zip([Some(&school), Some(&person), None, None, Some(&person)])
             {
                 let found = view.resolve(copy.clone()).await.unwrap();
                 assert_eq!(
@@ -2793,6 +2853,9 @@ mod tests {
             unlisted
                 .scopes
                 .remove(&format!("name:identity:{}", school.base.id));
+            unlisted
+                .scopes
+                .retain(|scope| !scope.starts_with("same:identity:"));
             grants
                 .replace(unlisted, Some(&current.generation))
                 .await
@@ -2800,6 +2863,10 @@ mod tests {
             let mut after = Household::open(Some(&storage), SPACE, &|_| true, None)
                 .await
                 .unwrap();
+            assert_eq!(
+                after.resolve(copy.clone()).await.unwrap().entity.base.id,
+                copy.base.id
+            );
             for (row, joined) in [(&school, false), (&person, true)] {
                 let found = after.resolve(row.clone()).await.unwrap();
                 assert_eq!(!found.linked_records.is_empty(), joined);

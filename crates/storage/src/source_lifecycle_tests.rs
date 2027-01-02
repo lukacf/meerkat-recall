@@ -180,6 +180,39 @@ async fn mutation(
     }
 }
 
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "The worker borrows the client gate and the erasure future borrows the repository through checkpoint completion."
+)]
+async fn history_checkpoint_drains_native_background_before_erasing() {
+    let storage = client(false).await;
+    let repository = SourcePublicationRepository::new(storage.clone());
+    let source = repository
+        .accept(request("erase-a", "background-worker"))
+        .await
+        .expect("accept source");
+    let erase = mutation(&repository, &source, "worker-erase").await;
+    let gate = storage.native_background_gate_for_test();
+    let worker = gate.read().await;
+    let mut operation = Box::pin(repository.erase_live(erase));
+    // Hold the same lease as an SDK writer. Once the checkpoint queues,
+    // later ticks must wait too, so they cannot change the inventory.
+    let queued = tokio::select! {
+        _ = &mut operation => false,
+        () = async {
+            while gate.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        } => true,
+    };
+    drop(worker);
+    assert!(queued, "erasure passed a live background writer");
+    let receipt = operation.await.expect("erase after drain");
+    assert_eq!(receipt.state, OperationState::Erased);
+    assert!(gate.try_read().is_ok());
+}
+
 #[expect(
     clippy::significant_drop_tightening,
     reason = "Keep fixture resources and guards alive through the original assertions and scope cleanup."

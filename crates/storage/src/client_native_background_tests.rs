@@ -83,3 +83,9 @@ async fn native_background_pause_preserves_export_inventory_and_resumes_writes()
     .await
     .expect("normal named export uses the same SDK gate");
 }
+
+impl StorageClient {
+    pub(crate) fn native_background_gate_for_test(&self) -> &tokio::sync::RwLock<()> {
+        self.native_background_gate.as_deref().expect("SDK gate")
+    }
+}

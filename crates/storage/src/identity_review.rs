@@ -53,6 +53,21 @@ pub fn named(grant: &SpaceGrant) -> impl Iterator<Item = RecordId> + '_ {
         .filter(|id| id.table() == TableName::Entity)
 }
 
+/// Pairs of records the space administrator states to be one
+/// (`same:identity:<entity>=<target>`), for names that cannot settle it, such
+/// as an import's record under a given name alone.
+pub fn stated(grant: &SpaceGrant) -> impl Iterator<Item = EntityPair> + '_ {
+    grant.scopes.iter().filter_map(|s| {
+        let (copy, target) = s.strip_prefix("same:identity:")?.split_once('=')?;
+        let id = |s: &str| {
+            format!("entity:{}", s.strip_prefix("entity:").unwrap_or(s))
+                .parse::<RecordId>()
+                .ok()
+        };
+        EntityPair::new(id(copy)?, id(target)?).ok()
+    })
+}
+
 /// One spelling for name comparisons: single spaces, lower case.
 #[must_use]
 pub fn normalized_name(name: &str) -> String {
@@ -85,12 +100,47 @@ pub fn bears_name(record: &Entity, name: &str, kind: &EntityType) -> bool {
 /// Whether the administrator's own list already answers this pair.
 #[must_use]
 pub fn settled_by_name(grant: &SpaceGrant, left: &Entity, right: &Entity) -> bool {
+    if EntityPair::new(left.base.id.clone(), right.base.id.clone())
+        .is_ok_and(|pair| stated(grant).any(|stated| stated == pair))
+    {
+        return true;
+    }
     let listed = |id: &RecordId| named(grant).any(|named| &named == id);
     match (listed(&left.base.id), listed(&right.base.id)) {
         (true, false) => bears_name(left, &right.display_name, &right.entity_type),
         (false, true) => bears_name(right, &left.display_name, &left.entity_type),
         _ => false,
     }
+}
+
+/// Fingerprint only the two names the administrator delegated.
+///
+/// The sweep supplies its observed records. Readers supply current projections.
+pub fn named_input(
+    grant: &SpaceGrant,
+    left: &Entity,
+    right: &Entity,
+) -> StorageResult<Option<String>> {
+    let mut rows = [left, right];
+    if rows.iter().any(|row| {
+        row.base.space_id != grant.space_id
+            || row.base.deleted_at.is_some()
+            || row.status != EntityStatus::Active
+            || row.redirect_to.is_some()
+            || crate::entity_repository::is_source_inventory_entity(row)
+    }) || !settled_by_name(grant, left, right)
+    {
+        return Ok(None);
+    }
+    rows.sort_by_key(|row| &row.base.id);
+    let ends = rows.map(|row| {
+        json!([
+            row.base.id,
+            normalized_name(&row.display_name),
+            row.entity_type
+        ])
+    });
+    source_support_fingerprint(&json!({ "named_v1": ends })).map(Some)
 }
 
 /// Active named targets. Promotion checks each match against the document's restrictions.
@@ -119,7 +169,10 @@ pub async fn named_records(storage: &StorageClient, space: &str) -> StorageResul
 /// decision can still apply while its target remains listed.
 #[must_use]
 pub fn covers(grant: &SpaceGrant, pair: &EntityPair, review: &MachineReview) -> bool {
-    let listed = || named(grant).any(|id| id == pair.left || id == pair.right);
+    let listed = || {
+        named(grant).any(|id| id == pair.left || id == pair.right)
+            || stated(grant).any(|stated| stated == *pair)
+    };
     grant.active
         && grant.scopes.contains("review:identity")
         && (!review.named || listed())
@@ -145,7 +198,7 @@ pub struct MachineReview {
     pub generation: String,
     /// Authorized identity operation used by both passes.
     pub binding: ModelBindingProvenance,
-    /// Material digest of both records and every passage.
+    /// Name binding for listed pairs, or the digest of both profiles and passages.
     pub input: String,
     /// Omitted for legacy receipts, whose fingerprints cover the original encoding.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -161,6 +214,25 @@ pub struct MachineReview {
 }
 
 impl MachineReview {
+    /// Avoid reissuing a valid pre-name-only receipt on the next sweep.
+    /// The original name path used full profiles and no passages.
+    pub fn matches_named_input(
+        &self,
+        input: &str,
+        left: &Entity,
+        right: &Entity,
+    ) -> StorageResult<bool> {
+        if !self.named {
+            return Ok(false);
+        }
+        if self.input == input {
+            return Ok(true);
+        }
+        let mut rows = [left, right];
+        rows.sort_by_key(|row| &row.base.id);
+        Ok(self.input == material_digest(&rows.map(profile), &[], &rows.map(profile_binding))?)
+    }
+
     /// Only two equal, reasoned, affirmative judgements of Same or Different
     /// decide, or the administrator's own list.
     #[must_use]
@@ -195,8 +267,9 @@ pub struct Material {
     unchanged_endpoints: Vec<RecordId>,
     /// Each side needs distinguishing context.
     pub sufficient: bool,
-    /// The administrator's list settles the pair without any context.
-    pub named: bool,
+    /// The administrator's list settles the pair without any context. Binds
+    /// the two records by ID, name and type only.
+    pub named: Option<String>,
     /// Whether a snapshot anchor contributed only its intrinsic fields.
     pub limited_anchor: bool,
     /// Missing context in canonical left/right order, without record data.
@@ -204,13 +277,15 @@ pub struct Material {
 }
 
 impl Material {
-    /// A judgement needs context on both sides. A name on the list needs the
-    /// list to still say so.
-    const fn supports(&self, review: &MachineReview) -> bool {
+    /// A listed pair must still qualify by name or explicit delegation.
+    /// Older receipts bind the full profile instead of just the two names.
+    fn certifies(&self, review: &MachineReview) -> bool {
         if review.named {
             self.named
+                .as_ref()
+                .is_some_and(|named| *named == review.input || self.digest == review.input)
         } else {
-            self.sufficient
+            self.digest == review.input && self.sufficient
         }
     }
 }
@@ -250,6 +325,26 @@ enum Profiles<'a> {
 fn profile(row: &Entity) -> Value {
     json!({"id":row.base.id, "name":row.display_name,"type":row.entity_type,"aliases":row.aliases,
         "summary":row.summary, "handles":row.handles,"keys":row.identity_keys})
+}
+
+fn profile_binding(row: &Entity) -> Value {
+    json!([
+        row.base.created_at,
+        row.base.security,
+        row.base.subjects,
+        row.base.subjects_state,
+        row.base.provenance.sources
+    ])
+}
+
+fn material_digest(
+    profiles: &[Value],
+    passages: &[Value],
+    bindings: &[Value],
+) -> StorageResult<String> {
+    source_support_fingerprint(&json!({
+        "identity_v1": {"records":profiles,"passages":passages}, "inputs":bindings
+    }))
 }
 
 /// Rebuild the same bounded material for dispatch, display and dependent reads.
@@ -443,19 +538,13 @@ async fn build_material(
         } else {
             profiles.push(profile(&row));
         }
-        bindings.push(json!([
-            row.base.created_at,
-            row.base.security,
-            row.base.subjects,
-            row.base.subjects_state,
-            row.base.provenance.sources
-        ]));
+        bindings.push(profile_binding(&row));
         rows.push(row);
     }
     drop(repo);
     let named = match rows.as_slice() {
-        [left, right] => settled_by_name(delegation, left, right),
-        _ => false,
+        [left, right] => named_input(delegation, left, right)?,
+        _ => None,
     };
     let assertions = AssertionRepository::new(storage.clone());
     let mut passages = Vec::new();
@@ -541,11 +630,7 @@ async fn build_material(
     drop(reader);
     // Older receipts attest the exact pre-header prompt. Keep it for those
     // reads only. New decisions bind the untrusted header bytes as well.
-    let fingerprint = |passages: &[Value]| {
-        source_support_fingerprint(&json!({
-            "identity_v1": {"records":profiles,"passages":passages}, "inputs":bindings
-        }))
-    };
+    let fingerprint = |passages: &[Value]| material_digest(&profiles, passages, &bindings);
     let legacy_digest = fingerprint(&passages)?;
     let legacy = matches!(mode, Profiles::Certified { input, .. } if input == legacy_digest);
     let digest = if legacy || passages.is_empty() {
@@ -785,7 +870,7 @@ async fn prove_review(
         return Ok(None);
     };
     Ok(
-        (body.digest == review.input && (body.supports(&review) || review.answer().is_none()))
+        (body.certifies(&review) || (body.digest == review.input && review.answer().is_none()))
             .then_some((review, body)),
     )
 }

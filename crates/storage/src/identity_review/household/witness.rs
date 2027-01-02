@@ -77,10 +77,7 @@ pub async fn attach(
         let Ok(ReviewInput::Available(body)) = result else {
             continue;
         };
-        if body.digest != review.input
-            || !body.supports(review)
-            || body.claims.len() != review.claims.len()
-        {
+        if !body.certifies(review) || body.claims.len() != review.claims.len() {
             continue;
         }
         let Ok(authorization) = seen.into_inner() else {

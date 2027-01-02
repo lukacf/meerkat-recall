@@ -849,6 +849,12 @@ impl ToolHandler for GetEntityHandler {
 const LINKED_PREVIEW: usize = 20;
 /// Distinct relationships shown on a joined record.
 const CONNECTIONS: usize = 80;
+/// Proving one import's relationship can take a tenth of a second. A large
+/// record answers with what it has by then and says where to go on, well
+/// inside the read deadline, past which a reader would get nothing at all.
+const CONNECTION_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+/// Relationships proven between two looks at the clock.
+const CONNECTION_BATCH: usize = 12;
 
 /// A relationship with the names of both ends, where this reader may see them.
 #[derive(Debug, Serialize)]
@@ -866,8 +872,215 @@ struct ConnectedEntity {
     entity: EntityView,
     outgoing_relations: Vec<Connection>,
     incoming_relations: Vec<Connection>,
+    #[serde(flatten)]
+    rest: ConnectionPage,
+}
+
+/// Pagination metadata computed from readable statements only.
+#[derive(Debug, Default, Serialize)]
+struct ConnectionPage {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     relations_truncated: bool,
+    /// Distinct relationships this reader may see, by kind.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    relation_kinds: std::collections::BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
+    /// Counts cover only the statements verified during this request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    relation_kinds_partial: bool,
+}
+
+/// Narrow a relationship listing or continue a previous page.
+#[derive(Debug, Default, Deserialize)]
+struct ConnectionFilter {
+    /// Part of a relationship's name, as in `relation_kinds`.
+    relation: Option<String>,
+    /// Part of the other end's name.
+    about: Option<String>,
+    /// Continue after an earlier answer: its `next_offset`.
+    #[serde(default)]
+    offset: usize,
+}
+
+fn connection_text(text: &str) -> String {
+    text.trim().to_lowercase().replace('_', " ")
+}
+
+type EndpointNames = std::collections::HashMap<elephant_types::RecordId, String>;
+
+/// Only project endpoint names for readable relationships. An endpoint may
+/// have stricter source support than the edge itself.
+async fn project_connections(
+    ctx: &ToolContext,
+    repo: &EntityRepository,
+    space: &str,
+    rows: Vec<Rel>,
+    names: &mut EndpointNames,
+) -> McpResult<Vec<Rel>> {
+    let rows = crate::current_read::filter(ctx, rows, "read:relationship").await?;
+    let mut ends: Vec<_> = rows
+        .iter()
+        .flat_map(|rel| [rel.subject.id(), rel.object.id()])
+        .filter(|id| !names.contains_key(*id))
+        .cloned()
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    for chunk in ends.chunks(256) {
+        let candidates = repo
+            .get_many(space, chunk, false)
+            .await
+            .map_err(|error| McpError::ExecutionError(error.to_string()))?;
+        for row in crate::current_read::filter(ctx, candidates, "read:entity").await? {
+            names.insert(row.base.id, row.display_name);
+        }
+    }
+    Ok(rows)
+}
+
+fn page_digest(value: &impl Serialize) -> McpResult<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(value).map_err(|e| McpError::ExecutionError(e.to_string()))?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+type RankedKinds =
+    std::collections::BTreeMap<(usize, usize), std::collections::VecDeque<(usize, Rel)>>;
+
+/// Queue each kind by its next turn and the rank of its leading candidate.
+fn ranked_kinds(rows: Vec<Rel>, prefix: &household::RelationshipPrefix) -> RankedKinds {
+    use std::collections::{BTreeMap, VecDeque};
+    let mut kinds = BTreeMap::<_, (usize, VecDeque<_>)>::new();
+    for (rank, rel) in rows.into_iter().enumerate() {
+        let (turn, queue) = kinds.entry(connection_text(&rel.rel_type)).or_default();
+        if let Some(prior) = prefix.get(&rank) {
+            *turn += usize::from(prior.is_some());
+        } else {
+            queue.push_back((rank, rel));
+        }
+    }
+    let mut pending = BTreeMap::new();
+    for (turn, queue) in kinds.into_values() {
+        if let Some((rank, _)) = queue.front() {
+            pending.insert((turn, *rank), queue);
+        }
+    }
+    pending
+}
+
+/// Prove the leading candidates first. Fill spare batch slots with
+/// alternatives in case a leading copy is hidden or duplicated.
+fn next_candidates(
+    pending: &RankedKinds,
+    projected: &std::collections::BTreeMap<elephant_types::RecordId, Option<Rel>>,
+) -> Vec<Rel> {
+    let leaders = pending
+        .values()
+        .filter_map(std::collections::VecDeque::front);
+    let followers = pending.values().flat_map(|queue| queue.iter().skip(1));
+    leaders
+        .chain(followers)
+        .filter(|(_, rel)| !projected.contains_key(&rel.base.id))
+        .take(CONNECTION_BATCH)
+        .map(|(_, rel)| rel.clone())
+        .collect()
+}
+
+/// Take one statement per kind per turn. Rank within a turn by the best
+/// readable copy. A denied or duplicate row cannot consume a turn or offset.
+async fn joined_page(
+    ctx: &ToolContext,
+    repo: &EntityRepository,
+    rows: Vec<Rel>,
+    names: &mut EndpointNames,
+    filter: &ConnectionFilter,
+    deadline: std::time::Instant,
+    prefix: &mut household::RelationshipPrefix,
+) -> McpResult<(Vec<Rel>, ConnectionPage)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let own: BTreeSet<_> = names.keys().cloned().collect();
+    let about = filter
+        .about
+        .as_deref()
+        .map(connection_text)
+        .filter(|v| !v.is_empty());
+    let mut seen: BTreeSet<_> = prefix.values().flatten().copied().collect();
+    let mut rest = ConnectionPage {
+        relation_kinds_partial: !prefix.is_empty(),
+        ..ConnectionPage::default()
+    };
+    let mut pending = ranked_kinds(rows, prefix);
+    let mut page = Vec::new();
+    let mut projected = BTreeMap::new();
+    while let Some((_, first)) = pending.first_key_value() {
+        let Some((_, front)) = first.front() else {
+            break;
+        };
+        if !projected.contains_key(&front.base.id) {
+            if !page.is_empty() && std::time::Instant::now() >= deadline {
+                rest.relation_kinds_partial = true;
+                break;
+            }
+            let batch = next_candidates(&pending, &projected);
+            projected.extend(batch.iter().map(|rel| (rel.base.id.clone(), None)));
+            for rel in project_connections(ctx, repo, &ctx.principal.space_id, batch, names).await?
+            {
+                projected.insert(rel.base.id.clone(), Some(rel));
+            }
+        }
+        let Some(((mut turn, _), mut queue)) = pending.pop_first() else {
+            break;
+        };
+        let Some((rank, candidate)) = queue.pop_front() else {
+            continue;
+        };
+        // Store only consumed positions through the last returned statement.
+        // Counting ahead must not skip statements on the following page.
+        if page.len() < CONNECTIONS {
+            prefix.insert(rank, None);
+        }
+        if let Some(Some(rel)) = projected.remove(&candidate.base.id) {
+            let outgoing = own.contains(rel.subject.id());
+            let other = if outgoing {
+                rel.object.id()
+            } else {
+                rel.subject.id()
+            };
+            let name = names.get(other);
+            let kind = connection_text(&rel.rel_type);
+            let endpoint = name
+                .map(|name| elephant_storage::identity_review::normalized_name(name))
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| other.clone());
+            let digest = page_digest(&(outgoing, &kind, endpoint))?;
+            if about
+                .as_ref()
+                .is_none_or(|query| name.is_some_and(|n| connection_text(n).contains(query)))
+                && seen.insert(digest)
+            {
+                turn += 1;
+                *rest.relation_kinds.entry(kind).or_default() += 1;
+                if page.len() < CONNECTIONS {
+                    prefix.insert(rank, Some(digest));
+                }
+                if seen.len() > filter.offset && page.len() < CONNECTIONS {
+                    page.push(rel);
+                }
+            }
+        }
+        if let Some((rank, _)) = queue.front() {
+            pending.insert((turn, *rank), queue);
+        }
+    }
+    let next = filter.offset.saturating_add(page.len());
+    if next < seen.len() || !pending.is_empty() {
+        rest.next_offset = Some(next);
+        rest.relations_truncated = true;
+    } else if filter.offset == 0 {
+        rest.relation_kinds.clear();
+    }
+    Ok((page, rest))
 }
 
 /// Return the best readable copy of each joined statement, or all physical rows.
@@ -876,8 +1089,10 @@ async fn connections(
     repo: &EntityRepository,
     space: &str,
     view: &EntityView,
-) -> McpResult<(Vec<Connection>, Vec<Connection>, bool)> {
-    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    people: &Household<'_>,
+    filter: &ConnectionFilter,
+) -> McpResult<(Vec<Connection>, Vec<Connection>, ConnectionPage)> {
+    use std::collections::{BTreeSet, HashMap};
     let failed = |e: elephant_storage::StorageError| McpError::ExecutionError(e.to_string());
     // The household view already projected these endpoints under this reader.
     let mut names = HashMap::from([(
@@ -890,23 +1105,11 @@ async fn connections(
     let own: BTreeSet<_> = names.keys().cloned().collect();
     let joined = own.len() > 1;
     let ids: Vec<_> = own.iter().cloned().collect();
+    let deadline = std::time::Instant::now() + CONNECTION_TIME;
     let mut rels = repo.relations_touching(space, &ids).await.map_err(failed)?;
     rels.retain(|rel| !(joined && own.contains(rel.subject.id()) && own.contains(rel.object.id())));
-    // Only readable relationships and names may affect ordering, grouping or
-    // truncation. An endpoint can have stricter source support than the edge.
-    let mut rels = crate::current_read::filter(ctx, rels, "read:relationship").await?;
-    let ends: BTreeSet<_> = rels
-        .iter()
-        .flat_map(|rel| [rel.subject.id(), rel.object.id()])
-        .filter(|id| !own.contains(*id))
-        .cloned()
-        .collect();
-    let ends: Vec<_> = ends.into_iter().collect();
-    for chunk in ends.chunks(256) {
-        let rows = repo.get_many(space, chunk, false).await.map_err(failed)?;
-        for row in crate::current_read::filter(ctx, rows, "read:entity").await? {
-            names.insert(row.base.id, row.display_name);
-        }
+    if let Some(kind) = filter.relation.as_deref().map(connection_text) {
+        rels.retain(|rel| connection_text(&rel.rel_type).contains(&kind));
     }
     let standing = |rel: &Rel| match rel.status {
         ClaimStatus::Approved => 0,
@@ -921,35 +1124,63 @@ async fn connections(
             .then_with(|| b.base.created_at.cmp(&a.base.created_at))
             .then_with(|| a.base.id.cmp(&b.base.id))
     });
-    let mut truncated = false;
-    if joined {
-        // The best readable copy sorts first. Unnamed endpoints stay distinct.
-        let mut seen = BTreeSet::new();
-        rels.retain(|rel| {
-            let outgoing = own.contains(rel.subject.id());
-            let other = if outgoing {
-                rel.object.id()
-            } else {
-                rel.subject.id()
-            };
-            let endpoint = names
-                .get(other)
-                .map(|name| elephant_storage::identity_review::normalized_name(name))
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| other.clone());
-            seen.insert((
-                outgoing,
-                rel.rel_type.to_lowercase().replace('_', " "),
-                endpoint,
-            ))
-        });
-        truncated = rels.len() > CONNECTIONS;
-        rels.truncate(CONNECTIONS);
-    }
+    let (rels, rest) = if joined {
+        let query = page_digest(&(
+            crate::current_read::closure_scope(ctx, "read:relationship"),
+            ctx.authz.is_skip_auth(),
+            &ids,
+            &filter.relation,
+            &filter.about,
+            rels.iter().map(|rel| &rel.base.id).collect::<Vec<_>>(),
+        ))?;
+        let mut prefix = people
+            .relationship_prefix(query, filter.offset)
+            .unwrap_or_default();
+        let (page, rest) =
+            joined_page(ctx, repo, rels, &mut names, filter, deadline, &mut prefix).await?;
+        if let Some(next) = rest.next_offset.filter(|_| rest.relation_kinds_partial) {
+            people.remember_relationship_prefix(query, next, prefix);
+        }
+        (page, rest)
+    } else {
+        let mut rows = project_connections(ctx, repo, space, rels, &mut names).await?;
+        if let Some(query) = filter
+            .about
+            .as_deref()
+            .map(connection_text)
+            .filter(|v| !v.is_empty())
+        {
+            rows.retain(|rel| {
+                let other = if own.contains(rel.subject.id()) {
+                    rel.object.id()
+                } else {
+                    rel.subject.id()
+                };
+                names
+                    .get(other)
+                    .is_some_and(|name| connection_text(name).contains(&query))
+            });
+        }
+        rows.drain(..filter.offset.min(rows.len()));
+        (rows, ConnectionPage::default())
+    };
+    let (outgoing, incoming) = present_connections(repo, space, &own, &names, rels).await?;
+    Ok((outgoing, incoming, rest))
+}
+
+async fn present_connections(
+    repo: &EntityRepository,
+    space: &str,
+    own: &std::collections::BTreeSet<elephant_types::RecordId>,
+    names: &EndpointNames,
+    rels: Vec<Rel>,
+) -> McpResult<(Vec<Connection>, Vec<Connection>)> {
+    let joined = own.len() > 1;
+    let failed = |e: elephant_storage::StorageError| McpError::ExecutionError(e.to_string());
     // "Disputed" on a relationship that may have several values only says that
     // nothing has confirmed it a second time. A child's two parents do not
     // contradict each other.
-    let mut many = BTreeMap::new();
+    let mut many = std::collections::BTreeMap::new();
     for rel in &rels {
         if joined && rel.status == ClaimStatus::Disputed && !many.contains_key(&rel.rel_type) {
             let rule =
@@ -987,7 +1218,7 @@ async fn connections(
             incoming.push(connection);
         }
     }
-    Ok((outgoing, incoming, truncated))
+    Ok((outgoing, incoming))
 }
 
 /// Handler for `get_entity_with_relations` tool.
@@ -1015,7 +1246,9 @@ impl ToolHandler for GetEntityWithRelationsHandler {
         concat!(
             "Get an entity with its relationships. A record joined from several ",
             "documents shows the relationships of all of them, one per distinct ",
-            "statement, with the names of both ends.\n\n",
+            "statement, with readable endpoint names. Use next_offset to continue ",
+            "a page. Counts by kind are partial when relation_kinds_partial is true. Filter by ",
+            "relation or about.\n\n",
             "Example:\n",
             r#"{ "id": "entity:f47ac10b-58cc-4372-a567-0e02b2c3d479" }"#,
         )
@@ -1030,7 +1263,10 @@ impl ToolHandler for GetEntityWithRelationsHandler {
                     "type": "string",
                     "description": "Entity ID"
                 },
-                "original": {"type":"boolean","description":"Return the physical record without resolving household links."}
+                "original": {"type":"boolean","description":"Return the physical record without resolving household links."},
+                "relation": {"type":"string","description":"Only relationships whose name contains this, for example \"owns\""},
+                "about": {"type":"string","description":"Only relationships whose other end's name contains this"},
+                "offset": {"type":"integer","minimum":0,"description":"Continue after an earlier answer: its next_offset"}
             }
         })
     }
@@ -1041,6 +1277,8 @@ impl ToolHandler for GetEntityWithRelationsHandler {
             .get("original")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let filter: ConnectionFilter = serde_json::from_value(params.clone())
+            .map_err(|e| McpError::InvalidParameters(e.to_string()))?;
         let input: GetEntityInput = serde_json::from_value(params)
             .map_err(|e| McpError::InvalidParameters(e.to_string()))?;
 
@@ -1075,8 +1313,8 @@ impl ToolHandler for GetEntityWithRelationsHandler {
                 .await
                 .map_err(identity_error)?;
                 let mut view = people.resolve(entity).await.map_err(identity_error)?;
-                let (outgoing_relations, incoming_relations, relations_truncated) =
-                    connections(ctx, &self.repo, &space_id, &view).await?;
+                let (outgoing_relations, incoming_relations, rest) =
+                    connections(ctx, &self.repo, &space_id, &view, &people, &filter).await?;
                 people.verify().await.map_err(identity_error)?;
                 drop(people);
                 if view.linked_records.len() > LINKED_PREVIEW {
@@ -1087,7 +1325,7 @@ impl ToolHandler for GetEntityWithRelationsHandler {
                     entity: view,
                     outgoing_relations,
                     incoming_relations,
-                    relations_truncated,
+                    rest,
                 });
                 serde_json::to_value(response).map_err(|e| McpError::ExecutionError(e.to_string()))
             }
@@ -1803,6 +2041,117 @@ mod tests {
     use super::*;
     use elephant_types::records::base::Security;
     use elephant_types::records::entity::EntityStatus;
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Both pages share the fixture store and the same reader through the final assertions."
+    )]
+    async fn joined_pages_use_visible_turns_and_resume_after_the_proof_budget() {
+        use elephant_types::records::base::BaseFields;
+        use elephant_types::{Link, RecordId};
+        use std::time::Instant;
+
+        let storage = StorageClient::new_embedded().await.unwrap();
+        canonical_test_space(&storage, "test_space").await;
+        let repo = EntityRepository::new(storage.clone());
+        let mut ctx = security_test_context(storage);
+        ctx.principal.scopes.insert("read:relationship".into());
+        let root = security_test_entity();
+        let names = EndpointNames::from([(root.base.id.clone(), root.display_name.clone())]);
+        let make = |kind: &str| {
+            let mut base = BaseFields::new(
+                RecordId::new_v4(TableName::Rel),
+                "test_space".into(),
+                "test".into(),
+            );
+            base.security = root.base.security.clone();
+            Rel {
+                base,
+                subject: Link::new(root.base.id.clone()),
+                object: Link::new(RecordId::new_v4(TableName::Entity)),
+                rel_type: kind.into(),
+                status: ClaimStatus::Approved,
+                confidence: 1.0,
+                validity_window: None,
+                evidence: Vec::new(),
+                temporal_audit: None,
+            }
+        };
+        let mut hidden = make("withheld");
+        hidden
+            .base
+            .provenance
+            .sources
+            .push(RecordId::new_v4(TableName::Source));
+        let mut rows = vec![hidden];
+        rows.extend((0..CONNECTIONS).map(|_| make("has_class")));
+        let mut duplicate = rows[1].clone();
+        duplicate.base.id = RecordId::new_v4(TableName::Rel);
+        duplicate.rel_type = "has class".into();
+        rows.extend([duplicate, make("visits")]);
+        let filter = ConnectionFilter::default();
+        let (full, counts) = joined_page(
+            &ctx,
+            &repo,
+            rows.clone(),
+            &mut names.clone(),
+            &filter,
+            Instant::now() + CONNECTION_TIME,
+            &mut household::RelationshipPrefix::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(full.len(), CONNECTIONS);
+        assert_eq!(full[1].rel_type, "visits");
+        assert_eq!(counts.next_offset, Some(CONNECTIONS));
+        assert_eq!(
+            counts.relation_kinds,
+            [("has class".into(), CONNECTIONS), ("visits".into(), 1)].into()
+        );
+        assert!(!counts.relation_kinds_partial);
+
+        let mut prefix = household::RelationshipPrefix::new();
+        let (first, partial) = joined_page(
+            &ctx,
+            &repo,
+            rows.clone(),
+            &mut names.clone(),
+            &filter,
+            Instant::now(),
+            &mut prefix,
+        )
+        .await
+        .unwrap();
+        assert!(partial.relation_kinds_partial);
+        assert!(partial.relations_truncated);
+        assert!(!first.is_empty() && first.len() < CONNECTIONS);
+        assert_eq!(partial.next_offset, Some(first.len()));
+        assert!(!partial.relation_kinds.contains_key("withheld"));
+        let next = ConnectionFilter {
+            offset: first.len(),
+            ..filter
+        };
+        let (last, end) = joined_page(
+            &ctx,
+            &repo,
+            rows.clone(),
+            &mut names.clone(),
+            &next,
+            Instant::now() + CONNECTION_TIME,
+            &mut prefix,
+        )
+        .await
+        .unwrap();
+        assert_eq!(end.next_offset, None);
+        let ids: Vec<_> = first.iter().chain(&last).map(|rel| &rel.base.id).collect();
+        assert_eq!(ids.len(), CONNECTIONS + 1);
+        assert_eq!(
+            ids[..CONNECTIONS],
+            full.iter().map(|rel| &rel.base.id).collect::<Vec<_>>()
+        );
+        assert_eq!(ids[CONNECTIONS], &rows[CONNECTIONS].base.id);
+    }
 
     #[tokio::test]
     async fn joined_source_uses_entity_scope_and_keeps_the_source_restrictions() {

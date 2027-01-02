@@ -1545,18 +1545,29 @@ impl StorageClient {
                 "native background pause requires exclusive maintenance".into(),
             ));
         }
+        self.drain_native_background(deadline).await
+    }
+
+    // Startup replay owns the unopened client rather than a foreground lease.
+    // Both it and live maintenance must drain the same SDK writers.
+    async fn drain_native_background(
+        &self,
+        deadline: std::time::Instant,
+    ) -> StorageResult<Option<tokio::sync::OwnedRwLockWriteGuard<()>>> {
         let Some(gate) = &self.native_background_gate else {
             return Ok(None);
         };
         let remaining = deadline
             .checked_duration_since(std::time::Instant::now())
-            .ok_or_else(|| crate::durability_io::io_error("original backup deadline exhausted"))?;
+            .ok_or_else(|| {
+                crate::durability_io::io_error("original maintenance deadline exhausted")
+            })?;
         tokio::time::timeout(remaining, gate.clone().write_owned())
             .await
             .map(Some)
             .map_err(|_| {
                 crate::durability_io::io_error(
-                    "native background drain exceeded original backup deadline",
+                    "native background drain exceeded original maintenance deadline",
                 )
             })
     }
@@ -1748,6 +1759,10 @@ impl StorageClient {
             physical_remaining_ms(deadline)?;
             return Ok(());
         }
+        // SDK changefeed ticks write database timestamps even without a changefeed.
+        // Keep the original inventory stable until the engine has rechecked it
+        // and finished the physical checkpoint under this same deadline.
+        let _background = self.drain_native_background(deadline).await?;
         // An existing global anchor must match. Library stores may instead have
         // the mandatory per-space guards validated by the strict control projector.
         self.check_journal_identity(false).await?;

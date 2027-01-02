@@ -425,13 +425,24 @@ Get an entity with its outgoing and incoming relationships. A joined result
 collects relationships across all readable originals and shows each distinct
 statement once. The optional `in_name` and `out_name` fields identify readable
 endpoints. A joined view previews 20 originals and reports `linked_record_count`
-when there are more. It returns up to 80 relationships and sets
-`relations_truncated` when additional statements are available.
+when there are more. A joined page takes one statement of each kind in
+turn, up to 80. Each turn favors the best readable copy.
+
+When `relations_truncated` is true, pass `next_offset` as `offset` with the
+same ID and filters. The `relation_kinds` counts include only readable
+statements matching those filters. Large reads check the time between
+batches and can return early after about five seconds. When
+`relation_kinds_partial` is true, counts cover only statements verified on
+that request. A continuation can finish with an empty page if no further
+statements qualify.
 
 | Parameter | Type and requirement | Description |
 | --- | --- | --- |
 | `id` | string; required | Entity ID |
 | `original` | boolean, optional | Set to `true` to open the physical record by ID without resolving joins. |
+| `relation` | string, optional | Match part of the relationship kind, ignoring case and treating underscores as spaces. |
+| `about` | string, optional | Match part of the other endpoint's readable name, ignoring case. |
+| `offset` | nonnegative integer, optional | Continue at the previous response's `next_offset`. |
 
 ```json
 { "id": "entity:f47ac10b-58cc-4372-a567-0e02b2c3d479" }
